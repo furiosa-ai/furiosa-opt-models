@@ -25,9 +25,7 @@ use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::paged::slots::{Run, Slot};
 use furiosa_opt_kernels::models::decoder::paged::wide::Decodes;
 use furiosa_opt_kernels::models::decoder::paged::{GroupTile, Items, Tiled, WideTime64};
-use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, RANK};
-use furiosa_opt_kernels::modules::attention::key_value;
-use furiosa_opt_kernels::modules::language::Selected;
+use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, Operands, RANK};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -321,17 +319,13 @@ fn bind_operands<const C: Config>(
     views: &mut impl Iterator<Item = HbmBuffer>,
     masks: &Masks<decoder::Windows<C>>,
 ) -> Result<decoder::Operands<C>, Error> {
-    Ok(key_value::Operands {
-        batch: key_value::Batch {
+    Ok(Operands {
+        batch: decoder::Batch {
             positions: Bind::bind(views)?,
             slot: Bind::bind(views)?,
         },
         work: masks.bind(views)?,
-        selected: Selected {
-            live: Bind::bind(views)?,
-            rows: Bind::bind(views)?,
-        },
-        slots: PhantomData,
+        selected: (Bind::bind(views)?, Bind::bind(views)?),
     })
 }
 

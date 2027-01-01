@@ -162,8 +162,7 @@ impl<V: AxisName, Chip: M> Argmax
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
-    use crate::modules::language::Argmax;
+    use crate::functional::linear;
     use furiosa_opt_std::prelude::launch;
 
     axes![Vocabulary = 262144];
@@ -171,10 +170,10 @@ mod tests {
     #[device(chip = 1)]
     fn argmax(
         device: &mut Device,
-        selector: &Argmax<Vocabulary>,
+        indices: &HbmTensor<i32, Chip, m![Vocabulary]>,
         logits: &HbmTensor<bf16, Chip, m![Vocabulary]>,
     ) -> HbmTensor<i32, Chip, m![1 # 4]> {
-        selector.forward(device, logits)
+        linear::argmax(device, (logits, indices))
     }
 
     /// Finite BF16 maxima select the first index across signed-zero ties and window boundaries.
@@ -187,7 +186,6 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let selector = Argmax::<Vocabulary>::new(indices);
         let cases: &[(&[(usize, f32)], usize)] = &[
             (&[(Vocabulary::SIZE - 1, 3.0)], Vocabulary::SIZE - 1),
             (&[(7, 2.0), (131_079, 2.0)], 7),
@@ -209,7 +207,7 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
-            let selected = launch(argmax, (&mut device, &selector, &logits))
+            let selected = launch(argmax, (&mut device, &indices, &logits))
                 .await
                 .unwrap()
                 .to_host::<m![1 # 4]>(&mut device.pdma)

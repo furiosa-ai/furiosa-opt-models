@@ -1,16 +1,15 @@
 //! SigLIP: text and image encoders, their pairwise logits, and the image tower on its own.
-use super::clip;
 use super::clip::text_model::{self, Linear};
 use super::clip::vision_model::{Body, Layer, Mlp, Norm, Patches, RowNorm};
+use super::{FeatureHead, L2Norm, clip};
 use crate::Module;
 use crate::functional::attention::table::Offset;
+use crate::functional::embedding::embedding;
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
-use crate::modules::indexing::Gather;
-use crate::modules::language::{self, Readout, SelectRow};
-use crate::modules::normalization::Normalize;
+use crate::modules::language::Readout;
 use crate::modules::residual::Residual;
 use crate::modules::vision::{self, Patch};
 use crate::tensor::{layout::Single, memory::Rows, prelude::*, scalar::Scalar};
@@ -40,38 +39,34 @@ pub type SiglipModel<
 
 /// SigLIP's final text row projected and normalized per input.
 pub type Text<V, P, W, I, H, O, const N: usize> =
-    Readout<Readout<text_model::Text<V, P, W, I, H, N, NewGelu>, TextHead<W, O>>, Normalize>;
+    Readout<Readout<text_model::Text<V, P, W, I, H, N, NewGelu>, TextHead<W, O>>, L2Norm>;
 
 /// Final text row selection followed by linear projection.
 #[derive(DeviceSend)]
 pub struct TextHead<W: AxisName, O: AxisName> {
-    pub select: SelectRow<Gather, Offset>,
+    pub offset: Offset,
     pub projection: Linear<W, O, 1>,
 }
 
-impl<I, Selected, Out, W: AxisName, O: AxisName> Module<I> for TextHead<W, O>
-where
-    SelectRow<Gather, Offset>: Module<I, Output = Selected>,
-    Linear<W, O, 1>: for<'x> Module<&'x Selected, Output = Out>,
-{
-    type Output = Out;
+impl<R: AxisName, W: AxisName, O: AxisName> Module<&Rows<f32, R, W>> for TextHead<W, O> {
+    type Output = Rows<f32, Single, O>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let selected = self.select.forward(&mut *device, input);
+    fn forward(&self, device: &mut Device, input: &Rows<f32, R, W>) -> Self::Output {
+        let selected: Rows<f32, Single, W> = embedding(&mut *device, (input, &self.offset));
         self.projection.forward(device, &selected)
     }
 }
 
 /// Attention-pooled SigLIP image features normalized per image.
 pub type Image<C, H, W, P, D, I, A, const N: usize> =
-    Readout<Readout<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>, Normalize>;
+    Readout<Readout<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>, L2Norm>;
 
 /// SigLIP text operands; its fixed final-row pooling needs no caller offset.
 pub type Input<W, P, const N: usize> = text_model::Operands<W, P, N>;
 
 /// SigLIP patch features paired with their attention-pooled vector.
 pub type Vision<C, H, W, P, D, I, A, const N: usize> =
-    language::FeatureHead<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>;
+    FeatureHead<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>;
 
 /// SigLIP patch encoding with no class token and a final normalization.
 pub type VisionBody<C, H, W, P, D, I, A, const N: usize> = Body<

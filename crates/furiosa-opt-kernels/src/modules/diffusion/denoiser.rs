@@ -1,8 +1,8 @@
 //! The denoising network: input embeddings (one for a sequence that packs several streams), layer
-//! bodies sharing one condition, control branches and condition-bearing heads.
+//! bodies sharing one condition, and timestep embeddings.
 
 use crate::Module;
-use crate::tensor::{memory::Transfer, prelude::*};
+use crate::tensor::prelude::*;
 use std::marker::PhantomData;
 
 /// Embeds the input and the condition, runs the body and applies the head.
@@ -70,29 +70,5 @@ pub struct Time<Width>(pub PhantomData<Width>);
 impl<Width> Default for Time<Width> {
     fn default() -> Self {
         Self(PhantomData)
-    }
-}
-
-/// Modulates the final norm from the condition and projects normalized hidden values to output.
-#[derive(DeviceSend, Transfer)]
-pub struct Head<Modulation, Norm, Projection> {
-    pub modulation: Modulation,
-    pub norm: Norm,
-    pub projection: Projection,
-}
-
-impl<X, E, M, Y, O, Modulation, Norm, Projection> Module<(&X, &E)>
-    for Head<Modulation, Norm, Projection>
-where
-    Modulation: for<'x> Module<&'x E, Output = M>,
-    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = Y>,
-    Projection: for<'x> Module<&'x Y, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (hidden, condition): (&X, &E)) -> O {
-        let modulation = self.modulation.forward(&mut *device, condition);
-        let hidden = self.norm.forward(&mut *device, (hidden, &modulation));
-        self.projection.forward(device, &hidden)
     }
 }

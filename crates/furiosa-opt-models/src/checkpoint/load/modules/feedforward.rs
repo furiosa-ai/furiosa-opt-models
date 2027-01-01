@@ -11,7 +11,16 @@ use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::quantization::{ProjectionPart, Quantization, Scaled};
 use furiosa_opt_std::prelude::*;
 
-impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> {
+impl<
+    Up: Load,
+    Activation: Load,
+    Down: Load,
+    Gate: Load,
+    Product: Load,
+    const UP: &'static str,
+    const DOWN: &'static str,
+> Load for Mlp<Up, Activation, Down, Gate, Product, UP, DOWN>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(&[], Self::build)
     }
@@ -30,8 +39,10 @@ fn load_swiglu<F, D>(
         let down = children.ask(down(l))?;
         let (gate_up, down) = children.node(gate_up.zip(down))?;
         Ok(Mlp {
+            gate_proj: (),
             fc1: gate_up,
             activation: SwiGlu,
+            multiply: (),
             fc2: down,
         })
     })

@@ -1,50 +1,89 @@
-//! The language backbone: embed the input, then run the body over the embedded rows.
+//! The language backbone: embed the input, run the body over the embedded rows, and apply any
+//! final normalization.
 
 use crate::Module;
 use crate::tensor::{memory::Transfer, prelude::*};
 
-/// Embeds the input, then passes the hidden values to the layers, which may be a stack.
+/// Embeds the input, passes the hidden values through the layers, and applies `norm` (`()` when
+/// unnormalized).
 #[derive(Clone, DeviceSend, Transfer)]
 #[transfer(manual)]
-pub struct Backbone<Embedding, Body> {
+pub struct Backbone<Embedding, Body, Norm = ()> {
     pub embed_tokens: Embedding,
     pub layers: Body,
+    pub norm: Norm,
 }
 
-/// A borrowed input embeds by reference before entering the body.
-impl<'x, I, X, Y, BodyState, Embedding, Body, Env> Module<(&'x I, Env, BodyState)>
-    for Backbone<Embedding, Body>
+/// A borrowed input embeds, passes the layers, and is normalized by `norm`.
+impl<'x, I, X, Y, Z, BodyState, Embedding, Body, Norm, Env> Module<(&'x I, Env, BodyState)>
+    for Backbone<Embedding, Body, Norm>
 where
     Embedding: Module<&'x I, Output = X>,
     Body: Module<(X, Env, BodyState), Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
 {
-    type Output = Y;
+    type Output = Z;
 
-    fn forward(&self, device: &mut Device, (input, env, body): (&'x I, Env, BodyState)) -> Y {
+    fn forward(&self, device: &mut Device, (input, env, body): (&'x I, Env, BodyState)) -> Z {
         let hidden = self.embed_tokens.forward(&mut *device, input);
-        self.layers.forward(device, (hidden, env, body))
+        let hidden = self.layers.forward(&mut *device, (hidden, env, body));
+        self.norm.forward(device, &hidden)
     }
 }
 
-/// An input pair, such as tokens with their live rows or images, embeds as one input.
-impl<K, I, X, Y, BodyState, Embedding, Body, Env> Module<((K, I), Env, BodyState)>
-    for Backbone<Embedding, Body>
+/// An input pair embeds, passes the layers, and is normalized by `norm`.
+impl<K, I, X, Y, Z, BodyState, Embedding, Body, Norm, Env> Module<((K, I), Env, BodyState)>
+    for Backbone<Embedding, Body, Norm>
 where
     Embedding: Module<(K, I), Output = X>,
     Body: Module<(X, Env, BodyState), Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
 {
-    type Output = Y;
+    type Output = Z;
 
-    fn forward(&self, device: &mut Device, (input, env, body): ((K, I), Env, BodyState)) -> Y {
+    fn forward(&self, device: &mut Device, (input, env, body): ((K, I), Env, BodyState)) -> Z {
         let hidden = self.embed_tokens.forward(&mut *device, input);
-        self.layers.forward(device, (hidden, env, body))
+        let hidden = self.layers.forward(&mut *device, (hidden, env, body));
+        self.norm.forward(device, &hidden)
+    }
+}
+
+/// Context-free layers followed by final normalization.
+impl<'x, I, X, Y, Z, Embedding, Body, Norm> Module<&'x I> for Backbone<Embedding, Body, Norm>
+where
+    Embedding: Module<&'x I, Output = X>,
+    Body: Module<X, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(&self, device: &mut Device, input: &'x I) -> Z {
+        let hidden = self.embed_tokens.forward(&mut *device, input);
+        let hidden = self.layers.forward(&mut *device, hidden);
+        self.norm.forward(device, &hidden)
+    }
+}
+
+/// Context-bearing layers without mutable state, followed by final normalization.
+impl<'x, I, Env, X, Y, Z, Embedding, Body, Norm> Module<(&'x I, Env)>
+    for Backbone<Embedding, Body, Norm>
+where
+    Embedding: Module<&'x I, Output = X>,
+    Body: Module<(X, Env), Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(&self, device: &mut Device, (input, env): (&'x I, Env)) -> Z {
+        let hidden = self.embed_tokens.forward(&mut *device, input);
+        let hidden = self.layers.forward(&mut *device, (hidden, env));
+        self.norm.forward(device, &hidden)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::language::Normalized;
     use crate::tests::DEVICE;
 
     struct Id(usize);
@@ -105,13 +144,11 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device =
             &mut crate::tests::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
-        let model = Normalized::new(
-            Backbone {
-                embed_tokens: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
-                layers: [Layer(5), Layer(11)],
-            },
-            Norm(2),
-        );
+        let model = Backbone {
+            embed_tokens: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
+            layers: [Layer(5), Layer(11)],
+            norm: Norm(2),
+        };
         let mut state = [0, 0];
         let Hidden(row) = model.forward(device, (&Id(0), (), &mut state));
         assert_eq!(row, (7 * 3 + 5 + 11) * 2);

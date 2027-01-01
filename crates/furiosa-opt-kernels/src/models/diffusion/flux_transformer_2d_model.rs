@@ -11,19 +11,15 @@ use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::convolution::{Double, image};
 use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::functional::shape::Sum;
-use crate::models::diffusion::autoencoder_kl;
+use crate::models::diffusion::{self as family, Split, Unpatch, autoencoder_kl};
 use crate::models::encoder::clip::text_model;
 use crate::models::encoder_decoder::t5;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::diffusion::AdaptiveNorm;
-use crate::modules::elementwise::{Add, Denormalize};
-use crate::modules::identity::First;
-use crate::modules::image::Unpatch;
-use crate::modules::normalization::head::HeadNorm;
-use crate::modules::rotary::Adjacent;
-use crate::modules::sequence::Concat;
-use crate::modules::shape::Split;
+use crate::modules::elementwise::Add;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::{attention, diffusion, feedforward, linear};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::{Optional, Rows};
@@ -37,7 +33,7 @@ pub type FluxTransformer2DModel<I, T, const GUIDED: bool> = diffusion::Transform
     Embedding,
     Conditioning<GUIDED>,
     Body<I, T>,
-    diffusion::Head<
+    family::Head<
         Modulation<Width<6144>, Split<Width<3072>, Width<3072>>>,
         AdaptiveNorm,
         Linear<Width<3072>, Latent>,
@@ -142,7 +138,7 @@ type DualLayer<I, T> = Dual<
         Projection,
         Projection,
         JoinQkv,
-        Adjacent<Head>,
+        Rotary<Head>,
         Attend,
         SplitRows<T, I>,
         Linear<Width<3072>, Width<3072>>,
@@ -176,11 +172,25 @@ where
 pub type FeedForward =
     feedforward::Mlp<Linear<Width<3072>, Width<12288>>, NewGelu, Linear<Width<12288>, Width<3072>>>;
 
-pub type Projection = attention::NormalizedQkv<
-    attention::Projection<Linear<Width<3072>, Width<3072>>>,
-    HeadNorm<Head>,
-    HeadNorm<Head>,
->;
+type HeadNorm = RmsNorm<Head, HbmTensor<f32, m![1], m![1]>, m![1], HbmTensor<f32, m![1], m![Head]>>;
+
+#[derive(DeviceSend)]
+pub struct Projection {
+    pub projection: attention::Projection<Linear<Width<3072>, Width<3072>>>,
+    pub q_norm: HeadNorm,
+    pub k_norm: HeadNorm,
+}
+
+impl<R: AxisName> Module<&Rows<f32, R, Width<3072>>> for Projection {
+    type Output = Qkv<R>;
+
+    fn forward(&self, device: &mut Device, hidden: &Rows<f32, R, Width<3072>>) -> Self::Output {
+        let (query, key, value) = self.projection.forward(&mut *device, hidden);
+        let query = self.q_norm.forward(&mut *device, &query);
+        let key = self.k_norm.forward(device, &key);
+        (query, key, value)
+    }
+}
 
 /// Concatenates matching query, key, and value streams along their row axes.
 #[derive(Default, DeviceSend)]
@@ -189,11 +199,8 @@ pub struct JoinQkv;
 impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
     type Output = Qkv<Sum<A, B>>;
 
-    fn forward(&self, device: &mut Device, (first, second): (&Qkv<A>, &Qkv<B>)) -> Self::Output {
-        let query = Concat.forward(&mut *device, (&first.0, &second.0));
-        let key = Concat.forward(&mut *device, (&first.1, &second.1));
-        let value = Concat.forward(device, (&first.2, &second.2));
-        (query, key, value)
+    fn forward(&self, _: &mut Device, _: (&Qkv<A>, &Qkv<B>)) -> Self::Output {
+        todo!("NPU concatenation of contiguous token rows, first input before second")
     }
 }
 
@@ -242,7 +249,7 @@ where
 type SingleLayer = Single<
     Modulation<Width<9216>, Split<Width<6144>, Width<3072>>>,
     AdaptiveNorm,
-    PositionedQkv<Projection, Adjacent<Head>>,
+    PositionedQkv<Projection, Rotary<Head>>,
     Attend,
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
     Columns<Width<15360>>,
@@ -257,12 +264,8 @@ pub struct Join;
 impl<A: AxisName, B: AxisName> Module<&(Hidden<A>, Hidden<B>)> for Join {
     type Output = (Hidden<Sum<A, B>>, ());
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (first, second): &(Hidden<A>, Hidden<B>),
-    ) -> Self::Output {
-        (Concat.forward(device, (first, second)), ())
+    fn forward(&self, _: &mut Device, _: &(Hidden<A>, Hidden<B>)) -> Self::Output {
+        todo!("NPU concatenation of contiguous token rows, first input before second")
     }
 }
 
@@ -517,10 +520,9 @@ pub struct Stream<Modulation, Norm, FeedForward, Gate> {
 
 /// Updates two streams through one joint attention, then a modulated feed-forward per stream.
 #[derive(DeviceSend)]
-pub struct Dual<Left, Right, Attention, Extra = First> {
+pub struct Dual<Left, Right, Attention> {
     pub streams: (Left, Right),
     pub attention: Attention,
-    pub extra: Extra,
 }
 
 impl<
@@ -542,14 +544,12 @@ impl<
     RightFeedForward,
     RightGate,
     Attention,
-    Extra,
     Env: Copy,
 > Module<((X, Y), (&'e E, (Env, S)))>
     for Dual<
         Stream<LeftModulation, LeftNorm, LeftFeedForward, LeftGate>,
         Stream<RightModulation, RightNorm, RightFeedForward, RightGate>,
         Attention,
-        Extra,
     >
 where
     LeftModulation: Module<&'e E, Output = ((LM, LG), (LM, LG))>,
@@ -561,14 +561,13 @@ where
     RightFeedForward: for<'y> Module<&'y Y, Output = Y>,
     RightGate: for<'a, 'b, 'g> Module<(&'a Y, &'b Y, &'g RG), Output = Y>,
     Attention: for<'a> Module<(&'a (X, Y), Env), Output = (X, Y)>,
-    Extra: for<'a, 'b> Module<(X, (&'a X, &'b E, S)), Output = X>,
 {
     type Output = (X, Y);
 
     fn forward(
         &self,
         device: &mut Device,
-        ((left, right), (condition, (env, extra))): ((X, Y), (&'e E, (Env, S))),
+        ((left, right), (condition, (env, _))): ((X, Y), (&'e E, (Env, S))),
     ) -> Self::Output {
         let (image, text) = &self.streams;
         let ((ln1, lg1), (ln2, lg2)) = image.modulation.forward(&mut *device, condition);
@@ -578,10 +577,7 @@ where
             text.norms[0].forward(&mut *device, (&right, &rn1)),
         );
         let (attention, context) = self.attention.forward(&mut *device, (&normalized, env));
-        let updated = image.gate.forward(&mut *device, (&left, &attention, &lg1));
-        let left = self
-            .extra
-            .forward(&mut *device, (updated, (&left, condition, extra)));
+        let left = image.gate.forward(&mut *device, (&left, &attention, &lg1));
         let right = text.gate.forward(&mut *device, (&right, &context, &rg1));
         let normalized = image.norms[1].forward(&mut *device, (&left, &ln2));
         let fed = image.feedforward.forward(&mut *device, &normalized);
@@ -593,8 +589,7 @@ where
     }
 }
 
-/// The env holds the condition, the joint attention's context and the extra stage's operand; the
-/// state holds the attention and extra slots.
+/// The env holds the condition and the joint attention's context; the state holds the attention slot.
 impl<
     's,
     'e,
@@ -617,7 +612,6 @@ impl<
     RightFeedForward,
     RightGate,
     Attention,
-    Extra,
     Env: Copy,
 >
     Module<(
@@ -629,7 +623,6 @@ impl<
         Stream<LeftModulation, LeftNorm, LeftFeedForward, LeftGate>,
         Stream<RightModulation, RightNorm, RightFeedForward, RightGate>,
         Attention,
-        Extra,
     >
 where
     LeftModulation: Module<&'e E, Output = ((LM, LG), (LM, LG))>,
@@ -641,14 +634,13 @@ where
     RightFeedForward: for<'y> Module<&'y Y, Output = Y>,
     RightGate: for<'a, 'b, 'g> Module<(&'a Y, &'b Y, &'g RG), Output = Y>,
     Attention: for<'a> Module<(&'a (X, Y), Env, &'s mut AttentionState), Output = (X, Y)>,
-    Extra: for<'a, 'b> Module<((X, (&'a X, &'b E, S)), Env, &'s mut ExtraState), Output = X>,
 {
     type Output = (X, Y);
 
     fn forward(
         &self,
         device: &mut Device,
-        ((left, right), (condition, (env, extra)), (attention, extra_state)): (
+        ((left, right), (condition, (env, _)), (attention, _)): (
             (X, Y),
             (&'e E, (Env, S)),
             &'s mut (AttentionState, ExtraState),
@@ -664,11 +656,7 @@ where
         let (attention, context) = self
             .attention
             .forward(&mut *device, (&normalized, env, attention));
-        let updated = image.gate.forward(&mut *device, (&left, &attention, &lg1));
-        let left = self.extra.forward(
-            &mut *device,
-            ((updated, (&left, condition, extra)), env, extra_state),
-        );
+        let left = image.gate.forward(&mut *device, (&left, &attention, &lg1));
         let right = text.gate.forward(&mut *device, (&right, &context, &rg1));
         let normalized = image.norms[1].forward(&mut *device, (&left, &ln2));
         let fed = image.feedforward.forward(&mut *device, &normalized);
@@ -715,7 +703,7 @@ impl<
     Join,
     Projection,
     Gate,
-> Module<(X, (&'e E, &'e attention::Context<P, (), R>))>
+> Module<(X, (&'e E, &'e (P, (), R)))>
     for Single<Modulation, Norm, Qkv, Attend, FeedForward, Join, Projection, Gate>
 where
     Modulation: Module<&'e E, Output = (M, G)>,
@@ -732,13 +720,12 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (hidden, (condition, context)): (X, (&'e E, &'e attention::Context<P, (), R>)),
+        (hidden, (condition, (positions, (), read))): (X, (&'e E, &'e (P, (), R))),
     ) -> X {
         let (modulation, gate) = self.modulation.forward(&mut *device, condition);
         let normalized = self.norm.forward(&mut *device, (&hidden, &modulation));
-        let (query, keys, values) =
-            (self.qkv).forward(&mut *device, (&normalized, context.positions));
-        let attended = (self.attend).forward(&mut *device, (&query, &keys, &values, context.read));
+        let (query, keys, values) = (self.qkv).forward(&mut *device, (&normalized, *positions));
+        let attended = (self.attend).forward(&mut *device, (&query, &keys, &values, *read));
         let fed = self.feedforward.forward(&mut *device, &normalized);
         let joined = self.join.forward(&mut *device, (&attended, &fed));
         let projected = self.projection.forward(&mut *device, &joined);
@@ -782,7 +769,7 @@ impl<
     Split,
     LeftOutput,
     RightOutput,
-> Module<(&(X, Y), &'e attention::Context<C, (), ()>)>
+> Module<(&(X, Y), &'e (C, (), ()))>
     for Joint<LeftQkv, RightQkv, Join, Position, Attend, Split, LeftOutput, RightOutput>
 where
     LeftQkv: for<'x> Module<&'x X, Output = Left>,
@@ -799,12 +786,12 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        ((left, right), env): (&(X, Y), &'e attention::Context<C, (), ()>),
+        ((left, right), (positions, (), ())): (&(X, Y), &'e (C, (), ())),
     ) -> Self::Output {
         let left = self.left.forward(&mut *device, left);
         let right = self.right.forward(&mut *device, right);
         let joined = self.join.forward(&mut *device, (&left, &right));
-        let positioned = self.position.forward(&mut *device, (joined, env.positions));
+        let positioned = self.position.forward(&mut *device, (joined, *positions));
         let attended = self.attend.forward(&mut *device, &positioned);
         let (left, right) = self.split.forward(&mut *device, &attended);
         let left = self.outputs.0.forward(&mut *device, &left);
@@ -926,23 +913,21 @@ pub struct Decode {
     pub unpatch: Unpack,
     pub rescale: Rescale,
     pub decoder: Decoder,
-    pub denormalize: Denormalize,
 }
 
-impl<I, U, R, D, O> Module<I> for Decode
+impl<I, U, R, Out: Cells> Module<I> for Decode
 where
     Unpack: Module<I, Output = U>,
     Rescale: for<'u> Module<&'u U, Output = R>,
-    Decoder: for<'r> Module<&'r R, Output = D>,
-    Denormalize: for<'d> Module<&'d D, Output = O>,
+    Decoder: for<'r> Module<&'r R, Output = HbmTensor<f32, m![1], Out>>,
 {
-    type Output = O;
+    type Output = HbmTensor<f32, m![1], Out>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         let unpacked = self.unpatch.forward(&mut *device, input);
         let rescaled = self.rescale.forward(&mut *device, &unpacked);
         let decoded = self.decoder.forward(&mut *device, &rescaled);
-        self.denormalize.forward(device, &decoded)
+        family::denormalize(device, &decoded)
     }
 }
 
@@ -1166,21 +1151,6 @@ mod tests {
         }
     }
 
-    struct Extra<'t>(&'t Trace);
-
-    impl Module<(i32, (&i32, &i32, i32))> for Extra<'_> {
-        type Output = i32;
-
-        fn forward(
-            &self,
-            _: &mut Device,
-            (hidden, (original, condition, extra)): (i32, (&i32, &i32, i32)),
-        ) -> i32 {
-            self.0.borrow_mut().push("extra");
-            hidden + original + condition + extra
-        }
-    }
-
     /// Joint attention observes both normalized streams before either residual is updated.
     #[test]
     fn preserves_joint_updates() {
@@ -1203,9 +1173,8 @@ mod tests {
                 },
             ),
             attention: Attention(trace),
-            extra: Extra(trace),
         };
-        assert_eq!(model.forward(device, ((2, 3), (&1, ((), 4)))), (813, -970));
+        assert_eq!(model.forward(device, ((2, 3), (&1, ((), 4)))), (764, -970));
         assert_eq!(
             *trace.borrow(),
             [
@@ -1215,7 +1184,6 @@ mod tests {
                 "right norm",
                 "attention",
                 "left gate",
-                "extra",
                 "right gate",
                 "left norm",
                 "left mlp",

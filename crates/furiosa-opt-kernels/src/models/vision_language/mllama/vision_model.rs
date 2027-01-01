@@ -4,9 +4,9 @@ use super::*;
 use crate::Module;
 use crate::functional::convolution::image::Grid;
 use crate::functional::shape::Sum;
+use crate::models::encoder::TappedStack;
 use crate::modules::activation::{Gelu, Tanh};
 use crate::modules::elementwise::Add;
-use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::LayerNorm;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, linear, transformer};
@@ -34,7 +34,7 @@ pub struct Model {
     pub mask: Mask<Tiles, Tokens, Padded>,
 }
 
-type Local = transformer::TappedStack<Embedding, [Layer; 32], FinalNorm>;
+type Local = TappedStack<Embedding, [Layer; 32], FinalNorm>;
 
 /// Final layer normalization consuming owned local vision feature rows.
 #[derive(DeviceSend)]
@@ -85,8 +85,7 @@ impl<R: AxisName> Module<&HbmTensor<bf16, m![1], m![R, VisionWidth]>> for Norm {
 pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Attention<
-    attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, First>,
-    Identity,
+    attention::Projection<Linear<VisionWidth, VisionWidth, 0>>,
     crate::modules::attention::dot_product::DotProduct<PhantomData<VisionHeads>, Scalar<f32>>,
     Linear<VisionWidth, VisionWidth, 0>,
     "out_proj",

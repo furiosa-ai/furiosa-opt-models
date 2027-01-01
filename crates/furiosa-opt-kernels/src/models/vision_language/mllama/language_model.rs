@@ -6,17 +6,14 @@ use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder;
 use crate::modules::activation::{Silu, Tanh};
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::elementwise::{Add, Convert, Multiply, RowScale};
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::indexing::Scatter;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
-use crate::modules::normalization::head;
-use crate::modules::rotary::SplitHalf;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
-use crate::modules::{attention, language, multimodal, transformer};
+use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::tensor::memory::{Ids, Rows};
-use crate::tensor::{memory::Transfer, prelude::Device, prelude::DeviceSend, scalar::Scalar};
+use crate::tensor::{Chip, memory::Transfer, prelude::Device, prelude::DeviceSend, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// The image encoder and the decoder whose cross-attention layers read its features.
@@ -26,7 +23,7 @@ pub type Model = multimodal::EncoderDecoder<vision_model::Model, Decoder>;
 pub type Decoder = language::Readout<Body, Logits>;
 
 /// Token decoder with interleaved gated image attention and final RMS normalization.
-pub type Body = language::Normalized<language::Backbone<Embedding, Layers>, Norm>;
+pub type Body = language::Backbone<Embedding, Layers, Norm>;
 
 /// The self-attention and the gated cross-attention layers, each kind in checkpoint order.
 #[derive(DeviceSend)]
@@ -58,8 +55,8 @@ impl<Q: AxisName> Module<&mut Input<Q>> for Body {
         let mut text = histories
             .each_mut()
             .map(|(cache, write, read)| (&mut **cache, *write, &*read));
-        let layers = &self.body.layers;
-        let mut hidden = self.body.embed_tokens.forward(&mut *device, &*tokens);
+        let layers = &self.layers;
+        let mut hidden = self.embed_tokens.forward(&mut *device, &*tokens);
         for (period, slot) in cross.iter_mut().enumerate() {
             let first = period * (PERIOD - 1);
             #[unroll]
@@ -96,9 +93,9 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
         let mut text = histories
             .each_mut()
             .map(|(cache, write, read)| (&mut **cache, *write, &*read));
-        let mut hidden = self.body.embed_tokens.forward(&mut *device, &*tokens);
+        let mut hidden = self.embed_tokens.forward(&mut *device, &*tokens);
         for (layer, slot) in text.iter_mut().enumerate() {
-            hidden = self.body.layers.text[layer]
+            hidden = self.layers.text[layer]
                 .forward(&mut *device, (hidden, (&step.positions, ()), slot));
         }
         self.norm.forward(device, &hidden)
@@ -119,10 +116,11 @@ type Embedding =
 pub type Layer = transformer::PreNorm<SelfAttention, Mlp, Norm, Add>;
 
 type SelfAttention = attention::Attention<
-    attention::Positioned<Projection, SplitHalf<Head>>,
-    attention::KeyValue<Scatter, ()>,
+    Projection,
     Attend,
     Linear<Hidden, Hidden>,
+    "o_proj",
+    Rotary<Head, Head, bf16, Chip, HbmTensor<f32, m![1], m![Head / 2]>>,
 >;
 
 type Projection =
@@ -133,27 +131,25 @@ type Linear<I, O> =
 
 pub type Attend = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 
-pub type Mlp = Glu<
+pub type Mlp = feedforward::Mlp<
     Linear<Hidden, Intermediate>,
     Silu,
+    Linear<Intermediate, Hidden>,
     Linear<Hidden, Intermediate>,
     Multiply,
-    Linear<Intermediate, Hidden>,
+    "up_proj",
+    "down_proj",
 >;
 
 pub type Norm = RmsNorm<Hidden, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Hidden]>>;
 
 pub type CrossLayer = GatedLayer<
-    transformer::PreNorm<CrossAttention, Mlp, Norm, Gated<Scalar<f32>, Tanh, RowScale, Add>>,
+    transformer::PreNorm<CrossAttention, Mlp, Norm, Gated<Scalar<f32>, Tanh, Multiply, Add>>,
 >;
 
 /// Normalized text queries attending to cached projected image keys and values.
-pub type CrossAttention = attention::Attention<
-    Query,
-    attention::Stored<CrossKeyValue, Scatter, ()>,
-    Attend,
-    Linear<Hidden, Hidden>,
->;
+pub type CrossAttention =
+    attention::Attention<Query, Attend, Linear<Hidden, Hidden>, "o_proj", (), CrossKeyValue>;
 
 /// Projects image features into normalized cross-attention keys and values.
 #[derive(DeviceSend)]
@@ -177,26 +173,22 @@ where
 }
 
 // A decoded row and the image rows come in no whole norm tile.
-type Query = decoder::HeadNorm<Linear<Hidden, Hidden>, head::HeadNorm<Head>>;
-type Key = decoder::HeadNorm<Linear<Hidden, KvWidth>, head::HeadNorm<Head>>;
+type HeadNorm = RmsNorm<Head, HbmTensor<f32, m![1], m![1]>, m![1], HbmTensor<f32, m![1], m![Head]>>;
+type Query = decoder::HeadNorm<Linear<Hidden, Hidden>, HeadNorm>;
+type Key = decoder::HeadNorm<Linear<Hidden, KvWidth>, HeadNorm>;
 
 /// Bias-free vocabulary projection returned as F32 scores.
 #[derive(DeviceSend)]
 pub struct Logits {
     pub linear: Linear<Hidden, Vocabulary>,
-    pub cast: Convert<f32>,
 }
 
-impl<I, Projected, Out> Module<I> for Logits
-where
-    Linear<Hidden, Vocabulary>: Module<I, Output = Projected>,
-    Convert<f32>: for<'x> Module<&'x Projected, Output = Out>,
-{
-    type Output = Out;
+impl<Q: AxisName> Module<&Rows<bf16, Q, Hidden>> for Logits {
+    type Output = Rows<f32, Q, Vocabulary>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let projected = self.linear.forward(&mut *device, input);
-        self.cast.forward(device, &projected)
+    fn forward(&self, device: &mut Device, input: &Rows<bf16, Q, Hidden>) -> Self::Output {
+        let _projected = self.linear.forward(device, input);
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 

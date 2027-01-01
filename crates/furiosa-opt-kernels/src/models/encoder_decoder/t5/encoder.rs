@@ -2,11 +2,10 @@
 
 use super::{Bias, Embedding, Linear, Mask, Norm, RelativeBias, RelativePositions, RelativeTable};
 use crate::Module;
+use crate::functional::embedding::scatter;
 use crate::models::encoder::NormalizedEncoder;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::{First, Identity};
-use crate::modules::indexing::Store;
 use crate::modules::{attention, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::prelude::*;
@@ -55,7 +54,7 @@ where
     Layer: for<'b> Module<
             (
                 Rows<f32, Count, Width>,
-                &'b attention::Context<&'static (), (), &'b Bias<Heads, Count>>,
+                &'b (&'static (), (), &'b Bias<Heads, Count>),
             ),
             Output = Rows<f32, Count, Width>,
         >,
@@ -79,11 +78,7 @@ where
             key: &*positions,
         };
         let bias = self.bias.forward(&mut *device, (&relative, &*mask));
-        let attention = attention::Context {
-            positions: &(),
-            write: (),
-            read: &bias,
-        };
+        let attention = (&(), (), &bias);
         let mut hidden = self.embedding.forward(&mut *device, &*tokens);
         #[expect(
             clippy::needless_range_loop,
@@ -91,7 +86,7 @@ where
         )]
         #[unroll]
         for index in 0..LAYERS {
-            Store.forward(&mut *device, (&hidden, &mut features[index]));
+            scatter(&mut *device, (&hidden, &mut features[index]));
             hidden = self.layers[index].forward(&mut *device, (hidden, &attention));
         }
         self.norm.forward(device, &hidden)
@@ -100,8 +95,7 @@ where
 
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Attention<
-        attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, First>,
-        Identity,
+        attention::Projection<Linear<Width, KvWidth>>,
         DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<KvWidth, Width>,
         "out_proj",

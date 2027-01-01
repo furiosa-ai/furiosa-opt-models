@@ -2,8 +2,9 @@
 
 use crate::Error;
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Children, Load, Loader, Reader, split};
+use crate::checkpoint::{Children, Load, Loader, Reader, TensorView, split};
 use crate::tensor::host;
+use furiosa_opt_kernels::models::diffusion::Head;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::block::{
     AdalnLayout, BlockWeights, Chip, ChipAxis, DownLayout, FullMod, Head as HeadWidth,
     HeadNormLayout, OutLayout, QkvLayout, Time, TimeFeatures, UpLayout, Width, bounds_scores,
@@ -12,14 +13,68 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
-    Attended, Expanded, Heads, PairedHead, TiedHeads,
+    Attended, Expanded, Heads, JointWeight, PairedHead, TiedHeads,
 };
-use furiosa_opt_kernels::modules::diffusion::Head;
-use furiosa_opt_kernels::modules::linear::Linear;
+use furiosa_opt_kernels::modules::linear::{Joint, Linear};
+use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HostBuffer;
 use std::marker::PhantomData;
+
+/// Projects every row on each chip, so each takes all heads.
+impl<
+    In: AxisName,
+    W: AxisName,
+    Chips: M + 'static,
+    Element: M + 'static,
+    H: AxisName,
+    Rotated: AxisName,
+> Load for JointWeight<Weight<In, Joint<W>, Chips, Source<bf16, Chips, Element>>, H, Rotated>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            l.beside("qkv_proj.weight", |l| {
+                l.leaf(|l| {
+                    const {
+                        assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(H::SIZE))
+                    };
+                    let rows = Joint::<W>::SIZE;
+                    let (name, dtype) = l.expect_shape(&[rows, In::SIZE])?;
+                    TensorView::admit_bf16(dtype, &name)?;
+                    let stored = l.stored(&name);
+                    Ok(Reader::new(move || {
+                        let view = stored.view();
+                        let data = view.bf16(&name)?;
+                        let src: &[u8] = &data;
+                        let (count, row) = (W::SIZE / H::SIZE, In::SIZE * size_of::<bf16>());
+                        let mut joint = vec![0_u8; rows * row];
+                        for head in 0..count {
+                            for part in 0..3 {
+                                for dim in 0..H::SIZE {
+                                    let to = match part {
+                                        2 => dim,
+                                        _ => Rotary::<H, Rotated>::paired(dim),
+                                    };
+                                    let from = ((head * 3 + part) * H::SIZE + dim) * row;
+                                    let at = ((part * count + head) * H::SIZE + to) * row;
+                                    joint[at..][..row].copy_from_slice(&src[from..][..row]);
+                                }
+                            }
+                        }
+                        let joint = joint.repeat(Chips::SIZE);
+                        TensorView::typed::<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>(
+                            HostBuffer::from_vec(joint),
+                            &name,
+                        )
+                    }))
+                })
+            })
+            .map(|joint| Self::new(Weight::new(joint)))
+        })
+    }
+}
 
 // TiedHeads
 

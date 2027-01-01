@@ -912,14 +912,13 @@ impl<R: AxisName> Live<(), R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
     use crate::functional::attention::Heads;
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::attention::tests::{Blocks, Head, KvHeads};
+    use crate::functional::embedding::scatter;
     use crate::functional::normalization::tests::random;
-    use crate::modules::indexing::{Scatter, Store};
     use crate::tensor::layout::{Eight, Single, Sixteen};
-    use crate::tensor::{live, live::tests::count, scalar::Index};
+    use crate::tensor::{dm, hbm, live, live::tests::count, scalar::Index};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -939,7 +938,9 @@ mod tests {
         input: &HbmTensor<bf16, Chip, m![R, Width]>,
     ) -> HiddenRows<Chip, Width, R> {
         let input = contramap::<Spread<Width, R>, { Transport::Tdma }, (), _>(device, input);
-        Store.forward(device, (&input, Live::<(), R>::read(rows)))
+        let mut out = hbm();
+        scatter(device, ((&input, Live::<(), R>::read(rows)), &mut out));
+        out
     }
 
     /// A store of `live` of `R` rows writes each live row as it is and leaves every later row of
@@ -1008,7 +1009,7 @@ mod tests {
             (),
             _,
         >(device, token);
-        Scatter.forward(device, (blocks, (slot, Live::<(), R>::read(rows)), &token));
+        scatter(device, (blocks, (slot, Live::<(), R>::read(rows)), &token));
     }
 
     #[device(chip = 1)]
@@ -1024,10 +1025,34 @@ mod tests {
             contramap::<Heads<R, KvHeads, Single, Head>, { Transport::Tdma }, (), _>(device, key);
         let value =
             contramap::<Heads<R, KvHeads, Single, Head>, { Transport::Tdma }, (), _>(device, value);
-        Scatter.forward(
+        let mut token: DmTensor<
+            bf16,
+            Chip,
+            m![1 # 2],
+            m![KvHeads, 1 # (256 / KvHeads)],
+            m![R, KeyValue, Head],
+        > = dm();
+        contramap::<_, { Transport::Tdma }, (), _>(
             device,
-            (blocks, (slot, Live::<(), R>::read(rows)), (&key, &value)),
+            (
+                key.view(),
+                view::tile::<m![KeyValue], 1, m![R, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
+            ),
         );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                value.view(),
+                view::tile::<m![KeyValue], 1, m![R, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
+            ),
+        );
+        scatter(device, (blocks, (slot, Live::<(), R>::read(rows)), &token));
     }
 
     #[device(chip = 1)]
@@ -1038,7 +1063,41 @@ mod tests {
         key: &HbmTensor<bf16, Chip, m![KvHeads, Head]>,
         value: &HbmTensor<bf16, Chip, m![KvHeads, Head]>,
     ) {
-        Scatter.forward(device, (blocks, slot, (key, value)));
+        type Slices = m![KvHeads, 1 # (256 / KvHeads)];
+        let mut token: DmTensor<bf16, Chip, m![1 # 2], Slices, m![1, KeyValue, Head]> = dm();
+        let key = contramap::<
+            DmTensor<bf16, Chip, m![1 # 2], Slices, m![Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, key);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                key.view(),
+                view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
+            ),
+        );
+        let value = contramap::<
+            DmTensor<bf16, Chip, m![1 # 2], Slices, m![Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, value);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                value.view(),
+                view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
+            ),
+        );
+        scatter(device, (blocks, slot, &token));
     }
 
     /// One call over an envelope of `R` rows, `live` of them live, leaves the pool one-row calls
@@ -1173,7 +1232,7 @@ mod tests {
     ) {
         let live = Live::<(), Capacity>::read(live);
         let rows = live.subrange(first.extent::<m![Capacity]>(), live.rows());
-        Scatter.forward(
+        scatter(
             device,
             (Layer { blocks, entry: 0 }, slot, rows, (key, value)),
         );

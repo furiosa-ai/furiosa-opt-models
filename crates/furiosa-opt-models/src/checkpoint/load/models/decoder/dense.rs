@@ -9,10 +9,9 @@ use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::{
     Config, ForCausalLM, Head, HeadNorm, Positions, Rotations,
 };
-use furiosa_opt_kernels::modules::rotary::{InputHalf, OutputHalf, Row, SplitHalf};
+use furiosa_opt_kernels::modules::rotary::{InputHalf, OutputHalf, Rotary as RotaryModule, Row};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 // ForCausalLM
 
@@ -97,13 +96,16 @@ fn cache_scales(loader: &mut Loader<'_>, layers: usize) -> Result<(), Error> {
     children.node(read)
 }
 
-// Config-derived SplitHalf rotary table
+// Config-derived Rotary table
 
 /// Every position's rotation, then where the queries are tempered every one times its temperature;
 /// an update, which has no config, leaves the table out.
 impl<const C: Config> Load
-    for SplitHalf<
+    for RotaryModule<
         Head,
+        Head,
+        bf16,
+        Chip,
         Source<
             bf16,
             Chip,
@@ -112,9 +114,8 @@ impl<const C: Config> Load
     >
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let table = |frequency: Option<Reader<Vec<bf16>>>| Self {
-            frequency: Source::parsed(vec![frequency], None),
-            head: PhantomData,
+        let table = |frequency: Option<Reader<Vec<bf16>>>| {
+            Self::with(Source::parsed(vec![frequency], None))
         };
         loader.strict(|l| {
             if l.is_optional() {
@@ -172,8 +173,11 @@ mod tests {
         }
     }
 
-    type Loaded<const C: Config> = SplitHalf<
+    type Loaded<const C: Config> = RotaryModule<
         Head,
+        Head,
+        bf16,
+        Chip,
         Source<
             bf16,
             Chip,
@@ -185,7 +189,7 @@ mod tests {
     #[test]
     fn tempers_the_rotation_of_queries_alone() {
         let table: Loaded<{ mistral3::CONFIG }> = Loader::new(&checkpoint()).load_at("").unwrap();
-        let table = values(&table.frequency);
+        let table = values(&table.table);
         let (row, positions) = (2 * Head::SIZE, Positions::<{ mistral3::CONFIG }>::SIZE);
         assert_eq!(table.len(), 2 * positions * row);
         for (position, temperature) in [

@@ -1,10 +1,10 @@
 //! CLIP: text and image encoders, and their pairwise logits.
 
+use super::{FeatureHead, L2Norm};
 use crate::Module;
 use crate::functional::activation;
 use crate::functional::attention::table::Offset;
-use crate::modules::language::{FeatureHead, Readout};
-use crate::modules::normalization::Normalize;
+use crate::modules::language::Readout;
 use crate::tensor::memory::Transfer;
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::{Float, Scalar};
@@ -124,12 +124,12 @@ pub type CLIPModel<
 
 /// Pooled, projected CLIP text features normalized per input.
 pub type ClipText<V, P, W, I, H, O, const N: usize> =
-    Readout<Encoder<Text<V, P, W, I, H, N>, Linear<W, O, 0>>, Normalize>;
+    Readout<Encoder<Text<V, P, W, I, H, N>, Linear<W, O, 0>>, L2Norm>;
 
 /// CLIP class-token features projected and normalized per image.
 pub type ClipImage<C, H, W, P, D, I, A, O, const N: usize> = Readout<
     Readout<vision_model::ClipBody<C, H, W, P, D, I, A, N>, vision_model::ProjectedHead<D, O>>,
-    Normalize,
+    L2Norm,
 >;
 
 /// CLIP text operands and the byte offset of the caller-selected pooling row.

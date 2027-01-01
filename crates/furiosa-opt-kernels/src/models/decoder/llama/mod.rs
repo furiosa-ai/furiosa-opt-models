@@ -18,6 +18,7 @@ use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::geometry;
+use crate::functional::elementwise::add;
 use crate::functional::elementwise::complex::{Gathered, Tile};
 use crate::functional::embedding;
 use crate::functional::linear::affine::Columns;
@@ -29,15 +30,13 @@ use crate::models::decoder::{
 };
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::attention::{NormalizedQkv, key_value};
 use crate::modules::elementwise::Add;
 use crate::modules::feedforward::Mlp;
-use crate::modules::indexing::{Gather, Scatter};
-use crate::modules::language::{Backbone, Embedding, Greedy, Normalized, Selected};
-use crate::modules::linear::{HeadWidth, Linear};
+use crate::modules::language::{Backbone, Embedding, Readout, Selected};
+use crate::modules::linear::Linear;
 use crate::modules::lora::{Layer as Projections, Rank, Ranks};
-use crate::modules::normalization::{RmsNorm, head};
-use crate::modules::rotary::{InputHalf, OutputHalf, Rotary, Row, SplitHalf, Table};
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::{InputHalf, OutputHalf, Rotary, Row, Table};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, lora};
 use crate::primitives::{Transport, contramap};
@@ -822,7 +821,7 @@ pub mod sharded {
     use crate::models::decoder::{
         Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, Vocabulary,
     };
-    use crate::modules::language::{Argmax, Greedy};
+    use crate::modules::language::Readout;
     use crate::modules::linear::Linear;
     use crate::modules::normalization::RmsNorm;
     use crate::tensor::cache::{Block, Blocks, LayerPool};
@@ -1008,14 +1007,12 @@ pub mod sharded {
                 X::Tensor<bf16, Chips, m![{ Symbol<Hidden<C>> }]>,
             >,
         >,
-        pub lm_head: Greedy<
-            Hidden<C>,
-            Vocabulary<C>,
+        pub lm_head: Readout<
             Linear<
                 X::Tensor<bf16, Chips, m![{ Symbol<Vocabulary<C>> }, { Symbol<Hidden<C>> }]>,
                 X::Tensor<f32, Chips, m![{ Symbol<Vocabulary<C>> }]>,
             >,
-            Argmax<Vocabulary<C>, Chips, X::Tensor<i32, Chips, m![{ Symbol<Vocabulary<C>> }]>>,
+            X::Tensor<i32, Chips, m![{ Symbol<Vocabulary<C>> }]>,
         >,
     }
 
@@ -1075,13 +1072,20 @@ pub const DEPTH: usize = CONFIG.layers;
 /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
+/// The output features of `Heads` heads of `Head` features, as the contraction's one output axis.
+#[derive(Clone, Debug)]
+pub struct HeadWidth<Heads, Head>(PhantomData<(Heads, Head)>);
+
+impl<Heads: AxisName, Head: AxisName> AxisName for HeadWidth<Heads, Head> {
+    const NAME: Ident = Ident::new("HeadWidth");
+    const SIZE: usize = Heads::SIZE * Head::SIZE;
+}
+
 /// The binding's body of dimensions `C` and `N` layers `L`: the embedding, the layers stacked leaf by
 /// leaf and the final norm.
-pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = language::Normalized<
-    language::Backbone<
-        Embedding<Vocabulary<C>, Hidden<C>, Chip>,
-        <L as Transfer>::In<(Depth<N>, Dram)>,
-    >,
+pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = Backbone<
+    Embedding<Vocabulary<C>, Hidden<C>, Chip>,
+    <L as Transfer>::In<(Depth<N>, Dram)>,
     RmsNorm<Hidden<C>, F32<E>, Chip>,
 >;
 
@@ -1091,13 +1095,14 @@ pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = langu
 pub type CatalogLayer<const C: Config, Query, Key, Value, Output, GateUp, Down, H, const E: usize> =
     PreNorm<
         attention::Attention<
-            attention::Positioned<
-                NormalizedQkv<attention::Projection<Query, Key, Value>, H, H>,
-                Rotary<Head>,
-            >,
-            attention::KeyValue<Scatter, Gather>,
+            attention::Projection<Query, Key, Value>,
             DotProduct<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
             Output,
+            "o_proj",
+            Rotary<Head>,
+            (),
+            H,
+            H,
         >,
         Mlp<GateUp, SwiGlu, Down>,
         RmsNorm<Hidden<C>, F32<E>, Chip>,
@@ -1149,7 +1154,13 @@ type ScaledHeads<In, Count> =
 
 /// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
 /// the first maximum of each row's scores.
-pub type LmHead<const C: Config> = Greedy<Hidden<C>, Vocabulary<C>>;
+pub type LmHead<const C: Config> = Readout<
+    Linear<
+        HbmTensor<bf16, Chip, m![{ Symbol<Vocabulary<C>> }, { Symbol<Hidden<C>> }]>,
+        HbmTensor<f32, Chip, m![{ Symbol<Vocabulary<C>> }]>,
+    >,
+    HbmTensor<i32, Chip, m![{ Symbol<Vocabulary<C>> }]>,
+>;
 
 type DenseHeads<In, Count> = Linear<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
 
@@ -1229,12 +1240,26 @@ pub struct Input<Attn, R: AxisName = Capacity, Chips: M = Chip> {
     pub attention: Attn,
 }
 
+/// Each launch row's position index and cache slot byte offset.
+#[derive(DeviceSend)]
+pub struct Batch<Capacity: AxisName, Reach: AxisName, Chips: M + 'static = Chip> {
+    pub positions: HbmTensor<i32, Chips, m![Capacity]>,
+    pub slot: HbmTensor<i32, Chips, m![Reach]>,
+}
+
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
 /// rows it returns; its rows' rotation is gathered in `Slots` tiles.
-pub type Operands<const C: Config> = key_value::Operands<Capacity, Reach, Slots<C>, Work<C>>;
+#[derive(DeviceSend)]
+pub struct Operands<const C: Config> {
+    pub batch: Batch<Capacity, Reach>,
+    /// The launch's attention work, which the layers attend.
+    pub work: Work<C>,
+    pub selected: Selected<Capacity>,
+}
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-pub(crate) type Position<const C: Config> = SplitHalf<Head, Table<Rotations<C>, Row<Head>>>;
+pub(crate) type Position<const C: Config> =
+    Rotary<Head, Head, bf16, Chip, Table<Rotations<C>, Row<Head>>>;
 
 /// The base model over the body `B` of `N` layers `L`, with the rotary table its launches gather their
 /// rows' rotation from.
@@ -1304,11 +1329,11 @@ pub struct Adapted<'t, const C: Config, const N: usize> {
 /// What a launch's leaves read beside its token IDs, prepared once before its first layer runs:
 /// its rows' rotation and cache slots, its attention work and the rows it returns.
 pub type Context<'a, Capacity, Reach, Slots, Work> = (
-    attention::Context<
-        SplitHalf<Head, Gathered<Slots, Row<Head>>>,
+    (
+        Gathered<Slots, Row<Head>>,
         &'a HbmTensor<i32, Chip, m![Reach]>,
         &'a Work,
-    >,
+    ),
     &'a Selected<Capacity>,
 );
 
@@ -1332,7 +1357,7 @@ pub(crate) type LayerWork<'a, const C: Config> =
 
 /// The norm of each query and key head, its gain replicated over the slices.
 pub(crate) type HeadNorm<const EPSILON: usize> =
-    head::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
+    RmsNorm<Head, F32<EPSILON>, Chip, Parameter<Replicated<Head>, Chip>, EPSILON, (Head,)>;
 
 /// The cluster that holds a query or key head.
 pub(crate) type ClQ = m![KvHeads / 4];
@@ -1404,7 +1429,7 @@ type Embed<const C: Config> = Embedding<
 >;
 
 pub(crate) type DecoderBody<const C: Config, Layers, const EPSILON: usize> =
-    Normalized<Backbone<Embed<C>, Layers>, Norm<Hidden<C>, EPSILON>>;
+    Backbone<Embed<C>, Layers, Norm<Hidden<C>, EPSILON>>;
 
 /// The base model's normalized rows and those its launch returns.
 type Outcome<'a, const C: Config> = (
@@ -1443,32 +1468,41 @@ pub(crate) fn run_body<
 ) {
     let live = Live::<(), Capacity>::read(&input.live);
     let work = input.attention.work.read::<Capacity>();
-    let rotary = SplitHalf::<Head, _> {
-        frequency: &rotary.frequency,
-        head: PhantomData,
-    };
-    let (
-        attention::Context {
-            positions: group_rot,
-            write: slots,
-            ..
-        },
-        selected,
-    ) = rotary.forward(&mut *device, (live, &mut input.attention));
-    let (rot_low, rot_high) = split_rotary::<C, 0>(&mut *device, &group_rot.frequency, live);
-    let tempered = match const { C.tempered } {
-        true => Some(split_rotary::<C, 1>(
+    let mut group_rot: Gathered<Slots<C>, Row<Head>> = hbm();
+    let live_tiles = live.count::<Tile>();
+    embedding::embedding::<(), _>(
+        &mut *device,
+        (
+            &rotary.table,
+            &input.attention.batch.positions,
+            (&mut group_rot, 0),
+            live_tiles,
+        ),
+    );
+    if const { Slots::<C>::SIZE > Capacity::SIZE.div_ceil(Tile::SIZE) } {
+        let offset = const { (Rotations::<C>::SIZE / 2) as i32 };
+        let tiles = const { Capacity::SIZE.div_ceil(Tile::SIZE) };
+        let positions = add(&mut *device, (&input.attention.batch.positions, offset));
+        embedding::embedding::<(), _>(
             &mut *device,
-            &group_rot.frequency,
-            live,
-        )),
+            (
+                &rotary.table,
+                &positions,
+                (&mut group_rot, tiles),
+                live_tiles,
+            ),
+        );
+    }
+    let slots = &input.attention.batch.slot;
+    let selected = &input.attention.selected;
+    let (rot_low, rot_high) = split_rotary::<C, 0>(&mut *device, &group_rot, live);
+    let tempered = match const { C.tempered } {
+        true => Some(split_rotary::<C, 1>(&mut *device, &group_rot, live)),
         false => None,
     };
-    let Normalized {
-        body: Backbone {
-            embed_tokens: embedding,
-            layers: stack,
-        },
+    let Backbone {
+        embed_tokens: embedding,
+        layers: stack,
         norm,
     } = body;
     embedding.forward(&mut *device, (&input.tokens, live, &mut *embedded));

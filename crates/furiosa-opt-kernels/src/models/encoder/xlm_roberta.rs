@@ -1,11 +1,8 @@
 //! XLM-RoBERTa encoding with independently callable dense, ColBERT and sparse heads.
-use super::bert;
+use super::{L2Norm, bert};
 use crate::Module;
-use crate::modules::elementwise::Convert as Cast;
-use crate::modules::indexing::Gather;
 use crate::modules::language;
 use crate::modules::linear;
-use crate::modules::normalization::Normalize;
 use crate::tensor::{layout::Single, memory::Transfer, prelude::*};
 use core::marker::PhantomData;
 
@@ -18,7 +15,30 @@ pub type Retrieval<V, P, S, W, I, H, const L: usize> =
     language::Pooler<bert::Body<V, P, S, W, I, H, L>, Head<W, V>>;
 
 /// Caller-selected row normalized to a dense retrieval vector.
-pub type Dense = language::Pooler<Cast<f32>, language::Readout<Gather, Normalize>>;
+#[derive(DeviceSend)]
+pub struct Dense {
+    pub norm: L2Norm,
+}
+
+impl<In: Scalar, W: AxisName, N: AxisName, C: AxisName>
+    Module<(
+        &HbmTensor<In, m![1], m![N, W]>,
+        &HbmTensor<i32, m![1], m![C]>,
+    )> for Dense
+{
+    type Output = HbmTensor<f32, m![1], m![C, W]>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            &HbmTensor<In, m![1], m![N, W]>,
+            &HbmTensor<i32, m![1], m![C]>,
+        ),
+    ) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
+    }
+}
 
 /// Maximum token weight scattered to each vocabulary index.
 pub type Sparse<W, V> = language::Pooler<Weights<W>, ScatterMax<V>>;
@@ -58,20 +78,16 @@ where
 /// Casts hidden rows to F32 and applies a linear projection.
 #[derive(DeviceSend)]
 pub struct Projection<W: AxisName, O: AxisName> {
-    pub cast: Cast<f32>,
     pub linear: Linear<W, O>,
 }
 
-impl<I, CastOut, Out, W: AxisName, O: AxisName> Module<I> for Projection<W, O>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    Linear<W, O>: for<'x> Module<&'x CastOut, Output = Out>,
+impl<In: Scalar, Rows: AxisName, W: AxisName, O: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, W]>> for Projection<W, O>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, O]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        self.linear.forward(device, &cast)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, W]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -82,7 +98,7 @@ pub type Linear<W, O> =
 pub type Head<W, V> = RetrievalHead<Dense, Tokens<W>, Sparse<W, V>>;
 
 /// ColBERT token projections normalized independently per row.
-pub type Tokens<W> = language::Pooler<Projection<W, W>, Normalize>;
+pub type Tokens<W> = language::Pooler<Projection<W, W>, L2Norm>;
 
 /// max(x, 0) on a single-chip tensor or arbitrary DM layout.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]

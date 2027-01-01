@@ -1,6 +1,6 @@
 //! The scores of a sequence's labels.
 
-use super::Selected;
+use super::{Readout, Selected};
 use crate::Module;
 use crate::functional::embedding::gather::Span;
 use crate::functional::linear::affine;
@@ -28,10 +28,10 @@ impl<H: AxisName> Classifier<H> {
         selected: &Selected<Capacity>,
         scores: &mut HbmTensor<f32, Chip, m![Capacity, { Symbol<affine::Columns> }]>,
     ) {
-        let chosen = Live::<(), Capacity>::read(&selected.live);
+        let chosen = Live::<(), Capacity>::read(&selected.0);
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
-            let rows = selected.span(&mut *context, hidden, tile);
+            let rows = Readout::span(&mut *context, hidden, selected, tile);
             let mut span = hbm::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>();
             self.0.forward(&mut *context, (&rows, &mut span));
             contramap::<_, { Transport::Tdma }, (), _>(

@@ -11,20 +11,19 @@ use crate::Module;
 pub use crate::functional::attention::table::{BlockIndex, FIELDS, PADDING_BIAS};
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
+use crate::functional::shape;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Multiply;
-#[doc(inline)]
-use crate::modules::feedforward::glu::Glu;
+use crate::modules::feedforward::Mlp;
 use crate::modules::linear::Linear;
 #[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank, Ranks};
-use crate::modules::shape::Reshape;
 use crate::tensor::{Chip, memory::Transfer, prelude::*, scalar::F32};
 #[doc(inline)]
 pub use llama::paged;
 #[doc(hidden)]
 pub use llama::{
-    Adapted, Adapter, Body, Context, Operands, Over, Positions, Reach, Rotations, Selection,
+    Adapted, Adapter, Batch, Body, Context, Operands, Over, Positions, Reach, Rotations, Selection,
     Sequences, Stack, State, Terms, Waves, Work, rows,
 };
 pub use llama::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
@@ -263,16 +262,16 @@ impl<Projection: Debug, View> Debug for ProjectedHeads<Projection, View> {
     }
 }
 
-impl<I, O, Projection, View> Module<I> for ProjectedHeads<Projection, View>
+impl<D: Scalar, Chips: M, Input: Cells, Output: Cells, I, Projection> Module<I>
+    for ProjectedHeads<Projection, Output>
 where
-    Projection: Module<I>,
-    Reshape<View>: Module<Projection::Output, Output = O>,
+    Projection: Module<I, Output = HbmTensor<D, Chips, Input>>,
 {
-    type Output = O;
+    type Output = HbmTensor<D, Chips, Output>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         let projected = self.projection.forward(&mut *device, input);
-        Reshape::<View>::default().forward(device, projected)
+        shape::reshape(device, projected)
     }
 }
 
@@ -312,4 +311,5 @@ pub type Attend<Heads, Groups, Head, const SCALE: usize> =
 
 /// The `Activation` of the gate projection times the up projection, both of leaf `GateUp`,
 /// projected back by `Down`.
-pub type FeedForward<GateUp, Activation, Down> = Glu<GateUp, Activation, GateUp, Multiply, Down>;
+pub type FeedForward<GateUp, Activation, Down> =
+    Mlp<GateUp, Activation, Down, GateUp, Multiply, "up_proj", "down_proj">;

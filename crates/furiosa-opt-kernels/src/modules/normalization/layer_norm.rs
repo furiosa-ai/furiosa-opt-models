@@ -6,13 +6,14 @@ use crate::functional::normalization::layer_norm::EPSILON;
 use crate::tensor::{memory::Transfer, prelude::*, scalar::Readable};
 
 /// Per-row mean/variance normalization, then the checkpoint's `weight` scale and `bias`; `EPSILON`
-/// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf.
+/// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf. With `Weight = ()`, divides
+/// each row by max(its Euclidean norm, epsilon).
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct LayerNorm<Weight, Epsilon, const EPSILON: usize = { self::EPSILON }> {
-    /// Learned scale per feature.
+    /// Learned scale per feature, or `()` for affine-free / L2 normalization.
     pub weight: Weight,
-    /// Learned offset per feature.
+    /// Learned offset per feature, or `()` when affine-free.
     pub bias: Weight,
     /// Scalar added to the variance before taking its square root.
     pub epsilon: Epsilon,
@@ -68,19 +69,11 @@ where
     }
 }
 
-/// Divide each row by max(its Euclidean norm, epsilon); zero preserves unclamped division.
-/// The caller supplies a finite, nonnegative epsilon scalar.
-#[derive(DeviceSend)]
-pub struct Normalize {
-    /// Default lower bound for the row norm; an explicit input epsilon overrides it.
-    pub epsilon: HbmTensor<f32, m![1], m![1]>,
-}
-
-impl<W: AxisName, N: AxisName>
+impl<W: AxisName, N: AxisName, const EPSILON: usize>
     Module<(
         &HbmTensor<f32, m![1], m![N, W]>,
         &HbmTensor<f32, m![1], m![1]>,
-    )> for Normalize
+    )> for LayerNorm<(), HbmTensor<f32, m![1], m![1]>, EPSILON>
 {
     type Output = HbmTensor<f32, m![1], m![N, W]>;
 
@@ -96,7 +89,9 @@ impl<W: AxisName, N: AxisName>
     }
 }
 
-impl<W: AxisName, N: AxisName> Module<&HbmTensor<f32, m![1], m![N, W]>> for Normalize {
+impl<W: AxisName, N: AxisName, const EPSILON: usize> Module<&HbmTensor<f32, m![1], m![N, W]>>
+    for LayerNorm<(), HbmTensor<f32, m![1], m![1]>, EPSILON>
+{
     type Output = HbmTensor<f32, m![1], m![N, W]>;
 
     fn forward(&self, device: &mut Device, rows: &HbmTensor<f32, m![1], m![N, W]>) -> Self::Output {
@@ -104,7 +99,9 @@ impl<W: AxisName, N: AxisName> Module<&HbmTensor<f32, m![1], m![N, W]>> for Norm
     }
 }
 
-impl<W: AxisName, N: AxisName> Module<&mut HbmTensor<f32, m![1], m![N, W]>> for Normalize {
+impl<W: AxisName, N: AxisName, const EPSILON: usize> Module<&mut HbmTensor<f32, m![1], m![N, W]>>
+    for LayerNorm<(), HbmTensor<f32, m![1], m![1]>, EPSILON>
+{
     type Output = HbmTensor<f32, m![1], m![N, W]>;
 
     fn forward(
@@ -116,11 +113,11 @@ impl<W: AxisName, N: AxisName> Module<&mut HbmTensor<f32, m![1], m![N, W]>> for 
     }
 }
 
-impl<W: AxisName, N: AxisName>
+impl<W: AxisName, N: AxisName, const EPSILON: usize>
     Module<&mut (
         HbmTensor<f32, m![1], m![N, W]>,
         HbmTensor<f32, m![1], m![1]>,
-    )> for Normalize
+    )> for LayerNorm<(), HbmTensor<f32, m![1], m![1]>, EPSILON>
 {
     type Output = HbmTensor<f32, m![1], m![N, W]>;
 

@@ -124,7 +124,7 @@ When the checkpoint names some of them otherwise, mark the struct `#[transfer(ma
 The derived `build` asks for each field, so the impl lists only the names that differ, as the modulated layer of diffusion transformers does:
 
 ```rust
---8<-- "crates/furiosa-opt-models/src/checkpoint/load/modules/diffusion.rs:load"
+--8<-- "crates/furiosa-opt-models/src/checkpoint/load/models/diffusion/mod.rs:load"
 ```
 
 A checkpoint tensor that no field reads fails the load unless an `ignore` prefix covers it, so declare the prefixes of the tensors the model leaves unused.

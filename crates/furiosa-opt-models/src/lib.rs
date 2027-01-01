@@ -42,7 +42,8 @@
 //!   `furiosa_opt_models` wheel.
 //! - Scheduling, cache block assignment and sampling stay in the framework.
 
-#![feature(adt_const_params, register_tool)]
+#![feature(adt_const_params, register_tool, unsized_const_params)]
+#![expect(incomplete_features, reason = "const &str field names on Mlp")]
 #![register_tool(furiosa_opt)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(unreachable_pub)]

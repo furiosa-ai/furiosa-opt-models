@@ -6,11 +6,10 @@
 
 use crate::Module;
 use crate::modules::activation::Softplus;
-use crate::modules::elementwise::{Add, Convert as Cast};
+use crate::modules::elementwise::Add;
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
-use crate::modules::recurrent::Ssm;
-use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
+use crate::modules::recurrent::{CausalConvolution, Ssm};
 use crate::modules::{language, recurrent, residual};
 use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
@@ -31,21 +30,27 @@ pub type Model<
 >;
 
 #[derive(DeviceSend)]
-pub struct CastEmbedding<Embedding, Scalar = f32> {
+pub struct CastEmbedding<Embedding, Out = f32> {
     pub lookup: Embedding,
-    pub scalar: PhantomData<Scalar>,
+    pub scalar: PhantomData<Out>,
 }
 
-impl<I, Y, Z, Embedding, Scalar> Module<I> for CastEmbedding<Embedding, Scalar>
+impl<
+    I,
+    In: crate::tensor::prelude::Scalar,
+    Out: crate::tensor::prelude::Scalar,
+    Rows: AxisName,
+    Width: AxisName,
+    Embedding,
+> Module<I> for CastEmbedding<Embedding, Out>
 where
-    Embedding: Module<I, Output = Y>,
-    Cast<Scalar>: for<'y> Module<&'y Y, Output = Z>,
+    Embedding: Module<I, Output = HbmTensor<In, m![1], m![Rows, Width]>>,
 {
-    type Output = Z;
+    type Output = HbmTensor<Out, m![1], m![Rows, Width]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Z {
-        let embedded = self.lookup.forward(&mut *device, input);
-        Cast::<Scalar>::default().forward(device, &embedded)
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        let _embedded = self.lookup.forward(device, input);
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -55,20 +60,20 @@ pub struct ResidualBranch<Norm, Mixer> {
     pub mixer: Mixer,
 }
 
-impl<I, A, B, C, O, Norm, Mixer, Env, S> Module<(I, Env, S)> for ResidualBranch<Norm, Mixer>
+impl<Rows: AxisName, Width: AxisName, B, C, Norm, Mixer, Env, S>
+    Module<(&HbmTensor<f32, m![1], m![Rows, Width]>, Env, S)> for ResidualBranch<Norm, Mixer>
 where
-    Cast<bf16>: Module<I, Output = A>,
-    Norm: for<'a> Module<&'a A, Output = B>,
+    Norm: for<'a> Module<&'a HbmTensor<bf16, m![1], m![Rows, Width]>, Output = B>,
     Mixer: for<'b> Module<(&'b B, Env, S), Output = C>,
-    Cast<f32>: for<'c> Module<&'c C, Output = O>,
 {
-    type Output = O;
+    type Output = HbmTensor<f32, m![1], m![Rows, Width]>;
 
-    fn forward(&self, device: &mut Device, (input, env, state): (I, Env, S)) -> O {
-        let hidden = Cast::<bf16>::default().forward(&mut *device, input);
-        let hidden = self.norm.forward(&mut *device, &hidden);
-        let hidden = self.mixer.forward(&mut *device, (&hidden, env, state));
-        Cast::<f32>::default().forward(device, &hidden)
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (&HbmTensor<f32, m![1], m![Rows, Width]>, Env, S),
+    ) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -118,18 +123,18 @@ pub struct CastHead<Projection> {
     pub projection: Projection,
 }
 
-impl<I, A, B, O, Projection> Module<I> for CastHead<Projection>
+impl<Rows: AxisName, Width: AxisName, Out: AxisName, Projection>
+    Module<&HbmTensor<f32, m![1], m![Rows, Width]>> for CastHead<Projection>
 where
-    Cast<bf16>: Module<I, Output = A>,
-    Projection: for<'a> Module<&'a A, Output = B>,
-    Cast<f32>: for<'b> Module<&'b B, Output = O>,
+    Projection: for<'a> Module<
+            &'a HbmTensor<bf16, m![1], m![Rows, Width]>,
+            Output = HbmTensor<bf16, m![1], m![Rows, Out]>,
+        >,
 {
-    type Output = O;
+    type Output = HbmTensor<f32, m![1], m![Rows, Out]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let hidden = Cast::<bf16>::default().forward(&mut *device, input);
-        let logits = self.projection.forward(&mut *device, &hidden);
-        Cast::<f32>::default().forward(device, &logits)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -157,8 +162,7 @@ pub type Decoder<
 >;
 
 /// Embeds the tokens, runs the layers unrolled, each with its own state, and normalizes.
-pub type Body<Embedding, Layers, Norm> =
-    language::Normalized<language::Backbone<Embedding, Layers>, Norm>;
+pub type Body<Embedding, Layers, Norm> = language::Backbone<Embedding, Layers, Norm>;
 
 /// The cast and norm of the residual rows are composite, so they lead the branch: a residual's norm
 /// place holds one norm.
@@ -201,10 +205,7 @@ pub type Mixer<
     >,
     Selection<Linear<Intermediate, Rank>, Linear<Intermediate, State>, Linear<Intermediate, State>>,
     TimeStep<Linear<Rank, Intermediate, 1>>,
-    SelectiveScan<
-        HbmTensor<f32, m![1], m![Intermediate, State]>,
-        HbmTensor<f32, m![1], m![Intermediate]>,
-    >,
+    Ssm<HbmTensor<f32, m![1], m![Intermediate, State]>, HbmTensor<f32, m![1], m![Intermediate]>>,
     SiluGate,
     Linear<Intermediate, Width, BIAS>,
 >;

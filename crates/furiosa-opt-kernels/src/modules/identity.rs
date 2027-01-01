@@ -14,15 +14,3 @@ impl<X> Module<X> for Identity {
         input
     }
 }
-
-/// Returns the first of its two inputs, where nothing reads the other: heads that no position turns.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct First;
-
-impl<X, Y> Module<(X, Y)> for First {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, (first, _): (X, Y)) -> X {
-        first
-    }
-}

@@ -10,7 +10,6 @@ use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product;
 use crate::modules::convolution::{Convolution, Upsample};
 use crate::modules::elementwise::Add;
-use crate::modules::identity::Identity;
 use crate::modules::{attention, language, linear, residual};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
@@ -333,7 +332,7 @@ pub(crate) type VaeAttention<Norm, Qkv, Attend, Project, Add, Flatten = (), Rest
         Norm,
         Reshaped<
             Flatten,
-            SpatialAttention<attention::Attention<Qkv, Identity, Attend, Project, "out_proj">>,
+            SpatialAttention<attention::Attention<Qkv, Attend, Project, "out_proj">>,
             Restore,
         >,
         Add,

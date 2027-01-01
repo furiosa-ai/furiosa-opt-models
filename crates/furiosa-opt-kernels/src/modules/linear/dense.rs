@@ -4,7 +4,6 @@ use crate::Module;
 use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::functional::linear::{self, linear};
 use crate::tensor::{memory::Transfer, prelude::*};
-use core::marker::PhantomData;
 
 /// Projection coefficients in the device form a projection computes with.
 #[derive(Clone, DeviceSend, Transfer)]
@@ -30,24 +29,6 @@ where
 
     fn forward(&self, device: &mut Device, input: X) -> Y {
         linear(device, (input, &self.weight, &self.bias))
-    }
-}
-
-/// The `weight` of a joint projection, [`Joint`](super::Joint) rows of coefficients held as `P`; a load orders the
-/// head-major rows by part, pairing query and key features by `Rotated`, each chip its heads.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct JointWeight<P, Head, Rotated = Head> {
-    pub parts: P,
-    order: PhantomData<fn() -> (Head, Rotated)>,
-}
-
-impl<P, Head, Rotated> JointWeight<P, Head, Rotated> {
-    pub const fn new(parts: P) -> Self {
-        Self {
-            parts,
-            order: PhantomData,
-        }
     }
 }
 
@@ -78,13 +59,4 @@ impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BI
         const { assert!(BIAS <= 1) };
         todo!("NPU affine projection over contiguous rows")
     }
-}
-
-/// The output features of `Heads` heads of `Head` features, as the contraction's one output axis.
-#[derive(Clone, Debug)]
-pub struct HeadWidth<Heads, Head>(PhantomData<(Heads, Head)>);
-
-impl<Heads: AxisName, Head: AxisName> AxisName for HeadWidth<Heads, Head> {
-    const NAME: Ident = Ident::new("HeadWidth");
-    const SIZE: usize = Heads::SIZE * Head::SIZE;
 }

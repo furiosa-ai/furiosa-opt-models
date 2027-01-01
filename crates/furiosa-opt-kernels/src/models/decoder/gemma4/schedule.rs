@@ -19,15 +19,14 @@
 use super::{
     Batch, ByKey, Caches, FULL, FullLayer, FullPass, Gemma4ForCausalLM, Hidden, Intermediate, Keys,
     Layer, Layers, Operands, Project, Quantized, Queries, Reads, SLIDING, ScaledEmbedding,
-    ScaledLayer, SlidingLayer, SlidingPass, Tokens, full, sliding,
+    ScaledLayer, SlidingLayer, SlidingPass, Tokens, Vocabulary, full, sliding,
 };
 use crate::functional::attention::table::BlockIndex;
 use crate::functional::normalization::{self, EPSILON};
 use crate::functional::quantization::nvfp4::{Group, Layout};
 use crate::models::decoder::Input;
 use crate::modules::attention::Projection;
-use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
-use crate::modules::language::{Backbone, Normalized, Readout};
+use crate::modules::language::{Backbone, Readout};
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotation;
 use crate::primitives::contract::{LaneMode, Nest};
@@ -97,12 +96,9 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
         let global = turns(device, &input.attention.rotation.full);
         let global = (&global, &input.attention.full);
         let Gemma4ForCausalLM(Readout(
-            Normalized {
-                body:
-                    Backbone {
-                        embed_tokens: ScaledEmbedding { table, scale },
-                        layers,
-                    },
+            Backbone {
+                embed_tokens: ScaledEmbedding { table, scale },
+                layers,
                 norm,
             },
             head,
@@ -112,10 +108,23 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
             full: full_layers,
         } = layers;
 
-        let offsets = ByteOffset::<bf16, m![Hidden], m![Batch]>::default()
-            .forward(&mut *device, &input.tokens);
-        let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
-        let embedded = scale.forward(&mut *device, &embedded);
+        let offsets = crate::functional::elementwise::mul(
+            &mut *device,
+            (
+                &input.tokens,
+                const { (Hidden::SIZE * bf16::BITS / 8) as i32 },
+            ),
+        );
+        let offsets = contramap::<HbmTensor<i32, Chip, m![Batch]>, { Transport::Tdma }, (), _>(
+            &mut *device,
+            &offsets,
+        );
+        let embedded =
+            crate::functional::embedding::embedding(&mut *device, (&table.weight.tensor, &offsets));
+        let embedded = crate::functional::elementwise::mul(
+            &mut *device,
+            (&embedded, crate::tensor::scalar::Repeated(scale)),
+        );
         let mut hidden = spread(device, live, &embedded);
         for period in 0..FULL {
             #[unroll]
@@ -126,7 +135,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
             hidden = full_layers[period].run(device, live, hidden, global, &mut full[period]);
         }
         let normed = normed(device, live, norm, &hidden);
-        let head = head.stage(&mut *device);
+        let head = head.stage::<Hidden, Vocabulary, Chip>(&mut *device);
         let mut tokens = alloc::<Tokens>();
         for tile in 0..live.count::<HeadRows>() {
             let rows = contramap::<
@@ -188,7 +197,7 @@ impl<Windows: AxisName, P: AxisName> Reads<Windows, P> {
         };
         land(device, keys, 0);
         land(device, values, 1);
-        Scatter.forward(device, (cache, (&self.slots, live), &tokens));
+        crate::functional::embedding::scatter(device, (cache, (&self.slots, live), &tokens));
     }
 
     /// The live rows attended over their histories, a pass after another: a pass's first window issues
@@ -989,7 +998,7 @@ impl SlidingLayer {
             q_proj: query,
             k_proj: key,
             v_proj: value,
-        } = &self.layer.self_attn.qkv.projection;
+        } = &self.layer.self_attn.qkv;
         let first = load(device, &query.heads.projection, 0);
         let rows = normed(device, live, &self.layer.input_layernorm, &hidden);
         let staged = stage(device, live, &rows);
@@ -1042,7 +1051,7 @@ impl FullLayer {
             q_proj: query,
             k_proj: key,
             v_proj: ByKey(_),
-        } = &self.layer.self_attn.qkv.projection;
+        } = &self.layer.self_attn.qkv;
         let first = load(device, &query.heads.projection, 0);
         let rows = normed(device, live, &self.layer.input_layernorm, &hidden);
         let staged = stage(device, live, &rows);
@@ -1130,10 +1139,11 @@ where
     let first = load_coded(device, gate, 0);
     let normed = (layer.pre_feedforward_layernorm).forward(&mut *device, &hidden);
     let rows = quantize::<Batch, _, _, _>(device, live, &normed, &gate.extra.1);
-    let rows: Rows<Hidden> = Store.forward(&mut *device, (&rows, live));
-    let staged = stage(device, live, &rows);
+    let mut rows_hbm: Rows<Hidden> = hbm();
+    crate::functional::embedding::scatter(&mut *device, ((&rows, live), &mut rows_hbm));
+    let staged = stage(device, live, &rows_hbm);
     let gated = project_coded(device, live, (gate, first), &staged);
-    let up = &layer.mlp.up_proj;
+    let up = &layer.mlp.fc1;
     let first = load_coded(device, up, 0);
     let gated = Held::gelu(device, live, &gated);
     let raised = project_coded(device, live, (up, first), &staged);
@@ -1157,7 +1167,7 @@ where
         }
         product
     };
-    let down = &layer.mlp.down_proj;
+    let down = &layer.mlp.fc2;
     let first = load_coded(device, down, 0);
     let rows = quantize::<Eight, _, _, _>(device, live, &product, &down.extra.1);
     let rows = unstage::<Hidden, Intermediate>(device, live, &rows);
@@ -1176,7 +1186,7 @@ where
     type Place = m![Batch / 32 = 1 #{!} (Batch / 32), Batch % 32, { Part }];
     let factor =
         contramap::<DmTensor<f32, Chip, Cluster, Slices, m![1 # 8]>, { Transport::Tdma }, (), _>(
-            device, &scale.0,
+            device, scale,
         );
     let factor =
         contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -1591,7 +1601,9 @@ fn normed(
     rows: &Spread<Hidden>,
 ) -> Rows<Hidden> {
     let normed = norm.forward(&mut *device, rows);
-    Store.forward(device, (&normed, live))
+    let mut out = hbm();
+    crate::functional::embedding::scatter(device, ((&normed, live), &mut out));
+    out
 }
 
 /// The live rows, `T` a pass, each element as its E2M1 code times the E4M3 scale of its row's block of
@@ -1866,8 +1878,8 @@ fn turns<Rotated: AxisName>(
             ),
         );
     };
-    land(device, &rotation.low, 0);
-    land(device, &rotation.high, 1);
+    land(device, &rotation.0, 0);
+    land(device, &rotation.1, 1);
     turns
 }
 

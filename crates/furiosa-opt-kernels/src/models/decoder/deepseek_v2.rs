@@ -8,21 +8,19 @@
 use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
+use crate::functional::shape;
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::activation::Silu;
-use crate::modules::attention::KeyValue as Cache;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::feedforward::moe::{Reduce, TopK};
+use crate::modules::feedforward::moe::TopK;
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
-use crate::modules::rotary::{Adjacent, Frequencies};
-use crate::modules::shape::{Reshape, Split};
+use crate::modules::rotary::Rotary as RotaryLayer;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::tensor::{
-    layout::Single, memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*,
+    Chip, layout::Single, memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*,
 };
 use std::marker::PhantomData;
 
@@ -30,12 +28,8 @@ pub type DeepseekV2ForCausalLM = language::Decoder<
     Embedding,
     Layers<
         [PreNorm<Attention, Mlp<DenseWidth>, Norm, Add>; DENSE_LAYERS],
-        [PreNorm<
-            Attention,
-            Moe<feedforward::Routed<Router, ExpertMlp, Reduce>, Mlp<SharedWidth>, Add>,
-            Norm,
-            Add,
-        >; LAYERS - DENSE_LAYERS],
+        [PreNorm<Attention, Moe<ExpertMlp, Mlp<SharedWidth>, Add>, Norm, Add>;
+            LAYERS - DENSE_LAYERS],
     >,
     Norm,
     Linear<Hidden, Vocabulary>,
@@ -104,19 +98,30 @@ pub struct SplitQuery<Projection, View, Content, Rotary> {
     pub axes: PhantomData<(View, Content, Rotary)>,
 }
 
-impl<I, Projected, Viewed, O, Projection, View, Content, Rotary> Module<I>
-    for SplitQuery<Projection, View, Content, Rotary>
+impl<
+    D: Scalar,
+    Chips: M,
+    Input: Cells,
+    Rows: AxisName,
+    Width: AxisName,
+    I,
+    Projection,
+    Content: AxisName,
+    Rotary: AxisName,
+> Module<I> for SplitQuery<Projection, m![Rows, Width], Content, Rotary>
 where
-    Projection: Module<I, Output = Projected>,
-    Reshape<View>: Module<Projected, Output = Viewed>,
-    Split<Content, Rotary>: for<'v> Module<&'v Viewed, Output = O>,
+    Projection: Module<I, Output = HbmTensor<D, Chips, Input>>,
 {
-    type Output = O;
+    type Output = (
+        HbmTensor<D, Chips, m![Rows, Content]>,
+        HbmTensor<D, Chips, m![Rows, Rotary]>,
+    );
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        const { assert!(Width::SIZE == Content::SIZE + Rotary::SIZE) };
         let projected = self.projection.forward(&mut *device, input);
-        let viewed = Reshape::<View>::default().forward(&mut *device, projected);
-        Split::<Content, Rotary>::new().forward(device, &viewed)
+        let _viewed: HbmTensor<D, Chips, m![Rows, Width]> = shape::reshape(device, projected);
+        todo!("NPU split of each row into its first L and remaining R feature columns")
     }
 }
 
@@ -126,20 +131,34 @@ pub struct SplitKeyValue<Hidden, Matrix, Latent, Rotary> {
     pub axes: PhantomData<(Hidden, Latent, Rotary)>,
 }
 
-impl<I, Row, Combined, O, Hidden, Matrix, Latent, Rotary> Module<I>
-    for SplitKeyValue<Hidden, Matrix, Latent, Rotary>
-where
+impl<
+    D: MaterializableScalar,
+    OutD: Scalar,
+    Chips: M,
+    Input: Cells,
+    Rows: AxisName,
+    Width: AxisName,
     Hidden: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
-    Matrix: for<'r> Module<&'r Row, Output = Combined>,
-    Split<Latent, Rotary>: for<'c> Module<&'c Combined, Output = O>,
+    Matrix,
+    Latent: AxisName,
+    Rotary: AxisName,
+> Module<&HbmTensor<D, Chips, Input>> for SplitKeyValue<Hidden, Matrix, Latent, Rotary>
+where
+    Matrix: for<'r> Module<
+            &'r HbmTensor<D, Chips, m![Single, Hidden]>,
+            Output = HbmTensor<OutD, Chips, m![Rows, Width]>,
+        >,
 {
-    type Output = O;
+    type Output = (
+        HbmTensor<OutD, Chips, m![Rows, Latent]>,
+        HbmTensor<OutD, Chips, m![Rows, Rotary]>,
+    );
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
-        let combined = self.matrix.forward(&mut *device, &row);
-        Split::<Latent, Rotary>::new().forward(device, &combined)
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, Input>) -> Self::Output {
+        const { assert!(Width::SIZE == Latent::SIZE + Rotary::SIZE) };
+        let row: HbmTensor<D, Chips, m![Single, Hidden]> = shape::reshape(&mut *device, input);
+        let _combined = self.matrix.forward(device, &row);
+        todo!("NPU split of each row into its first L and remaining R feature columns")
     }
 }
 
@@ -168,19 +187,27 @@ pub struct RowMlp<Hidden, FeedForward> {
     pub hidden: PhantomData<Hidden>,
 }
 
-impl<I, Row, OutRow, O, Hidden, FeedForward> Module<I> for RowMlp<Hidden, FeedForward>
-where
+impl<
+    D: MaterializableScalar,
+    OutD: Scalar,
+    Chips: M,
+    Input: Cells,
+    OutLayout: Cells,
     Hidden: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
-    FeedForward: for<'r> Module<&'r Row, Output = OutRow>,
-    Reshape<m![Hidden]>: Module<OutRow, Output = O>,
+    FeedForward,
+> Module<&HbmTensor<D, Chips, Input>> for RowMlp<Hidden, FeedForward>
+where
+    FeedForward: for<'r> Module<
+            &'r HbmTensor<D, Chips, m![Single, Hidden]>,
+            Output = HbmTensor<OutD, Chips, OutLayout>,
+        >,
 {
-    type Output = O;
+    type Output = HbmTensor<OutD, Chips, m![Hidden]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, Input>) -> Self::Output {
+        let row: HbmTensor<D, Chips, m![Single, Hidden]> = shape::reshape(&mut *device, input);
         let output = self.feedforward.forward(&mut *device, &row);
-        Reshape::<m![Hidden]>::default().forward(device, output)
+        shape::reshape(device, output)
     }
 }
 
@@ -220,8 +247,17 @@ type Projection = LatentProjection<
     Query,
     KeyValue,
     RmsNorm<Latent>,
-    Frequencies<Rotary>,
-    Adjacent<Rotary>,
+    RotaryLayer<
+        Rotary,
+        Rotary,
+        bf16,
+        Chip,
+        (
+            HbmTensor<f32, m![1], m![Rotary / 2]>,
+            HbmTensor<f32, m![1], m![1]>,
+        ),
+    >,
+    RotaryLayer<Rotary>,
     compressed::Key<Heads, Content, Value, Latent>,
 >;
 
@@ -247,10 +283,20 @@ type Output =
 
 /// Attention over a cache of key/value latents, one per token.
 pub type Attention =
-    attention::Attention<Projection, Cache<compressed::Scatter, ()>, Attend, Output>;
+    attention::Attention<Projection, Attend, Output, "o_proj", (), compressed::Scatter>;
 
-type Mlp<I> =
-    RowMlp<Hidden, Glu<Matrix<Hidden, I>, Silu, Matrix<Hidden, I>, Multiply, Matrix<I, Hidden>>>;
+type Mlp<I> = RowMlp<
+    Hidden,
+    feedforward::Mlp<
+        Matrix<Hidden, I>,
+        Silu,
+        Matrix<I, Hidden>,
+        Matrix<Hidden, I>,
+        Multiply,
+        "up_proj",
+        "down_proj",
+    >,
+>;
 
 type Router = TopKRouter<Hidden, Matrix<Hidden, ExpertCount>, TopK<ExpertCount, Selected>>;
 
@@ -260,6 +306,7 @@ type ExpertMlp = feedforward::ExpertMlp<
     Experts<Hidden, ExpertWidth, 64>,
     Multiply,
     Experts<ExpertWidth, Hidden, 64>,
+    Router,
 >;
 
 type Norm = RmsNorm<Hidden>;

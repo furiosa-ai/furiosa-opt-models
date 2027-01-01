@@ -1,29 +1,7 @@
-//! Heads that read one pooled or selected row of a body's output.
+//! Heads that read one pooled row of a body's output.
 
 use crate::Module;
 use crate::tensor::{memory::Transfer, prelude::*};
-
-/// Returns both body features and the head output computed from those features.
-#[derive(Clone, DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct FeatureHead<Body, Head> {
-    pub body: Body,
-    pub head: Head,
-}
-
-impl<Args, X, O, Body, Head> Module<Args> for FeatureHead<Body, Head>
-where
-    Body: Module<Args, Output = X>,
-    Head: for<'x> Module<&'x X, Output = O>,
-{
-    type Output = (X, O);
-
-    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
-        let hidden = self.body.forward(&mut *device, args);
-        let output = self.head.forward(device, &hidden);
-        (hidden, output)
-    }
-}
 
 /// Runs a body, then passes its hidden output and the caller's pooling operand to a head.
 #[derive(Clone, DeviceSend, Transfer)]
@@ -71,23 +49,5 @@ where
     fn forward(&self, device: &mut Device, (input, operand): &mut (I, C)) -> O {
         let hidden = self.body.forward(&mut *device, input);
         self.head.forward(device, (&hidden, &*operand))
-    }
-}
-
-/// Selects hidden rows with a stored offset operand.
-#[derive(DeviceSend)]
-pub struct SelectRow<Selection, Offset> {
-    pub select: Selection,
-    pub offset: Offset,
-}
-
-impl<X, Y, Selection, Offset> Module<&X> for SelectRow<Selection, Offset>
-where
-    Selection: for<'a, 'b> Module<(&'a X, &'b Offset), Output = Y>,
-{
-    type Output = Y;
-
-    fn forward(&self, device: &mut Device, input: &X) -> Y {
-        self.select.forward(device, (input, &self.offset))
     }
 }

@@ -276,13 +276,14 @@ pub fn lerp<P: Cells, S: Cells>(
 
 #[cfg(test)]
 mod tests {
+    use crate::functional::embedding::scatter;
     use crate::functional::normalization::Spread;
     use crate::functional::normalization::tests::random;
     use crate::models::decoder::mamba2::Clamp;
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::{Add, Multiply};
-    use crate::modules::indexing::Store;
     use crate::primitives::{Transport, contramap};
+    use crate::tensor::hbm;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::{layout::Sixteen, live::tests::origins, scalar::F32, scalar::Index};
     use crate::tests::DEVICE;
@@ -320,7 +321,9 @@ mod tests {
         >(device, up));
         let active = Silu.forward(&mut *device, &gate);
         let product = Multiply.forward(&mut *device, (&active, &up));
-        Store.forward(device, &product)
+        let mut out = hbm();
+        scatter(device, ((product.value(), product.with(())), &mut out));
+        out
     }
 
     #[device(chip = 1)]
@@ -400,7 +403,9 @@ mod tests {
         let active = Silu.forward(&mut *device, &gate);
         let product = Multiply.forward(&mut *device, (&active, &up));
         let sum = Add.forward(&mut *device, (&product, &up));
-        Store.forward(device, &sum)
+        let mut out = hbm();
+        scatter(device, ((sum.value(), sum.with(())), &mut out));
+        out
     }
 
     #[device(chip = 1)]

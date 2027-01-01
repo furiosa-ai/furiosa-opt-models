@@ -174,6 +174,7 @@ impl Encoder {
                 .try_into()
                 .ok()
                 .expect("resident and streamed layers make up the encoder"),
+            norm: (),
         })
     }
 

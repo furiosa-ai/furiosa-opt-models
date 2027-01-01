@@ -36,7 +36,7 @@ const MODULES: &str = "src/modules/";
 
 /// The modules that one model takes so far: a schedule or a checkpoint's loader names them here, or
 /// they hold a weight format that any model may be stored in.
-const ONE_MODEL: &[&str] = &["src/modules/diffusion/block.rs"];
+const ONE_MODEL: &[&str] = &[];
 
 /// The parts of a model, beside its schedule, that still compose passes themselves.
 const MODEL_PASSES: &[&str] = &[
@@ -184,6 +184,41 @@ const CANONICAL: &[(&str, &[&str])] = &[
     ("quantization/mod.rs", &["quantize"]),
     ("routing.rs", &["normalize", "topk"]),
     ("shape/mod.rs", &["cat", "reshape"]),
+];
+
+/// The canonical `nn.Module` structs of `modules`, by the file that owns each: PyTorch layers and
+/// shared multi-model architectural blocks. `AxisName` markers are checked separately.
+const CANONICAL_MODULES: &[(&str, &[&str])] = &[
+    (
+        "activation.rs",
+        &["Gelu", "NewGelu", "Silu", "Softplus", "SwiGlu", "Tanh"],
+    ),
+    ("attention/dot_product/mod.rs", &["DotProduct"]),
+    ("attention/mod.rs", &["Attention", "Projection"]),
+    ("convolution/kernel.rs", &["Convolution", "Upsample"]),
+    ("diffusion/denoiser.rs", &["Time", "Transformer"]),
+    ("diffusion/modulation.rs", &["AdaptiveNorm"]),
+    ("elementwise.rs", &["Add", "Multiply"]),
+    ("feedforward/experts.rs", &["Experts"]),
+    ("feedforward/mod.rs", &["ExpertMlp", "Mlp"]),
+    ("feedforward/moe.rs", &["TopK"]),
+    ("identity.rs", &["Identity"]),
+    ("language/backbone.rs", &["Backbone"]),
+    ("language/embedding.rs", &["Embedding"]),
+    ("language/head/classifier.rs", &["Classifier"]),
+    ("language/head/mod.rs", &["Readout"]),
+    ("language/head/pooled.rs", &["Pooler"]),
+    ("linear/dense.rs", &["Linear"]),
+    ("lora.rs", &["GateUp", "Layer", "Term"]),
+    ("multimodal/cross.rs", &["EncoderDecoder"]),
+    ("normalization/layer_norm.rs", &["LayerNorm"]),
+    ("normalization/rms_norm.rs", &["RmsNorm"]),
+    ("recurrent.rs", &["CausalConvolution", "Mamba2", "Ssm"]),
+    ("residual/mod.rs", &["Residual"]),
+    ("rotary/mod.rs", &["Rotary"]),
+    ("transformer/cross.rs", &["CrossLayer"]),
+    ("transformer/layer.rs", &["PreNorm", "SandwichNorm"]),
+    ("vision.rs", &["Embedding"]),
 ];
 
 /// What the compiler's own library calls the lanes, tags and casts of a pass, and an allocation.
@@ -1520,6 +1555,53 @@ fn modules_has_no_traits_strategy_enums_or_callbacks() {
         }));
     }
     ratchet("modules_ad_hoc", found);
+}
+
+/// `modules` declares only the canonical `nn.Module` structs and `AxisName` markers, with no
+/// ad-hoc wrappers, enums, unions or renamed re-exports.
+#[test]
+fn modules_exposes_only_canonical_modules() {
+    let mut found = Vec::new();
+    let mut non_struct = Vec::new();
+    for (path, text) in parts(MODULES) {
+        let axes: BTreeSet<_> = (implementations(&text).into_iter())
+            .filter(|(name, _, _)| name == "AxisName")
+            .filter_map(|(_, axis, _)| words(&axis).next().map(str::to_owned))
+            .collect();
+        for keyword in ["enum", "trait", "union"] {
+            let declared = declared(&text, keyword).into_iter();
+            non_struct.extend(declared.map(|name| format!("{path}: {keyword} {name}")));
+        }
+        let structs = (declared(&text, "struct").into_iter()).filter(|name| !axes.contains(*name));
+        found.extend(structs.map(|name| format!("{path}: struct {name}")));
+    }
+    found.sort();
+    let mut expected: Vec<_> = (CANONICAL_MODULES.iter())
+        .flat_map(|(file, names)| {
+            names
+                .iter()
+                .map(move |name| format!("{MODULES}{file}: struct {name}"))
+        })
+        .collect();
+    expected.sort();
+    assert!(
+        non_struct.is_empty(),
+        "leave enums, traits and unions out of `modules`: {non_struct:#?}"
+    );
+    assert_eq!(
+        found, expected,
+        "keep only canonical `nn.Module` structs in `modules`"
+    );
+
+    let renamed: Vec<_> = (sources(MODULES).iter())
+        .flat_map(|(path, text)| {
+            (shipped(text).split(';').map(str::trim_start))
+                .filter(|item| item.starts_with("pub use ") && item.contains(" as "))
+                .map(|item| format!("{path}: {item}"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(renamed.is_empty(), "name it once: {renamed:#?}");
 }
 
 /// A model is `<name>.rs`, or `<name>/mod.rs` and its `schedule.rs`. One of several components holds

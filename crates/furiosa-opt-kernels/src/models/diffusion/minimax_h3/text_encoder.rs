@@ -21,12 +21,8 @@ use crate::functional::normalization::{self, Chunk, FeatureSlices, Spread};
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
 use crate::modules::activation::Silu;
-use crate::modules::attention::NormalizedQkv;
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::collective::AllReduce;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::Identity;
-use crate::modules::indexing::Store;
 use crate::modules::language::Backbone;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
@@ -72,21 +68,17 @@ pub type Layer<X = Dram> = transformer::PreNorm<Attention<X>, Mlp<X>, Norm<Hidde
 
 /// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
 pub type Attention<X = Dram> = attention::Attention<
-    attention::Positioned<
-        NormalizedQkv<
-            attention::Projection<
-                Projection<Hidden, Local<QueryWidth>, Hidden, QueryWidth, X>,
-                Projection<Hidden, Local<KvWidth>, Hidden, KvWidth, X>,
-            >,
-            Norm<Head, X>,
-            Norm<Head, X>,
-        >,
-        Rotary<Head, Head, bf16, Chips>,
+    attention::Projection<
+        Projection<Hidden, Local<QueryWidth>, Hidden, QueryWidth, X>,
+        Projection<Hidden, Local<KvWidth>, Hidden, KvWidth, X>,
     >,
-    Identity,
     DotProduct<PhantomData<(Local<KvHeads>, Groups, Head)>, F32<SCALE>>,
     Projection<Local<QueryWidth>, Hidden, QueryWidth, Hidden, X>,
     "out_proj",
+    Rotary<Head, Head, bf16, Chips>,
+    (),
+    Norm<Head, X>,
+    Norm<Head, X>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
@@ -192,7 +184,11 @@ impl Module<&Tokens> for Embedding<&Dram> {
                     .alias()
             };
             let rows = self.forward(device, (&ids, Live::all()));
-            let stored = Store.forward(device, &rows);
+            let mut stored = hbm();
+            crate::functional::embedding::scatter(
+                device,
+                ((rows.value(), rows.with(())), &mut stored),
+            );
             let panels = view::relabel::<HbmTensorViewMut<_, Chips, m![Panels, KeyPanel, Hidden]>, _>(
                 HbmTensor::view_mut(&mut output),
             );
@@ -222,7 +218,7 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for Layer<&
         (input, tokens, (rotation, mask)): (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
     ) -> HiddenChunk {
         let work = Work::read_blocks(&tokens.blocks);
-        let qkv = &self.self_attn.qkv.projection.projection;
+        let qkv = &self.self_attn.qkv;
 
         let rows = normalize(device, &self.input_layernorm, &input, &work);
         type Query = Local<QueryWidth>;
@@ -286,7 +282,7 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for Layer<&
                 |device: &mut Device, projected: &_, at| lay(device, projected, &mut branch, at),
             ),
         );
-        let branch = AllReduce::<4>.forward(device, work.with(branch));
+        let branch = crate::functional::collective::all_reduce(device, work.with(branch));
         let hidden = self
             .attention_add
             .forward(device, (&work.with(input), &branch));
@@ -302,13 +298,13 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for Layer<&
         project::<_, _, _, tile::Rows<_, _, _>>(
             device,
             &work,
-            self.mlp.down_proj.weight.tensor,
+            self.mlp.fc2.weight.tensor,
             (
                 |device: &mut Device, panel, landed: &mut _| land(device, &gated, panel, landed),
                 |device: &mut Device, projected: &_, at| lay(device, projected, &mut branch, at),
             ),
         );
-        let branch = AllReduce::<4>.forward(device, work.with(branch));
+        let branch = crate::functional::collective::all_reduce(device, work.with(branch));
         self.mlp_add
             .forward(device, (&hidden, &branch))
             .into_value()
@@ -364,7 +360,7 @@ impl Layer<&Dram> {
         (low, high): &RotationTable,
         work: &Work,
     ) -> (QueryRows, KvRows) {
-        let NormalizedQkv { q_norm, k_norm, .. } = &self.self_attn.qkv.projection;
+        let (q_norm, k_norm) = (&self.self_attn.q_norm, &self.self_attn.k_norm);
         type Own = Symbol<Local<Queries>>;
         type C = Symbol<Chunk<Head>>;
         type Panel<N> = HbmTensor<bf16, Chips, m![KeyPanel, N, Head]>;
@@ -904,7 +900,7 @@ impl Layer<&Dram> {
         type O = Local<Intermediate>;
         let (gate, up) = (
             &self.mlp.gate_proj.weight.tensor,
-            &self.mlp.up_proj.weight.tensor,
+            &self.mlp.fc1.weight.tensor,
         );
         type Kept = Symbol<Keeps<I, O, KeyPanel>>;
         type Eights =

@@ -233,9 +233,8 @@ impl<Hidden: AxisName, Capacity: AxisName> Embedding<Spread<Hidden, Span>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
     use crate::functional::attention::geometry::Hidden;
-    use crate::modules::indexing::Gather;
+    use crate::functional::embedding::embedding;
     use crate::tensor::layout::{Eight, Single, Sixteen};
     use furiosa_opt_std::prelude::HbmBuffer;
     use furiosa_opt_std::prelude::HostBufferSlice;
@@ -244,10 +243,9 @@ mod tests {
     #[device(chip = 1)]
     fn selected<Width: AxisName, D: MaterializableScalar, Rows: AxisName>(
         device: &mut Device,
-        select: &Gather,
         input: &(RowStorage<Width, D>, HbmTensor<i32, m![1], m![Rows]>),
     ) -> HbmTensor<D, m![1], m![Rows, Width]> {
-        select.forward(device, input)
+        embedding(device, (&input.0, &input.1))
     }
 
     async fn select<D: MaterializableScalar, Width: AxisName, Rows: AxisName>(
@@ -283,9 +281,8 @@ mod tests {
         let buffer = HbmBuffer::alloc(&device, Rows::SIZE * Width::SIZE * D::BITS / 8).unwrap();
         let mut output: HbmTensor<D, m![1], m![Rows, Width]> =
             buffer.alias(..).unwrap().try_into().unwrap();
-        let model = Gather;
         let input = (source, offsets);
-        launch(selected, (&mut device, &model, &input))
+        launch(selected, (&mut device, &input))
             .output(&mut output)
             .await
             .unwrap();
@@ -304,13 +301,12 @@ mod tests {
     #[device(chip = 1)]
     fn gathered<Width: AxisName, D: MaterializableScalar, Source: AxisName, Rows: AxisName>(
         device: &mut Device,
-        select: &Gather,
         input: &(
             HbmTensor<D, m![1], m![Source, Width]>,
             HbmTensor<i32, m![1], m![Rows]>,
         ),
     ) -> HbmTensor<D, m![1], m![Rows, Width]> {
-        select.forward(device, input)
+        embedding(device, (&input.0, &input.1))
     }
 
     axes![Source = 5, Many = 512];
@@ -332,8 +328,7 @@ mod tests {
         .to_hbm::<m![1], m![Rows]>(&mut device.pdma)
         .await
         .unwrap();
-        let model = Gather;
-        let actual = launch(gathered, (&mut device, &model, &(source, offsets)))
+        let actual = launch(gathered, (&mut device, &(source, offsets)))
             .await
             .unwrap()
             .to_host::<m![Rows, Width]>(&mut device.pdma)

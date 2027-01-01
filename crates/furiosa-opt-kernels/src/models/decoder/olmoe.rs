@@ -11,8 +11,7 @@ use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
-use crate::modules::feedforward::moe::{Reduce, TopK};
-use crate::modules::indexing::Scatter;
+use crate::modules::feedforward::moe::TopK;
 use crate::modules::language::Embedding;
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
@@ -25,13 +24,8 @@ use std::marker::PhantomData;
 pub type OlmoeForCausalLM = language::Decoder<
     Embedding<Vocabulary, Hidden>,
     [PreNorm<
-        attention::Attention<
-            attention::Positioned<Qkv, Rotary<Head>>,
-            attention::KeyValue<Scatter, ()>,
-            Attend,
-            Linear<QueryWidth, Hidden>,
-        >,
-        feedforward::Routed<Router, ExpertMlp, Reduce>,
+        attention::Attention<Qkv, Attend, Linear<QueryWidth, Hidden>, "o_proj", Rotary<Head>>,
+        ExpertMlp,
         Norm,
         Add,
     >; LAYERS],
@@ -70,6 +64,7 @@ type ExpertMlp = feedforward::ExpertMlp<
     Experts<Hidden, Intermediate, EXPERTS>,
     Multiply,
     Experts<Intermediate, Hidden, EXPERTS>,
+    Router,
 >;
 
 type Norm = RmsNorm<Hidden, F32<EPSILON>>;

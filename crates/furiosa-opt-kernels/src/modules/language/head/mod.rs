@@ -1,21 +1,19 @@
-//! Heads that read a body's output: readouts, poolers, argmaxes and classifiers.
+//! Heads that read a body's output: readouts, poolers and classifiers.
 
 use crate::Module;
 use crate::tensor::{memory::Transfer, prelude::*};
 pub use classifier::Classifier;
-pub use greedy::Greedy;
-pub use pooled::{FeatureHead, Pooler, SelectRow};
+pub use pooled::Pooler;
 pub use readout::Selected;
 
-pub(super) mod argmax;
 mod classifier;
-mod greedy;
 mod pooled;
 mod readout;
 
-/// Applies a head to borrowed body output and returns only the head output; the body and the head
-/// read under the names their family gives them.
+/// Applies a head to borrowed body output and returns only the head output, or pairs a vocabulary
+/// projection with its token ranks for greedy readout.
 #[derive(Clone, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Readout<Body, Head>(pub Body, pub Head);
 
 impl<Body, Head> Readout<Body, Head> {

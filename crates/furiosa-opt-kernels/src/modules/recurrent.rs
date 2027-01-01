@@ -4,14 +4,11 @@
 use crate::Module;
 use crate::tensor::{memory::Rows, prelude::*, scalar::Index};
 
-/// HF's selective scan over `(x, dt, B, C)`: `h = exp(dt A) h + dt B x` and `y = C h + D x`, with
-/// `A = -exp(decay)` and the time steps `dt` given. History and output remain FP32 until gating.
+/// Per-layer state or selective scan parameters (`A_log` and `D`).
 #[derive(DeviceSend)]
-pub struct SelectiveScan<Decay, Skip> {
-    /// `A_log`.
-    pub decay: Decay,
-    /// `D`, the direct contribution of `x`.
-    pub skip: Skip,
+pub struct Ssm<Convolution, Recurrence> {
+    pub convolution: Convolution,
+    pub recurrence: Recurrence,
 }
 
 /// Mamba's scan: a time step and an `A_log` per feature, `B` and `C` per state.
@@ -25,8 +22,7 @@ impl<Width: AxisName, State: AxisName, Count: AxisName>
         ),
         &Index<m![1]>,
         &mut HbmTensor<f32, m![1], m![Width, State]>,
-    )>
-    for SelectiveScan<HbmTensor<f32, m![1], m![Width, State]>, HbmTensor<f32, m![1], m![Width]>>
+    )> for Ssm<HbmTensor<f32, m![1], m![Width, State]>, HbmTensor<f32, m![1], m![Width]>>
 {
     type Output = Rows<f32, Count, Width>;
 
@@ -67,7 +63,7 @@ impl<
         ),
         &Index<m![1]>,
         &mut HbmTensor<f32, m![1], m![Heads, Head, State]>,
-    )> for SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>
+    )> for Ssm<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>
 {
     type Output = Rows<f32, Count, Width>;
 
@@ -91,13 +87,6 @@ impl<
         }
         todo!()
     }
-}
-
-/// Per-layer state: the convolution window and the recurrent scan's accumulated state.
-#[derive(DeviceSend)]
-pub struct Ssm<Convolution, Recurrence> {
-    pub convolution: Convolution,
-    pub recurrence: Recurrence,
 }
 
 /// A Mamba layer whose time steps come from its input, and B and C from the convolution.

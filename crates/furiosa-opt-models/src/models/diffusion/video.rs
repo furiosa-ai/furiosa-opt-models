@@ -12,7 +12,7 @@ use crate::checkpoint::transfer::borrow;
 use crate::models::forward;
 use crate::tensor::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
-    HeadWidth, Key, Patch as PixelChannels, Rotation, Rows as TileRows,
+    HeadWidth, Key, Patch as PixelChannels, Rows as TileRows,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{transformer::Chips, video_vae};
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -144,7 +144,7 @@ pub(super) fn context(device: &mut Device) -> Result<video_vae::Context, Error> 
     let high = block_on(high.to_hbm(&mut device.pdma).into_future())?;
     let visible = block_on(visible.to_hbm(&mut device.pdma).into_future())?;
     Ok(video_vae::Context {
-        rotation: Rotation { low, high },
+        rotation: (low, high),
         visible,
     })
 }

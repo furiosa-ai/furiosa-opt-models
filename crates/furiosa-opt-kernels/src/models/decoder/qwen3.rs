@@ -8,7 +8,6 @@
 
 use crate::models::decoder::llama::{self, CodedLayer, CodedProjections, Norm};
 use crate::models::decoder::{self, Config, Head};
-use crate::modules::attention::NormalizedQkv;
 
 /// Qwen3's causal model of dimensions `C` and `N` layers `L`, its head tied when `TIED`.
 pub type Qwen3ForCausalLM<const C: Config, L, const N: usize, const TIED: bool> =
@@ -33,11 +32,7 @@ pub type ChannelScaled<const C: Config> = llama::WeightScaled<C, HeadNorm, EPSIL
 /// APPROX: the published checkpoint scales its codes by blocks of 128 x 128 and activations by blocks
 /// of 128. A load folds each output row's blocks into the row's largest scale, and a launch scales a
 /// token's activation once.
-pub type RowScaled = CodedLayer<
-    QWEN3_8B,
-    NormalizedQkv<CodedProjections<QWEN3_8B>, Norm<Head, EPSILON>, Norm<Head, EPSILON>>,
-    EPSILON,
->;
+pub type RowScaled = CodedLayer<QWEN3_8B, CodedProjections<QWEN3_8B>, EPSILON, Norm<Head, EPSILON>>;
 
 /// The norm of each query and key head, its gain replicated over the slices.
 pub type HeadNorm = llama::HeadNorm<EPSILON>;

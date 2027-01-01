@@ -6,20 +6,19 @@ use crate::Module;
 use crate::functional::convolution::Double;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::elementwise::lerp::Weight;
+use crate::functional::elementwise::mul;
 use crate::functional::linear::affine::{Inputs, Outputs};
-use crate::models::diffusion::autoencoder_kl;
+use crate::models::diffusion::{self as family, Split, Unpatch, autoencoder_kl};
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product;
 use crate::modules::diffusion::AdaptiveNorm;
-use crate::modules::elementwise::{Add, Denormalize, Scale};
-use crate::modules::identity::Identity;
-use crate::modules::image::Unpatch;
-use crate::modules::shape::Split;
+use crate::modules::elementwise::Add;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, diffusion, feedforward, language, linear};
 pub use crate::tensor::layout::Single;
+use crate::tensor::memory::Transfer;
 use crate::tensor::prelude::*;
-use crate::tensor::scalar::Scalar;
+use crate::tensor::scalar::{Float, Repeated, Scalar};
 use std::marker::PhantomData;
 
 /// Class-conditioned latent predictor with separate noise and variance channels.
@@ -46,11 +45,90 @@ pub struct Transformer2DModel {
     >,
 }
 
-type Embedding = language::ConditionedEmbedding<
+type Embedding = Summed<
     Patch<Channels<IN_CHANNELS>, Hidden, Height<PATCH_SIZE>, Columns<PATCH_SIZE>>,
     SinCos<Hidden, Height<PATCH_SIZE>, Columns<PATCH_SIZE>>,
     Add,
 >;
+
+/// Adds a separately embedded condition to the input embedding.
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct Summed<Embedding, Condition, Add> {
+    pub embedding: Embedding,
+    pub condition: Condition,
+    pub add: Add,
+}
+
+impl<I, J, X, Y, O, Embedding, Condition, Add> Module<&(I, J)> for Summed<Embedding, Condition, Add>
+where
+    Embedding: for<'x> Module<&'x I, Output = X>,
+    Condition: for<'x> Module<&'x J, Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, condition): &(I, J)) -> O {
+        let hidden = self.embedding.forward(&mut *device, input);
+        let condition = self.condition.forward(&mut *device, condition);
+        self.add.forward(device, (&hidden, &condition))
+    }
+}
+
+impl<I, J, X, Y, O, Embedding, Condition, Add> Module<(I, J)> for Summed<Embedding, Condition, Add>
+where
+    Embedding: Module<I, Output = X>,
+    Condition: Module<J, Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, context): (I, J)) -> Self::Output {
+        let hidden = self.embedding.forward(&mut *device, input);
+        let condition = self.condition.forward(&mut *device, context);
+        self.add.forward(device, (&hidden, &condition))
+    }
+}
+
+/// Modulates pre-norm attention and feed-forward residuals from a shared condition; `norm` is the
+/// attention's, `feedforward_norm` the feed-forward's.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm = Norm> {
+    pub modulation: Modulation,
+    pub attention: Attention,
+    pub feedforward: FeedForward,
+    pub norm: Norm,
+    pub feedforward_norm: FeedForwardNorm,
+    #[transfer(flatten)]
+    pub gate: Gate,
+}
+
+impl<'e, X, E, M, G, Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+    Module<(X, &'e E)> for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+where
+    Modulation: Module<&'e E, Output = ((M, G), (M, G))>,
+    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    FeedForwardNorm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    Attention: for<'a> Module<&'a X, Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (hidden, condition): (X, &'e E)) -> X {
+        let ((attention_norm, attention_gate), (feedforward_norm, feedforward_gate)) =
+            self.modulation.forward(&mut *device, condition);
+        let normalized = self.norm.forward(&mut *device, (&hidden, &attention_norm));
+        let branch = self.attention.forward(&mut *device, &normalized);
+        let hidden = (self.gate).forward(&mut *device, (&hidden, &branch, &attention_gate));
+        let normalized =
+            (self.feedforward_norm).forward(&mut *device, (&hidden, &feedforward_norm));
+        let branch = self.feedforward.forward(&mut *device, &normalized);
+        self.gate
+            .forward(device, (&hidden, &branch, &feedforward_gate))
+    }
+}
 
 /// Two-dimensional sine/cosine patch positions, with half the features per coordinate.
 #[derive(DeviceSend)]
@@ -64,7 +142,7 @@ impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, Patc
     }
 }
 
-pub type Layer = diffusion::Adaptive<
+pub type Layer = Adaptive<
     Modulation<Width<6912>, Split<Width<3456>, Width<3456>>>,
     Attention,
     Mlp<Hidden, Width<4608>, Hidden, NewGelu>,
@@ -105,7 +183,7 @@ pub struct TimeEmbedding {
     pub mlp: Mlp<Width<256>, Hidden, Hidden, Silu>,
 }
 
-pub type Conditioning = language::ConditionedEmbedding<
+pub type Conditioning = Summed<
     TimeEmbedding,
     language::Embedding<
         Classes,
@@ -126,13 +204,12 @@ pub type Linear<In, Out> = linear::Linear<
 
 type Attention = attention::Attention<
     attention::Projection<Linear<Hidden, Hidden>>,
-    Identity,
     dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
     Linear<Hidden, Hidden>,
     "out_proj",
 >;
 
-type Head = diffusion::Head<
+type Head = family::Head<
     Modulation<Width<2304>, Split<Hidden, Hidden>>,
     AdaptiveNorm,
     Linear<Hidden, Width<32>>,
@@ -232,23 +309,20 @@ const PATCH_SIZE: usize = 2;
 /// Reverses latent scaling, decodes RGB, and clips pixels to [0, 1].
 #[derive(DeviceSend)]
 pub struct Decode {
-    pub scale: Scale<Weight>,
+    pub scale: Weight,
     pub decoder: Decoder,
-    pub denormalize: Denormalize,
 }
 
-impl<I, S, D, O> Module<I> for Decode
+impl<D: Float, S: Cells, Out: Cells> Module<&HbmTensor<D, m![1], S>> for Decode
 where
-    Scale<Weight>: Module<I, Output = S>,
-    Decoder: for<'a> Module<&'a S, Output = D>,
-    Denormalize: for<'d> Module<&'d D, Output = O>,
+    Decoder: for<'a> Module<&'a HbmTensor<D, m![1], S>, Output = HbmTensor<f32, m![1], Out>>,
 {
-    type Output = O;
+    type Output = HbmTensor<f32, m![1], Out>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let scaled = self.scale.forward(&mut *device, input);
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, m![1], S>) -> Self::Output {
+        let scaled = mul(&mut *device, (input, Repeated(&self.scale)));
         let decoded = self.decoder.forward(&mut *device, &scaled);
-        self.denormalize.forward(device, &decoded)
+        family::denormalize(device, &decoded)
     }
 }
 

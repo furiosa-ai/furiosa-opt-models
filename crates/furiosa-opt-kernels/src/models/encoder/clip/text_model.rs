@@ -3,13 +3,12 @@
 use super::QuickGelu;
 use crate::Module;
 use crate::functional::attention::table::Offset;
+use crate::functional::embedding::embedding;
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::linear::affine::{Inputs, Outputs};
-use crate::models::encoder::NormalizedEncoder;
+use crate::models::encoder::{NormalizedEncoder, TappedStack};
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::{First, Identity};
-use crate::modules::indexing::Gather;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language, linear, transformer};
 use crate::tensor::layout::Single;
@@ -52,7 +51,7 @@ where
 }
 
 /// Embedding, encoder layers and final normalization with caller-owned feature captures.
-pub type Body<Embedding, Layers, Norm> = transformer::TappedStack<Embedding, Layers, Norm>;
+pub type Body<Embedding, Layers, Norm> = TappedStack<Embedding, Layers, Norm>;
 
 /// The layers' attention reads the operands' bias in its context.
 impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
@@ -62,7 +61,7 @@ where
     Layer: for<'c> Module<
             (
                 Rows<f32, Count, Width>,
-                &'c attention::Context<&'static (), (), &'b Bias<Count>>,
+                &'c (&'static (), (), &'b Bias<Count>),
             ),
             Output = Rows<f32, Count, Width>,
         >,
@@ -82,11 +81,7 @@ where
             features,
             last,
         } = operands;
-        let context = attention::Context {
-            positions: &(),
-            write: (),
-            read: &*bias,
-        };
+        let context = (&(), (), &*bias);
         self.forward(
             device,
             (
@@ -97,16 +92,35 @@ where
     }
 }
 
-pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbedding<
-    language::Embedding<Vocabulary, Width, m![1], HbmTensor<f32, m![1], m![Vocabulary, Width]>>,
-    language::Embedding<Positions, Width, m![1], HbmTensor<f32, m![1], m![Positions, Width]>>,
-    Add,
->;
+/// Token and absolute-position lookup added elementwise.
+#[derive(DeviceSend)]
+pub struct Embeddings<Vocabulary: AxisName, Positions: AxisName, Width: AxisName> {
+    pub tokens:
+        language::Embedding<Vocabulary, Width, m![1], HbmTensor<f32, m![1], m![Vocabulary, Width]>>,
+    pub positions:
+        language::Embedding<Positions, Width, m![1], HbmTensor<f32, m![1], m![Positions, Width]>>,
+    pub add: Add,
+}
+
+impl<Vocabulary: AxisName, Positions: AxisName, Width: AxisName, Count: AxisName>
+    Module<(&Ids<Count>, &Ids<Count>)> for Embeddings<Vocabulary, Positions, Width>
+{
+    type Output = Rows<f32, Count, Width>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (tokens, positions): (&Ids<Count>, &Ids<Count>),
+    ) -> Self::Output {
+        let hidden = self.tokens.forward(&mut *device, tokens);
+        let position = self.positions.forward(&mut *device, positions);
+        self.add.forward(device, (&hidden, &position))
+    }
+}
 
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     attention::Attention<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
-        Identity,
+        attention::Projection<Linear<Width, Width>>,
         dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
         "out_proj",
@@ -156,8 +170,6 @@ pub type CLIPTextModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, co
 /// Select a caller-specified row, then apply the text projection.
 #[derive(DeviceSend)]
 pub struct Pool<Project> {
-    /// Row selection by byte offset.
-    pub select: Gather,
     /// Projection of the selected row, or identity for unprojected features.
     pub project: Project,
 }
@@ -165,10 +177,7 @@ pub struct Pool<Project> {
 impl<Project> Pool<Project> {
     /// Pair the supplied projection with row selection by byte offset.
     pub fn new(project: Project) -> Self {
-        Self {
-            select: Gather,
-            project,
-        }
+        Self { project }
     }
 }
 
@@ -179,9 +188,7 @@ where
     type Output = Rows<f32, Single, Output>;
 
     fn forward(&self, device: &mut Device, context: &Context<Width>) -> Self::Output {
-        let selected = self
-            .select
-            .forward(&mut *device, (&context.hidden, &context.offset));
+        let selected = embedding(&mut *device, (&context.hidden, &context.offset));
         self.project.forward(device, selected)
     }
 }
@@ -198,7 +205,7 @@ where
         device: &mut Device,
         input: (&Rows<f32, Count, Width>, &Offset),
     ) -> Self::Output {
-        let selected = self.select.forward(&mut *device, input);
+        let selected = embedding(&mut *device, input);
         self.project.forward(device, selected)
     }
 }

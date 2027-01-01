@@ -1,60 +1,20 @@
-//! Attention: a `Qkv` child projects one call's queries, keys and values, a `Cache` child stores
-//! them and returns the history, an attend child attends over it and an output child projects it.
+//! Attention: a `Qkv` child projects one call's queries, keys and values, optional `q_norm`/`k_norm`
+//! and `positions` normalize and rotate queries and keys, an optional `cache` holds cross-attention
+//! key/value projections or cache writers, `attend` attends and `o_proj` projects the result.
 
 use crate::Module;
-use crate::modules::identity::Identity;
-use crate::tensor::memory::Transfer;
-use crate::tensor::prelude::{Device, DeviceSend};
-pub use cache::KeyValue;
-pub use positioned::Positioned;
-pub use stored::Stored;
+use crate::functional::attention::table;
+use crate::functional::attention::table::{Access, Length, Offsets};
+use crate::functional::embedding::embedding;
+use crate::functional::embedding::gather::RowStorage;
+use crate::functional::embedding::scatter;
+use crate::modules::normalization::RmsNorm;
+use crate::primitives::{Transport, contramap};
+use crate::tensor::cache::{Block, Blocks, KeyValue};
+use crate::tensor::{dm, memory::Transfer, prelude::*, view};
+use core::borrow::Borrow;
 
-pub(crate) mod cache;
 pub mod dot_product;
-pub mod key_value;
-mod positioned;
-mod stored;
-
-/// Keys and values read from the cache, with what attention reads besides them.
-pub struct History<K, V, C>(pub K, pub V, pub C);
-
-/// A layer's cache with the read operand that selects each row's history inside it.
-pub struct Paged<C, R>(C, R);
-
-/// A query attended over keys and values read from the cache.
-impl<Q, K, V, C: Copy, O, Attend> Module<(&Q, &Attend)> for History<K, V, C>
-where
-    Attend: for<'a> Module<(&'a Q, &'a K, &'a V, C), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (query, attend): (&Q, &Attend)) -> O {
-        attend.forward(device, (query, &self.0, &self.1, self.2))
-    }
-}
-
-/// A query attended over the cache where it lies.
-impl<Q, C: Copy, R: Copy, O, Attend> Module<(&Q, &Attend)> for Paged<C, R>
-where
-    Attend: for<'a> Module<(&'a Q, C, R), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (query, attend): (&Q, &Attend)) -> O {
-        attend.forward(device, (query, self.0, self.1))
-    }
-}
-
-/// A call's operands for positioning queries/keys, writing new K/V and reading history.
-#[derive(Clone, DeviceSend)]
-pub struct Context<Positions, Write, Read> {
-    /// Position operand applied to this call's queries and keys.
-    pub positions: Positions,
-    /// Cache destinations for this call's keys and values.
-    pub write: Write,
-    /// History selection consumed by the reader or paged attention.
-    pub read: Read,
-}
 
 /// Projects the same input independently into query, key and value rows.
 #[derive(DeviceSend, Transfer)]
@@ -80,56 +40,25 @@ where
     }
 }
 
-/// Projects QKV, normalizes Q and K independently and leaves V unchanged.
+/// Projects Q/K/V, optionally normalizes and rotates Q/K, stores or reads cached K/V, attends, and
+/// projects the result under the checkpoint key `OUTPUT`.
 #[derive(DeviceSend, Transfer)]
-pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
-    #[transfer(flatten)]
-    pub projection: Projection,
-    pub q_norm: QueryNorm,
-    pub k_norm: KeyNorm,
-}
-
-impl<X, Q, K, V, NormalizedQuery, NormalizedKey, Projection, QueryNorm, KeyNorm> Module<&X>
-    for NormalizedQkv<Projection, QueryNorm, KeyNorm>
-where
-    Projection: for<'x> Module<&'x X, Output = (Q, K, V)>,
-    QueryNorm: for<'x> Module<&'x Q, Output = NormalizedQuery>,
-    KeyNorm: for<'x> Module<&'x K, Output = NormalizedKey>,
-{
-    type Output = (NormalizedQuery, NormalizedKey, V);
-
-    fn forward(&self, device: &mut Device, hidden: &X) -> Self::Output {
-        let (query, key, value) = self.projection.forward(&mut *device, hidden);
-        let query = self.q_norm.forward(&mut *device, &query);
-        let key = self.k_norm.forward(device, &key);
-        (query, key, value)
-    }
-}
-
-/// Owned Q/K normalization when the norms consume projected Q and K by value.
-impl<X, Q, K, V, NormalizedQuery, NormalizedKey, Projection, QueryNorm, KeyNorm> Module<(&X,)>
-    for NormalizedQkv<Projection, QueryNorm, KeyNorm>
-where
-    Projection: for<'x> Module<&'x X, Output = (Q, K, V)>,
-    QueryNorm: Module<Q, Output = NormalizedQuery>,
-    KeyNorm: Module<K, Output = NormalizedKey>,
-{
-    type Output = (NormalizedQuery, NormalizedKey, V);
-
-    fn forward(&self, device: &mut Device, (hidden,): (&X,)) -> Self::Output {
-        let (query, key, value) = self.projection.forward(&mut *device, hidden);
-        let query = self.q_norm.forward(&mut *device, query);
-        let key = self.k_norm.forward(device, key);
-        (query, key, value)
-    }
-}
-
-/// Projects Q/K/V, stores them in the cache, attends over the history and projects the result by
-/// what a checkpoint stores as `OUTPUT`; an [`Identity`] cache leaves this call's Q/K/V alone.
-#[derive(DeviceSend, Transfer)]
-pub struct Attention<Qkv, Cache, Attend, Project, const OUTPUT: &'static str = "o_proj"> {
+pub struct Attention<
+    Qkv,
+    Attend,
+    Project,
+    const OUTPUT: &'static str = "o_proj",
+    Position = (),
+    Cache = (),
+    QueryNorm = (),
+    KeyNorm = (),
+> {
     #[transfer(flatten)]
     pub qkv: Qkv,
+    pub q_norm: QueryNorm,
+    pub k_norm: KeyNorm,
+    #[transfer(flatten)]
+    pub positions: Position,
     #[transfer(flatten)]
     pub cache: Cache,
     #[transfer(flatten)]
@@ -138,51 +67,97 @@ pub struct Attention<Qkv, Cache, Attend, Project, const OUTPUT: &'static str = "
     pub o_proj: Project,
 }
 
-/// Projects `input`, takes the queries and history from the cache stage given `context`, attends
-/// and projects; the state belongs to the cache stage.
-impl<I, C, O, X, Y, Q, H, CacheState, Qkv, Cache, Attend, Project> Module<((I, C), CacheState)>
-    for Attention<Qkv, Cache, Attend, Project>
-where
-    Qkv: Module<I, Output = X>,
-    Cache: Module<((X, C), CacheState), Output = (Q, H)>,
-    H: for<'a> Module<(&'a Q, &'a Attend), Output = Y>,
-    Project: for<'a> Module<&'a Y, Output = O>,
+impl<Qkv, Attend, Project, const OUTPUT: &'static str, Position, Cache, QueryNorm, KeyNorm>
+    Attention<Qkv, Attend, Project, OUTPUT, Position, Cache, QueryNorm, KeyNorm>
 {
-    type Output = O;
+    /// Write one decoded token's keys and values into a paged cache slot.
+    fn write_slot<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, Block, D, Chips>,
+        slot: &HbmTensor<i32, Chips, m![1]>,
+        (key, value): (
+            &HbmTensor<D, Chips, m![Heads, Head]>,
+            &HbmTensor<D, Chips, m![Heads, Head]>,
+        ),
+    ) {
+        type Slices<Heads> = m![Heads, 1 # (256 / Heads)];
+        let mut token: DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![1, KeyValue, Head]> = dm();
+        let key = contramap::<
+            DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, key);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                key.view(),
+                view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    0,
+                ),
+            ),
+        );
+        let value = contramap::<
+            DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, value);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                value.view(),
+                view::tile::<m![KeyValue], 1, m![1, KeyValue = 1 #{!} 2, Head], _>(
+                    token.view_mut(),
+                    1,
+                ),
+            ),
+        );
+        scatter(device, (layer, slot, &token))
+    }
 
-    fn forward(&self, device: &mut Device, ((input, context), cache): ((I, C), CacheState)) -> O {
-        let projected = self.qkv.forward(&mut *device, input);
-        let (query, history) = self
-            .cache
-            .forward(&mut *device, ((projected, context), cache));
-        let hidden = history.forward(&mut *device, (&query, &self.attend));
-        self.o_proj.forward(device, &hidden)
+    /// Scatter key and value rows to caller-supplied physical byte offsets.
+    fn scatter_rows<
+        Width: AxisName,
+        Rows: AxisName,
+        D: MaterializableScalar,
+        O: Borrow<Offsets<Rows, Chips>>,
+        L: Borrow<Length<Chips>>,
+        Chips: M + 'static,
+    >(
+        _: &mut Device,
+        _: &mut table::KeyValue<RowStorage<Width, D, Chips>>,
+        _: &(O, L),
+        _: (
+            &HbmTensor<D, Chips, m![Rows, Width]>,
+            &HbmTensor<D, Chips, m![Rows, Width]>,
+        ),
+    ) {
+        todo!("NPU scatter of only the first count rows to distinct physical byte offsets")
+    }
+
+    /// Gather key and value rows from caller-owned storage at independent byte offsets.
+    fn gather_rows<
+        Width: AxisName,
+        Count: AxisName,
+        D: MaterializableScalar,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        cache: &table::KeyValue<RowStorage<Width, D, Chips>>,
+        offsets: &Offsets<Count, Chips>,
+    ) -> table::KeyValue<HbmTensor<D, Chips, m![Count, Width]>> {
+        (
+            embedding(&mut *device, (&cache.0, &offsets.0)),
+            embedding(device, (&cache.1, &offsets.1)),
+        )
     }
 }
 
-/// Without a cache, attention reads this call's keys and values alone; `context` holds what
-/// positions the projections and what the attend reads beside them.
-impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str>
-    Module<(&X, &'e Context<P, (), R>)> for Attention<Qkv, Identity, Attend, Project, OUTPUT>
-where
-    Qkv: for<'x> Module<(&'x X, P), Output = (Q, K, V)>,
-    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = Y>,
-    Project: for<'x> Module<&'x Y, Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(&self, device: &mut Device, (input, context): (&X, &'e Context<P, (), R>)) -> Z {
-        let (query, keys, values) = self.qkv.forward(&mut *device, (input, context.positions));
-        let hidden = self
-            .attend
-            .forward(&mut *device, (&query, &keys, &values, context.read));
-        self.o_proj.forward(device, &hidden)
-    }
-}
-
-/// Without a cache or a context, the attend reads Q/K/V alone.
+/// Uncached self-attention with no context.
 impl<X, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str> Module<&X>
-    for Attention<Qkv, Identity, Attend, Project, OUTPUT>
+    for Attention<Qkv, Attend, Project, OUTPUT>
 where
     Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
     Attend: for<'b> Module<(&'b Q, &'b K, &'b V), Output = Y>,
@@ -197,10 +172,665 @@ where
     }
 }
 
+/// Uncached self-attention with context `(positions, (), read)` and no Q/K norms or rotary.
+impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str>
+    Module<(&X, &'e (P, (), R))> for Attention<Qkv, Attend, Project, OUTPUT>
+where
+    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = Y>,
+    Project: for<'x> Module<&'x Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(&self, device: &mut Device, (input, (_, (), read)): (&X, &'e (P, (), R))) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &keys, &values, *read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Uncached self-attention with context `(positions, (), read)` and Q/K RMS norms.
+impl<
+    'e,
+    X,
+    P: Copy,
+    R: Copy,
+    Q,
+    K,
+    V,
+    NQ,
+    NK,
+    Y,
+    Z,
+    Qkv,
+    Attend,
+    Project,
+    NormW: AxisName,
+    NormE,
+    NormC: M,
+    NormP,
+    const NORM_EPS: usize,
+    NormRot,
+    const OUTPUT: &'static str,
+> Module<(&X, &'e (P, (), R))>
+    for Attention<
+        Qkv,
+        Attend,
+        Project,
+        OUTPUT,
+        (),
+        (),
+        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
+        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
+    >
+where
+    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>:
+        for<'x> Module<&'x Q, Output = NQ> + for<'x> Module<&'x K, Output = NK>,
+    Attend: for<'b> Module<(&'b NQ, &'b NK, &'b V, R), Output = Y>,
+    Project: for<'x> Module<&'x Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(&self, device: &mut Device, (input, (_, (), read)): (&X, &'e (P, (), R))) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let query = self.q_norm.forward(&mut *device, &query);
+        let keys = self.k_norm.forward(&mut *device, &keys);
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &keys, &values, *read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Uncached self-attention with context `(positions, (), read)` and rotary positions.
+impl<
+    'e,
+    X,
+    P: Copy,
+    R: Copy,
+    Q,
+    K,
+    V,
+    RQ,
+    RK,
+    Y,
+    Z,
+    Qkv,
+    Position,
+    Attend,
+    Project,
+    const OUTPUT: &'static str,
+> Module<(&X, &'e (P, (), R))> for Attention<Qkv, Attend, Project, OUTPUT, Position>
+where
+    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    Position: Module<((Q, K), P), Output = (RQ, RK)>,
+    Attend: for<'b> Module<(&'b RQ, &'b RK, &'b V, R), Output = Y>,
+    Project: for<'x> Module<&'x Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, (), read)): (&X, &'e (P, (), R)),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let (query, keys) = self
+            .positions
+            .forward(&mut *device, ((query, keys), *positions));
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &keys, &values, *read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cached self-attention over paged blocks, writing one token slot and reading paged history.
+impl<
+    'x,
+    'e,
+    's,
+    'b,
+    X,
+    P,
+    R,
+    Q,
+    K,
+    RQ,
+    Y,
+    Z,
+    Heads: AxisName,
+    Head: AxisName,
+    D: MaterializableScalar,
+    Chips: M,
+    Qkv,
+    Position,
+    Attend,
+    Project,
+>
+    Module<(
+        &'x X,
+        &'e (P, HbmTensor<i32, Chips, m![1]>, R),
+        &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+    )> for Attention<Qkv, Attend, Project, "o_proj", Position>
+where
+    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Heads, Head]>)>,
+    Position: Module<((Q, K), &'e P), Output = (RQ, HbmTensor<D, Chips, m![Heads, Head]>)>,
+    Attend: for<'a> Module<(&'a RQ, &'a Blocks<Heads, Head, Block, D, Chips>, &'e R), Output = Y>,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, slot, read), cache): (
+            &'x X,
+            &'e (P, HbmTensor<i32, Chips, m![1]>, R),
+            &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+        ),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let (query, keys) = self
+            .positions
+            .forward(&mut *device, ((query, keys), positions));
+        Self::write_slot(&mut *device, &mut **cache, slot, (&keys, &values));
+        let hidden = self.attend.forward(&mut *device, (&query, &**cache, read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cached self-attention over paged blocks with Q/K RMS norms, writing one token slot and reading
+/// paged history.
+impl<
+    'x,
+    'e,
+    's,
+    'b,
+    X,
+    P,
+    R,
+    Q,
+    K,
+    NQ,
+    NK,
+    RQ,
+    Y,
+    Z,
+    Heads: AxisName,
+    Head: AxisName,
+    D: MaterializableScalar,
+    Chips: M,
+    Qkv,
+    Position,
+    Attend,
+    Project,
+    NormW: AxisName,
+    NormE,
+    NormC: M,
+    NormP,
+    const NORM_EPS: usize,
+    NormRot,
+>
+    Module<(
+        &'x X,
+        &'e (P, HbmTensor<i32, Chips, m![1]>, R),
+        &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+    )>
+    for Attention<
+        Qkv,
+        Attend,
+        Project,
+        "o_proj",
+        Position,
+        (),
+        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
+        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
+    >
+where
+    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Heads, Head]>)>,
+    RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>:
+        for<'a> Module<&'a Q, Output = NQ> + for<'a> Module<&'a K, Output = NK>,
+    Position: Module<((NQ, NK), &'e P), Output = (RQ, HbmTensor<D, Chips, m![Heads, Head]>)>,
+    Attend: for<'a> Module<(&'a RQ, &'a Blocks<Heads, Head, Block, D, Chips>, &'e R), Output = Y>,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, slot, read), cache): (
+            &'x X,
+            &'e (P, HbmTensor<i32, Chips, m![1]>, R),
+            &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+        ),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let query = self.q_norm.forward(&mut *device, &query);
+        let keys = self.k_norm.forward(&mut *device, &keys);
+        let (query, keys) = self
+            .positions
+            .forward(&mut *device, ((query, keys), positions));
+        Self::write_slot(&mut *device, &mut **cache, slot, (&keys, &values));
+        let hidden = self.attend.forward(&mut *device, (&query, &**cache, read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cached self-attention with a custom cache writer module (such as compressed latent storage).
+impl<'x, 'e, 's, 'b, X, P, W, R, C, Q, K, V, Y, Z, Qkv, Write, Attend, Project>
+    Module<(&'x X, &'e (P, W, R), &'s mut &'b mut C)>
+    for Attention<Qkv, Attend, Project, "o_proj", (), Write>
+where
+    Qkv: Module<(&'x X, &'e P), Output = (Q, K, V)>,
+    Write: for<'w, 'k> Module<(&'w mut C, &'e W, (&'k K, &'k V)), Output = ()>,
+    Attend: for<'a> Module<(&'a Q, &'a C, &'e R), Output = Y>,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, write, read), cache): (&'x X, &'e (P, W, R), &'s mut &'b mut C),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, (input, positions));
+        self.cache
+            .forward(&mut *device, (&mut **cache, write, (&keys, &values)));
+        let hidden = self.attend.forward(&mut *device, (&query, &**cache, read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cached self-attention with per-layer row storage, write offsets, and paged attention (`A = ()`).
+impl<
+    'x,
+    'e,
+    's,
+    'b,
+    'c,
+    X,
+    P,
+    Q,
+    K,
+    RQ,
+    RK,
+    Y,
+    Z,
+    Width: AxisName,
+    Rows: AxisName,
+    D: MaterializableScalar,
+    O: Borrow<Offsets<Rows, Chips>>,
+    L: Borrow<Length<Chips>>,
+    ReadOperand,
+    Chips: M + 'static,
+    Qkv,
+    Position,
+    Attend,
+    Project,
+>
+    Module<(
+        &'x X,
+        (&'e P, ()),
+        &'s mut (
+            &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
+            &'c (O, L),
+            &'c ReadOperand,
+        ),
+    )> for Attention<Qkv, Attend, Project, "o_proj", Position>
+where
+    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Rows, Width]>)>,
+    Position: Module<((Q, K), &'e P), Output = (RQ, RK)>,
+    RK: Borrow<HbmTensor<D, Chips, m![Rows, Width]>>,
+    Attend: for<'a> Module<
+            (
+                &'a RQ,
+                &'a table::KeyValue<RowStorage<Width, D, Chips>>,
+                &'c ReadOperand,
+            ),
+            Output = Y,
+        >,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, ()), (cache, write, read)): (
+            &'x X,
+            (&'e P, ()),
+            &'s mut (
+                &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
+                &'c (O, L),
+                &'c ReadOperand,
+            ),
+        ),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let (query, keys) = self
+            .positions
+            .forward(&mut *device, ((query, keys), positions));
+        Self::scatter_rows(&mut *device, cache, write, (keys.borrow(), &values));
+        let hidden = self.attend.forward(&mut *device, (&query, &**cache, *read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cached self-attention with per-layer row storage, write offsets, history gather, and a mask
+/// (without rotary positions).
+impl<
+    'x,
+    'e,
+    's,
+    'b,
+    'c,
+    X,
+    P,
+    Mask,
+    Q,
+    Y,
+    Z,
+    Width: AxisName,
+    Rows: AxisName,
+    Count: AxisName,
+    D: MaterializableScalar,
+    O: Borrow<Offsets<Rows, Chips>>,
+    L: Borrow<Length<Chips>>,
+    Chips: M + 'static,
+    Qkv,
+    Attend,
+    Project,
+>
+    Module<(
+        &'x X,
+        (&'e P, &'e Mask),
+        &'s mut (
+            &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
+            &'c (O, L),
+            &'c Offsets<Count, Chips>,
+        ),
+    )> for Attention<Qkv, Attend, Project>
+where
+    Qkv: Module<
+            &'x X,
+            Output = (
+                Q,
+                HbmTensor<D, Chips, m![Rows, Width]>,
+                HbmTensor<D, Chips, m![Rows, Width]>,
+            ),
+        >,
+    Attend: for<'a> Module<
+            (
+                &'a Q,
+                &'a HbmTensor<D, Chips, m![Count, Width]>,
+                &'a HbmTensor<D, Chips, m![Count, Width]>,
+                &'e Mask,
+            ),
+            Output = Y,
+        >,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (_, mask), (cache, write, read)): (
+            &'x X,
+            (&'e P, &'e Mask),
+            &'s mut (
+                &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
+                &'c (O, L),
+                &'c Offsets<Count, Chips>,
+            ),
+        ),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        Self::scatter_rows(&mut *device, cache, write, (&keys, &values));
+        let (history_k, history_v) = Self::gather_rows(&mut *device, cache, read);
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &history_k, &history_v, mask));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cached self-attention with per-layer row storage, rotary positions, history gather, and a mask.
+impl<
+    'x,
+    'e,
+    's,
+    'b,
+    'c,
+    X,
+    P,
+    Mask,
+    Q,
+    K,
+    RQ,
+    Y,
+    Z,
+    Width: AxisName,
+    Rows: AxisName,
+    Count: AxisName,
+    D: MaterializableScalar,
+    O: Borrow<Offsets<Rows, Chips>>,
+    L: Borrow<Length<Chips>>,
+    Chips: M + 'static,
+    Qkv,
+    Position,
+    Attend,
+    Project,
+>
+    Module<(
+        &'x X,
+        (&'e P, &'e Mask),
+        &'s mut (
+            &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
+            &'c (O, L),
+            &'c Offsets<Count, Chips>,
+        ),
+    )> for Attention<Qkv, Attend, Project, "o_proj", Position>
+where
+    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Rows, Width]>)>,
+    Position: Module<((Q, K), &'e P), Output = (RQ, HbmTensor<D, Chips, m![Rows, Width]>)>,
+    Attend: for<'a> Module<
+            (
+                &'a RQ,
+                &'a HbmTensor<D, Chips, m![Count, Width]>,
+                &'a HbmTensor<D, Chips, m![Count, Width]>,
+                &'e Mask,
+            ),
+            Output = Y,
+        >,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, mask), (cache, write, read)): (
+            &'x X,
+            (&'e P, &'e Mask),
+            &'s mut (
+                &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
+                &'c (O, L),
+                &'c Offsets<Count, Chips>,
+            ),
+        ),
+    ) -> Z {
+        let (query, keys, values) = self.qkv.forward(&mut *device, input);
+        let (query, keys) = self
+            .positions
+            .forward(&mut *device, ((query, keys), positions));
+        Self::scatter_rows(&mut *device, cache, write, (&keys, &values));
+        let (history_k, history_v) = Self::gather_rows(&mut *device, cache, read);
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &history_k, &history_v, mask));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cross-attention write call: projects source K/V through `self.cache`, stores them into `memory`,
+/// attends, and projects output.
+impl<
+    'x,
+    'e,
+    's,
+    'b,
+    X,
+    Source,
+    ReadOperand: Copy,
+    Q,
+    Y,
+    Z,
+    Width: AxisName,
+    Rows: AxisName,
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    Qkv,
+    KvProj,
+    Attend,
+    Project,
+>
+    Module<(
+        &'x X,
+        (ReadOperand, &'e Source),
+        &'s mut &'b mut Access<Width, Rows, D, Chips>,
+    )> for Attention<Qkv, Attend, Project, "o_proj", (), KvProj>
+where
+    Qkv: Module<&'x X, Output = Q>,
+    KvProj: Module<
+            &'e Source,
+            Output = (
+                HbmTensor<D, Chips, m![Rows, Width]>,
+                HbmTensor<D, Chips, m![Rows, Width]>,
+            ),
+        >,
+    Attend: for<'a> Module<
+            (
+                &'a Q,
+                &'a HbmTensor<D, Chips, m![Rows, Width]>,
+                &'a HbmTensor<D, Chips, m![Rows, Width]>,
+                ReadOperand,
+            ),
+            Output = Y,
+        >,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (context, source), memory): (
+            &'x X,
+            (ReadOperand, &'e Source),
+            &'s mut &'b mut Access<Width, Rows, D, Chips>,
+        ),
+    ) -> Z {
+        let query = self.qkv.forward(&mut *device, input);
+        let (keys, values) = self.cache.forward(&mut *device, source);
+        let (storage, write) = &mut **memory;
+        Self::scatter_rows(&mut *device, storage, write, (&keys, &values));
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &keys, &values, context));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cross-attention read call: gathers stored K/V from `memory`, attends, and projects output.
+impl<
+    'x,
+    's,
+    'b,
+    X,
+    ReadOperand: Copy,
+    Q,
+    Y,
+    Z,
+    Width: AxisName,
+    Rows: AxisName,
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    Qkv,
+    KvProj,
+    Attend,
+    Project,
+>
+    Module<(
+        &'x X,
+        (ReadOperand, ()),
+        &'s mut &'b mut Access<Width, Rows, D, Chips>,
+    )> for Attention<Qkv, Attend, Project, "o_proj", (), KvProj>
+where
+    Qkv: Module<&'x X, Output = Q>,
+    Attend: for<'a> Module<
+            (
+                &'a Q,
+                &'a HbmTensor<D, Chips, m![Rows, Width]>,
+                &'a HbmTensor<D, Chips, m![Rows, Width]>,
+                ReadOperand,
+            ),
+            Output = Y,
+        >,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (context, ()), memory): (
+            &'x X,
+            (ReadOperand, ()),
+            &'s mut &'b mut Access<Width, Rows, D, Chips>,
+        ),
+    ) -> Z {
+        let query = self.qkv.forward(&mut *device, input);
+        let (keys, values) = Self::gather_rows(&mut *device, &memory.0, &memory.1.0);
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, &keys, &values, context));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Cross-attention over already-stored K/V memory, with a caller-supplied read descriptor.
+impl<'x, 'e, 's, 'c, X, R, D, K, V, Q, Y, Z, Qkv, KvProj, Attend, Project>
+    Module<(&'x X, &'e R, &'s mut (D, &'c (K, V)))>
+    for Attention<Qkv, Attend, Project, "o_proj", (), KvProj>
+where
+    Qkv: Module<&'x X, Output = Q>,
+    Attend: for<'a> Module<(&'a Q, &'c K, &'c V, &'s D), Output = Y>,
+    Project: for<'a> Module<&'a Y, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _, (read, (keys, values))): (&'x X, &'e R, &'s mut (D, &'c (K, V))),
+    ) -> Z {
+        let query = self.qkv.forward(&mut *device, input);
+        let hidden = self
+            .attend
+            .forward(&mut *device, (&query, keys, values, &*read));
+        self.o_proj.forward(device, &hidden)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::identity::First;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
     use std::cell::Cell;
@@ -218,49 +848,14 @@ mod tests {
         }
     }
 
-    /// Stores the key plus the value as the whole history.
-    struct Store;
-
-    impl Module<(&mut i32, &(), (&i32, &i32))> for Store {
-        type Output = ();
-
-        fn forward(&self, _: &mut Device, (cache, _, (key, value)): (&mut i32, &(), (&i32, &i32))) {
-            *cache = key + value;
-        }
-    }
-
-    /// Scores a query against the history by their product.
+    /// Scores a query against key and value by `query * (key + value)`.
     struct Score;
 
-    impl Module<(&i32, &i32, &())> for Score {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (query, history, _): (&i32, &i32, &())) -> i32 {
-            query * history
-        }
-    }
-
-    /// Stores the key plus the value, times the write operand.
-    struct Place;
-
-    impl Module<(&mut i32, &i32, (&i32, &i32))> for Place {
-        type Output = ();
-
-        fn forward(
-            &self,
-            _: &mut Device,
-            (cache, write, (key, value)): (&mut i32, &i32, (&i32, &i32)),
-        ) {
-            *cache = write * (key + value);
-        }
-    }
-
-    /// Scores a query against the history, plus the read operand.
     impl Module<(&i32, &i32, &i32)> for Score {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, (query, history, read): (&i32, &i32, &i32)) -> i32 {
-            query * history + read
+        fn forward(&self, _: &mut Device, (query, key, value): (&i32, &i32, &i32)) -> i32 {
+            query * (key + value)
         }
     }
 
@@ -282,58 +877,29 @@ mod tests {
         );
     }
 
-    /// Attention keeps its projections', cache's and output projection's state apart.
+    /// Attention keeps its projections' and output projection's state apart.
     #[test]
     fn keeps_attention_state_independent() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let (q, k, v, out) = (Cell::new(0), Cell::new(100), Cell::new(1000), Cell::new(5));
-        let attention: Attention<_, _, _, _> = Attention {
+        let attention: Attention<_, _, _> = Attention {
             qkv: Projection {
                 q_proj: Accumulate(1, &q),
                 k_proj: Accumulate(2, &k),
                 v_proj: Accumulate(3, &v),
             },
-            cache: KeyValue {
-                write: Store,
-                read: (),
-            },
+            q_norm: (),
+            k_norm: (),
+            positions: (),
+            cache: (),
             attend: Score,
             o_proj: Accumulate(10, &out),
         };
-        let mut cache = 0;
-        let output = attention.forward(device, ((&7, (&(), &())), &mut &mut cache));
+        let output = attention.forward(device, &7);
         assert_eq!(
-            (output, (q.get(), k.get(), v.get()), cache, out.get()),
-            (79455, (7, 114, 1021), 1135, 79455)
+            (output, (q.get(), k.get(), v.get()), out.get()),
+            (79455, (7, 114, 1021), 79455)
         );
-    }
-
-    /// A layer that holds its own write and read operands writes and reads its cache with them.
-    #[test]
-    fn writes_and_reads_with_its_layers_operands() {
-        let _lease = DEVICE.blocking_lock();
-        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let (q, k, v, out) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
-        let attention: Attention<_, _, _, _> = Attention {
-            qkv: Positioned {
-                projection: Projection {
-                    q_proj: Accumulate(1, &q),
-                    k_proj: Accumulate(2, &k),
-                    v_proj: Accumulate(3, &v),
-                },
-                positions: First,
-            },
-            cache: KeyValue {
-                write: Place,
-                read: (),
-            },
-            attend: Score,
-            o_proj: Accumulate(10, &out),
-        };
-        let (mut cache, write, read) = (0, 2, 5);
-        let mut state = (&mut cache, &write, &read);
-        let output = attention.forward(device, (&7, (&(), ()), &mut state));
-        assert_eq!((output, cache), (4950, 70));
     }
 }

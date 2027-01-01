@@ -12,8 +12,7 @@ use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
-use crate::modules::feedforward::moe::{Reduce, TopK};
-use crate::modules::indexing::Scatter;
+use crate::modules::feedforward::moe::TopK;
 use crate::modules::language::Embedding;
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
@@ -36,19 +35,16 @@ pub type Qwen3MoeForCausalLM<
     Embedding<V, H>,
     [PreNorm<
         attention::Attention<
-            attention::Positioned<
-                attention::NormalizedQkv<
-                    Qkv<H, Q, K>,
-                    RmsNorm<Head, F32<EPSILON>>,
-                    RmsNorm<Head, F32<EPSILON>>,
-                >,
-                Rotary<Head>,
-            >,
-            attention::KeyValue<Scatter, ()>,
+            Qkv<H, Q, K>,
             Attend<Q, K>,
             Linear<QueryWidth<Q>, H>,
+            "o_proj",
+            Rotary<Head>,
+            (),
+            RmsNorm<Head, F32<EPSILON>>,
+            RmsNorm<Head, F32<EPSILON>>,
         >,
-        feedforward::Routed<Router<H, E, S>, ExpertMlp<H, I, E>, Reduce>,
+        ExpertMlp<H, I, E, S>,
         Norm<H>,
         Add,
     >; N],
@@ -88,8 +84,14 @@ type Gate<H, const E: usize> = linear::Linear<
     [HbmTensor<bf16, m![1], m![{Symbol<ExpertCount<E>>}]>; 0],
 >;
 
-type ExpertMlp<H, I, const E: usize> =
-    feedforward::ExpertMlp<Experts<H, I, E>, Silu, Experts<H, I, E>, Multiply, Experts<I, H, E>>;
+type ExpertMlp<H, I, const E: usize, const S: usize> = feedforward::ExpertMlp<
+    Experts<H, I, E>,
+    Silu,
+    Experts<H, I, E>,
+    Multiply,
+    Experts<I, H, E>,
+    Router<H, E, S>,
+>;
 
 type Norm<H> = RmsNorm<H, F32<EPSILON>>;
 

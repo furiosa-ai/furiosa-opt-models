@@ -27,20 +27,21 @@ use super::{
 };
 use crate::functional::activation::swiglu;
 use crate::functional::attention::full::head::Scale;
-use crate::functional::elementwise::{add, mul};
+use crate::functional::elementwise::{add, cast, mul};
+use crate::functional::embedding::scatter;
 use crate::functional::linear::nvfp4::tiled;
 use crate::functional::normalization::rms_norm;
 use crate::functional::quantization::quantize;
 use crate::models::decoder::{
     self, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Rank, Ranks,
-    Reach,
+    Reach, Vocabulary,
 };
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::attention::{Attention, KeyValue, NormalizedQkv, Positioned, Projection};
-use crate::modules::elementwise::{Add, Convert, Multiply};
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::indexing::{Gather, Scatter};
+use crate::modules::attention::{Attention, Projection};
+use crate::modules::elementwise::{Add, Multiply};
+use crate::modules::feedforward::Mlp;
+use crate::modules::language::Readout;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::primitives::contract::{LaneMode, Nest, Operand};
@@ -89,7 +90,7 @@ where
     ) {
         let decoder::ForCausalLM { model, lm_head } = &self.0;
         let (rows, selected) = run(device, model, (input, body));
-        lm_head.read(device, &rows, selected, tokens);
+        lm_head.read::<Hidden<C>, Vocabulary<C>, Capacity>(device, &rows, selected, tokens);
     }
 }
 
@@ -115,7 +116,7 @@ where
     ) {
         let model = &self.0;
         let (rows, selected) = run(device, model, (input, body));
-        selected.hidden(device, &rows, values);
+        Readout::hidden(device, &rows, selected, values);
     }
 }
 
@@ -169,8 +170,7 @@ impl<const C: Config, const E: usize, A: Updates<C, Self>> Program<C, E, A>
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
-        let heads = &stack.self_attn.qkv.projection;
-        let norms = Some([&heads.q_norm, &heads.k_norm]);
+        let norms = Some([&stack.self_attn.q_norm, &stack.self_attn.k_norm]);
         forward::<C, Self, A, N, E>(device, (stack, slots), norms, hidden, launch)
     }
 }
@@ -197,8 +197,7 @@ impl<const C: Config, const E: usize> Program<C, E, ()> for WeightScaled<C, Head
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
-        let heads = &stack.self_attn.qkv.projection;
-        let norms = Some([&heads.q_norm, &heads.k_norm]);
+        let norms = Some([&stack.self_attn.q_norm, &stack.self_attn.k_norm]);
         forward::<C, Self, (), N, E>(device, (stack, slots), norms, hidden, launch)
     }
 }
@@ -217,22 +216,8 @@ impl Program<CONFIG, EPSILON, ()> for BlockScaled {
 }
 
 /// E4M3 weights and activations: the checkpoint's codes and channel scales run unchanged.
-impl<const C: Config, const E: usize> Program<C, E, ()> for CodedLayer<C, CodedProjections<C>, E> {
-    #[inline]
-    fn run<const N: usize>(
-        device: &mut Device,
-        (stack, _): (&Layers<Self, N>, &[(); N]),
-        hidden: HiddenHbm<C>,
-        launch: Launch<'_, C>,
-    ) -> HiddenHbm<C> {
-        let heads = (&stack.self_attn.qkv.projection, None);
-        forward_coded::<C, Shared<C>, _, N, E>(device, stack, heads, hidden, launch)
-    }
-}
-
-/// The same under the scales a load folded, the heads normed.
 impl<const C: Config, const E: usize> Program<C, E, ()>
-    for CodedLayer<C, NormalizedQkv<CodedProjections<C>, Norm<Head, E>, Norm<Head, E>>, E>
+    for CodedLayer<C, CodedProjections<C>, E, ()>
 {
     #[inline]
     fn run<const N: usize>(
@@ -241,8 +226,26 @@ impl<const C: Config, const E: usize> Program<C, E, ()>
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
-        let heads = &stack.self_attn.qkv.projection;
-        let heads = (&heads.projection, Some([&heads.q_norm, &heads.k_norm]));
+        let heads = (&stack.self_attn.qkv, None);
+        forward_coded::<C, Shared<C>, _, N, E>(device, stack, heads, hidden, launch)
+    }
+}
+
+/// The same under the scales a load folded, the heads normed.
+impl<const C: Config, const E: usize> Program<C, E, ()>
+    for CodedLayer<C, CodedProjections<C>, E, Norm<Head, E>>
+{
+    #[inline]
+    fn run<const N: usize>(
+        device: &mut Device,
+        (stack, _): (&Layers<Self, N>, &[(); N]),
+        hidden: HiddenHbm<C>,
+        launch: Launch<'_, C>,
+    ) -> HiddenHbm<C> {
+        let heads = (
+            &stack.self_attn.qkv,
+            Some([&stack.self_attn.q_norm, &stack.self_attn.k_norm]),
+        );
         forward_coded::<C, Paired<C>, _, N, E>(device, stack, heads, hidden, launch)
     }
 }
@@ -1309,7 +1312,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize>
         &self,
         device: &mut Device,
     ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>) {
-        let heads = &self.self_attn.qkv.projection.projection;
+        let heads = &self.self_attn.qkv;
         let query = heads.q_proj.weight.view();
         let query = query.relabel::<Chip, QuerySource<C, m![{ Symbol<Hidden<C>> }]>>();
         (
@@ -1471,7 +1474,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize>
     ) -> (QueryWeight<C, Self>, KeyWeight<C, Self>, KeyWeight<C, Self>) {
         type KeySource<Row> = m![KvHeads, Head, { Row }];
         type Inputs<const C: Config> = m![{ Symbol<Hidden<C>> }];
-        let heads = &self.self_attn.qkv.projection.projection;
+        let heads = &self.self_attn.qkv;
         let (query, key, value) = (
             &heads.q_proj.tensor,
             &heads.k_proj.tensor,
@@ -1665,12 +1668,13 @@ mod blocks {
     /// little of their registers.
     pub type BlockScaled<X = Dram> = PreNorm<
         Attention<
-            Positioned<Projection<Query<X>, Key<X>, Key<X>>, Rotary<Head, Head, bf16>>,
-            KeyValue<Scatter, Gather>,
+            Projection<Query<X>, Key<X>, Key<X>>,
             DotProduct<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
             Output<X>,
+            "o_proj",
+            Rotary<Head, Head, bf16>,
         >,
-        Glu<Gate<X>, Silu, Gate<X>, Multiply, Down<X>>,
+        Mlp<Gate<X>, Silu, Down<X>, Gate<X>, Multiply, "up_proj", "down_proj">,
         Norm<Hidden, EPSILON, X>,
         Add,
     >;
@@ -1800,7 +1804,7 @@ mod blocks {
             type Held<const DEPTH: usize> =
                 DmTensor<f32, Chip, m![2], m![256], m![Kinds, { Symbol<Depth<DEPTH>> }, 1 # 8]>;
             let mut held: Held<DEPTH> = dm();
-            let heads = &stack.self_attn.qkv.projection;
+            let heads = &stack.self_attn.qkv;
             let mut land =
                 |kind: Kind, factors: &HbmTensor<f32, Chip, m![{ Symbol<Depth<DEPTH>> }, 1 # 8]>| {
                     let place = held.view_mut().tile::<m![Kinds], 1, m![
@@ -1815,8 +1819,8 @@ mod blocks {
             land(Kind::Value, &heads.v_proj.extra.0);
             land(Kind::Output, &stack.self_attn.o_proj.extra.0);
             land(Kind::Gate, &stack.mlp.gate_proj.extra.0);
-            land(Kind::Up, &stack.mlp.up_proj.extra.0);
-            land(Kind::Down, &stack.mlp.down_proj.extra.0);
+            land(Kind::Up, &stack.mlp.fc1.extra.0);
+            land(Kind::Down, &stack.mlp.fc2.extra.0);
             held.relabel()
         }
 
@@ -1837,7 +1841,7 @@ mod blocks {
             KeyWeight<CONFIG, Self>,
             KeyWeight<CONFIG, Self>,
         ) {
-            let heads = &self.self_attn.qkv.projection;
+            let heads = &self.self_attn.qkv;
             (
                 stage(device, &heads.q_proj, 0),
                 stage(device, &heads.k_proj, 0),
@@ -1935,13 +1939,13 @@ mod blocks {
         ) -> (GateWeight<CONFIG, Self>, GateWeight<CONFIG, Self>) {
             (
                 stage(device, &self.mlp.gate_proj, tile),
-                stage(device, &self.mlp.up_proj, tile),
+                stage(device, &self.mlp.fc1, tile),
             )
         }
 
         #[inline]
         fn down(&self, device: &mut Device, tile: usize) -> DownWeight<CONFIG, Self> {
-            stage(device, &self.mlp.down_proj, tile)
+            stage(device, &self.mlp.fc2, tile)
         }
 
         /// Eight rows by a weight tile as it is stored: the codes multiply as they stream.
@@ -2329,20 +2333,25 @@ pub(in crate::models::decoder) type CodedProjections<const C: Config, X = Dram> 
     Projection<CodedQuery<C, X>, CodedKv<C, X>, CodedKv<C, X>>;
 
 type Ffn<const C: Config, X = Dram> =
-    Glu<CodedMlp<C, X>, Silu, CodedMlp<C, X>, Multiply, CodedDown<C, X>>;
+    Mlp<CodedMlp<C, X>, Silu, CodedDown<C, X>, CodedMlp<C, X>, Multiply, "up_proj", "down_proj">;
 
 /// A layer whose heads `Qkv` projects, its weights stored as the slices multiply them.
 pub(in crate::models::decoder) type CodedLayer<
     const C: Config,
     Qkv,
     const EPSILON: usize,
+    H = (),
     X = Dram,
 > = PreNorm<
     Attention<
-        Positioned<Qkv, Rotary<Head, Head, bf16>>,
-        KeyValue<Scatter, Gather>,
+        Qkv,
         DotProduct<PhantomData<(KvHeads, Groups<C>, Head)>, F32<SCALE>>,
         CodedOutput<C, X>,
+        "o_proj",
+        Rotary<Head, Head, bf16>,
+        (),
+        H,
+        H,
     >,
     Ffn<C, X>,
     Norm<Hidden<C>, EPSILON, X>,
@@ -10092,13 +10101,12 @@ mod sharded {
     use super::{Config, Groups, Head, Hidden, Input, SCALE};
     use crate::functional::activation::swiglu;
     use crate::functional::attention::full::Pieces;
+    use crate::functional::collective::all_gather;
     use crate::functional::elementwise::{add, complex::Turns, mul};
-    use crate::functional::embedding::Ids;
+    use crate::functional::embedding::{Ids, scatter};
     use crate::functional::normalization::Spread;
     use crate::functional::shape::Tiles;
-    use crate::models::decoder::QueryHeads;
-    use crate::modules::collective;
-    use crate::modules::indexing::{Scatter, Store};
+    use crate::models::decoder::{QueryHeads, Vocabulary};
     use crate::modules::language::Embedding;
     use crate::primitives::contract::{LaneMode, Nest};
     use crate::primitives::contramap::{AllGather, Columns, Fill, Permute, SwitchConfig};
@@ -10534,8 +10542,8 @@ mod sharded {
             let mut rows = alloc::<HalfHiddenRows<CFG>>();
             for at in 0..live.count::<Window>() {
                 let embedded = lookup::<CFG, _>(device, &model.embed_tokens, &input.tokens, at);
-                let tile = Store.forward(device, &embedded);
-                Store.forward(device, (&tile, (&mut rows, at)));
+                let tile = scatter(device, &embedded);
+                scatter(device, (&tile, (&mut rows, at)));
             }
             let stride = cache.tokens.len() / N;
             let mut cache = CachePool {
@@ -10738,7 +10746,7 @@ mod sharded {
                             y = latest;
                             if f >= 2 && f < whole + 2 {
                                 let rows = (&heads.1, &heads.2);
-                                cache = Scatter.forward(device, (cache, slots, rows, (l, f - 2)));
+                                cache = scatter(device, (cache, slots, rows, (l, f - 2)));
                             }
                             (next, y, heads, cache)
                         },
@@ -10748,11 +10756,10 @@ mod sharded {
                         store_heads_row::<CFG, MaxRows, Wide>(device, heads, last, (&turned, &y));
                     if whole == last {
                         let rows = (&heads.1, &heads.2);
-                        cache = Scatter.forward(device, (cache, slots, rows, (l, last - 1)));
+                        cache = scatter(device, (cache, slots, rows, (l, last - 1)));
                     }
                     let live_tail = whole * Wide::SIZE..rows_live;
-                    cache = Scatter
-                        .forward(device, (cache, slots, (&heads.1, &heads.2), (l, live_tail)));
+                    cache = scatter(device, (cache, slots, (&heads.1, &heads.2), (l, live_tail)));
 
                     let q_by_head = by_head::<CFG>(&heads.0);
                     let chunk: Chunk<'_, CFG> = (
@@ -10978,8 +10985,8 @@ mod sharded {
             let mut tokens = alloc::<Tokens>();
             for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
                 let half = lookup::<CFG, _>(device, &hidden, selected, at);
-                let half = Store.forward(device, &half);
-                let halves = collective::AllGather::<2>.forward(device, &half);
+                let half = scatter(device, &half);
+                let halves = all_gather(device, &half);
                 let halves: HbmTensorView<
                     '_,
                     bf16,
@@ -10993,9 +11000,11 @@ mod sharded {
                         device, &whole,
                     );
                 let rows = model.norm.forward(device, &rows);
-                let head = model.lm_head.stage(device);
+                let head = model
+                    .lm_head
+                    .stage::<Hidden<CFG>, Vocabulary<CFG>, Chips>(device);
                 let chosen = head.forward(device, &rows);
-                let chosen = Store.forward(device, &chosen);
+                let chosen = scatter(device, &chosen);
                 let chosen: HbmTensorView<'_, i32, Chips, m![MaxRows % ({ Symbol<Window> })]> =
                     view::relabel(chosen.view());
                 let window = view::tile::<
@@ -12705,7 +12714,7 @@ mod sharded {
                 0,
                 (&turned, &qkv_dm),
             );
-            cache = Scatter.forward(device, (cache, slots, (&heads.1, &heads.2), (l, 0..rows)));
+            cache = scatter(device, (cache, slots, (&heads.1, &heads.2), (l, 0..rows)));
 
             let o_rep = if causal_rows == 0 {
                 let first = view::alias_tile::<
@@ -13794,7 +13803,7 @@ fn forward<
         for t in 0..tiles {
             let x =
                 contramap::<Act<C, W, W::Tile>, { Transport::Tdma }, (), _>(device, (&input, t));
-            let x: Residual<C, W, W::Tile> = Convert::<f32>::new().forward(device, &x);
+            let x: Residual<C, W, W::Tile> = cast(device, &x);
             x_hbm = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
             let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &x));
@@ -13872,7 +13881,7 @@ fn forward<
                 contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (v_hbm, last_rows, &v));
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
+            cache = store_kv(device, cache, (&k_hbm, &v_hbm), l);
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
             let w_o = early.unwrap_or_else(|| landed(device, &*this));
@@ -14087,7 +14096,7 @@ fn forward<
                 device,
                 (&x_hbm, t),
             );
-            let x: Act<C, W, W::Tile> = Convert::<bf16>::new().forward(device, &x);
+            let x: Act<C, W, W::Tile> = cast(device, &x);
             output = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (output, t, &x));
         }
         output
@@ -14121,7 +14130,7 @@ fn straight<
     let scales = W::land_scales::<DEPTH>(device, stack);
     let t = 0;
     let x = contramap::<Act<C, W, R>, { Transport::Tdma }, (), _>(device, (&input, t));
-    let mut x: Residual<C, W, R> = Convert::<f32>::new().forward(device, &x);
+    let mut x: Residual<C, W, R> = cast(device, &x);
     let mut ahead = layer(0).heads(device);
     for l in 0..DEPTH {
         let this = layer(l);
@@ -14171,7 +14180,7 @@ fn straight<
         );
 
         // # Attention over the cache
-        cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
+        cache = store_kv(device, cache, (&k_hbm, &v_hbm), l);
         // The output projection's weights land once the last history read is in flight, as the
         // scores that follow need no transfer, or behind scores that leave them no room.
         let (attended, w_o) = if const { lands_early::<C, W>() } {
@@ -14264,7 +14273,7 @@ fn straight<
         let down = contramap::<Act<C, W, R>, { Transport::Tdma }, (), _>(device, &down);
         x = accumulate(device, &middle, &down);
     }
-    let x: Act<C, W, R> = Convert::<bf16>::new().forward(device, &x);
+    let x: Act<C, W, R> = cast(device, &x);
     contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (input, t, &x))
 }
 
@@ -14447,12 +14456,36 @@ fn land<Cl: M, S: M, Out: M + 'static, In: M + 'static, Codes: M, Scales: M>(
     }
 }
 
+#[inline]
+fn store_kv<'a>(
+    device: &mut Device,
+    cache: LayerCache<'a>,
+    rows: (
+        &HbmTensor<bf16, Chip, m![Reach, KvHeads, Head]>,
+        &HbmTensor<bf16, Chip, m![Reach, KvHeads, Head]>,
+    ),
+    layer: usize,
+) -> LayerCache<'a> {
+    let pool = crate::tensor::cache::Layer {
+        blocks: &mut *cache.blocks,
+        entry: layer * cache.stride,
+    };
+    scatter(device, (pool, cache.slots, cache.rows, rows));
+    cache
+}
+
 /// Every layer over a launch's live rows: the last layer's rows. `Down` is how a register of 128
 /// rows holds the inputs of the down projection, [`Paired`] or [`Shared`].
 #[inline]
-fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const EPSILON: usize>(
+fn forward_coded<const C: Config, Down: Operand, H, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
-    stack: &CodedLayer<C, Qkv, EPSILON, (Depth<DEPTH>, Dram)>,
+    stack: &CodedLayer<
+        C,
+        CodedProjections<C, (Depth<DEPTH>, Dram)>,
+        EPSILON,
+        H,
+        (Depth<DEPTH>, Dram),
+    >,
     (weights, norms): CodedHeads<'_, C, DEPTH, EPSILON>,
     mut x_hbm: HiddenHbm<C>,
     launch: Launch<'_, C>,
@@ -14552,7 +14585,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             );
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
+            cache = store_kv(device, cache, (&k_hbm, &v_hbm), l);
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
 
@@ -14578,11 +14611,11 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             let codes = contramap::<HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &m.codes);
             let w_up = contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&stack.mlp.up_proj, l),
+                (&stack.mlp.fc1, l),
             );
             let w_down = contramap::<DownWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&stack.mlp.down_proj, l),
+                (&stack.mlp.fc2, l),
             );
             let rows =
                 contramap::<HiddenTrf<C>, { Transport::Switch(Tu::Sub) }, (), _>(device, &codes);
@@ -14848,7 +14881,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (k_hbm, last, &k));
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
+            cache = store_kv(device, cache, (&k_hbm, &v_hbm), l);
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
 
@@ -14946,7 +14979,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             );
             let w_up = contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&stack.mlp.up_proj, l),
+                (&stack.mlp.fc1, l),
             );
 
             for t in 0..before {
@@ -15002,7 +15035,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             }
             let w_down = contramap::<DownWeightDm<C>, { Transport::Tdma }, (), _>(
                 device,
-                (&stack.mlp.down_proj, l),
+                (&stack.mlp.fc2, l),
             );
             let by = contramap::<ByHead<InterScalesS<C, R>>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device, &scales,
@@ -15440,7 +15473,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             );
 
             // # Attention over the cache
-            cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
+            cache = store_kv(device, cache, (&k_hbm, &v_hbm), l);
             let attended =
                 attention::attend::<C>(device, (&q_hbm, (&cache, &k_hbm, &v_hbm), work, l));
 
@@ -15617,7 +15650,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 );
                 let up_scales = contramap::<OutScales<C>, { Transport::Tdma }, (), _>(
                     device,
-                    &*Depth::layer(&stack.mlp.up_proj.scales, l),
+                    &*Depth::layer(&stack.mlp.fc1.scales, l),
                 );
 
                 // A contraction is issued before the passes over the last one's sums: each has
@@ -15641,10 +15674,10 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                     (&sums, &by),
                     &gate_scales,
                 );
-                let up_low = inter_half(device, &stack.mlp.up_proj, l, 0);
+                let up_low = inter_half(device, &stack.mlp.fc1, l, 0);
                 let sums = inter_sums(device, &rows, &up_low);
                 let gate = value(device, gate, 1, (&next, &by), &gate_scales);
-                let up_high = inter_half(device, &stack.mlp.up_proj, l, 1);
+                let up_high = inter_half(device, &stack.mlp.fc1, l, 1);
                 let next = inter_sums(device, &rows, &up_high);
                 let up = value(
                     device,
@@ -15669,7 +15702,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 );
                 let w_down = contramap::<DownWeightDm<C>, { Transport::Tdma }, (), _>(
                     device,
-                    (&stack.mlp.down_proj, l),
+                    (&stack.mlp.fc2, l),
                 );
                 let down_scales =
                     contramap::<DownScales<C>, { Transport::Tdma }, (), _>(device, (&inter.1, 0));
@@ -15867,9 +15900,15 @@ fn lowered_tile<const C: Config, Down: Operand, Codes: M + 'static>(
 /// Every layer over a launch of one tile of at most `R` rows, 64 or fewer: every operand of the tile
 /// stays in DM from its producer to its reader.
 #[inline]
-fn narrow<const C: Config, R: AxisName, Qkv, const DEPTH: usize, const EPSILON: usize>(
+fn narrow<const C: Config, R: AxisName, H, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
-    stack: &CodedLayer<C, Qkv, EPSILON, (Depth<DEPTH>, Dram)>,
+    stack: &CodedLayer<
+        C,
+        CodedProjections<C, (Depth<DEPTH>, Dram)>,
+        EPSILON,
+        H,
+        (Depth<DEPTH>, Dram),
+    >,
     (weights, norms): CodedHeads<'_, C, DEPTH, EPSILON>,
     mut x_hbm: HiddenHbm<C>,
     ((low, high), mut cache, work): ((&RotHbm, &RotHbm), LayerCache<'_>, &LayerWork<'_, C>),
@@ -15928,7 +15967,7 @@ fn narrow<const C: Config, R: AxisName, Qkv, const DEPTH: usize, const EPSILON: 
         );
 
         // # Attention over the cache
-        cache = Scatter.forward(device, (cache, (&k_hbm, &v_hbm), l));
+        cache = store_kv(device, cache, (&k_hbm, &v_hbm), l);
         // The weights land once the last history read is in flight: the scores that follow need no
         // transfer.
         let mut w_o = OWeightDm::<C>::unwritten();
@@ -15963,14 +16002,10 @@ fn narrow<const C: Config, R: AxisName, Qkv, const DEPTH: usize, const EPSILON: 
 
         // # Gated feed-forward
         let m = contramap::<HiddenRows<C, R>, { Transport::Tdma }, (), _>(device, &residual);
-        let w_up = contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(
-            device,
-            (&stack.mlp.up_proj, l),
-        );
-        let w_down = contramap::<DownWeightIn<C>, { Transport::Tdma }, (), _>(
-            device,
-            (&stack.mlp.down_proj, l),
-        );
+        let w_up =
+            contramap::<InterWeightDm<C>, { Transport::Tdma }, (), _>(device, (&stack.mlp.fc1, l));
+        let w_down =
+            contramap::<DownWeightIn<C>, { Transport::Tdma }, (), _>(device, (&stack.mlp.fc2, l));
         let m = rms_norm(device, (&m, &mlp_gain, F32::<EPSILON>));
         let m: HiddenCodes<C, R> = quantize(device, &m);
         let rows =

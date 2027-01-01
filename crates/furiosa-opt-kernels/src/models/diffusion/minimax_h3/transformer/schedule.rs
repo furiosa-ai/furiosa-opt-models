@@ -3198,7 +3198,6 @@ mod refiner {
     use crate::Module;
     use crate::functional::activation::swiglu::GateUp;
     use crate::functional::attention::{full::Joint, scaled_dot_product_attention};
-    use crate::modules::attention::NormalizedQkv;
     use crate::tensor::memory::Dram;
     use crate::tensor::prelude::*;
     use core::marker::PhantomData;
@@ -3216,11 +3215,8 @@ mod refiner {
             device: &mut Device,
             (input, visible): (Hidden<PromptRow>, &Visible<Chips>),
         ) -> Self::Output {
-            let NormalizedQkv {
-                projection: joint,
-                q_norm,
-                k_norm,
-            } = &self.attn.qkv.projection;
+            let joint = &self.attn.qkv;
+            let (q_norm, k_norm) = (&self.attn.q_norm, &self.attn.k_norm);
             let rows = self.norm1.forward(device, &input);
             let [query, key, value] = tile::split::<Width, Joint<Attended>, PromptRow, _, _>(
                 device,

@@ -3,23 +3,23 @@ use super::QuickGelu;
 use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::image::{Grid, Image};
+use crate::functional::embedding::embedding;
 use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::functional::shape::Sum;
+use crate::models::encoder::{FeatureHead, TappedStack};
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::Identity;
-use crate::modules::indexing::Gather;
 use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
-use crate::modules::sequence::Concat;
 use crate::modules::vision::{self, Patch};
-use crate::modules::{attention, feedforward, language, transformer};
+use crate::modules::{attention, feedforward, transformer};
 use crate::tensor::{layout::Single, memory::Rows, prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// CLIP token features paired with their pooled class-token vector.
 pub type Clip<C, H, W, P, D, I, A, const N: usize> =
-    language::FeatureHead<ClipBody<C, H, W, P, D, I, A, N>, ClipHead<D>>;
+    FeatureHead<ClipBody<C, H, W, P, D, I, A, N>, ClipHead<D>>;
 
 /// CLIP patch and class-token embedding followed by pre-normalized encoder layers.
 pub type ClipBody<C, H, W, P, D, I, A, const N: usize> = Body<
@@ -50,7 +50,7 @@ where
 }
 
 /// Image embedding, encoder layers and final normalization with feature captures.
-pub type Body<E, L, N> = transformer::TappedStack<E, L, N>;
+pub type Body<E, L, N> = TappedStack<E, L, N>;
 
 impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
     Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
@@ -69,7 +69,21 @@ where
     }
 }
 
-type Prefix<W> = vision::Prepend<Rows<f32, Single, W>, Concat>;
+/// Prepends the learned class-token row to the patch sequence.
+#[derive(DeviceSend)]
+pub struct Prepend<W: AxisName> {
+    pub prefix: Rows<f32, Single, W>,
+}
+
+impl<W: AxisName, R: AxisName> Module<Rows<f32, R, W>> for Prepend<W> {
+    type Output = Rows<f32, Sum<Single, R>, W>;
+
+    fn forward(&self, _: &mut Device, _: Rows<f32, R, W>) -> Self::Output {
+        todo!("NPU concatenation of contiguous token rows, first input before second")
+    }
+}
+
+type Prefix<W> = Prepend<W>;
 
 pub type Norm<W> = LayerNorm<Vector<W>, Scalar<f32>>;
 
@@ -79,7 +93,6 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Attention<
     attention::Projection<Linear<W, W>>,
-    Identity,
     dot_product::DotProduct<PhantomData<H>, Scalar<f32>>,
     Linear<W, W>,
     "out_proj",
@@ -95,19 +108,15 @@ pub type Mlp<W, I, A> = feedforward::Mlp<Linear<W, I>, A, Linear<I, W>>;
 /// Class-token row selection followed by normalization.
 #[derive(DeviceSend)]
 pub struct ClipHead<D: AxisName> {
-    pub select: language::SelectRow<Gather, Offset>,
+    pub offset: Offset,
     pub norm: Norm<D>,
 }
 
-impl<I, Selected, Out, D: AxisName> Module<I> for ClipHead<D>
-where
-    language::SelectRow<Gather, Offset>: Module<I, Output = Selected>,
-    Norm<D>: for<'x> Module<&'x Selected, Output = Out>,
-{
-    type Output = Out;
+impl<R: AxisName, D: AxisName> Module<&Rows<f32, R, D>> for ClipHead<D> {
+    type Output = Rows<f32, Single, D>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let selected = self.select.forward(&mut *device, input);
+    fn forward(&self, device: &mut Device, input: &Rows<f32, R, D>) -> Self::Output {
+        let selected: Rows<f32, Single, D> = embedding(&mut *device, (input, &self.offset));
         self.norm.forward(device, &selected)
     }
 }
@@ -134,7 +143,7 @@ where
 
 /// CLIP token features paired with a projected class-token vector.
 pub type Projected<C, H, W, P, D, I, A, O, const N: usize> =
-    language::FeatureHead<ClipBody<C, H, W, P, D, I, A, N>, ProjectedHead<D, O>>;
+    FeatureHead<ClipBody<C, H, W, P, D, I, A, N>, ProjectedHead<D, O>>;
 
 /// F32 image pixels ordered by channel, height and width.
 pub type Pixels<C, H, W> = Image<C, H, W>;

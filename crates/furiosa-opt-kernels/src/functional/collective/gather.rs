@@ -83,9 +83,8 @@ impl<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
+    use crate::functional::collective::all_gather;
     use crate::functional::collective::tests::{Small, value};
-    use crate::modules::collective::AllGather;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -96,7 +95,7 @@ mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Part<Vocabulary, 2>> }]>,
     ) -> HbmTensor<bf16, ChipMap<2>, m![Vocabulary]> {
-        AllGather::<2>.forward(device, input)
+        all_gather(device, input)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -132,7 +131,7 @@ mod tests {
         device: &mut Device,
         input: &Rows<bf16, 4, Small, Width>,
     ) -> Rows<bf16, 4, Pieces<Small, 4>, Width> {
-        AllGather::<4>.forward(device, input)
+        all_gather(device, input)
     }
 
     /// The gathered rows are every chip's part in chip order, on every chip.

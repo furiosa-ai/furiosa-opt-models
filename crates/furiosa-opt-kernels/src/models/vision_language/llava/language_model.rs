@@ -7,7 +7,6 @@ use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::RowHead;
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Add;
-use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
@@ -23,17 +22,15 @@ pub type Model =
 /// Pre-normalized causal attention followed by a gated feed-forward residual.
 pub(super) type Layer = PreNorm<
     attention::Attention<
-        attention::Positioned<
-            attention::Projection<
-                Projection<QueryWidth, Queries>,
-                Projection<KvWidth, Heads>,
-                Projection<KvWidth, Heads>,
-            >,
-            Rotary<Head>,
+        attention::Projection<
+            Projection<QueryWidth, Queries>,
+            Projection<KvWidth, Heads>,
+            Projection<KvWidth, Heads>,
         >,
-        attention::KeyValue<Scatter, ()>,
         Attend,
         Linear<QueryWidth, Hidden>,
+        "o_proj",
+        Rotary<Head>,
     >,
     decoder::FeedForward<Linear<Hidden, Intermediate>, Silu, Linear<Intermediate, Hidden>>,
     Norm,

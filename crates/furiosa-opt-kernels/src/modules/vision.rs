@@ -1,6 +1,12 @@
-//! Patch embeddings and learned-query pooling shared by vision encoders.
+//! Patch embeddings shared by vision encoders.
+
 use crate::Module;
+use crate::modules::convolution::Convolution;
 use crate::tensor::prelude::*;
+
+/// Nonoverlapping image patch projection into feature rows in row-major grid order.
+pub type Patch<Channels, Width, Height, Columns, D = f32, Bias = HbmTensor<D, m![1], m![Width]>> =
+    Convolution<HbmTensor<D, m![1], m![Width, Channels, Height, Columns]>, Bias>;
 
 /// Projects patches, prepends a prefix, adds position values and normalizes the sequence.
 #[derive(DeviceSend)]
@@ -33,40 +39,4 @@ where
         let hidden = self.add.forward(&mut *device, (&hidden, &self.position));
         self.norm.forward(device, hidden)
     }
-}
-
-/// Prepends a stored prefix to an input sequence along the concatenation axis.
-#[derive(DeviceSend)]
-pub struct Prepend<Prefix, Concat> {
-    /// Learned values placed before the input sequence.
-    pub prefix: Prefix,
-    /// Concatenation with prefix as the first operand.
-    pub concat: Concat,
-}
-
-impl<X, Prefix, Z, Concat> Module<X> for Prepend<Prefix, Concat>
-where
-    Concat: for<'a, 'b> Module<(&'a Prefix, &'b X), Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(&self, device: &mut Device, input: X) -> Z {
-        self.concat.forward(device, (&self.prefix, &input))
-    }
-}
-
-/// Project nonoverlapping image patches into feature rows in row-major grid order.
-#[derive(DeviceSend)]
-pub struct Patch<
-    Channels: AxisName,
-    Width: AxisName,
-    Height: AxisName,
-    Columns: AxisName,
-    D: Scalar = f32,
-    Bias = HbmTensor<D, m![1], m![Width]>,
-> {
-    /// Projection coefficients ordered by output feature, channel, patch row and column.
-    pub weight: HbmTensor<D, m![1], m![Width, Channels, Height, Columns]>,
-    /// The additive bias per output feature, or `()` for none.
-    pub bias: Bias,
 }

@@ -1,12 +1,12 @@
-//! Elementwise layers: sums, products, scales, casts and ranges.
+//! Elementwise layers: sums and products.
 
 use crate::Module;
+use crate::functional::collective::packed::{Hidden, Partial};
 use crate::functional::convolution::image::Vector;
-use crate::functional::elementwise::{Cast, Rows, add, addcmul, cast, mul};
+use crate::functional::elementwise::{Rows, add, addcmul, mul};
 use crate::functional::normalization::Spread;
-use crate::tensor::scalar::{F32, Float, Repeated};
+use crate::tensor::scalar::Float;
 use crate::tensor::{layout::Single, live::Live, memory::Transfer, prelude::*};
-use std::marker::PhantomData;
 
 /// Elementwise sum of two tensors in the same layout.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
@@ -100,6 +100,20 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
     }
 }
 
+impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
+    Module<(&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>)> for Add
+{
+    type Output = Live<Hidden<R, W, N>, R, B>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (residual, partial): (&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>),
+    ) -> Self::Output {
+        add(device, (residual, partial))
+    }
+}
+
 /// Add the second term multiplied by a broadcast gate per channel.
 impl<W: AxisName, R: AxisName>
     Module<(
@@ -168,90 +182,10 @@ impl<W: AxisName, R: AxisName, Chips: M>
     }
 }
 
-/// Convert elements to `D` while retaining every logical and physical axis.
-#[derive(Clone, Copy, Debug, DeviceSend, Transfer)]
-pub struct Convert<D>(pub PhantomData<D>);
-
-impl<D> Convert<D> {
-    pub const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<D> Default for Convert<D> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<In: Scalar, Out: Scalar, Width: AxisName, Rows: AxisName>
-    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for Convert<Out>
-{
-    type Output = HbmTensor<Out, m![1], m![Rows, Width]>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
-        todo!("NPU element conversion, with identity conversion elided")
-    }
-}
-
-impl<In: Scalar, Out: Scalar, Chips: M, K: M, S: M, E: M> Module<DmTensor<In, Chips, K, S, E>>
-    for Convert<Out>
-where
-    DmTensor<In, Chips, K, S, E>: Cast<DmTensor<Out, Chips, K, S, E>>,
-{
-    type Output = DmTensor<Out, Chips, K, S, E>;
-
-    fn forward(&self, device: &mut Device, input: DmTensor<In, Chips, K, S, E>) -> Self::Output {
-        cast(device, input)
-    }
-}
-
-impl<'a, In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static>
-    Module<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
-{
-    type Output = DmTensor<Out, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, input: &'a DmTensor<In, X, C, S, E>) -> Self::Output {
-        cast(device, input)
-    }
-}
-
-/// Convert decoded image values from [-1, 1] into bounded [0, 1] samples.
-#[derive(Clone, Copy, DeviceSend, Transfer)]
-pub struct Denormalize;
-
-impl<S: Cells> Module<&HbmTensor<f32, m![1], S>> for Denormalize {
-    type Output = HbmTensor<f32, m![1], S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<f32, m![1], S>) -> Self::Output {
-        const HALF: usize = 0.5_f32.to_bits() as usize;
-        const ONE: usize = 1.0_f32.to_bits() as usize;
-        addcmul(
-            device,
-            (F32::<HALF>, input, F32::<HALF>, (F32::<0>, F32::<ONE>)),
-        )
-    }
-}
-
-/// Elementwise product of tensors with identical chip and element mappings.
+/// Elementwise product of tensors with identical chip and element mappings, or rows by per-row
+/// scalars.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Multiply;
-
-/// Multiply each contiguous row by its corresponding scalar.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct RowScale;
-
-/// Multiply a single-chip tensor by an FP32 scalar; the kernel requires eight padded cells.
-#[derive(DeviceSend, Transfer)]
-pub struct Scale<Factor = HbmTensor<f32, m![1], m![1]>>(pub Factor);
-
-impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Scale {
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
-        todo!("NPU scaling by an unpadded scalar")
-    }
-}
 
 impl<D: Float, S: Cells, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Multiply
@@ -271,7 +205,7 @@ impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
     Module<(
         &HbmTensor<D, Chips, m![Rows, Width]>,
         &HbmTensor<D, Chips, m![Rows]>,
-    )> for RowScale
+    )> for Multiply
 {
     type Output = HbmTensor<D, Chips, m![Rows, Width]>;
 
@@ -284,16 +218,6 @@ impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
         ),
     ) -> Self::Output {
         todo!("NPU multiplication by one scalar per row")
-    }
-}
-
-impl<D: Float, S: Cells, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        mul(device, (input, Repeated(&self.0)))
     }
 }
 

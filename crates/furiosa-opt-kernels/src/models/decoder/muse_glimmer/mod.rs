@@ -6,23 +6,22 @@ use crate::Module;
 use crate::functional::activation;
 use crate::functional::attention::geometry::{self, QueryGroups};
 use crate::functional::attention::table::BlockIndex;
+use crate::functional::elementwise::mul;
 use crate::models::decoder::{HeadView, ProjectedHeads};
 use crate::modules::activation::Silu;
+use crate::modules::attention::Projection;
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::attention::{NormalizedQkv, Projection};
-use crate::modules::elementwise::{Add, Multiply, Scale};
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::identity::First;
-use crate::modules::indexing::Scatter;
-use crate::modules::language::{Argmax, Embedding, Greedy};
+use crate::modules::elementwise::{Add, Multiply};
+use crate::modules::feedforward::Mlp;
+use crate::modules::identity::Identity;
+use crate::modules::language::{Embedding, Readout};
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::{Rotary, Rotation};
-use crate::modules::shape::Reshape;
 use crate::modules::transformer::SandwichNorm;
 use crate::modules::{attention, language};
 use crate::tensor::quantization::{BlockScales, Quantization, Scaled};
-use crate::tensor::scalar::{F32, Float};
+use crate::tensor::scalar::{F32, Float, Repeated};
 use crate::tensor::{
     Chip, Parameter, cache::Blocks, layout::Sixteen, memory::Transfer, prelude::*,
 };
@@ -129,16 +128,16 @@ where
 #[transfer(manual)]
 pub struct ScaledQueryNorm<Norm, Scale>(pub Norm, pub Scale);
 
-impl<I, Normalized, O, Norm, Scale> Module<I> for ScaledQueryNorm<Norm, Scale>
+impl<I, D: Float, S: Cells, Chips: M + 'static, Norm> Module<I>
+    for ScaledQueryNorm<Norm, HbmTensor<f32, Chips, m![1 # 8]>>
 where
-    Norm: Module<I, Output = Normalized>,
-    Scale: for<'n> Module<&'n Normalized, Output = O>,
+    Norm: Module<I, Output = HbmTensor<D, Chips, S>>,
 {
-    type Output = O;
+    type Output = HbmTensor<D, Chips, S>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         let normalized = self.0.forward(&mut *device, input);
-        self.1.forward(device, &normalized)
+        mul(device, (&normalized, Repeated(&self.1)))
     }
 }
 
@@ -199,35 +198,34 @@ where
 type Layer<Position> = SandwichNorm<
     GatedAttention<
         attention::Attention<
-            attention::Positioned<
-                NormalizedQkv<
-                    Projection<
-                        Heads<Queries, QueryWidth>,
-                        Heads<KvHeads, KvWidth>,
-                        Heads<KvHeads, KvWidth>,
-                    >,
-                    ScaledQueryNorm<RmsNorm<Head, Scalar, Chip, ()>, Scale<Scalar>>,
-                    RmsNorm<Head, Scalar, Chip, ()>,
-                >,
-                Position,
+            Projection<
+                Heads<Queries, QueryWidth>,
+                Heads<KvHeads, KvWidth>,
+                Heads<KvHeads, KvWidth>,
             >,
-            attention::KeyValue<Scatter, ()>,
             DotProduct<
                 PhantomData<(KvHeads, QueryGroups<16>, Head)>,
                 F32<{ geometry::scale(Head::SIZE) }>,
             >,
-            Reshape<m![QueryWidth]>,
+            Identity,
+            "o_proj",
+            Position,
+            (),
+            ScaledQueryNorm<RmsNorm<Head, Scalar, Chip, ()>, Scalar>,
+            RmsNorm<Head, Scalar, Chip, ()>,
         >,
         ActivatedGate<Linear<Hidden, QueryWidth>, Sigmoid>,
         Multiply,
         Linear<QueryWidth, Hidden>,
     >,
-    Glu<
+    Mlp<
         Linear<Hidden, Intermediate>,
         Silu,
+        Linear<Intermediate, Hidden>,
         Linear<Hidden, Intermediate>,
         Multiply,
-        Linear<Intermediate, Hidden>,
+        "up_proj",
+        "down_proj",
     >,
     RmsNorm<Hidden, Scalar, Chip, Centered<HbmTensor<bf16, Chip, m![Hidden]>>>,
     Add,
@@ -241,18 +239,16 @@ pub type Model = language::Decoder<
         Embedding<Vocabulary, Hidden, Chip, Table>,
         RmsNorm<Hidden, Scalar, Chip, ()>,
     >,
-    Layers<[Layer<Rotary<Head>>; SLIDING], [Layer<First>; FULL]>,
+    Layers<[Layer<Rotary<Head>>; SLIDING], [Layer<()>; FULL]>,
     RmsNorm<
         Hidden,
         F32<EPSILON>,
         Chip,
         Parameter<m![Hidden], Chip, HbmTensor<bf16, Chip, m![Hidden]>>,
     >,
-    Greedy<
-        Hidden,
-        Padded,
+    Readout<
         linear::Linear<HbmTensor<bf16, Chip, m![Padded, Hidden]>, HbmTensor<f32, Chip, m![Padded]>>,
-        Argmax<Padded, Chip, HbmTensor<i32, Chip, m![Padded]>>,
+        HbmTensor<i32, Chip, m![Padded]>,
     >,
 >;
 

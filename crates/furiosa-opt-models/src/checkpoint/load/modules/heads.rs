@@ -8,13 +8,12 @@ use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::host;
 use furiosa_opt_kernels::models::decoder::COLUMNS;
-use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
+use furiosa_opt_kernels::modules::language::{Classifier, Readout};
 use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
-impl<H: AxisName, V: AxisName, C: M + 'static, W: M + 'static, B: M + 'static, Select: Load> Load
-    for Greedy<H, V, Linear<Source<bf16, C, W>, Source<f32, C, B>>, Select>
+impl<H: AxisName, V: AxisName, C: M + 'static> Load
+    for Readout<Linear<Source<bf16, C, m![V, H]>, Source<f32, C, m![V]>>, Source<i32, C, m![V]>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -30,31 +29,17 @@ impl<H: AxisName, V: AxisName, C: M + 'static, W: M + 'static, B: M + 'static, S
                     Ok(Reader::ready(values).host::<m![V]>())
                 })
             }))?;
-            let argmax = children.ask(l.field("argmax", Select::load))?;
-            children
-                .node(weight.zip(bias).zip(argmax))
-                .map(|((weight, bias), argmax)| Greedy::new(Linear::new(weight, bias), argmax))
-        })
-    }
-}
-
-impl<V: AxisName, Chips: M, C: M + 'static, E: M + 'static> Load
-    for Argmax<V, Chips, Source<i32, C, E>>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let indices = l.field("indices", |l| {
+            let indices = children.ask(l.field("indices", |l| {
                 l.constant(|_| {
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
                         .collect();
-                    Ok(Reader::ready(ranks.repeat(Chips::SIZE)))
+                    Ok(Reader::ready(ranks.repeat(C::SIZE)))
                 })
-            })?;
-            Ok(Self {
-                indices,
-                vocabulary: PhantomData,
-            })
+            }))?;
+            children
+                .node(weight.zip(bias).zip(indices))
+                .map(|((weight, bias), indices)| Readout(Linear::new(weight, bias), indices))
         })
     }
 }

@@ -11,11 +11,9 @@ use crate::models::decoder::{mamba, mamba2};
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::{Add, Multiply};
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
-use crate::modules::{attention, language, transformer};
+use crate::modules::{attention, feedforward, language, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::{Index, Scalar};
 use crate::tensor::{memory::Transfer, prelude::*};
@@ -54,13 +52,11 @@ pub struct Body<B>(pub B);
 pub type Block<M> = transformer::PreNorm<M, Mlp, Norm, Add>;
 
 pub type Attention = attention::Attention<
-    attention::Positioned<
-        attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
-        PrefixRotary<AttentionHead, Rotated>,
-    >,
-    attention::KeyValue<Scatter, Gather>,
+    attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
     dot_product::DotProduct<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
+    "o_proj",
+    PrefixRotary<AttentionHead, Rotated>,
 >;
 
 /// Rotate pairs `j` and `j + Rotated/2` in each head prefix, preserving the suffix.
@@ -141,27 +137,22 @@ axes![
     Rotated = 64
 ];
 
-type Backbone = language::Normalized<
-    language::Backbone<
-        language::Embedding<
-            Vocabulary,
-            Width,
-            m![1],
-            HbmTensor<bf16, m![1], m![Vocabulary, Width]>,
-        >,
-        Layers,
-    >,
+type Backbone = language::Backbone<
+    language::Embedding<Vocabulary, Width, m![1], HbmTensor<bf16, m![1], m![Vocabulary, Width]>>,
+    Layers,
     Norm,
 >;
 
 type Layers = HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
 
-type Mlp = Glu<
+type Mlp = feedforward::Mlp<
     Linear<Width, FeedForward>,
     Silu,
+    Linear<FeedForward, Width>,
     Linear<Width, FeedForward>,
     Multiply,
-    Linear<FeedForward, Width>,
+    "up_proj",
+    "down_proj",
 >;
 
 type Linear<In, Out> =

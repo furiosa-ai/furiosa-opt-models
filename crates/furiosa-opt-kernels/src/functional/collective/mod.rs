@@ -312,8 +312,6 @@ pub fn all_gather<Out, A: AllGather<Out>>(device: &mut Device, args: A) -> Out {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::Module;
-    use crate::modules::collective::AllReduce;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 
@@ -342,7 +340,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<f32, ChipMap<2>, m![Hidden]>,
     ) -> HbmTensor<f32, ChipMap<2>, m![Hidden]> {
-        AllReduce::<2>.forward(device, input)
+        all_reduce(device, &input)
     }
 
     #[device(chip = 4)]
@@ -350,7 +348,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<4>, m![Hidden]>,
     ) -> HbmTensor<bf16, ChipMap<4>, m![Hidden]> {
-        AllReduce::<4>.forward(device, input)
+        all_reduce(device, &input)
     }
 
     #[tokio::test(flavor = "current_thread")]

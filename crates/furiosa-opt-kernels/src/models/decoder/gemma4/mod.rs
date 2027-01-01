@@ -8,16 +8,15 @@
 use crate::Module;
 use crate::functional::attention::geometry;
 use crate::functional::attention::table::BlockIndex;
+use crate::functional::elementwise::mul;
 use crate::functional::normalization::EPSILON;
 use crate::models::decoder::NormalizedHeads;
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::attention::{self, Projection};
-use crate::modules::elementwise;
 use crate::modules::elementwise::{Add, Multiply};
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::indexing::Scatter;
-use crate::modules::language::{self, Embedding, Greedy};
+use crate::modules::feedforward::Mlp;
+use crate::modules::language::{self, Embedding, Readout};
 use crate::modules::linear::Linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::{Rotary, Rotation};
@@ -26,8 +25,13 @@ use crate::tensor::quantization::{
     Activations, CodePanels, InputScales, Quantization, ScalePanels, ScalePoint, TensorScale,
 };
 use crate::tensor::{
-    Chip, Ones, Parameter, Weight, cache::Blocks, live, memory::Transfer, prelude::*, quantization,
-    scalar::F32,
+    Chip, Ones, Parameter, Weight,
+    cache::Blocks,
+    live,
+    memory::Transfer,
+    prelude::*,
+    quantization,
+    scalar::{F32, Float, Repeated},
 };
 use std::marker::PhantomData;
 
@@ -45,7 +49,10 @@ pub type Model = language::Decoder<
     ScaledEmbedding<Embedding<Vocabulary, Hidden>, Scale>,
     Layers<[SlidingLayer; SLIDING], [FullLayer; FULL]>,
     RmsNorm<Hidden>,
-    Greedy<Hidden, Vocabulary>,
+    Readout<
+        Linear<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, HbmTensor<f32, Chip, m![Vocabulary]>>,
+        HbmTensor<i32, Chip, m![Vocabulary]>,
+    >,
 >;
 
 pub type SlidingLayer = Layer<
@@ -79,18 +86,15 @@ pub type FullLayer = Layer<
 /// A layer: each branch normed before and after it, and the rows scaled by its `layer_scalar`.
 pub type Layer<Qkv, Position, Attend, Output> = ScaledLayer<
     SandwichNorm<
-        attention::Attention<
-            attention::Positioned<Qkv, Position>,
-            attention::KeyValue<Scatter, ()>,
-            Attend,
-            Output,
-        >,
-        Glu<
+        attention::Attention<Qkv, Attend, Output, "o_proj", Position>,
+        Mlp<
             Quantized<Hidden, Intermediate>,
             NewGelu,
+            Quantized<Intermediate, Hidden>,
             Quantized<Hidden, Intermediate>,
             Multiply,
-            Quantized<Intermediate, Hidden>,
+            "up_proj",
+            "down_proj",
         >,
         RmsNorm<Hidden>,
         Add,
@@ -161,16 +165,16 @@ pub struct ScaledEmbedding<Table, Scale> {
     pub scale: Scale,
 }
 
-impl<Args, Embedded, O, Table, Scale> Module<Args> for ScaledEmbedding<Table, Scale>
+impl<Args, D: Float, S: Cells, Chips: M + 'static, Table> Module<Args>
+    for ScaledEmbedding<Table, HbmTensor<f32, Chips, m![1 # 8]>>
 where
-    Table: Module<Args, Output = Embedded>,
-    Scale: for<'e> Module<&'e Embedded, Output = O>,
+    Table: Module<Args, Output = HbmTensor<D, Chips, S>>,
 {
-    type Output = O;
+    type Output = HbmTensor<D, Chips, S>;
 
-    fn forward(&self, device: &mut Device, args: Args) -> O {
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
         let embedded = self.table.forward(&mut *device, args);
-        self.scale.forward(device, &embedded)
+        mul(device, (&embedded, Repeated(&self.scale)))
     }
 }
 
@@ -212,20 +216,20 @@ pub struct ScaledLayer<Layer, Scale> {
     pub layer_scalar: Scale,
 }
 
-impl<Args, Hidden, O, Layer, Scale> Module<Args> for ScaledLayer<Layer, Scale>
+impl<Args, D: Float, S: Cells, Chips: M + 'static, Layer> Module<Args>
+    for ScaledLayer<Layer, HbmTensor<f32, Chips, m![1 # 8]>>
 where
-    Layer: Module<Args, Output = Hidden>,
-    Scale: for<'h> Module<&'h Hidden, Output = O>,
+    Layer: Module<Args, Output = HbmTensor<D, Chips, S>>,
 {
-    type Output = O;
+    type Output = HbmTensor<D, Chips, S>;
 
-    fn forward(&self, device: &mut Device, args: Args) -> O {
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
         let hidden = self.layer.forward(&mut *device, args);
-        self.layer_scalar.forward(device, &hidden)
+        mul(device, (&hidden, Repeated(&self.layer_scalar)))
     }
 }
 
-type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+type Scale = HbmTensor<f32, Chip, m![1 # 8]>;
 
 /// The unit-gain norm of the values.
 type UnitNorm<W> = RmsNorm<W, F32<EPSILON>, Chip, Ones<Parameter<m![W]>>>;

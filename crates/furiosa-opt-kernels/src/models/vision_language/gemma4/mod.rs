@@ -14,7 +14,6 @@
 
 use crate::Module;
 use crate::modules::elementwise::Add;
-use crate::modules::indexing::Gather;
 use crate::modules::linear::Linear;
 use crate::modules::normalization::{LayerNorm, RmsNorm};
 use crate::tensor::memory::{Memory, Rows, Transfer};
@@ -291,8 +290,8 @@ impl<'x, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
             &'x HbmTensor<i32, Chips, m![R]>,
         ),
     ) -> Self::Output {
-        let first = Module::forward(&Gather, &mut *device, (self.table, first));
-        let second = Module::forward(&Gather, &mut *device, (self.table, second));
+        let first = crate::functional::embedding::embedding(&mut *device, (self.table, first));
+        let second = crate::functional::embedding::embedding(&mut *device, (self.table, second));
         Module::forward(&Add, device, (&first, &second))
     }
 }

@@ -111,8 +111,8 @@ impl<D: Scalar, W: AxisName, R: AxisName, H: AxisName>
 impl<'k, 'v, D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
     Module<(
         &Rows<D, Q, W>,
-        &&'k RowStorage<K, D>,
-        &&'v RowStorage<K, D>,
+        &'k RowStorage<K, D>,
+        &'v RowStorage<K, D>,
         &Read<'_>,
     )> for DotProduct<PhantomData<H>, Scale>
 {
@@ -123,8 +123,8 @@ impl<'k, 'v, D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
         _: &mut Device,
         _: (
             &Rows<D, Q, W>,
-            &&'k RowStorage<K, D>,
-            &&'v RowStorage<K, D>,
+            &'k RowStorage<K, D>,
+            &'v RowStorage<K, D>,
             &Read<'_>,
         ),
     ) -> Self::Output {
@@ -155,7 +155,7 @@ impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
         device: &mut Device,
         (query, cache, read): (&Rows<D, Q, W>, &KeyValue<RowStorage<K, D>>, &Read<'_>),
     ) -> Self::Output {
-        self.forward(device, (query, &&cache.0, &&cache.1, read))
+        self.forward(device, (query, &cache.0, &cache.1, read))
     }
 }
 

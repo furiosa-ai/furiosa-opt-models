@@ -11,7 +11,7 @@ use crate::modules::activation::Softplus;
 use crate::modules::elementwise::Add;
 use crate::modules::linear;
 use crate::modules::normalization::RmsNorm;
-use crate::modules::recurrent::{CausalConvolution, SelectiveScan};
+use crate::modules::recurrent::{CausalConvolution, Ssm};
 use crate::modules::{language, recurrent, residual};
 use crate::tensor::scalar::{F32, Float, Scalar};
 use crate::tensor::{memory::Transfer, prelude::*};
@@ -174,7 +174,7 @@ pub type Mixer<
         [HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }]>;
             CONVOLUTION_BIAS],
     >,
-    SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
+    Ssm<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
     RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, Scalar<f32>, NORM_FIRST>,
     Linear<Intermediate, Width, BIAS>,
 >;

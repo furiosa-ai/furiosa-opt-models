@@ -1,9 +1,7 @@
-//! Condition-modulated transformer blocks and denoising heads.
+//! Condition-modulated diffusion transformer layers and timestep embeddings.
 
-pub use block::Adaptive;
-pub use denoiser::{Head, Time, Transformer};
+pub use denoiser::{Time, Transformer};
 pub use modulation::AdaptiveNorm;
 
-mod block;
 mod denoiser;
 mod modulation;

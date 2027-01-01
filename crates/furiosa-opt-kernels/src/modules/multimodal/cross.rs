@@ -112,6 +112,16 @@ mod tests {
         }
     }
 
+    struct Keep;
+
+    impl Module<&i32> for Keep {
+        type Output = i32;
+
+        fn forward(&self, _: &mut Device, &input: &i32) -> i32 {
+            input
+        }
+    }
+
     /// Encode writes memory once; decode reuses it without modifying the stored encoder values.
     #[test]
     fn reuses_encoder_memory() {
@@ -123,6 +133,7 @@ mod tests {
                 Backbone {
                     embed_tokens: Token,
                     layers: [CrossLayer, CrossLayer],
+                    norm: Keep,
                 },
                 Score,
             ),

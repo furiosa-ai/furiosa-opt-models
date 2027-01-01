@@ -6,13 +6,12 @@ use crate::Error;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader};
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{ForCausalLM, Layers, ScaledQueryNorm};
-use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::Readout;
 use furiosa_opt_kernels::modules::normalization::RmsNorm;
 use furiosa_opt_std::prelude::{AxisName, M};
 use std::marker::PhantomData;
 
-impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Scale<Factor>> {
+impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Factor> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
@@ -21,7 +20,7 @@ impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Scale<Factor>> {
             let factor = children.ask(l.config("qk_scale_factor", Factor::load))?;
             children
                 .node(norm.zip(factor))
-                .map(|(norm, factor)| Self(norm, Scale(factor)))
+                .map(|(norm, factor)| Self(norm, factor))
         })
     }
 }
@@ -178,7 +177,7 @@ mod tests {
             tensors: stored(),
         };
         let model: Tree = Loader::new(&checkpoint).load_at("").unwrap();
-        let Layers { sliding, full } = &model.0.0.body.layers;
+        let Layers { sliding, full } = &model.0.0.layers;
         // A padded scalar holds its value in the first cell.
         let value = |scalar: &Source<f32, Chip, m![1 # 8]>| values(scalar)[0];
         for layer in [
@@ -193,8 +192,8 @@ mod tests {
         ] {
             assert_eq!(value(&layer.epsilon), 1e-8);
         }
-        let query = &sliding[0].self_attn.attention.qkv.projection.q_norm;
-        assert_eq!(value(&query.1.0), 3.87);
+        let query = &sliding[0].self_attn.attention.q_norm;
+        assert_eq!(value(&query.1), 3.87);
         let name = "model.language_model.layers.3.self_attn.gate_proj.weight";
         checkpoint.tensors.remove(name).unwrap();
         match Loader::new(&checkpoint).load_at::<Tree>("").map(drop) {

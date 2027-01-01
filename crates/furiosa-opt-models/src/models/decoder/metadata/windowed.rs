@@ -235,10 +235,10 @@ fn rotation<Rotated: AxisName, R: AxisName>(
     views: &mut dyn Iterator<Item = HbmBuffer>,
 ) -> Result<Rotation<Rotated, Chip, R>, Error> {
     let mut views = views;
-    Ok(Rotation {
-        low: alias(&Arrays::next(&mut views)?, ..)?,
-        high: alias(&Arrays::next(&mut views)?, ..)?,
-    })
+    Ok((
+        alias(&Arrays::next(&mut views)?, ..)?,
+        alias(&Arrays::next(&mut views)?, ..)?,
+    ))
 }
 
 fn group_limits<FullWindows: AxisName, const S: usize, const F: usize>(

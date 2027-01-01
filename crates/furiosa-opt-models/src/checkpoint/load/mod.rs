@@ -265,15 +265,17 @@ mod tests {
     use crate::checkpoint::{Checkpoint, Load, Loader, Transfer};
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::text_encoder::Sharded;
-    use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Modulation, split};
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+        JointWeight, Modulation, split,
+    };
     use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{Registers, Run};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio_vae, video_vae};
     use furiosa_opt_kernels::modules::activation::SwiGlu;
     use furiosa_opt_kernels::modules::feedforward::Mlp;
-    use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Greedy};
-    use furiosa_opt_kernels::modules::linear::{Joint, JointWeight, Linear};
+    use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Readout};
+    use furiosa_opt_kernels::modules::linear::{Joint, Linear};
     use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
-    use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
+    use furiosa_opt_kernels::modules::normalization::{Replicated, RmsNorm};
     use furiosa_opt_kernels::tensor::Weight;
     use furiosa_opt_kernels::tensor::memory::{Dram, Visit};
     use furiosa_opt_kernels::tensor::quantization::{
@@ -464,20 +466,43 @@ mod tests {
             ),
             (
                 "token head",
-                digest::<Greedy<Hidden, Vocabulary>>(vocabulary(), table),
+                digest::<
+                    Readout<
+                        Linear<
+                            HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>,
+                            HbmTensor<f32, Chip, m![Vocabulary]>,
+                        >,
+                        HbmTensor<i32, Chip, m![Vocabulary]>,
+                    >,
+                >(vocabulary(), table),
                 0xdbc0_8f72_9224_ac6c,
             ),
             (
                 "head norm",
-                digest::<HeadNorm<Head>>(plain(), &[("weight", &[64], BF16, Values)]),
+                digest::<
+                    RmsNorm<
+                        Head,
+                        HbmTensor<f32, m![1], m![1]>,
+                        m![1],
+                        HbmTensor<f32, m![1], m![Head]>,
+                        { 1e-6_f32.to_bits() as usize },
+                        (Head,),
+                    >,
+                >(plain(), &[("weight", &[64], BF16, Values)]),
                 0xfa20_342a_97c0_a0ae,
             ),
             (
                 "repeated head norm",
-                digest::<HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<0>>>(
-                    plain(),
-                    &[("weight", &[64], FP32, Values)],
-                ),
+                digest::<
+                    RmsNorm<
+                        Head,
+                        F32<0>,
+                        Chip,
+                        Parameter<Replicated<Head>, Chip>,
+                        { 1e-6_f32.to_bits() as usize },
+                        (Head,),
+                    >,
+                >(plain(), &[("weight", &[64], FP32, Values)]),
                 0xd03d_0649_6d8f_d325,
             ),
             (

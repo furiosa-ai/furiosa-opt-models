@@ -7,11 +7,12 @@
 
 use crate::Module;
 use crate::functional::attention::table::{Offset, Read};
-use crate::modules::indexing::Gather;
+use crate::functional::embedding::embedding;
+use crate::functional::shape;
+use crate::modules::language;
 use crate::modules::rotary::Rotation;
-use crate::modules::shape::Reshape;
-use crate::modules::{attention, language};
 use crate::tensor::cache::{Block, Blocks};
+use crate::tensor::layout::Single;
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::Index;
 pub use language_model::{Head, Heads, Hidden, LAYERS, Vocabulary};
@@ -55,16 +56,19 @@ type Merge = Replace<Selection>;
 #[derive(DeviceSend)]
 pub struct Selection;
 
-impl<I, Selected, Out> Module<I> for Selection
-where
-    Gather: Module<I, Output = Selected>,
-    Reshape<m![Hidden]>: for<'x> Module<&'x Selected, Output = Out>,
+impl<N: AxisName, D: MaterializableScalar> Module<(&HbmTensor<D, m![1], m![N, Hidden]>, &Offset)>
+    for Selection
 {
-    type Output = Out;
+    type Output = HbmTensor<D, m![1], m![Hidden]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let selected = Gather.forward(&mut *device, input);
-        Reshape::<m![Hidden]>::default().forward(device, &selected)
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, offset): (&HbmTensor<D, m![1], m![N, Hidden]>, &Offset),
+    ) -> Self::Output {
+        let selected: HbmTensor<D, m![1], m![Single, Hidden]> =
+            embedding(&mut *device, (rows, offset));
+        shape::reshape(device, &selected)
     }
 }
 
@@ -74,7 +78,7 @@ pub type Projection = language_model::HeadProjection;
 /// Each layer's writable KV cache, and the rotary, write and paged-read inputs every layer reads.
 pub type States<'a> = (
     &'a mut [Blocks<Heads, Head, Block, bf16, m![1]>; LAYERS],
-    attention::Context<Rotation<Head>, HbmTensor<i32, m![1], m![1]>, Read<'a>>,
+    (Rotation<Head>, HbmTensor<i32, m![1], m![1]>, Read<'a>),
 );
 
 /// One decoder row and the image feature replacements selected for that row.

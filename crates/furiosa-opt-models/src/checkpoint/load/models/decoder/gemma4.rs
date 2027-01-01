@@ -9,14 +9,13 @@ use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::gemma4::{
     ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
 };
-use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::{Embedding, Readout};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 /// The table's rows scale by the square root of their width, rounded to BF16.
 impl<V: AxisName, H: AxisName, W, C: M + 'static, E: M + 'static> Load
-    for ScaledEmbedding<Embedding<V, H, Chip, W>, Scale<Source<f32, C, E>>>
+    for ScaledEmbedding<Embedding<V, H, Chip, W>, Source<f32, C, E>>
 where
     Embedding<V, H, Chip, W>: Load,
 {
@@ -30,10 +29,7 @@ where
             }))?;
             children
                 .node(table.zip(factor))
-                .map(|(table, factor)| Self {
-                    table,
-                    scale: Scale(factor),
-                })
+                .map(|(table, scale)| Self { table, scale })
         })
     }
 }
@@ -212,7 +208,7 @@ mod tests {
             tensors: stored(),
         };
         let model: Tree = Loader::new(&checkpoint).load_at("").unwrap();
-        let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.body.embed_tokens.scale.0;
+        let factor: &Source<f32, Chip, m![1 # 8]> = &model.0.0.embed_tokens.scale;
         let factor = values(factor)[0];
         // The square root of 5376 is 73.32, whose nearest BF16 is 73.5.
         assert_eq!(factor, 73.5);

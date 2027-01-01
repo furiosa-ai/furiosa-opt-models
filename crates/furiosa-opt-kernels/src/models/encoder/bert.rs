@@ -1,11 +1,10 @@
 //! Bidirectional token encoding with separately callable, rowwise prediction heads.
 
 use crate::Module;
+use crate::functional::embedding::embedding;
 use crate::modules::activation::{Gelu, Tanh};
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::elementwise::{Add, Convert as Cast};
-use crate::modules::identity::{First, Identity};
-use crate::modules::indexing::Gather;
+use crate::modules::elementwise::Add;
 use crate::modules::linear;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language};
@@ -72,7 +71,7 @@ where
     Layer: for<'c> Module<
             (
                 Rows<bf16, Count, Width>,
-                &'c attention::Context<&'static (), (), &'x Bias<Count>>,
+                &'c (&'static (), (), &'x Bias<Count>),
             ),
             Output = Rows<bf16, Count, Width>,
         >,
@@ -84,11 +83,7 @@ where
             &mut *device,
             (&input.tokens, &input.positions, &input.segments),
         );
-        let context = attention::Context {
-            positions: &(),
-            write: (),
-            read: &input.bias,
-        };
+        let context = (&(), (), &input.bias);
         self.layers.forward(device, (hidden, &context))
     }
 }
@@ -108,8 +103,7 @@ pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scala
 
 pub type Layer<Width, Intermediate, Heads> = PostNorm<
     attention::Attention<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
-        Identity,
+        attention::Projection<Linear<Width, Width>>,
         DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
         "out_proj",
@@ -124,28 +118,46 @@ pub type Linear<In, Out, D = bf16> =
     linear::Linear<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; 1]>;
 
 /// Caller-selected feature rows passed to a sequence head.
-pub type Selected<Head> = language::Readout<Gather, Head>;
+#[derive(DeviceSend)]
+pub struct Selected<Head>(pub Head);
+
+impl<W: AxisName, N: AxisName, C: AxisName, D: MaterializableScalar, Out, Head>
+    Module<(
+        &HbmTensor<D, m![1], m![N, W]>,
+        &HbmTensor<i32, m![1], m![C]>,
+    )> for Selected<Head>
+where
+    Head: for<'x> Module<&'x HbmTensor<D, m![1], m![C, W]>, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: (
+            &HbmTensor<D, m![1], m![N, W]>,
+            &HbmTensor<i32, m![1], m![C]>,
+        ),
+    ) -> Out {
+        let selected = embedding(&mut *device, input);
+        self.0.forward(device, &selected)
+    }
+}
 
 /// F32 dense projection and tanh applied to selected rows.
 #[derive(DeviceSend)]
 pub struct Pooler<Width: AxisName> {
-    pub cast: Cast<f32>,
     pub dense: Linear<Width, Width, f32>,
     pub activation: Tanh,
 }
 
-impl<I, CastOut, DenseOut, Out, Width: AxisName> Module<I> for Pooler<Width>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    Linear<Width, Width, f32>: for<'x> Module<&'x CastOut, Output = DenseOut>,
-    Tanh: for<'x> Module<&'x DenseOut, Output = Out>,
+impl<In: crate::tensor::prelude::Scalar, Rows: AxisName, Width: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for Pooler<Width>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, Width]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        let dense = self.dense.forward(&mut *device, &cast);
-        self.activation.forward(device, &dense)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -172,28 +184,22 @@ where
 /// Every token row projected to F32 label logits.
 #[derive(DeviceSend)]
 pub struct TokenClassifier<Width: AxisName, Labels: AxisName> {
-    pub cast: Cast<f32>,
     pub head: Linear<Width, Labels, f32>,
 }
 
-impl<I, CastOut, Out, Width: AxisName, Labels: AxisName> Module<I>
-    for TokenClassifier<Width, Labels>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    Linear<Width, Labels, f32>: for<'x> Module<&'x CastOut, Output = Out>,
+impl<In: crate::tensor::prelude::Scalar, Rows: AxisName, Width: AxisName, Labels: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for TokenClassifier<Width, Labels>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, Labels]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        self.head.forward(device, &cast)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
 /// Dense GELU and normalization followed by vocabulary logits for each token.
 #[derive(DeviceSend)]
 pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
-    pub cast: Cast<f32>,
     pub head: PredictionHead<
         Linear<Width, Width, f32>,
         Gelu,
@@ -202,22 +208,13 @@ pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
     >,
 }
 
-impl<I, CastOut, Out, Width: AxisName, Vocabulary: AxisName> Module<I>
-    for MaskedHead<Width, Vocabulary>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    PredictionHead<
-        Linear<Width, Width, f32>,
-        Gelu,
-        Norm<Width, f32>,
-        Linear<Width, Vocabulary, f32>,
-    >: for<'x> Module<&'x CastOut, Output = Out>,
+impl<In: crate::tensor::prelude::Scalar, Rows: AxisName, Width: AxisName, Vocabulary: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for MaskedHead<Width, Vocabulary>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, Vocabulary]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        self.head.forward(device, &cast)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -258,7 +255,7 @@ pub type BertModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, const 
     language::Pooler<
         BertBody<
             Embedding,
-            attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+            attention::Attention<Qkv, Attend, Project, "out_proj">,
             Mlp,
             Norm,
             Add,
@@ -284,7 +281,7 @@ pub type BertForMaskedLM<
 > = language::Readout<
     BertBody<
         Embedding,
-        attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+        attention::Attention<Qkv, Attend, Project, "out_proj">,
         Mlp,
         Norm,
         Add,
@@ -331,7 +328,7 @@ pub type BertForTokenClassification<
 > = language::Readout<
     BertBody<
         Embedding,
-        attention::Attention<Qkv, Identity, Attend, Project, "out_proj">,
+        attention::Attention<Qkv, Attend, Project, "out_proj">,
         Mlp,
         Norm,
         Add,

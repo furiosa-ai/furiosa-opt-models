@@ -12,8 +12,8 @@
 
 use super::{
     Batch, Caches, Centered, FULL, ForCausalLM, GatedAttention, Head, Hidden, Intermediate, Keys,
-    KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, Operands, PERIOD, Pass, Queries,
-    QueryWidth as Width, Reads, SLIDING, Scalar, ScaledQueryNorm, Tokens,
+    KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, Operands, PERIOD, Padded, Pass,
+    Queries, QueryWidth as Width, Reads, SLIDING, Scalar, ScaledQueryNorm, Tokens,
 };
 use crate::functional::attention::geometry::{self, QueryGroups};
 use crate::functional::attention::table::BlockIndex;
@@ -21,8 +21,7 @@ use crate::functional::elementwise::mul;
 use crate::functional::normalization::{self, FeatureSlices};
 use crate::models::decoder::Input;
 use crate::modules::attention::Projection;
-use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
-use crate::modules::language::{Backbone, Normalized, Readout};
+use crate::modules::language::{Backbone, Readout};
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotation;
 use crate::primitives::contract::{LaneMode, Nest};
@@ -80,12 +79,9 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<ForC
         } = &input.attention;
         let live = Live::<(), Batch>::read(&input.live);
         let ForCausalLM(Readout(
-            Normalized {
-                body:
-                    Backbone {
-                        embed_tokens: NormalizedEmbedding(table, first),
-                        layers,
-                    },
+            Backbone {
+                embed_tokens: NormalizedEmbedding(table, first),
+                layers,
                 norm: last,
             },
             head,
@@ -95,9 +91,16 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<ForC
             full: full_layers,
         } = layers;
 
-        let offsets = ByteOffset::<bf16, m![Hidden], m![Batch]>::default()
-            .forward(&mut *device, &input.tokens);
-        let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
+        let offsets = mul(
+            &mut *device,
+            (&input.tokens, const { (Hidden::SIZE * 2) as i32 }),
+        );
+        let offsets = contramap::<HbmTensor<i32, Chip, m![Batch]>, { Transport::Tdma }, (), _>(
+            &mut *device,
+            &offsets,
+        );
+        let embedded =
+            crate::functional::embedding::embedding(&mut *device, (&table.weight.tensor, &offsets));
         let embedded = spread(device, live, &embedded);
         let mut hidden = standardize(device, &embedded, &first.epsilon, 1.0_f32);
         for period in 0..FULL {
@@ -123,8 +126,10 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<ForC
             hidden = close(device, live, this, rows, &branch);
         }
         let normed = last.forward(&mut *device, &hidden);
-        let tokens = head.stage(&mut *device).forward(&mut *device, &normed);
-        Store.forward(device, &tokens)
+        let tokens = head
+            .stage::<Hidden, Padded, Chip>(&mut *device)
+            .forward(&mut *device, &normed);
+        crate::functional::embedding::scatter(device, &tokens)
     }
 }
 
@@ -747,7 +752,7 @@ fn land_heads<Position>(device: &mut Device, layer: &Layer<Position>) -> HeadWei
         q_proj: query,
         k_proj: key,
         v_proj: value,
-    } = &attention.qkv.projection.projection;
+    } = &attention.qkv;
     (
         land(device, &key.projection),
         land(device, &value.projection),
@@ -774,12 +779,11 @@ fn layer<Position, Windows: AxisName>(
         o_proj: output,
         ..
     } = &layer.self_attn;
-    let qkv = &attention.qkv.projection;
     let Projection {
         q_proj,
         k_proj,
         v_proj,
-    } = &qkv.projection;
+    } = &attention.qkv;
 
     let rows = normed(device, live, &layer.input_layernorm, &hidden);
     let rows = quantize(device, live, &rows);
@@ -794,14 +798,14 @@ fn layer<Position, Windows: AxisName>(
     let landed = land(device, output);
 
     let keys = whole::<KvHeads, KvWidth>(device, &keys);
-    let keys = normalize(device, &keys, &qkv.k_norm.epsilon, None);
+    let keys = normalize(device, &keys, &attention.k_norm.epsilon, None);
     let queries = whole::<Queries, Width>(device, &queries);
-    let ScaledQueryNorm(norm, scale) = &qkv.q_norm;
-    let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
+    let ScaledQueryNorm(norm, scale) = &attention.q_norm;
+    let queries = normalize(device, &queries, &norm.epsilon, Some(scale));
     let (queries, keys) = match rotation {
         Some(rotation) => (
-            mul(device, (&queries, rotation.halves())),
-            mul(device, (&keys, rotation.halves())),
+            mul(device, (&queries, [&rotation.0, &rotation.1])),
+            mul(device, (&keys, [&rotation.0, &rotation.1])),
         ),
         None => (queries, keys),
     };
@@ -828,7 +832,7 @@ fn layer<Position, Windows: AxisName>(
                     .tile::<m![KeyValue], 1, m![Batch, KeyValue = 1 #{!} 2, Head]>(1),
             ),
         );
-        Scatter.forward(device, (&mut *cache, (&reads.slots, live), &tokens));
+        crate::functional::embedding::scatter(device, (&mut *cache, (&reads.slots, live), &tokens));
     }
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = {
         let mut rows: HbmTensor<bf16, Chip, m![Batch, Queries, Head]> = hbm();
@@ -838,7 +842,7 @@ fn layer<Position, Windows: AxisName>(
 
     let mut gated: Rows<Width> = hbm();
     let first = reads.land(device, 0, &queries, cache);
-    let (gate_proj, up_proj) = (&layer.mlp.gate_proj, &layer.mlp.up_proj);
+    let (gate_proj, up_proj) = (&layer.mlp.gate_proj, &layer.mlp.fc1);
     let factors = (land(device, gate_proj), land(device, up_proj));
     let mut attend = |device: &mut Device, pass: usize, landed: First| {
         let attended = reads.attend(device, pass, landed, cache);
@@ -932,7 +936,7 @@ fn layer<Position, Windows: AxisName>(
         product
     };
     let product: Rows<Intermediate> = store(device, live, &product);
-    let down = &layer.mlp.down_proj;
+    let down = &layer.mlp.fc2;
     let landed = land(device, down);
     let rows = quantize(device, live, &product);
     let branch = project(device, live, (down, landed), &rows);
@@ -1266,7 +1270,9 @@ fn normed(
     rows: &Spread<Hidden>,
 ) -> Rows<Hidden> {
     let normed = centered(device, norm, rows);
-    Store.forward(device, (&normed, live))
+    let mut out = hbm();
+    crate::functional::embedding::scatter(device, ((&normed, live), &mut out));
+    out
 }
 
 /// The live rows of a projection as a launch holds them, eight a transfer.

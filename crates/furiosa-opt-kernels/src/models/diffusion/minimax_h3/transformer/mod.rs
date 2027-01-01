@@ -15,15 +15,15 @@ use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::{full, geometry};
 use crate::functional::collective::ChipMap;
+use crate::functional::embedding::embedding;
 pub use crate::functional::embedding::gather::RowStorage;
+use crate::models::diffusion as family;
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
-use crate::modules::identity::{First, Identity};
-use crate::modules::indexing::Gather;
-use crate::modules::linear::{JointWeight, Linear};
-use crate::modules::normalization::{RmsNorm, head};
-use crate::modules::{attention, diffusion, feedforward};
+use crate::modules::linear::Linear;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::{attention, feedforward};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::prelude::*;
@@ -134,7 +134,7 @@ impl<'i, R: AxisName> Module<EncoderRows<'i, R>> for Text<Condition, Width, Chip
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, source: EncoderRows<'i, R>) -> Self::Output {
-        let encoded = Gather.forward(device, source);
+        let encoded = embedding(device, source);
         self.forward(device, &encoded)
     }
 }
@@ -239,33 +239,48 @@ pub type Refiner<W = Width, A = Attended, F = Expanded, X = Dram> =
 pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
     RefinerBlock<RefinerAttention<W, A, X>, RefinerFeedForward<W, F, X>, RefinerNorm<W, X>, Add>;
 
+/// The `weight` of a joint projection, [`Joint`](full::Joint) rows of coefficients held as `P`; a
+/// load orders the head-major rows by part, pairing query and key features by `Rotated`, each chip
+/// its heads.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct JointWeight<P, Head, Rotated = Head> {
+    pub parts: P,
+    order: PhantomData<fn() -> (Head, Rotated)>,
+}
+
+impl<P, Head, Rotated> JointWeight<P, Head, Rotated> {
+    pub const fn new(parts: P) -> Self {
+        Self {
+            parts,
+            order: PhantomData,
+        }
+    }
+}
+
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Attention<
-    attention::Positioned<
-        attention::NormalizedQkv<
-            Linear<
-                JointWeight<
-                    Weight<
-                        W,
-                        full::Joint<A>,
-                        Chips,
-                        <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<full::Joint<A>> }, W]>,
-                    >,
-                    Head,
-                    Unrotated,
-                >,
+    Linear<
+        JointWeight<
+            Weight<
+                W,
+                full::Joint<A>,
+                Chips,
+                <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<full::Joint<A>> }, W]>,
             >,
-            HeadNorm<Unrotated, X>,
-            HeadNorm<Unrotated, X>,
+            Head,
+            Unrotated,
         >,
-        First,
     >,
-    Identity,
     DotProduct<PhantomData<Heads<A>>, F32<SCALE>>,
     Dense<A, W, X>,
     "out_proj",
+    (),
+    (),
+    HeadNorm<Unrotated, X>,
+    HeadNorm<Unrotated, X>,
 >;
 
 /// Replicated ordinary dense matrices for the text-only refiner.
@@ -275,13 +290,13 @@ pub type RefinerFeedForward<W = Width, F = Expanded, X = Dram> =
     feedforward::Mlp<Dense<W, GateUp<F>, X>, SwiGlu, Dense<F, W, X>>;
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
-pub type HeadNorm<R = Rotated, X = Dram> = head::HeadNorm<
+pub type HeadNorm<R = Rotated, X = Dram> = RmsNorm<
     Head,
+    <X as Memory>::Tensor<f32, Chips, m![1]>,
     Chips,
     <X as Memory>::Tensor<f32, Chips, m![{ Symbol<Head> }]>,
-    <X as Memory>::Tensor<f32, Chips, m![1]>,
     EPSILON,
-    R,
+    (R,),
 >;
 
 pub type RefinerNorm<W = Width, X = Dram> = RmsNorm<
@@ -398,13 +413,13 @@ type TimestepProjection<In, Out, C, X> = split::Embedding<
 ///
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, X = Dram> =
-    diffusion::Head<Modulation<0, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
+    family::Head<Modulation<0, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// Audio uses timestep 1 and projects to the stereo decoder's 32-channel latent.
 ///
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Dram> =
-    diffusion::Head<Modulation<1, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
+    family::Head<Modulation<1, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// RMS normalization rounds to BF16 before shift/scale modulation, which rounds again.
 pub type Norm<W = Width, C = Chips, X = Dram> =

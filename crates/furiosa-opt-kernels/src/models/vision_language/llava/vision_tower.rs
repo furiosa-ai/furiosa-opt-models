@@ -2,12 +2,10 @@
 
 use super::language_model::Hidden;
 use crate::Module;
+use crate::functional::embedding::embedding;
 use crate::models::encoder::clip::vision_model;
 use crate::modules::activation::Gelu;
-use crate::modules::elementwise::Convert as Cast;
 use crate::modules::feedforward::Mlp;
-use crate::modules::indexing::Gather;
-use crate::modules::language::SelectRow;
 use crate::modules::linear;
 use crate::tensor::{memory::Rows, prelude::*};
 
@@ -15,19 +13,18 @@ use crate::tensor::{memory::Rows, prelude::*};
 #[derive(DeviceSend)]
 pub struct Encoder {
     pub body: Body,
-    pub select: SelectRow<Gather, Offsets>,
+    pub offsets: Offsets,
 }
 
-impl<I, HiddenOut, Out> Module<I> for Encoder
+impl<I, R: AxisName> Module<I> for Encoder
 where
-    Body: Module<I, Output = HiddenOut>,
-    SelectRow<Gather, Offsets>: for<'x> Module<&'x HiddenOut, Output = Out>,
+    Body: Module<I, Output = Rows<f32, R, Embedding>>,
 {
-    type Output = Out;
+    type Output = Rows<f32, Patches, Embedding>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         let hidden = self.body.forward(&mut *device, input);
-        self.select.forward(device, &hidden)
+        embedding(device, (&hidden, &self.offsets))
     }
 }
 
@@ -48,19 +45,18 @@ type Offsets = HbmTensor<i32, m![1], m![Patches]>;
 #[derive(DeviceSend)]
 pub struct Projector {
     pub mlp: Mlp<Linear<Embedding, Hidden>, Gelu, Linear<Hidden, Hidden>>,
-    pub cast: Cast<bf16>,
 }
 
-impl<I, HiddenOut, Out> Module<I> for Projector
+impl<I, R: AxisName> Module<I> for Projector
 where
-    Mlp<Linear<Embedding, Hidden>, Gelu, Linear<Hidden, Hidden>>: Module<I, Output = HiddenOut>,
-    Cast<bf16>: for<'x> Module<&'x HiddenOut, Output = Out>,
+    Mlp<Linear<Embedding, Hidden>, Gelu, Linear<Hidden, Hidden>>:
+        Module<I, Output = Rows<f32, R, Hidden>>,
 {
-    type Output = Out;
+    type Output = Rows<bf16, R, Hidden>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let hidden = self.mlp.forward(&mut *device, input);
-        self.cast.forward(device, &hidden)
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        let _hidden = self.mlp.forward(device, input);
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 

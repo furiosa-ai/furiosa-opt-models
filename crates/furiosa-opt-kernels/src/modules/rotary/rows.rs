@@ -32,8 +32,8 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         ),
     ) -> Self::Output {
         (
-            mul(device, (query, rotation.halves())),
-            mul(device, (key, rotation.halves())),
+            mul(device, (query, [&rotation.0, &rotation.1])),
+            mul(device, (key, [&rotation.0, &rotation.1])),
         )
     }
 }
@@ -117,9 +117,12 @@ where
         ),
     ) -> Self::Output {
         let mut rotated_query = hbm();
-        mul(device, (&query, rotation.halves(), &mut rotated_query));
+        mul(
+            device,
+            (&query, [&rotation.0, &rotation.1], &mut rotated_query),
+        );
         let mut rotated_key = hbm();
-        mul(device, (&key, rotation.halves(), &mut rotated_key));
+        mul(device, (&key, [&rotation.0, &rotation.1], &mut rotated_key));
         (rotated_query, rotated_key)
     }
 }
@@ -129,7 +132,7 @@ mod tests {
     //! Bounded HBM head normalization and rotary, checked with synthetic inputs and an FP64 oracle.
 
     use crate::functional::normalization::rms_norm;
-    use crate::modules::normalization::head::HeadNorm;
+    use crate::modules::normalization::RmsNorm;
     use crate::modules::rotary::{Rotary, Rotation};
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::scalar::Index;
@@ -144,7 +147,7 @@ mod tests {
     type Data = HbmTensor<bf16, Chips, m![Count, Width]>;
     type Gain = HbmTensor<f32, Chips, m![Head]>;
     type Epsilon = HbmTensor<f32, Chips, m![1]>;
-    type Norm = HeadNorm<Head, Chips, Gain, Epsilon, EPSILON, Rotated>;
+    type Norm = RmsNorm<Head, Epsilon, Chips, Gain, EPSILON, Rotated>;
     type Positions = Rotation<Head, Chips, Count>;
     type Outputs = (Data, Data, Data, Data);
     type Inputs<'a> = (
@@ -344,7 +347,7 @@ mod tests {
                     weights[chip * 128 + paired(d)] = gain(kind, chip, d);
                 }
             }
-            norms.push(HeadNorm {
+            norms.push(RmsNorm {
                 weight: HostTensor::<f32, m![{ Chips }, Head]>::from_vec(weights)
                     .to_hbm(&mut device.pdma)
                     .await
@@ -355,7 +358,7 @@ mod tests {
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-                head: PhantomData,
+                features: PhantomData,
             });
         }
         Qk {
@@ -394,7 +397,7 @@ mod tests {
             .await
             .unwrap();
         // A shared host image is replicated to the selected chips.
-        Positions { low, high }
+        (low, high)
     }
 
     async fn input(device: &mut Device, kind: usize, initialized: std::ops::Range<usize>) -> Data {

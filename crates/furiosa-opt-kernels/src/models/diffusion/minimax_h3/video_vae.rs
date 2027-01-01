@@ -22,7 +22,6 @@ use crate::functional::elementwise::mul;
 use crate::functional::embedding::scatter;
 pub use crate::functional::embedding::scatter::Run;
 use crate::modules::activation::SwiGlu;
-use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::{LayerNorm, RmsNorm};
 use crate::modules::{attention, elementwise, feedforward, linear, rotary};
 use crate::tensor::layout::Single;
@@ -160,18 +159,14 @@ pub type LayerState = ();
 
 /// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
 pub type Attention<C = Chips, X = Dram> = attention::Attention<
-    attention::Positioned<
-        attention::NormalizedQkv<
-            Projection<C, X>,
-            RmsNorm<HeadWidth, F32<EPSILON>, C, ()>,
-            RmsNorm<HeadWidth, F32<EPSILON>, C, ()>,
-        >,
-        First,
-    >,
-    Identity,
+    Projection<C, X>,
     Attend,
     Linear<AttentionWidth, Hidden, C, X>,
     "out_proj",
+    (),
+    (),
+    RmsNorm<HeadWidth, F32<EPSILON>, C, ()>,
+    RmsNorm<HeadWidth, F32<EPSILON>, C, ()>,
 >;
 
 /// Packed gate/up projection, BF16 SiLU then product, and the BF16 down projection.
@@ -375,8 +370,8 @@ impl<C: M> Module<(&Major<C>, &Major<C>, &Major<C>, (&Rotation<C>, &Visible<C>))
             (&Rotation<C>, &Visible<C>),
         ),
     ) -> Self::Output {
-        let query = mul(device, (query, rotation.halves()));
-        let key = mul(device, (key, rotation.halves()));
+        let query = mul(device, (query, [&rotation.0, &rotation.1]));
+        let key = mul(device, (key, [&rotation.0, &rotation.1]));
         let heads = [&query, &key, value];
         let head = PhantomData::<[HeadWidth; HeadWidth::SIZE]>;
         scaled_dot_product_attention(device, (heads, visible, SCALE, head))
@@ -612,16 +607,11 @@ impl<C: M> fmt::Debug for Context<C> {
 }
 
 /// Each layer borrows the tile's rotation and visibility for full attention.
-pub type LayerContext<'a, C = Chips> =
-    attention::Context<(), (), (&'a Rotation<C>, &'a Visible<C>)>;
+pub type LayerContext<'a, C = Chips> = ((), (), (&'a Rotation<C>, &'a Visible<C>));
 
 impl<C: M> Context<C> {
     /// Borrow the existing tile tables without transferring or duplicating them.
     pub fn layer(&self) -> LayerContext<'_, C> {
-        LayerContext {
-            positions: (),
-            write: (),
-            read: (&self.rotation, &self.visible),
-        }
+        ((), (), (&self.rotation, &self.visible))
     }
 }

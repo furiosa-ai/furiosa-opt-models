@@ -56,8 +56,10 @@ where
         loader.tree(&[], |loader| {
             let (fc1, fc2) = (loader.child("fc1"), loader.child("fc2"));
             Some(Self {
+                gate_proj: (),
                 fc1: fc1?,
                 activation: SwiGlu,
+                multiply: (),
                 fc2: fc2?,
             })
         })

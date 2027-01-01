@@ -72,8 +72,8 @@ These choices are types or values:
 
 - **Weight form:** a weight stored quantized is a [`Scaled`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization.rs), whose `Quantization` parameter says how its codes are restored to values, such as `Fp8Channel`, or `Nvfp4` with its scale applied `Early` or `Late`.
 - **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`functional/linear/dense.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/linear/dense.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/attention/strategy.rs) that attention takes as a parameter).
-- **Cache:** `Scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
-- **Placement:** a tensor's `Chip` mapping says which chips hold it. `ChipMap<N>` gives each of `N` chips a part or a copy of its own, and `AllReduce<N>` and `AllGather<N>` join them.
+- **Cache:** `functional::embedding::scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
+- **Placement:** a tensor's `Chip` mapping says which chips hold it. `ChipMap<N>` gives each of `N` chips a part or a copy of its own, and `all_reduce` and `all_gather` join them.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
 
 ## Traits beside `Module`
@@ -104,8 +104,8 @@ NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 `MistralForCausalLM` composes the generic `language::Decoder` and `transformer::PreNorm` from NeMo's sized leaves.
 It expands to this nesting:
 
-- `Readout`: `Normalized` over `Backbone`, then the head
-    - `Backbone`: the embedding, then an array of 40 layers
+- `Readout`: `Backbone` (embedding, layers and final norm), then the head
+    - `Backbone`: the embedding, an array of 40 layers, and the final norm
         - `PreNorm`: a `Residual` over attention, then a `Residual` over the gated MLP
 
 See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/mod.rs) and [`language/layers.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/language/layers.rs) for each level.
@@ -122,7 +122,7 @@ Each launch compiles the entry for its module and argument types, so a model add
 
 - **A module launched on more than one chip sets `Module::TOPOLOGY`,** which defaults to one chip of eight processing elements. Only the launched root's value counts, and `&M` passes its module's on.
 - **A tensor the module writes must arrive behind `&mut`.** `DeviceSend` binds a tensor behind `&` read-only.
-- **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, and the `Store` that moves its rows to HBM are modules of its tree.
+- **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, is a module of its tree.
 
 ## Weights and loading
 
@@ -133,7 +133,7 @@ A partial update is a `host::Storage` tree whose unchanged leaves are absent.
 - **The model and its weights are one type.** A tree is generic over its memory `X: Memory` ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Dram>` owns its leaves in HBM, and a call borrows it as `T<&Dram>`, which kernels run on.
 - **A stack of equal layers is one tree.** In `(Depth<N>, X)` each leaf holds its `N` layers in one tensor with `Depth<N>` outermost, and `Depth::layer` takes one of them, so a device loop indexes layers without a second tree type.
 - **Direct loads keep nothing on host.** `host::Storage -> device::Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
-- **A load names each field.** `Loader::tree` lists the children whose checkpoint names differ from their fields, such as `("attention", "attn")` ([`diffusion.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/modules/diffusion.rs)); every other field loads under its own name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/quantization/mod.rs).
+- **A load names each field.** `Loader::tree` lists the children whose checkpoint names differ from their fields, such as `("attention", "attn")` ([`diffusion/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/models/diffusion/mod.rs)); every other field loads under its own name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/quantization/mod.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
 - **Overwrites write in place; replacements share unchanged leaves.** [`transfer::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/transfer.rs) takes a partial `host::Storage` tree and writes present leaves in place, while `transfer::replace` builds a new tree that aliases untouched leaves zero-copy.

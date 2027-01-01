@@ -3,8 +3,7 @@
 use crate::Error;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
-use furiosa_opt_kernels::modules::normalization::{LayerNorm, RmsNorm};
+use furiosa_opt_kernels::modules::normalization::{LayerNorm, Replicated, RmsNorm};
 use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_kernels::tensor::{Ones, Parameter};
@@ -13,8 +12,8 @@ use std::marker::PhantomData;
 
 // RmsNorm
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, P: Load> Load
-    for RmsNorm<Width, F32<EPSILON>, Chips, P>
+impl<Width: AxisName, const E: usize, Chips: M, P: Load, const EPSILON: usize> Load
+    for RmsNorm<Width, F32<E>, Chips, P, EPSILON, ()>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(&[], Self::build)
@@ -56,10 +55,10 @@ impl<W: Load, C: M + 'static, E: M + 'static, const EPSILON: usize> Load
     }
 }
 
-// HeadNorm
+// Rotary-paired per-head RmsNorm
 
 impl<Head: AxisName, Chips: M + 'static, G, E, const EPSILON: usize, Rotated: AxisName> Load
-    for HeadNorm<Head, Chips, Source<f32, Chips, G>, Source<f32, Chips, E>, EPSILON, Rotated>
+    for RmsNorm<Head, Source<f32, Chips, E>, Chips, Source<f32, Chips, G>, EPSILON, (Rotated,)>
 where
     G: M + 'static,
     E: M + 'static,
@@ -81,7 +80,7 @@ where
             Ok(Self {
                 weight,
                 epsilon,
-                head: PhantomData,
+                features: PhantomData,
             })
         })
     }
@@ -89,13 +88,13 @@ where
 
 /// The gain in BF16, repeated for the heads that one pass norms, and an epsilon the kernel compiles.
 impl<Head, Chips, H, G, const BITS: usize, const EPSILON: usize, Rotated> Load
-    for HeadNorm<
+    for RmsNorm<
         Head,
+        F32<BITS>,
         Chips,
         Parameter<Replicated<Head>, H, Source<bf16, Chips, G>>,
-        F32<BITS>,
         EPSILON,
-        Rotated,
+        (Rotated,),
     >
 where
     Head: AxisName,
@@ -119,7 +118,7 @@ where
             Ok(Self {
                 weight: Parameter::new(weight),
                 epsilon: F32,
-                head: PhantomData,
+                features: PhantomData,
             })
         })
     }

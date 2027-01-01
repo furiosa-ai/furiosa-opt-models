@@ -7,7 +7,6 @@ use crate::functional::linear::fp8::TensorWeight;
 use crate::models::decoder::{self, Config, ProjectedHeads};
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::Add;
-use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
@@ -26,10 +25,11 @@ pub type MistralForCausalLM<
     Embedding<Vocabulary, Hidden>,
     [PreNorm<
         attention::Attention<
-            attention::Positioned<Qkv<D>, Rotary<Head, Head, D>>,
-            attention::KeyValue<Scatter, ()>,
+            Qkv<D>,
             decoder::Attend<Heads, Groups, Head, SCALE>,
             Scaled<QueryWidth, Hidden>,
+            "o_proj",
+            Rotary<Head, Head, D>,
         >,
         decoder::FeedForward<Scaled<Hidden, Intermediate>, Silu, Scaled<Intermediate, Hidden>>,
         Norm<Hidden, EPSILON>,

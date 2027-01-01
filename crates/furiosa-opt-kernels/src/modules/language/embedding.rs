@@ -1,55 +1,20 @@
-//! Input embeddings that add segment, position, condition or n-gram features to token embeddings.
+//! Token embedding tables.
 
 use crate::Module;
+use crate::functional::elementwise::mul;
 use crate::functional::embedding;
 use crate::functional::embedding::{Ids, Vectors};
 use crate::functional::normalization::{Blocked, Spread};
-use crate::modules::indexing::ByteOffset;
-use crate::tensor::{Parameter, layout::Packets, live::Live, memory::Transfer, prelude::*};
+use crate::primitives::{Transport, contramap};
+use crate::tensor::{
+    Parameter,
+    layout::{Packets, Single},
+    live::Live,
+    memory::Transfer,
+    prelude::*,
+};
 use std::borrow::Borrow;
 use std::marker::PhantomData;
-
-/// Adds a separately embedded condition to the input embedding; its children read under their own
-/// names.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct ConditionedEmbedding<Embedding, Condition, Add> {
-    pub embedding: Embedding,
-    pub condition: Condition,
-    pub add: Add,
-}
-
-impl<I, J, X, Y, O, Embedding, Condition, Add> Module<&(I, J)>
-    for ConditionedEmbedding<Embedding, Condition, Add>
-where
-    Embedding: for<'x> Module<&'x I, Output = X>,
-    Condition: for<'x> Module<&'x J, Output = Y>,
-    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, condition): &(I, J)) -> O {
-        let hidden = self.embedding.forward(&mut *device, input);
-        let condition = self.condition.forward(&mut *device, condition);
-        self.add.forward(device, (&hidden, &condition))
-    }
-}
-
-impl<I, J, X, Y, O, Embedding, Condition, Add> Module<(I, J)>
-    for ConditionedEmbedding<Embedding, Condition, Add>
-where
-    Embedding: Module<I, Output = X>,
-    Condition: Module<J, Output = Y>,
-    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, context): (I, J)) -> Self::Output {
-        let hidden = self.embedding.forward(&mut *device, input);
-        let condition = self.condition.forward(&mut *device, context);
-        self.add.forward(device, (&hidden, &condition))
-    }
-}
 
 /// Look up token features by token IDs.
 #[derive(DeviceSend, Transfer)]
@@ -84,7 +49,12 @@ where
     type Output = HbmTensor<bf16, Chips, m![Hidden]>;
 
     fn forward(&self, device: &mut Device, id: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
-        let offset = Module::forward(&ByteOffset::<bf16, m![Hidden]>::default(), &mut *device, id);
+        let stride = const { (Hidden::SIZE * bf16::BITS / 8) as i32 };
+        let offset = mul(&mut *device, (id, stride));
+        let offset = contramap::<HbmTensor<i32, Chips, m![Single]>, { Transport::Tdma }, (), _>(
+            &mut *device,
+            &offset,
+        );
         embedding::embedding(device, (&offset, self.weight.borrow()))
     }
 }

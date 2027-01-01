@@ -34,9 +34,12 @@ mod tests {
     use crate::Module;
     use crate::functional::attention::Rows;
     use crate::functional::normalization::tests::random;
-    use crate::modules::normalization::head::HeadNorm;
+    use crate::modules::normalization::RmsNorm;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
+
+    type HeadNorm<H> =
+        RmsNorm<H, HbmTensor<f32, m![1], m![1]>, m![1], HbmTensor<f32, m![1], m![H]>>;
 
     struct Fixture;
 
@@ -73,7 +76,7 @@ mod tests {
                 .iter()
                 .map(|v| v.to_f32())
                 .collect();
-            let norm: HeadNorm<Head> = HeadNorm {
+            let norm: HeadNorm<Head> = RmsNorm {
                 weight: HostTensor::<f32, m![Head]>::from_vec(weight.clone())
                     .to_hbm(&mut device.pdma)
                     .await
@@ -82,7 +85,7 @@ mod tests {
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-                head: PhantomData,
+                features: PhantomData,
             };
             let input = HostTensor::<bf16, m![Count, Width]>::from_vec(inputs.clone())
                 .to_hbm::<m![1], m![Count, Width]>(&mut device.pdma)

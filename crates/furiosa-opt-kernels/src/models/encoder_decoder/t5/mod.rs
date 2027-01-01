@@ -7,7 +7,6 @@
 
 use crate::functional::linear::affine::{Inputs, Outputs};
 use crate::modules::elementwise::Multiply;
-use crate::modules::feedforward::glu::Glu;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::{feedforward, language, linear, multimodal};
 use crate::tensor::memory::Ids;
@@ -49,8 +48,15 @@ pub type Norm<Width> = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<f32, m![1], 
 pub type Dense<Width, Inner, A> = feedforward::Mlp<Linear<Width, Inner>, A, Linear<Inner, Width>>;
 
 /// Feed-forward branch multiplying activated gate and up-projection features.
-pub type Gated<Width, Inner, A> =
-    Glu<Linear<Width, Inner>, A, Linear<Width, Inner>, Multiply, Linear<Inner, Width>>;
+pub type Gated<Width, Inner, A> = feedforward::Mlp<
+    Linear<Width, Inner>,
+    A,
+    Linear<Inner, Width>,
+    Linear<Width, Inner>,
+    Multiply,
+    "up_proj",
+    "down_proj",
+>;
 
 /// Additive query/key attention mask, with blocked entries set to negative infinity.
 pub type Mask<Queries, Keys = Queries> = HbmTensor<f32, m![1], m![Queries, Keys]>;

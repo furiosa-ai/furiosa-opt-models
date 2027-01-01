@@ -1,25 +1,40 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
+use crate::functional::linear::{self, linear};
+use crate::modules::elementwise::Multiply;
 use crate::tensor::memory::Transfer;
 use crate::tensor::prelude::{Device, DeviceSend};
 
 pub mod experts;
-pub mod glu;
 pub mod moe;
 
-/// Projects hidden values up, applies an activation and projects back down; a gated unit's gate and
-/// up values are both `fc1`'s.
+/// Projects hidden values up, applies an activation and projects back down; with a `Gate` branch
+/// and [`Multiply`], computes `fc2(activation(gate_proj(x)) * fc1(x))`.
 #[derive(Clone, DeviceSend, Transfer)]
 #[transfer(manual)]
-pub struct Mlp<Up, Activation, Down> {
+pub struct Mlp<
+    Up,
+    Activation,
+    Down,
+    Gate = (),
+    Product = (),
+    const UP: &'static str = "fc1",
+    const DOWN: &'static str = "fc2",
+> {
+    pub gate_proj: Gate,
+    #[transfer(name = UP)]
     pub fc1: Up,
     #[transfer(flatten)]
     pub activation: Activation,
+    #[transfer(flatten)]
+    pub multiply: Product,
+    #[transfer(name = DOWN)]
     pub fc2: Down,
 }
 
-impl<I, Y, Z, O, Up, Activation, Down> Module<I> for Mlp<Up, Activation, Down>
+impl<I, Y, Z, O, Up, Activation, Down, const UP: &'static str, const DOWN: &'static str> Module<I>
+    for Mlp<Up, Activation, Down, (), (), UP, DOWN>
 where
     Up: Module<I, Output = Y>,
     Activation: for<'y> Module<&'y Y, Output = Z>,
@@ -34,22 +49,45 @@ where
     }
 }
 
-/// Selects experts from the input and combines their outputs with routing probabilities.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct Routed<Router, Experts, Weighting> {
-    /// Produces expert indices and their routing probabilities.
-    pub router: Router,
-    /// Evaluates the experts selected by the router.
-    pub experts: Experts,
-    /// Combines expert outputs using the routing probabilities.
-    pub weight: Weighting,
+impl<
+    'x,
+    X,
+    G,
+    A,
+    U,
+    P,
+    O,
+    Gate,
+    Activation,
+    Up,
+    Down,
+    const UP: &'static str,
+    const DOWN: &'static str,
+> Module<&'x X> for Mlp<Up, Activation, Down, Gate, Multiply, UP, DOWN>
+where
+    Gate: Module<&'x X, Output = G>,
+    Activation: for<'g> Module<&'g G, Output = A>,
+    Up: Module<&'x X, Output = U>,
+    Multiply: for<'y> Module<(&'y A, &'y U), Output = P>,
+    Down: for<'p> Module<&'p P, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: &'x X) -> O {
+        let gate = self.gate_proj.forward(&mut *device, input);
+        let gate = self.activation.forward(&mut *device, &gate);
+        let up = self.fc1.forward(&mut *device, input);
+        let prod = self.multiply.forward(&mut *device, (&gate, &up));
+        self.fc2.forward(device, &prod)
+    }
 }
 
-/// A gated MLP whose projections use caller-supplied expert indices.
+/// A gated MLP whose projections use caller-supplied or routed expert indices.
 #[derive(DeviceSend, Transfer)]
 #[transfer(flatten)]
-pub struct ExpertMlp<Gate, Activation, Up, Multiply, Down> {
+pub struct ExpertMlp<Gate, Activation, Up, Product, Down, Router = ()> {
+    /// Produces expert indices and routing probabilities, or `()` when caller-supplied.
+    pub router: Router,
     /// Indexed projection supplying the gate values.
     pub gate: Gate,
     /// Nonlinearity on the gate branch.
@@ -57,18 +95,18 @@ pub struct ExpertMlp<Gate, Activation, Up, Multiply, Down> {
     /// Indexed projection of the same hidden input.
     pub up: Up,
     /// Elementwise product of the gate and up branches.
-    pub multiply: Multiply,
+    pub multiply: Product,
     /// Indexed projection back into the output feature space.
     pub down: Down,
 }
 
-impl<X, I, Y, Z, V, W, O, Gate, Activation, Up, Multiply, Down> Module<(&X, &I)>
-    for ExpertMlp<Gate, Activation, Up, Multiply, Down>
+impl<X, I, Y, Z, V, W, O, Gate, Activation, Up, Product, Down> Module<(&X, &I)>
+    for ExpertMlp<Gate, Activation, Up, Product, Down, ()>
 where
     Gate: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
     Activation: for<'x> Module<&'x Y, Output = Z>,
     Up: for<'a, 'b> Module<(&'a X, &'b I), Output = V>,
-    Multiply: for<'a, 'b> Module<(&'a Z, &'b V), Output = W>,
+    Product: for<'a, 'b> Module<(&'a Z, &'b V), Output = W>,
     Down: for<'a, 'b> Module<(&'a W, &'b I), Output = O>,
 {
     type Output = O;
@@ -82,17 +120,26 @@ where
     }
 }
 
-impl<X, I, P, Y, O, Router, Experts, Weighting> Module<&X> for Routed<Router, Experts, Weighting>
+impl<X, I, P, Y, Z, V, W, E, O, Gate, Activation, Up, Product, Down, Router> Module<&X>
+    for ExpertMlp<Gate, Activation, Up, Product, Down, Router>
 where
     Router: for<'x> Module<&'x X, Output = (I, P)>,
-    Experts: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
-    Weighting: for<'a, 'b> Module<(&'a Y, &'b P), Output = O>,
+    Gate: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
+    Activation: for<'x> Module<&'x Y, Output = Z>,
+    Up: for<'a, 'b> Module<(&'a X, &'b I), Output = V>,
+    Product: for<'a, 'b> Module<(&'a Z, &'b V), Output = W>,
+    Down: for<'a, 'b> Module<(&'a W, &'b I), Output = E>,
+    for<'a> (&'a E, &'a P, &'a ()): linear::Linear<Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &X) -> O {
         let (indices, probabilities) = self.router.forward(&mut *device, input);
-        let experts = self.experts.forward(&mut *device, (input, &indices));
-        self.weight.forward(device, (&experts, &probabilities))
+        let gate = self.gate.forward(&mut *device, (input, &indices));
+        let gate = self.activation.forward(&mut *device, &gate);
+        let up = self.up.forward(&mut *device, (input, &indices));
+        let hidden = self.multiply.forward(&mut *device, (&gate, &up));
+        let experts = self.down.forward(&mut *device, (&hidden, &indices));
+        linear(device, (&experts, &probabilities, &()))
     }
 }

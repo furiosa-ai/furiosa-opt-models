@@ -232,15 +232,15 @@ pub fn normalize<R: AxisName, K: AxisName, C: M>(
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::collective::ChipMap;
-    use crate::functional::linear::experts;
+    use crate::functional::collective::{ChipMap, all_reduce};
+    use crate::functional::linear::{experts, linear};
     use crate::functional::normalization::tests::random;
     use crate::models::decoder::mixtral::Renormalize;
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::Multiply;
     use crate::modules::feedforward::ExpertMlp;
     use crate::modules::feedforward::experts::Experts as Bank;
-    use crate::modules::feedforward::moe::{Reduce, TopK};
+    use crate::modules::feedforward::moe::TopK;
     use crate::tensor::live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -333,7 +333,7 @@ mod tests {
         rows: &experts::Rows<Rows, Selected, Hidden>,
         probabilities: &Probabilities<Rows, Selected>,
     ) -> HbmTensor<bf16, Chip, m![Rows, Hidden]> {
-        Reduce::<1>.forward(device, (rows, probabilities))
+        linear(device, (rows, probabilities, &()))
     }
 
     /// Row `row`'s logits: random rows, and rows whose largest logits tie, of either sign and
@@ -507,29 +507,7 @@ mod tests {
 
     // # Expert parallelism
 
-    /// A MoE block of `L` experts a chip on the `N` chips of `C`: route, project, weight and sum.
-    fn block<const L: usize, const N: usize, C: M>(
-        device: &mut Device,
-        router: &TopK<Total, Picked, C>,
-        mlp: &Mlp<L, C>,
-        logits: &HbmTensor<bf16, C, m![Eight, Total]>,
-        input: &HbmTensor<bf16, C, m![Eight, Model]>,
-    ) -> HbmTensor<bf16, C, m![Eight, Model]>
-    where
-        Reduce<N>: for<'x> Module<
-                (
-                    &'x experts::Rows<Eight, Picked, Model, C>,
-                    &'x Probabilities<Eight, Picked, C>,
-                ),
-                Output = HbmTensor<bf16, C, m![Eight, Model]>,
-            >,
-    {
-        let (indices, probabilities) = router.forward(&mut *device, logits);
-        let probabilities = Renormalize.forward(&mut *device, probabilities);
-        let rows = mlp.forward(&mut *device, (input, &indices));
-        Reduce::<N>.forward(device, (&rows, &probabilities))
-    }
-
+    /// A MoE block of `L` experts a chip on one chip: route, project, weight and sum.
     #[device(chip = 1)]
     fn one(
         device: &mut Device,
@@ -538,7 +516,25 @@ mod tests {
         logits: &HbmTensor<bf16, Chip, m![Eight, Total]>,
         input: &HbmTensor<bf16, Chip, m![Eight, Model]>,
     ) -> HbmTensor<bf16, Chip, m![Eight, Model]> {
-        block::<8, 1, _>(device, router, mlp, logits, input)
+        let (indices, probabilities) = router.forward(&mut *device, logits);
+        let probabilities = Renormalize.forward(&mut *device, probabilities);
+        let rows = mlp.forward(&mut *device, (input, &indices));
+        linear(device, (&rows, &probabilities, &()))
+    }
+
+    /// A MoE block of `L` experts a chip on the `N` chips of `ChipMap<N>`.
+    fn block_sharded<const L: usize, const N: usize>(
+        device: &mut Device,
+        router: &TopK<Total, Picked, ChipMap<N>>,
+        mlp: &Mlp<L, ChipMap<N>>,
+        logits: &HbmTensor<bf16, ChipMap<N>, m![Eight, Total]>,
+        input: &HbmTensor<bf16, ChipMap<N>, m![Eight, Model]>,
+    ) -> HbmTensor<bf16, ChipMap<N>, m![Eight, Model]> {
+        let (indices, probabilities) = router.forward(&mut *device, logits);
+        let probabilities = Renormalize.forward(&mut *device, probabilities);
+        let rows = mlp.forward(&mut *device, (input, &indices));
+        let rows = all_reduce(&mut *device, &rows);
+        linear(device, (&rows, &probabilities, &()))
     }
 
     #[device(chip = 2)]
@@ -549,7 +545,7 @@ mod tests {
         logits: &HbmTensor<bf16, Chips<2>, m![Eight, Total]>,
         input: &HbmTensor<bf16, Chips<2>, m![Eight, Model]>,
     ) -> HbmTensor<bf16, Chips<2>, m![Eight, Model]> {
-        block::<4, 2, _>(device, router, mlp, logits, input)
+        block_sharded::<4, 2>(device, router, mlp, logits, input)
     }
 
     #[device(chip = 4)]
@@ -560,7 +556,7 @@ mod tests {
         logits: &HbmTensor<bf16, Chips<4>, m![Eight, Total]>,
         input: &HbmTensor<bf16, Chips<4>, m![Eight, Model]>,
     ) -> HbmTensor<bf16, Chips<4>, m![Eight, Model]> {
-        block::<2, 4, _>(device, router, mlp, logits, input)
+        block_sharded::<2, 4>(device, router, mlp, logits, input)
     }
 
     /// `values` on every chip of `C`, a copy each.
@@ -610,6 +606,7 @@ mod tests {
         let ranks: Vec<i32> = (0..Total::SIZE as i32).rev().collect();
         let router = TopK::new(replicated::<i32, C, m![Total]>(device, &ranks).await);
         let mlp = ExpertMlp {
+            router: (),
             gate: bank::<L, C, Wide, Model>(device, &values.gate).await,
             activation: Silu,
             up: bank::<L, C, Wide, Model>(device, &values.up).await,
@@ -674,7 +671,8 @@ mod tests {
         rows: &experts::Rows<Eight, Picked, Model, Chips<2>>,
         probabilities: &Probabilities<Eight, Picked, Chips<2>>,
     ) -> HbmTensor<bf16, Chips<2>, m![Eight, Model]> {
-        Reduce::<2>.forward(device, (rows, probabilities))
+        let rows = all_reduce(&mut *device, rows);
+        linear(device, (&rows, probabilities, &()))
     }
 
     /// A split set's weighted rows fold on every chip in choice order, as one chip folds them, where
