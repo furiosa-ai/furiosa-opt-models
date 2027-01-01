@@ -11,9 +11,7 @@ use crate::models::{parameters, submit, typed};
 use crate::rotary::{PairFrequencies, turns};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
-use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
-use furiosa_opt_kernels::models::decoder::{BlockIndex, Input, PADDING_BIAS, muse_glimmer};
+use furiosa_opt_kernels::models::decoder::{BlockIndex, Input, PADDING_BIAS, gemma4, muse_glimmer};
 use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
@@ -27,6 +25,9 @@ use std::sync::Arc;
 // ponytail: masks as words of the whole context; build them on the device to take longer calls.
 const ROWS: usize = 256;
 
+/// Keys a window of cached positions holds.
+const KEYS: usize = BlockIndex::SIZE * Block::SIZE;
+
 /// Rows that attend together at most; a launch reads the arrays of every pass its rows reach, whole.
 const PASS: usize = 16;
 
@@ -35,12 +36,14 @@ fn held<R: AxisName>(rows: usize) -> usize {
     rows.next_multiple_of(PASS).min(R::SIZE)
 }
 
-/// The arrays of [`Reads`] for `rows`, each a position and its request's blocks, whose layers cache
-/// `K` heads of `H` features and attend `window` positions, the row's own among them.
-fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName>(
+/// What `rows`, each a position and its request's blocks, read of layers that cache `K` heads of `H`
+/// features: each one's slot, then the blocks, their counts and the mask of the `window` positions it
+/// attends, its own among them, then the most windows after its first that a row of each `P` attends.
+fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName, P: AxisName>(
     rows: &[(usize, &[u32])],
     window: usize,
-) -> [(Vec<i32>, usize); 5] {
+) -> [Array; 5] {
+    const { assert!(PASS.is_multiple_of(P::SIZE)) };
     let (blocks, keys) = (W::SIZE * BlockIndex::SIZE, W::SIZE * KEYS);
     let block = |id: u32| (id as usize * Blocks::<K, H>::BLOCK_BYTES) as i32;
     let count = held::<R>(rows.len());
@@ -48,7 +51,7 @@ fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName>(
     let mut table = vec![0; count * blocks];
     let mut lengths = vec![0; count * W::SIZE];
     let mut bias = vec![PADDING_BIAS.to_bits() as i32; count * keys];
-    let mut rest = vec![0; count];
+    let mut longest = vec![0; count / P::SIZE];
     for (at, &(position, ids)) in rows.iter().enumerate() {
         let (own, offset) = (position / Block::SIZE, position % Block::SIZE);
         slots[at] = block(ids[own]) + (offset * Blocks::<K, H>::ROW_BYTES) as i32;
@@ -63,26 +66,12 @@ fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName>(
         }
         let start = first / Block::SIZE * Block::SIZE;
         bias[at * keys..][first - start..=position - start].fill(0);
-        rest[at] = ((held.len() - 1) / BlockIndex::SIZE) as i32;
+        let rest = ((held.len() - 1) / BlockIndex::SIZE) as i32;
+        longest[at / P::SIZE] = rest.max(longest[at / P::SIZE]);
     }
-    [slots, table, lengths, bias, rest].map(|values| {
-        let words = values.len() / count * R::SIZE;
+    [slots, table, lengths, bias, longest].map(|values| {
+        let words = values.len() * R::SIZE / count;
         (values, words)
-    })
-}
-
-/// The next five of `views` as one group's [`Reads`].
-fn bind<W: AxisName, R: AxisName>(
-    views: &mut dyn Iterator<Item = HbmBuffer>,
-) -> Result<Reads<W, R>, Error> {
-    let mut views = views;
-    let mut next = || ArrayPack::next_view(&mut views);
-    Ok(Reads {
-        slots: alias(&next()?, ..)?,
-        blocks: alias(&next()?, ..)?,
-        lengths: alias(&next()?, ..)?,
-        bias: alias(&next()?, ..)?,
-        rest: alias(&next()?, ..)?,
     })
 }
 
@@ -108,13 +97,13 @@ fn rotation<Rotated: AxisName, R: AxisName>(
     })
 }
 
-/// What a call of a sliding group of `S` layers and a full one of `F` holds, whose blocks are of
-/// `block_bytes` each and whose rows attend `window` positions and `FullWindows` windows.
+/// What a call of a sliding and a full group of layers holds, at `positions` among them all, whose
+/// blocks are of `block_bytes` each and whose rows attend `window` positions and `FullWindows` windows.
 fn limits<FullWindows: AxisName, const S: usize, const F: usize>(
+    (sliding, full): ([usize; S], [usize; F]),
     window: usize,
     block_bytes: [usize; 2],
 ) -> Limits {
-    let (sliding, full) = Layers::<[(); S], [(); F]>::POSITIONS;
     let [own, global] = block_bytes;
     Limits {
         window: FullWindows::SIZE * KEYS,
@@ -129,8 +118,8 @@ fn limits<FullWindows: AxisName, const S: usize, const F: usize>(
 }
 
 /// The launches of a call whose rows rotate by each of `frequencies` in turn and read the arrays that
-/// `reads` makes of a launch's rows, one for each group, then their [`passes`].
-fn stage<R: AxisName, Own: AxisName, Global: AxisName>(
+/// `reads` makes of a launch's rows, one for each group.
+fn stage<R: AxisName>(
     packed: &Packed<'_>,
     frequencies: &[&[f32]],
     reads: [fn(&[(usize, &[u32])]) -> [Array; 5]; 2],
@@ -162,31 +151,26 @@ fn stage<R: AxisName, Own: AxisName, Global: AxisName>(
                     .collect();
                 reads(&rows)
             });
-            let mut arrays: Vec<_> = [(vec![0; R::SIZE], R::SIZE), (vec![runs.len() as i32], 1)]
+            let arrays = [(vec![0; R::SIZE], R::SIZE), (vec![runs.len() as i32], 1)]
                 .into_iter()
                 .chain(rotations)
                 .chain(reads)
                 .collect();
-            arrays.extend(passes::<R, Own, Global>(&arrays));
             let call = (runs.iter()).map(|(at, range)| requests[*at].rows.start + range.start);
             packed.launch(arrays, runs.to_vec(), packed.kept(call))
         })
         .collect()
 }
 
-/// Runs the call of `metadata` by launches of `kernel`, which bind their rotations by `rotations` and
-/// make their operands of what the rows read and the views left by `operands`.
-fn serve<Kernel, Attn, Rotations, R, SH, SD, SW, FH, FD, FW, const S: usize, const F: usize>(
+/// Runs the call of `metadata` by launches of `kernel`, whose attention reads what `operands` makes of
+/// the views of a launch's arrays.
+fn serve<Kernel, Attn, R, SH, SD, FH, FD, const S: usize, const F: usize>(
     kernel: &Kernel,
     device: &mut Device,
     ids: &HbmBuffer,
     metadata: &Metadata,
     caches: &mut [&mut Cache],
-    rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<Rotations, Error>,
-    operands: fn(
-        rows::Operands<Rotations, SW, FW, R>,
-        &mut dyn Iterator<Item = HbmBuffer>,
-    ) -> Result<Attn, Error>,
+    operands: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<Attn, Error>,
 ) -> Result<Tensor, Error>
 where
     Kernel: DeviceSend
@@ -201,10 +185,8 @@ where
     R: AxisName,
     SH: AxisName,
     SD: AxisName,
-    SW: AxisName,
     FH: AxisName,
     FD: AxisName,
-    FW: AxisName,
     [Blocks<SH, SD>; S]: Send + Sync + 'static,
     [Blocks<FH, FD>; F]: Send + Sync + 'static,
 {
@@ -215,37 +197,15 @@ where
     let full = full.blocks_mut(layers::<FH, FD, F>)?;
     metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
         let live = alias(&ArrayPack::next_view(&mut views)?, ..)?;
-        let rows = rows::Operands {
-            rotation: rotations(views)?,
-            sliding: bind(views)?,
-            full: bind(views)?,
-        };
         let input = Input {
             tokens: alias(tokens, ..)?,
             live,
-            attention: operands(rows, views)?,
+            attention: operands(views)?,
         };
         let mut chosen: HbmTensor<i32, Chip, m![R]> = DeviceOutput::alloc(device)?;
         let args = (&input, (&mut *sliding, &mut *full));
         submit(device, kernel, args, &mut chosen)?;
         Ok(chosen.into_buffer())
-    })
-}
-
-/// The most windows after its first that a row of each pass attends, of both groups that `arrays`
-/// end with, for a launch of `R` rows whose passes are of `Own` rows and of `Global`.
-fn passes<R: AxisName, Own: AxisName, Global: AxisName>(arrays: &[Array]) -> [Array; 2] {
-    const { assert!(PASS.is_multiple_of(Own::SIZE) && PASS.is_multiple_of(Global::SIZE)) };
-    let [.., (own, _), _, _, _, _, (global, _)] = arrays else {
-        unreachable!("a launch reads the arrays of both groups");
-    };
-    [(own, Own::SIZE), (global, Global::SIZE)].map(|(rest, rows)| {
-        let mut longest: Vec<_> = (rest.chunks(rows))
-            .map(|pass| pass.iter().copied().max().unwrap_or(0))
-            .collect();
-        let passes = R::SIZE / rows;
-        longest.resize(passes, 0);
-        (longest, passes)
     })
 }
 
@@ -269,9 +229,21 @@ impl Entry {
             >,
     {
         use muse_glimmer::{
-            Batch, FULL, FullWindows, Head, KvHeads, Operands, Pass, SLIDING, SlidingWindows,
-            THETA, WINDOW,
+            Batch, FULL, FullWindows, Head, KvHeads, Layers, Operands, Pass, Reads, SLIDING,
+            SlidingWindows, THETA, WINDOW,
         };
+        fn bind<W: AxisName>(
+            mut views: &mut dyn Iterator<Item = HbmBuffer>,
+        ) -> Result<Reads<W>, Error> {
+            let mut next = || ArrayPack::next_view(&mut views);
+            Ok(Reads {
+                slots: alias(&next()?, ..)?,
+                blocks: alias(&next()?, ..)?,
+                lengths: alias(&next()?, ..)?,
+                bias: alias(&next()?, ..)?,
+                longest: alias(&next()?, ..)?,
+            })
+        }
         Self {
             architecture,
             size,
@@ -283,41 +255,32 @@ impl Entry {
                 kv_cache: Dtype::Bf16,
                 adapter: None,
                 limits: |_| {
+                    let positions = Layers::<[(); SLIDING], [(); FULL]>::POSITIONS;
                     let bytes = Blocks::<KvHeads, Head>::BLOCK_BYTES;
-                    limits::<FullWindows, SLIDING, FULL>(WINDOW, [bytes; 2])
+                    limits::<FullWindows, _, _>(positions, WINDOW, [bytes; 2])
                 },
                 pack: |packed, _| {
                     let pairs = PairFrequencies::<Head>::unscaled::<Head>(THETA)?;
                     let reads = [
                         |rows: &[(usize, &[u32])]| {
-                            reads::<KvHeads, Head, SlidingWindows, Batch>(rows, WINDOW)
+                            reads::<KvHeads, Head, SlidingWindows, Batch, Pass>(rows, WINDOW)
                         },
                         |rows: &[(usize, &[u32])]| {
-                            reads::<KvHeads, Head, FullWindows, Batch>(rows, usize::MAX)
+                            reads::<KvHeads, Head, FullWindows, Batch, Pass>(rows, usize::MAX)
                         },
                     ];
-                    Ok(stage::<Batch, Pass, Pass>(packed, &[pairs.pairs()], reads))
+                    Ok(stage::<Batch>(packed, &[pairs.pairs()], reads))
                 },
                 ops: const { &parameters::Ops::tree::<K, ()>() },
                 forward: |parameters, device, ids, metadata, caches| {
                     let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
-                    serve(
-                        kernel,
-                        device,
-                        ids,
-                        metadata,
-                        caches,
-                        rotation,
-                        |rows, mut views| {
-                            let mut longest = || {
-                                alias(&ArrayPack::next_view(&mut views)?, ..).map_err(Error::from)
-                            };
-                            Ok(Operands {
-                                rows,
-                                longest: [longest()?, longest()?],
-                            })
-                        },
-                    )
+                    serve(kernel, device, ids, metadata, caches, |views| {
+                        Ok(Operands {
+                            rotation: rotation(views)?,
+                            sliding: bind(views)?,
+                            full: bind(views)?,
+                        })
+                    })
                 },
             },
         }
@@ -342,9 +305,21 @@ impl Entry {
             >,
     {
         use gemma4::{
-            Batch, FULL, FullPass, Operands, Rotations, SLIDING, SlidingPass, THETA, WINDOW, full,
-            sliding,
+            Batch, FULL, FullPass, Layers, Operands, Reads, Rotations, SLIDING, SlidingPass, THETA,
+            WINDOW, full, sliding,
         };
+        fn bind<W: AxisName, P: AxisName>(
+            mut views: &mut dyn Iterator<Item = HbmBuffer>,
+        ) -> Result<Reads<W, P>, Error> {
+            let mut next = || ArrayPack::next_view(&mut views);
+            Ok(Reads {
+                slots: alias(&next()?, ..)?,
+                blocks: alias(&next()?, ..)?,
+                lengths: alias(&next()?, ..)?,
+                bias: alias(&next()?, ..)?,
+                longest: alias(&next()?, ..)?,
+            })
+        }
         Self {
             architecture,
             size,
@@ -360,7 +335,8 @@ impl Entry {
                         Blocks::<sliding::Heads, sliding::Head>::BLOCK_BYTES,
                         Blocks::<full::Heads, full::Head>::BLOCK_BYTES,
                     ];
-                    limits::<full::Windows, SLIDING, FULL>(WINDOW, bytes)
+                    let positions = Layers::<[(); SLIDING], [(); FULL]>::POSITIONS;
+                    limits::<full::Windows, _, _>(positions, WINDOW, bytes)
                 },
                 pack: |packed, _| {
                     let [own, global] = THETA;
@@ -368,42 +344,37 @@ impl Entry {
                     let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
                     let reads = [
                         |rows: &[(usize, &[u32])]| {
-                            reads::<sliding::Heads, sliding::Head, sliding::Windows, Batch>(
-                                rows, WINDOW,
-                            )
+                            reads::<
+                                sliding::Heads,
+                                sliding::Head,
+                                sliding::Windows,
+                                Batch,
+                                SlidingPass,
+                            >(rows, WINDOW)
                         },
                         |rows: &[(usize, &[u32])]| {
-                            reads::<full::Heads, full::Head, full::Windows, Batch>(rows, usize::MAX)
+                            reads::<full::Heads, full::Head, full::Windows, Batch, FullPass>(
+                                rows,
+                                usize::MAX,
+                            )
                         },
                     ];
                     let pairs = [own.pairs(), global.pairs()];
-                    Ok(stage::<Batch, SlidingPass, FullPass>(packed, &pairs, reads))
+                    Ok(stage::<Batch>(packed, &pairs, reads))
                 },
                 ops: const { &parameters::Ops::tree::<K, ()>() },
                 forward: |parameters, device, ids, metadata, caches| {
                     let (kernel, _) = typed::<(K, Arc<()>)>(parameters);
-                    serve(
-                        kernel,
-                        device,
-                        ids,
-                        metadata,
-                        caches,
-                        |views| {
-                            Ok(Rotations {
+                    serve(kernel, device, ids, metadata, caches, |views| {
+                        Ok(Operands {
+                            rotation: Rotations {
                                 sliding: rotation(views)?,
                                 full: rotation(views)?,
-                            })
-                        },
-                        |rows, mut views| {
-                            Ok(Operands {
-                                rows,
-                                longest: (
-                                    alias(&ArrayPack::next_view(&mut views)?, ..)?,
-                                    alias(&ArrayPack::next_view(&mut views)?, ..)?,
-                                ),
-                            })
-                        },
-                    )
+                            },
+                            sliding: bind(views)?,
+                            full: bind(views)?,
+                        })
+                    })
                 },
             },
         }
@@ -413,11 +384,11 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-        Head, KvHeads, SlidingWindows, WINDOW,
+        Batch, Head, KvHeads, Pass, SlidingWindows, WINDOW,
     };
 
     use super::*;
-    use furiosa_opt_kernels::models::decoder::rows::Capacity;
+    use furiosa_opt_kernels::tensor::layout::{Eight, Single};
 
     /// A row reads exactly the positions of its window, through the blocks that hold them.
     #[test]
@@ -426,16 +397,16 @@ mod tests {
         let stride = Blocks::<KvHeads, Head>::BLOCK_BYTES as i32;
         for position in [0, 15, 16, 511, 512, WINDOW - 1, WINDOW, WINDOW + 7, 3000] {
             let rows = [(0, &ids[..]), (position, &ids[..])];
-            let [slots, table, lengths, bias, rest] =
-                reads::<KvHeads, Head, SlidingWindows, Capacity>(&rows, WINDOW)
+            let [slots, table, lengths, bias, longest] =
+                reads::<KvHeads, Head, SlidingWindows, Eight, Single>(&rows, WINDOW)
                     .map(|(values, _)| values);
-            let row = |values: &[i32]| values[values.len() / Capacity::SIZE..].to_vec();
+            let row = |values: &[i32]| values[values.len() / Eight::SIZE..].to_vec();
             let (table, lengths, bias) = (row(&table), row(&lengths), row(&bias));
             let seen: Vec<usize> = (0..SlidingWindows::SIZE * KEYS)
                 .filter(|&key| bias[key] == 0)
                 .map(|key| {
                     let (window, block) = (key / KEYS, key / Block::SIZE);
-                    assert!(window as i32 <= rest[1]);
+                    assert!(window as i32 <= longest[1]);
                     assert!(((block % BlockIndex::SIZE) as i32) < lengths[window]);
                     let id = (table[block] / stride) as usize;
                     (1000 - id) * Block::SIZE + key % Block::SIZE
@@ -452,23 +423,20 @@ mod tests {
     /// A launch holds whole passes of its rows, and the longest history of each.
     #[test]
     fn packs_the_passes_its_rows_reach() {
-        type Batch = muse_glimmer::Batch;
         let ids: Vec<u32> = (0..200).collect();
         for (rows, count) in [(1, 16), (16, 16), (17, 32), (64, 64)] {
             let mut rows = vec![(0, &ids[..]); rows];
             rows.last_mut().unwrap().0 = WINDOW - 1;
             let last = (rows.len() - 1) / PASS;
-            let arrays = reads::<KvHeads, Head, SlidingWindows, Batch>(&rows, WINDOW);
+            let [arrays @ .., (longest, passes)] =
+                reads::<KvHeads, Head, SlidingWindows, Batch, Pass>(&rows, WINDOW);
             for (values, words) in &arrays {
                 assert_eq!(values.len() * Batch::SIZE, words * count);
             }
-            let arrays = [arrays.clone(), arrays].concat();
-            let mut expected = vec![0; Batch::SIZE / PASS];
+            assert_eq!(passes, Batch::SIZE / PASS);
+            let mut expected = vec![0; count / PASS];
             expected[last] = (WINDOW / KEYS) as i32 - 1;
-            type Pass = muse_glimmer::Pass;
-            for (longest, _) in passes::<Batch, Pass, Pass>(&arrays) {
-                assert_eq!(longest, expected);
-            }
+            assert_eq!(longest, expected);
         }
     }
 }

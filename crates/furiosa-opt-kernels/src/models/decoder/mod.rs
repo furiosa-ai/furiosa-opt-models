@@ -48,7 +48,6 @@ pub mod muse_glimmer;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
-pub mod rows;
 
 axes![KvHeads = 8, Head = 128, Chunks = 80];
 

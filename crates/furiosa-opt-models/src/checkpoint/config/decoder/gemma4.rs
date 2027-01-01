@@ -1,13 +1,13 @@
 //! What the config of a Gemma 4 checkpoint must declare.
 
-use super::{Compiled, Fields, KEYS, Rope};
+use super::{Compiled, Fields, Rope};
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::common::{language::language, projections::Projections};
 use crate::checkpoint::config::{fixed, parse};
 use furiosa_opt_kernels::models::decoder::gemma4::{
-    FEED_FORWARD, FULL, Hidden, Intermediate, PERIOD, Queries, SLIDING, THETA, Vocabulary, WINDOW,
-    full, sliding,
+    FEED_FORWARD, FULL, Hidden, Intermediate, Keys, PERIOD, Queries, SLIDING, THETA, Vocabulary,
+    WINDOW, full, sliding,
 };
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
@@ -51,7 +51,7 @@ pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
             layers: SLIDING + FULL,
             period: PERIOD,
             window: WINDOW,
-            positions: full::Windows::SIZE * KEYS,
+            positions: full::Windows::SIZE * Keys::SIZE,
             epsilon: 1e-6,
             activation: "gelu_pytorch_tanh",
             tied: true,

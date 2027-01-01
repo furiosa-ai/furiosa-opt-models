@@ -144,6 +144,7 @@ type Part<R, P, KvHeads, Groups, Head, const SCALE: usize> = (
 impl<R: AxisName, P: AxisName, Windows: AxisName> History<'_, R, P, Windows> {
     /// Issues the queries and the first window of pass `pass`.
     #[inline(always)]
+    #[expect(dead_code, reason = "no schedule calls it since each holds its own")]
     pub(crate) fn land<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         &self,
         device: &mut Device,

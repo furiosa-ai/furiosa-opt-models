@@ -1,13 +1,13 @@
 //! Gemma 4's tree: a scaled embedding its head shares, layers scaled by their `layer_scalar`, and
 //! the language model beside the vision tower its checkpoint stores.
 
+use super::interleaved;
 use crate::Error;
 use crate::checkpoint::load::{Target, padded, quantization::nvfp4};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::gemma4::{
     ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
 };
-use furiosa_opt_kernels::models::decoder::rows::Together;
 use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::{Embedding, Readout};
 use furiosa_opt_kernels::tensor::Chip;
@@ -15,7 +15,7 @@ use furiosa_opt_std::prelude::*;
 
 /// The table's rows scale by the square root of their width, rounded to BF16.
 impl<V: AxisName, H: AxisName, W, Factor> Load
-    for ScaledEmbedding<Together<Embedding<V, H, Chip, W>>, Scale<Factor>>
+    for ScaledEmbedding<Embedding<V, H, Chip, W>, Scale<Factor>>
 where
     Embedding<V, H, Chip, W>: Load,
     Factor: Target<Reader<Vec<f32>>>,
@@ -73,30 +73,7 @@ impl<Sliding: Load, Full: Load, const S: usize, const F: usize> Load
     for Layers<[Sliding; S], [Full; F]>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        fn at<T: Load, const N: usize>(
-            loader: &mut Loader<'_>,
-            positions: [usize; N],
-        ) -> Result<[T; N], Error> {
-            let mut children = Children::default();
-            let layers = (positions.iter())
-                .map(|position| {
-                    let segment = position.to_string();
-                    children.ask(loader.field(&segment, &segment, T::load))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let layers = children.node(layers.into_iter().collect::<Option<Vec<T>>>())?;
-            Ok(layers.try_into().ok().expect("one layer per position"))
-        }
-
-        loader.strict(|l| {
-            let (sliding, full) = Self::POSITIONS;
-            let mut children = Children::default();
-            let sliding = children.ask(at(l, sliding))?;
-            let full = children.ask(at(l, full))?;
-            children
-                .node(sliding.zip(full))
-                .map(|(sliding, full)| Self { sliding, full })
-        })
+        interleaved(loader, Self::POSITIONS).map(|(sliding, full)| Self { sliding, full })
     }
 }
 

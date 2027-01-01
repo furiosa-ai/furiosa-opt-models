@@ -1,13 +1,13 @@
 //! What the config of a Muse Glimmer checkpoint must declare.
 
-use super::{Compiled, Fields, KEYS, Rope};
+use super::{Compiled, Fields, Rope};
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::common::{language::language, projections::Projections};
 use crate::checkpoint::config::{fixed, parse};
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-    EPSILON, FULL, FullWindows, Head, Hidden, Intermediate, KvHeads, PERIOD, Queries, QueryWidth,
-    SLIDING, THETA, Vocabulary, WINDOW,
+    EPSILON, FULL, FullWindows, Head, Hidden, Intermediate, Keys, KvHeads, PERIOD, Queries,
+    QueryWidth, SLIDING, THETA, Vocabulary, WINDOW,
 };
 use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::AxisName;
@@ -40,7 +40,7 @@ pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
             layers: SLIDING + FULL,
             period: PERIOD,
             window: WINDOW,
-            positions: FullWindows::SIZE * KEYS,
+            positions: FullWindows::SIZE * Keys::SIZE,
             epsilon: f32::from_bits(EPSILON as u32),
             activation: "silu",
             tied: false,

@@ -13,7 +13,6 @@ pub(crate) mod muse_glimmer;
 pub(crate) mod qwen3;
 
 use super::{Refusal, fixed};
-use furiosa_opt_kernels::models::decoder::rows::KEYS;
 use serde::Deserialize;
 
 const LAYERS: [&str; 2] = ["sliding_attention", "full_attention"];

@@ -6,12 +6,11 @@
 //!   are the served checkpoint's.
 
 use crate::Module;
-use crate::functional::attention::{Strategy, geometry};
+use crate::functional::attention::geometry;
+use crate::functional::attention::table::BlockIndex;
 use crate::functional::normalization::EPSILON;
 use crate::functional::rotary::Rotation;
-use crate::models::decoder;
-use crate::models::decoder::rows::{Capacity, Each, Every, Together};
-use crate::models::decoder::{Input, ProjectedHeads, rows};
+use crate::models::decoder::NormalizedHeads;
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::attention::{self, Projection};
@@ -24,14 +23,12 @@ use crate::modules::linear::Linear;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::SandwichNorm;
-use crate::primitives::{Transport, contramap};
-use crate::tensor::live::{self, Live};
 use crate::tensor::quantization::{
     Activations, CodePanels, InputScales, Quantization, ScalePanels, ScalePoint, TensorScale,
 };
 use crate::tensor::{
-    Chip, Ones, Parameter, Weight, alloc, cache::Blocks, memory::Transfer, prelude::*,
-    quantization, scalar::F32,
+    Chip, Ones, Parameter, Weight, cache::Blocks, live, memory::Transfer, prelude::*, quantization,
+    scalar::F32,
 };
 use std::marker::PhantomData;
 
@@ -46,10 +43,10 @@ pub struct Gemma4ForCausalLM<Tree = Model>(pub Tree);
 /// The tree. The head's logits are not soft-capped: that keeps their order, and a launch returns
 /// each row's greatest. Full layers project their values by the key weight.
 pub type Model = language::Decoder<
-    ScaledEmbedding<Together<Embedding<Vocabulary, Hidden>>, Scale>,
+    ScaledEmbedding<Embedding<Vocabulary, Hidden>, Scale>,
     Layers<[SlidingLayer; SLIDING], [FullLayer; FULL]>,
     RmsNorm<Hidden>,
-    Together<Greedy<Hidden, Vocabulary>>,
+    Greedy<Hidden, Vocabulary>,
 >;
 
 pub type SlidingLayer = Layer<
@@ -61,12 +58,11 @@ pub type SlidingLayer = Layer<
         RmsNorm<sliding::Head>,
         Heads<sliding::Heads, sliding::KvWidth, sliding::Head, UnitNorm<sliding::Head>>,
     >,
-    Each<Rotary<sliding::Head, sliding::Head>>,
+    Rotary<sliding::Head, sliding::Head>,
     Attend<sliding::Heads, sliding::Groups, sliding::Head>,
     Project<sliding::QueryWidth, Hidden>,
 >;
 
-/// A launch's 32 keys do not fill a tile of the norm that streams rows, so these norm a row a time.
 pub type FullLayer = Layer<
     Qkv<
         full::QueryWidth,
@@ -76,7 +72,7 @@ pub type FullLayer = Layer<
         RmsNorm<full::Head>,
         ByKey<Heads<full::Heads, full::KvWidth, full::Head, UnitNorm<full::Head>>>,
     >,
-    Each<Rotary<full::Head, full::Rotated>>,
+    Rotary<full::Head, full::Rotated>,
     Attend<full::Heads, full::Groups, full::Head>,
     Project<full::QueryWidth, Hidden>,
 >;
@@ -86,7 +82,7 @@ pub type Layer<Qkv, Position, Attend, Output> = ScaledLayer<
     SandwichNorm<
         attention::Attention<
             attention::Positioned<Qkv, Position>,
-            attention::KeyValue<Each<Scatter>, ()>,
+            attention::KeyValue<Scatter, ()>,
             Attend,
             Output,
         >,
@@ -107,7 +103,8 @@ axes![
     Batch = 64, // the rows of a launch
     Hidden = 5376,
     Intermediate = 21504,
-    Queries = 32
+    Queries = 32,
+    Keys = 512 // the cached keys of a window
 ];
 
 /// The rows that attend in a pass of a sliding layer, and of a full one: as many as fill the slices
@@ -207,57 +204,6 @@ impl<Sliding, Full, const S: usize, const F: usize> Layers<[Sliding; S], [Full; 
     };
 }
 
-/// The env and the state hold one part for the sliding layers and one for the full.
-impl<
-    X,
-    Sliding,
-    Full,
-    SlidingEnv: Copy,
-    FullEnv: Copy,
-    SlidingState,
-    FullState,
-    const S: usize,
-    const F: usize,
->
-    Module<(
-        X,
-        (SlidingEnv, FullEnv),
-        &mut ([SlidingState; S], [FullState; F]),
-    )> for Layers<[Sliding; S], [Full; F]>
-where
-    Sliding: for<'l> Module<(X, SlidingEnv, &'l mut SlidingState), Output = X>,
-    Full: for<'l> Module<(X, FullEnv, &'l mut FullState), Output = X>,
-{
-    type Output = X;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut hidden, (sliding_env, full_env), (sliding, full)): (
-            X,
-            (SlidingEnv, FullEnv),
-            &mut ([SlidingState; S], [FullState; F]),
-        ),
-    ) -> X {
-        const { assert!(S.is_multiple_of(F)) };
-        let run = const { S / F };
-        #[expect(
-            clippy::needless_range_loop,
-            reason = "a device loop runs over an index"
-        )]
-        for period in 0..F {
-            #[unroll]
-            for offset in 0..run {
-                let layer = period * run + offset;
-                hidden = self.sliding[layer]
-                    .forward(&mut *device, (hidden, sliding_env, &mut sliding[layer]));
-            }
-            hidden = self.full[period].forward(&mut *device, (hidden, full_env, &mut full[period]));
-        }
-        hidden
-    }
-}
-
 /// A layer whose rows `layer_scalar` scales.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
@@ -285,21 +231,16 @@ type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 /// The unit-gain norm of the values.
 type UnitNorm<W> = RmsNorm<W, F32<EPSILON>, Chip, Ones<Parameter<m![W]>>>;
 
-type Project<I, O> = Together<Linear<Weight<I, O>>>;
-type Quantized<I, O> = Together<
-    quantization::Scaled<
-        HbmTensor<f4e2m1, Chip, CodePanels<I, O>>,
-        HbmTensor<f8e4m3, Chip, ScalePanels<I, O>>,
-        { FEED_FORWARD },
-        (TensorScale, InputScales),
-    >,
+type Project<I, O> = Linear<Weight<I, O>>;
+type Quantized<I, O> = quantization::Scaled<
+    HbmTensor<f4e2m1, Chip, CodePanels<I, O>>,
+    HbmTensor<f8e4m3, Chip, ScalePanels<I, O>>,
+    { FEED_FORWARD },
+    (TensorScale, InputScales),
 >;
 
 /// `Count` heads a row, projected and normalized by `Norm`.
-type Heads<Count, Width, Head, Norm> = decoder::HeadNorm<
-    ProjectedHeads<Project<Hidden, Width>, m![{ Symbol<Every<Count>> }, Head]>,
-    Norm,
->;
+type Heads<Count, Width, Head, Norm> = NormalizedHeads<Project<Hidden, Width>, Count, Head, Norm>;
 
 /// Values projected by the key weight, under which their projection loads.
 #[derive(DeviceSend, Transfer)]
@@ -323,55 +264,7 @@ type Qkv<Width, KvHeads, KvWidth, Head, Key, Value> = Projection<
 
 /// Attention whose normalized queries and keys need no score multiplier.
 type Attend<Heads, Groups, Head> =
-    Each<DotProduct<PhantomData<(Heads, Groups, Head)>, F32<{ UNSCALED }>, { Strategy::Windows }>>;
-
-/// Normalized queries and keys make scores need no multiplier.
-const UNSCALED: usize = 1.0_f32.to_bits() as usize;
-
-/// A launch takes eight rows at a time through the tree. Rows of one prompt read the keys of those
-/// before them, which an earlier tile has written.
-impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Gemma4ForCausalLM {
-    type Output = Tokens;
-
-    #[inline]
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, (sliding, full)): (&'i Input<Operands, Batch>, Caches<'c>),
-    ) -> Tokens {
-        let live = Live::<(), Batch>::read(&input.live);
-        let rows = &input.attention.rows;
-        let mut chosen = alloc::<Tokens>();
-        for tile in 0..live.count::<Capacity>() {
-            let within = live.within::<Capacity>(tile);
-            let (own, global) = (
-                rows::turns(&rows.rotation.sliding, tile),
-                rows::turns(&rows.rotation.full, tile),
-            );
-            let reads = (rows.sliding.tile(tile), rows.full.tile(tile));
-            let contexts = (
-                &reads.0.context(&own, within),
-                &reads.1.context(&global, within),
-            );
-            let mut layers = (sliding.each_mut(), full.each_mut());
-            let ids = rows::ids(&input.tokens, tile);
-            let tokens = self.0.forward(&mut *device, (&ids, contexts, &mut layers));
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    // SAFETY: a tile's rows are eight of the launch's in order.
-                    unsafe { tokens.view().reshape::<Chip, m![Batch % 8]>() },
-                    chosen
-                        .view_mut()
-                        .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8]>(
-                            tile,
-                        ),
-                ),
-            );
-        }
-        chosen
-    }
-}
+    DotProduct<PhantomData<(Heads, Groups, Head)>, F32<{ 1.0_f32.to_bits() as usize }>>;
 
 /// Each row's rotation in the sliding layers, then in the full ones.
 #[derive(DeviceSend)]
@@ -380,15 +273,29 @@ pub struct Rotations {
     pub full: Rotation<full::Rotated, Chip, Batch>,
 }
 
-/// What the attention of a launch's rows reads, and the most windows after its first that a row of each pass attends: of
-/// the sliding layers, then of the full ones.
+/// What the attention of a launch's rows reads: requests' appended tokens, each request's in position
+/// order.
 #[derive(DeviceSend)]
 pub struct Operands {
-    pub rows: rows::Operands<Rotations, sliding::Windows, full::Windows, Batch>,
-    pub longest: (
-        HbmTensor<i32, Chip, m![Batch / SlidingPass]>,
-        HbmTensor<i32, Chip, m![Batch / FullPass]>,
-    ),
+    pub rotation: Rotations,
+    pub sliding: Reads<sliding::Windows, SlidingPass>,
+    pub full: Reads<full::Windows, FullPass>,
+}
+
+/// Where each row of a launch stands in the cache of one kind of layer, whose rows attend `Pass` at a
+/// time: the slot it writes and the blocks it attends over.
+#[derive(DeviceSend)]
+pub struct Reads<Windows: AxisName, Pass: AxisName> {
+    /// The byte offset of the row's own key and value.
+    pub slots: HbmTensor<i32, Chip, m![Batch]>,
+    /// Block byte offsets in logical window order; every entry names a readable block.
+    pub blocks: HbmTensor<i32, Chip, m![Batch, Windows, BlockIndex]>,
+    /// Blocks each window reads.
+    pub lengths: HbmTensor<i32, Chip, m![Batch, Windows]>,
+    /// Additive mask of each key of each window.
+    pub bias: HbmTensor<f32, Chip, m![Batch, Windows, Keys]>,
+    /// The most windows after its first that a row of each pass attends.
+    pub longest: HbmTensor<i32, Chip, m![Batch / Pass]>,
 }
 
 /// The sliding layers' caches and the full ones', each in layer order.

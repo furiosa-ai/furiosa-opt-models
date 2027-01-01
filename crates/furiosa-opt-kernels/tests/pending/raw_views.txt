@@ -6,12 +6,9 @@ src/models/decoder/dense.rs: .relabel x7
 src/models/decoder/dense.rs: .reshape x2
 src/models/decoder/dense.rs: .tile x43
 src/models/decoder/dense.rs: unsafe
-src/models/decoder/gemma4/mod.rs: .reshape
-src/models/decoder/gemma4/mod.rs: .tile
-src/models/decoder/gemma4/mod.rs: unsafe
-src/models/decoder/gemma4/schedule.rs: .relabel x8
+src/models/decoder/gemma4/schedule.rs: .relabel x6
 src/models/decoder/gemma4/schedule.rs: .reshape
-src/models/decoder/gemma4/schedule.rs: .tile x22
+src/models/decoder/gemma4/schedule.rs: .tile x21
 src/models/decoder/gemma4/schedule.rs: unsafe
 src/models/decoder/launch.rs: .reshape x4
 src/models/decoder/launch.rs: .tile x5
@@ -25,9 +22,6 @@ src/models/decoder/mistral/schedule.rs: .relabel x20
 src/models/decoder/mistral/schedule.rs: .reshape x15
 src/models/decoder/mistral/schedule.rs: .tile x53
 src/models/decoder/mistral/schedule.rs: unsafe x18
-src/models/decoder/muse_glimmer/mod.rs: .reshape
-src/models/decoder/muse_glimmer/mod.rs: .tile
-src/models/decoder/muse_glimmer/mod.rs: unsafe
 src/models/decoder/muse_glimmer/schedule.rs: .relabel x6
 src/models/decoder/muse_glimmer/schedule.rs: .tile x6
 src/models/decoder/qwen3/mod.rs: .alias
@@ -35,10 +29,6 @@ src/models/decoder/qwen3/mod.rs: .reshape x5
 src/models/decoder/qwen3/mod.rs: unsafe x6
 src/models/decoder/qwen3/schedule.rs: .relabel x8
 src/models/decoder/qwen3/schedule.rs: .tile x3
-src/models/decoder/rows.rs: .alias x3
-src/models/decoder/rows.rs: .reshape x9
-src/models/decoder/rows.rs: .tile x10
-src/models/decoder/rows.rs: unsafe x8
 src/models/diffusion/autoencoder_kl.rs: .reshape
 src/models/diffusion/autoencoder_kl.rs: .tile
 src/models/diffusion/autoencoder_kl.rs: unsafe

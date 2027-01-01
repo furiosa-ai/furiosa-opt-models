@@ -51,7 +51,7 @@ const PROGRAMS: &[&str] = &[
 ];
 
 /// What a folder of models holds beside a model.
-const SHARED: &[&str] = &["channel_scaled", "dense", "launch", "mod", "rows"];
+const SHARED: &[&str] = &["channel_scaled", "dense", "launch", "mod"];
 
 /// What the crate and its operations hold, and nothing beside them.
 const TREE: &[(&str, &[&str])] = &[
@@ -133,7 +133,6 @@ const TREE: &[(&str, &[&str])] = &[
             "olmoe.rs",
             "qwen3",
             "qwen3_moe.rs",
-            "rows.rs",
         ],
     ),
     // The groups of `torch.nn.functional`.

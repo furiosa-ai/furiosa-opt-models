@@ -1,10 +1,11 @@
 //! Muse Glimmer's tree: norms whose epsilon and query scale the config gives, and the language model
 //! beside the vision tower its checkpoint stores.
 
+use super::interleaved;
 use crate::Error;
 use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader};
-use furiosa_opt_kernels::models::decoder::muse_glimmer::{ForCausalLM, ScaledQueryNorm};
+use furiosa_opt_kernels::models::decoder::muse_glimmer::{ForCausalLM, Layers, ScaledQueryNorm};
 use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::Readout;
 use furiosa_opt_kernels::modules::normalization::RmsNorm;
@@ -53,6 +54,15 @@ impl<Width: AxisName, S: M + 'static, Chips: M + 'static, P: Load> Load
     }
 }
 
+/// Each layer loads at its position among the layers of both kinds.
+impl<Sliding: Load, Full: Load, const S: usize, const F: usize> Load
+    for Layers<[Sliding; S], [Full; F]>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        interleaved(loader, Self::POSITIONS).map(|(sliding, full)| Self { sliding, full })
+    }
+}
+
 impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -85,10 +95,9 @@ mod tests {
     use crate::checkpoint::{Checkpoint, Loader, Transfer};
     use crate::tensor::{Tensor, host};
     use crate::{Dtype, Error};
-    use furiosa_opt_kernels::models::decoder::gemma4::Layers;
     use furiosa_opt_kernels::models::decoder::muse_glimmer;
     use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-        Hidden, Intermediate, KvWidth, QueryWidth, Vocabulary,
+        Hidden, Intermediate, KvWidth, Layers, QueryWidth, Vocabulary,
     };
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_std::prelude::*;

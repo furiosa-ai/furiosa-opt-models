@@ -558,6 +558,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> Staged<In, Out, Rows> {
     }
 
     /// The rows as another projection of the same features reads them.
+    #[expect(dead_code, reason = "no schedule calls it since each holds its own")]
     pub(crate) fn share<Other: AxisName>(self) -> Staged<In, Other, Rows> {
         const {
             assert!(
@@ -1175,6 +1176,7 @@ type Wide<In, Out, Rows, X = m![1]> = DmTensor<
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     /// Issues the first slab of `weight`, before the rows it meets are ready.
     #[inline(always)]
+    #[expect(dead_code, reason = "no schedule calls it since each holds its own")]
     pub(crate) fn land(
         device: &mut Device,
         weight: &impl Matrix<Chips = m![1], In = In, Out = Out>,
@@ -1451,6 +1453,7 @@ where
 impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     /// Row group `at` of a projection's rows.
     #[inline(always)]
+    #[expect(dead_code, reason = "no schedule calls it since each holds its own")]
     pub(crate) fn group<Rows: AxisName>(
         projected: &Result<In, Out, Rows>,
         at: usize,
