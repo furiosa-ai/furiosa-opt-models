@@ -6,7 +6,6 @@ use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::convolution::{Coefficients, Convolution};
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 impl Loader<'_> {
     pub(in crate::checkpoint::load) fn normed(
@@ -44,9 +43,7 @@ impl<
     Element: M + 'static,
     B: Load,
     const D: usize,
-    P,
-> Load
-    for Convolution<Coefficients<In, Out, Tap, Chips, Source<bf16, Chips, Element>>, B, 1, D, P>
+> Load for Convolution<Coefficients<In, Out, Tap, Chips, Source<bf16, Chips, Element>>, B, 1, D>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -72,7 +69,6 @@ impl<
             Ok(Self {
                 weight: Coefficients::new(weight),
                 bias,
-                pads: PhantomData,
             })
         })
     }

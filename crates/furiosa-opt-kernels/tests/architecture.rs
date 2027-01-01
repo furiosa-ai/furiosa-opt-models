@@ -171,7 +171,10 @@ const CANONICAL: &[(&str, &[&str])] = &[
     ),
     ("attention/mod.rs", &["scaled_dot_product_attention"]),
     ("collective/mod.rs", &["all_gather", "all_reduce"]),
-    ("convolution/mod.rs", &["conv1d", "interpolate", "unfold"]),
+    (
+        "convolution/mod.rs",
+        &["conv1d", "conv_transpose1d", "interpolate"],
+    ),
     (
         "elementwise/mod.rs",
         &["add", "addcmul", "cast", "clamp", "lerp", "mul"],
@@ -328,10 +331,6 @@ const BANNED_SUFFIXES: &[&str] = &[
 const BOUNDARIES: &[&str] = &[
     "Build", "Child", "Memory", "Module", "Patch", "Transfer", "Visit",
 ];
-
-/// Makes the sizes a span names the constant arguments of its views, which only the span's own
-/// parameters can be.
-const EXTENT: &str = "Extent";
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.
 fn sources(folder: &str) -> Vec<(String, String)> {
@@ -1625,7 +1624,7 @@ fn no_duplicate_traits_or_single_impl_traits() {
         *impls.entry(name).or_default() += if blanket { 2 } else { 1 };
     }
     let single: Vec<_> = (places.iter())
-        .filter(|(name, _)| !BOUNDARIES.contains(name) && **name != EXTENT)
+        .filter(|(name, _)| !BOUNDARIES.contains(name))
         .filter(|(name, _)| impls.get(**name).is_none_or(|count| *count < 2))
         .collect();
     assert!(single.is_empty(), "write its method instead: {single:#?}");

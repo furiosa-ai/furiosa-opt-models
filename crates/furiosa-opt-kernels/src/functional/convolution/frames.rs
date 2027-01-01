@@ -11,7 +11,7 @@
 //!   computed.
 //! - A span carries its rows, block and live samples as constants, so its window length is a
 //!   constant parameter of the device program rather than an expression over one; a model names
-//!   each span it computes, and how its spans relate (`Doubled`).
+//!   each span it computes.
 
 use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
@@ -46,38 +46,10 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> AxisName
 impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Span<ROWS, BLOCK, LIVE> {
     /// Live samples of the span; the rows after them are padding.
     pub const SAMPLES: usize = LIVE;
-}
-
-/// A span the device programs window.
-pub(crate) trait Extent: AxisName + Sized {
-    /// Rows a slice holds.
-    const BLOCK: usize;
-    /// Live samples of the span; the rows after them are padding.
-    const SAMPLES: usize;
-
-    /// The span starting `offset` rows into each stereo channel's frame.
-    #[inline(always)]
-    fn window<D: MaterializableScalar, C: AxisName, X: M>(
-        frames: &Frames<D, C, Self, X>,
-        offset: usize,
-    ) -> HbmTensorView<'_, D, X, Windowed<C, Self>> {
-        Self::within(frames.view(), offset)
-    }
-
-    /// The span of rows starting `offset` rows into each stereo channel of `rows`.
-    fn within<D: MaterializableScalar, Rows: AxisName, C: AxisName, X: M>(
-        rows: HbmTensorView<'_, D, X, m![Stereo, Rows, C]>,
-        offset: usize,
-    ) -> HbmTensorView<'_, D, X, m![Stereo, { Symbol<Self> } # Rows, C]>;
-
-    /// The span after each stereo channel's leading padding, to write.
-    fn interior<D: MaterializableScalar, C: AxisName, X: M>(
-        frames: &mut Frames<D, C, Self, X>,
-    ) -> HbmTensorViewMut<'_, D, X, Written<C, Self>>;
 
     /// The span of rows starting `offset` rows into the frame, one block a slice.
     #[inline(always)]
-    fn read<D: MaterializableScalar, C: AxisName, X: M>(
+    pub(crate) fn read<D: MaterializableScalar, C: AxisName, X: M>(
         device: &mut Device,
         frames: &Frames<D, C, Self, X>,
         offset: usize,
@@ -90,12 +62,96 @@ pub(crate) trait Extent: AxisName + Sized {
 
     /// Writes a frame's span; its padding rows stay as they are.
     #[inline(always)]
-    fn store<D: MaterializableScalar, C: AxisName, X: M>(
+    pub(crate) fn store<D: MaterializableScalar, C: AxisName, X: M>(
         device: &mut Device,
         rows: &Blocked<D, C, Self, X>,
         frames: &mut Frames<D, C, Self, X>,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), Self::interior(frames)));
+    }
+
+    /// Writes zeros on each side of the `samples` live samples, for a convolution.
+    pub(crate) fn zero<D: MaterializableScalar, C: AxisName, X: M>(
+        device: &mut Device,
+        frames: &mut Frames<D, C, Self, X>,
+        samples: usize,
+    ) {
+        let zeros = contramap::<PadRows<D, C, X>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            Fill::<0>,
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (zeros.view(), Self::padding(frames, 0)),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (zeros.view(), Self::padding(frames, LEAD + samples)),
+        );
+    }
+
+    /// Repeats the edge sample on each side of the `samples` live samples, for a resampling filter.
+    pub(crate) fn replicate<D: MaterializableScalar, C: AxisName, X: M>(
+        device: &mut Device,
+        frames: &mut Frames<D, C, Self, X>,
+        samples: usize,
+    ) {
+        let first = contramap::<
+            DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, C]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, Self::edge(frames, LEAD));
+        let last = contramap::<
+            DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, C]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, Self::edge(frames, LEAD + samples - 1));
+        let mut head: PadRows<D, C, X> = dm();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (first.view(), head.view_mut()));
+        let mut tail: PadRows<D, C, X> = dm();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (last.view(), tail.view_mut()));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), Self::padding(frames, 0)));
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (tail.view(), Self::padding(frames, LEAD + samples)),
+        );
+    }
+
+    /// The span starting `offset` rows into each stereo channel's frame.
+    #[inline(always)]
+    pub(crate) fn window<D: MaterializableScalar, C: AxisName, X: M>(
+        frames: &Frames<D, C, Self, X>,
+        offset: usize,
+    ) -> HbmTensorView<'_, D, X, Windowed<C, Self>> {
+        Self::within(frames.view(), offset)
+    }
+
+    /// The span of rows starting `offset` rows into each stereo channel of `rows`.
+    pub(crate) fn within<D: MaterializableScalar, Rows: AxisName, C: AxisName, X: M>(
+        rows: HbmTensorView<'_, D, X, m![Stereo, Rows, C]>,
+        offset: usize,
+    ) -> HbmTensorView<'_, D, X, m![Stereo, { Symbol<Self> } # Rows, C]> {
+        view::relabel(view::tile::<
+            m![Rows],
+            ROWS,
+            m![Stereo, Rows = { ROWS } # Rows, C],
+            _,
+        >(rows, offset))
+    }
+
+    /// The span after each stereo channel's leading padding, to write.
+    pub(crate) fn interior<D: MaterializableScalar, C: AxisName, X: M>(
+        frames: &mut Frames<D, C, Self, X>,
+    ) -> HbmTensorViewMut<'_, D, X, Written<C, Self>> {
+        let window = view::tile::<
+            m![{ FrameRows<Self> }],
+            ROWS,
+            m![ Stereo, { FrameRows<Self> } = { ROWS } #{!} ({ FrameRows<Self> }), C ],
+            _,
+        >(frames.view_mut(), LEAD);
+        view::relabel(window)
     }
 
     /// Row `row` of each stereo channel.
@@ -126,17 +182,6 @@ pub(crate) trait Extent: AxisName + Sized {
     }
 }
 
-/// Transposed convolution stride factor from one span to another.
-pub struct Factor<const N: usize>;
-
-/// Anti-aliased doubling that keeps each slice's block count.
-pub struct Doubled;
-
-/// A span that scales by `By` into another [`Extent`].
-pub(crate) trait Scaled<By>: Extent {
-    type Output: Extent;
-}
-
 /// Every row of a frame.
 #[derive(Debug)]
 pub struct FrameAxis<S>(PhantomData<S>);
@@ -158,9 +203,11 @@ impl<S: AxisName> AxisName for FrameAxis<S> {
 #[derive(Clone, Debug)]
 pub struct BlockAxis<S>(PhantomData<S>);
 
-impl<S: Extent> AxisName for BlockAxis<S> {
+impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> AxisName
+    for BlockAxis<Span<ROWS, BLOCK, LIVE>>
+{
     const NAME: Ident = Ident::new("Block");
-    const SIZE: usize = S::BLOCK;
+    const SIZE: usize = BLOCK;
 }
 
 /// The rows of a padding.
@@ -181,8 +228,11 @@ pub type Frames<D, C, S, X = Chip> = HbmTensor<D, X, m![Stereo, { FrameRows<S> }
 /// A frame's window: the span's rows inside the frame's extent.
 pub type Windowed<C, S> = m![Stereo, { Symbol<S> } # ({ FrameRows<S> }), C];
 
+/// A frame's rows, its span to write and the others left alone.
+pub type Interior<S> = m![{ Symbol<S> } #{!} ({ FrameRows<S> })];
+
 /// The span of a frame to write.
-pub type Written<C, S> = m![Stereo, { Symbol<S> } #{!} ({ FrameRows<S> }), C];
+pub type Written<C, S> = m![Stereo, { Interior<S> }, C];
 
 /// Slices of a cluster: one block of a span each.
 pub type Blocks<S> = m![{ Symbol<S> } / ({ Block<S> }) # 256];
@@ -195,9 +245,11 @@ pub type Row<S> = m![{ Symbol<S> } % ({ Block<S> })];
 #[derive(Clone, Debug)]
 pub struct Groups<S>(PhantomData<S>);
 
-impl<S: Extent> AxisName for Groups<S> {
+impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> AxisName
+    for Groups<Span<ROWS, BLOCK, LIVE>>
+{
     const NAME: Ident = Ident::new("Groups");
-    const SIZE: usize = S::BLOCK / 8;
+    const SIZE: usize = BLOCK / 8;
 }
 
 /// A span of rows on the slices, one block a slice and one stereo channel a cluster.
@@ -209,98 +261,3 @@ pub type Upsampled<D, C, S, X = Chip> =
 
 /// `LEAD` padding rows of each stereo channel, as one value for every row.
 type PadRows<D, C, X> = DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, PadAxis, C]>;
-
-/// What the padding rows of a frame hold, for the consumer of the frame.
-pub(crate) trait Pads {
-    /// Writes the `LEAD` rows on each side of the `samples` live samples.
-    fn fill<D: MaterializableScalar, C: AxisName, S: Extent, X: M>(
-        device: &mut Device,
-        frames: &mut Frames<D, C, S, X>,
-        samples: usize,
-    );
-}
-
-/// Zeros, for a convolution.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Zero;
-
-impl Pads for Zero {
-    fn fill<D: MaterializableScalar, C: AxisName, S: Extent, X: M>(
-        device: &mut Device,
-        frames: &mut Frames<D, C, S, X>,
-        samples: usize,
-    ) {
-        let zeros = contramap::<PadRows<D, C, X>, { Transport::Direct(Tu::Sub) }, (), _>(
-            &mut *device,
-            Fill::<0>,
-        );
-        contramap::<_, { Transport::Tdma }, (), _>(device, (zeros.view(), S::padding(frames, 0)));
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (zeros.view(), S::padding(frames, LEAD + samples)),
-        );
-    }
-}
-
-/// The edge sample repeated, for a resampling filter.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct Edge;
-
-impl Pads for Edge {
-    fn fill<D: MaterializableScalar, C: AxisName, S: Extent, X: M>(
-        device: &mut Device,
-        frames: &mut Frames<D, C, S, X>,
-        samples: usize,
-    ) {
-        let first = contramap::<
-            DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, C]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, S::edge(frames, LEAD));
-        let last = contramap::<
-            DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, C]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, S::edge(frames, LEAD + samples - 1));
-        let mut head: PadRows<D, C, X> = dm();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (first.view(), head.view_mut()));
-        let mut tail: PadRows<D, C, X> = dm();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (last.view(), tail.view_mut()));
-        contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), S::padding(frames, 0)));
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (tail.view(), S::padding(frames, LEAD + samples)),
-        );
-    }
-}
-
-impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Extent for Span<ROWS, BLOCK, LIVE> {
-    const BLOCK: usize = BLOCK;
-    const SAMPLES: usize = LIVE;
-
-    fn within<D: MaterializableScalar, Rows: AxisName, C: AxisName, X: M>(
-        rows: HbmTensorView<'_, D, X, m![Stereo, Rows, C]>,
-        offset: usize,
-    ) -> HbmTensorView<'_, D, X, m![Stereo, { Symbol<Self> } # Rows, C]> {
-        view::relabel(view::tile::<
-            m![Rows],
-            ROWS,
-            m![Stereo, Rows = { ROWS } # Rows, C],
-            _,
-        >(rows, offset))
-    }
-
-    fn interior<D: MaterializableScalar, C: AxisName, X: M>(
-        frames: &mut Frames<D, C, Self, X>,
-    ) -> HbmTensorViewMut<'_, D, X, Written<C, Self>> {
-        let window = view::tile::<
-            m![{ FrameRows<Self> }],
-            ROWS,
-            m![ Stereo, { FrameRows<Self> } = { ROWS } #{!} ({ FrameRows<Self> }), C ],
-            _,
-        >(frames.view_mut(), LEAD);
-        view::relabel(window)
-    }
-}

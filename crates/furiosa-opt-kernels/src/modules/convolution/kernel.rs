@@ -1,11 +1,8 @@
 //! Convolutions over audio frames, sequences and images, and the reshapes around them.
 
 use crate::Module;
-use crate::functional::convolution::frames::{
-    Blocked, Doubled, Extent, Frames, LEAD, Pads, Scaled, Stereo,
-};
+use crate::functional::convolution::frames::{Blocked, Frames, LEAD, Span, Stereo};
 use crate::functional::convolution::image::Image;
-use crate::functional::convolution::tiling::Strategy;
 use crate::functional::convolution::{
     Band, Bias, Coefficients, Double, DownBand, Half, Lag, Lane, Produced, Spatial, Temporal, Term,
     conv1d, interpolate,
@@ -15,76 +12,105 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 /// torch's convolution `y[o, t] = b[o] + sum_k sum_c w[o, c, k] x[c, STRIDE t + DILATION k - pad]`,
-/// `W` in its strategy's mapping; returned padding rows hold what `P` reads.
+/// `W` in the mapping its contraction reads.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
-pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize = 1, P = ()> {
+pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize = 1> {
     pub weight: W,
     pub bias: B,
-    pub pads: PhantomData<P>,
 }
 
 /// The same length, taps `DILATION` samples apart and symmetric padding, in FP32; `input` holds
-/// zeros in its padding rows.
-impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B> Module<&'x Frames<D, In, S, X>>
-    for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION, P>
+/// zeros in its padding rows, and the result's repeat its edge samples.
+impl<
+    'x,
+    D,
+    In,
+    Out,
+    Tap,
+    const DILATION: usize,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    X,
+    T,
+    B,
+> Module<&'x Frames<D, In, Span<ROWS, BLOCK, LIVE>, X>>
+    for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION>
 where
     D: Bf16In,
     In: AxisName,
     Out: AxisName,
     Tap: AxisName,
-    P: Pads,
-    S: Extent,
     X: M,
     T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Produced<Out>> }, Tap, In]>>,
     B: Borrow<Bias<Out, X>>,
 {
-    type Output = Frames<f32, Out, S, X>;
+    type Output = Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<D, In, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Frames<D, In, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
         const {
-            assert!(matches!(
-                Strategy::of(1, Out::SIZE, Tap::SIZE, 1),
-                Strategy::Dense
-            ));
             assert!(Tap::SIZE % 2 == 1 && (Tap::SIZE - 1) * DILATION / 2 <= LEAD);
         };
         let output = conv1d(
             &mut *device,
             (input, DILATION, self.weight.tensor(), self.bias.borrow()),
         );
-        let mut output: Frames<f32, Out, S, X> = view::relabel(output);
-        P::fill(device, &mut output, S::SAMPLES);
+        let mut output: Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X> = view::relabel(output);
+        Span::replicate(device, &mut output, LIVE);
         output
     }
 }
 
-impl<'x, C: AxisName, S, T, X: M, W> Module<(&'x Frames<bf16, C, T, X>, PhantomData<S>)>
-    for Convolution<W, (), 2>
+impl<
+    'x,
+    C: AxisName,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    const WIDE_ROWS: usize,
+    const WIDE_BLOCK: usize,
+    const WIDE_LIVE: usize,
+    X: M,
+    W,
+>
+    Module<(
+        &'x Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>,
+        PhantomData<Span<ROWS, BLOCK, LIVE>>,
+    )> for Convolution<W, (), 2>
 where
-    S: Scaled<Doubled, Output = T>,
-    T: Extent,
     W: Borrow<DownBand<X>>,
 {
-    type Output = Blocked<bf16, C, S, X>;
+    type Output = Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, _): (&'x Frames<bf16, C, T, X>, PhantomData<S>),
+        (input, _): (
+            &'x Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>,
+            PhantomData<Span<ROWS, BLOCK, LIVE>>,
+        ),
     ) -> Self::Output {
         interpolate(device, (input, self.weight.borrow()))
     }
 }
 
-impl<'x, C: AxisName, S: Extent, X: M, T> Module<&'x Frames<bf16, C, S, X>>
-    for Convolution<Band<C, X, T>>
+impl<'x, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M, T>
+    Module<&'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>> for Convolution<Band<C, X, T>>
 where
     T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,
 {
-    type Output = HbmTensor<f32, X, m![Stereo, { Symbol<S> }]>;
+    type Output = HbmTensor<f32, X, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<bf16, C, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
         conv1d(device, (input, self.weight.tensor()))
     }
 }

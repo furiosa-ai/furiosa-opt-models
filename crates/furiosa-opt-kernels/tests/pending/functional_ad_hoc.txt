@@ -88,16 +88,6 @@ src/functional/collective/gather.rs: struct Tiled
 src/functional/collective/gather.rs: struct Whole
 src/functional/collective/mod.rs: struct Sum
 src/functional/collective/packed.rs: struct Partial
-src/functional/convolution/frames.rs: struct Doubled
-src/functional/convolution/frames.rs: struct Edge
-src/functional/convolution/frames.rs: struct Factor
-src/functional/convolution/frames.rs: struct Zero
-src/functional/convolution/frames.rs: trait Extent
-src/functional/convolution/frames.rs: trait Pads
-src/functional/convolution/frames.rs: trait Scaled
-src/functional/convolution/image.rs: struct ChannelFirst
-src/functional/convolution/image.rs: struct ChannelLast
-src/functional/convolution/tiling.rs: enum Strategy
 src/functional/elementwise/cast.rs: trait CastTo
 src/functional/elementwise/multiply.rs: struct Temperature
 src/functional/embedding/gather.rs: struct Prefix

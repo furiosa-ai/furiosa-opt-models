@@ -2,7 +2,7 @@
 
 use super::{Add, AddCmul, Elements as Part, Flat, Registers, Rows, Window};
 use crate::functional::On;
-use crate::functional::convolution::frames::{self, Blocked};
+use crate::functional::convolution::frames::{Blocked, Row, Span};
 use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
@@ -261,19 +261,24 @@ impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Add
 }
 
 /// `(x + y) * scale` on every row of each block.
-impl<C: AxisName, S: frames::Extent, X: M> Add
-    for (&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>, f32)
+impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M> Add
+    for (
+        &Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        &Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        f32,
+    )
 {
-    type Output = Blocked<f32, C, S, X>;
+    type Output = Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
         let (x, y, scale) = self;
         zip_with(
             device,
-            ZipWith::<Blocked<f32, C, S, X>, Interleave<m![{ frames::Row<S> }, C / 8]>>::eights(
-                |pair| pair.fp(|pair| pair.zip_add().mul(scale)),
-            ),
+            ZipWith::<
+                Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+                Interleave<m![{ Row<Span<ROWS, BLOCK, LIVE>> }, C / 8]>,
+            >::eights(|pair| pair.fp(|pair| pair.zip_add().mul(scale))),
             (x.view(), y.view()),
         )
     }

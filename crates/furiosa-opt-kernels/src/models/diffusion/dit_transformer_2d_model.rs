@@ -38,6 +38,11 @@ pub struct Transformer2DModel {
         Columns<SAMPLE_SIZE>,
         Height<PATCH_SIZE>,
         Columns<PATCH_SIZE>,
+        m![
+            { Symbol<Height<SAMPLE_SIZE>> } % ({ Symbol<Height<PATCH_SIZE>> }),
+            { Symbol<Columns<SAMPLE_SIZE>> } % ({ Symbol<Columns<PATCH_SIZE>> }),
+            { Symbol<Channels<OUT_CHANNELS>> }
+        ],
     >,
 }
 

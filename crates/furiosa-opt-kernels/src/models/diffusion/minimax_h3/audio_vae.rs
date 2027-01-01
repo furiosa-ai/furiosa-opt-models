@@ -23,15 +23,14 @@ use super::transformer::Chips;
 use crate::Module;
 use crate::functional::convolution;
 use crate::functional::convolution::frames::{
-    Blocked, Blocks, Doubled, Extent, Factor, Groups, Pads, Phase, Row, Scaled, Upsampled, Zero,
+    Blocked, Blocks, Groups, Interior, Phase, Row, Upsampled,
 };
-pub use crate::functional::convolution::frames::{Edge, FrameRows, Frames, LEAD, Span, Stereo};
-use crate::functional::convolution::tiling::Strategy;
+pub use crate::functional::convolution::frames::{FrameRows, Frames, LEAD, Span, Stereo};
 pub use crate::functional::convolution::transpose::Coefficients;
 use crate::functional::convolution::transpose::{Bias, Half, INTEGER, Phased, Quad, Three, UpBand};
 pub use crate::functional::convolution::{Band, Lag, Lane, Term};
 use crate::functional::convolution::{
-    DownBand, Produced, Reach, Split, conv1d, frames, interpolate, unfold,
+    DownBand, Produced, Reach, Split, conv_transpose1d, interpolate,
 };
 use crate::functional::elementwise::add;
 use crate::modules::convolution::Convolution;
@@ -67,24 +66,24 @@ pub type Decoder<C = Chips, X = Dram> = BigVGAN<Lift, input::Input<C, X>, Stages
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Stages<C: M + 'static = Chips, X: Memory = Dram> {
-    pub stage0: Stage<C1024, C512, 5, C, X>,
-    pub stage1: Stage<C512, C256, 5, C, X>,
-    pub stage2: Stage<C256, C128, 2, C, X>,
-    pub stage3: Stage<C128, C64, 2, C, X>,
-    pub stage4: Stage<C64, C32, 2, C, X>,
-    pub stage5: Stage<C32, C16, 2, C, X>,
-    pub stage6: Stage<C16, C8, 2, C, X, Edge>,
+    pub stage0: Stage0<C, X>,
+    pub stage1: Stage1<C, X>,
+    pub stage2: Stage2<C, X>,
+    pub stage3: Stage3<C, X>,
+    pub stage4: Stage4<C, X>,
+    pub stage5: Stage5<C, X>,
+    pub stage6: Stage6<C, X>,
 }
 
 impl<I, Y0, Y1, Y2, Y3, Y4, Y5, O, C: M + 'static, X: Memory> Module<I> for Stages<C, X>
 where
-    Stage<C1024, C512, 5, C, X>: Module<I, Output = Y0>,
-    Stage<C512, C256, 5, C, X>: for<'y> Module<&'y Y0, Output = Y1>,
-    Stage<C256, C128, 2, C, X>: for<'y> Module<&'y Y1, Output = Y2>,
-    Stage<C128, C64, 2, C, X>: for<'y> Module<&'y Y2, Output = Y3>,
-    Stage<C64, C32, 2, C, X>: for<'y> Module<&'y Y3, Output = Y4>,
-    Stage<C32, C16, 2, C, X>: for<'y> Module<&'y Y4, Output = Y5>,
-    Stage<C16, C8, 2, C, X, Edge>: for<'y> Module<&'y Y5, Output = O>,
+    Stage0<C, X>: Module<I, Output = Y0>,
+    Stage1<C, X>: for<'y> Module<&'y Y0, Output = Y1>,
+    Stage2<C, X>: for<'y> Module<&'y Y1, Output = Y2>,
+    Stage3<C, X>: for<'y> Module<&'y Y2, Output = Y3>,
+    Stage4<C, X>: for<'y> Module<&'y Y3, Output = Y4>,
+    Stage5<C, X>: for<'y> Module<&'y Y4, Output = Y5>,
+    Stage6<C, X>: for<'y> Module<&'y Y5, Output = O>,
 {
     type Output = O;
 
@@ -99,19 +98,37 @@ where
     }
 }
 
-/// An upsampling convolution, a residual stack of three blocks for each kernel width, then their
-/// average.
-pub type Stage<In, Out, const STRIDE: usize, C = Chips, X = Dram, P = Zero> = BigVganStage<
-    Upsample<In, Out, STRIDE, C, X>,
-    Block<Out, K3, C, X>,
-    Block<Out, K7, C, X>,
-    Block<Out, K11, C, X>,
-    Mean<P>,
+/// An upsampling convolution into the span `S`, a residual stack of three blocks for each kernel
+/// width, whose activations run over the span `Wide` of twice the rows, then their average.
+pub type Stage<
+    In,
+    Out,
+    const STRIDE: usize,
+    S,
+    Wide,
+    C = Chips,
+    X = Dram,
+    const REPLICATE: bool = false,
+> = BigVganStage<
+    Upsample<In, Out, STRIDE, S, C, X>,
+    Block<Out, K3, Wide, C, X>,
+    Block<Out, K7, Wide, C, X>,
+    Block<Out, K11, Wide, C, X>,
+    Mean<REPLICATE>,
 >;
+
+/// The stages in order, each with the span it computes and that span at twice its rate.
+pub type Stage0<C, X> = Stage<C1024, C512, 5, Fifth, Span<2080, 16, 2070>, C, X>;
+pub type Stage1<C, X> = Stage<C512, C256, 5, TwentyFifth, Span<10400, 80, 10350>, C, X>;
+pub type Stage2<C, X> = Stage<C256, C128, 2, Fiftieth, Span<20800, 160, 20700>, C, X>;
+pub type Stage3<C, X> = Stage<C128, C64, 2, Hundredth, Span<41600, 208, 41400>, C, X>;
+pub type Stage4<C, X> = Stage<C64, C32, 2, TwoHundredth, Span<83200, 400, 82800>, C, X>;
+pub type Stage5<C, X> = Stage<C32, C16, 2, FourHundredth, Span<166400, 800, 165600>, C, X>;
+pub type Stage6<C, X> = Stage<C16, C8, 2, Samples, TwiceSamples, C, X, true>;
 
 /// Normalized transposed coefficients split into three-tap phases, with a bias per phase.
 /// Input padding is zero; the upsampled frame repeats edge samples for the first activation.
-pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> = ConvolutionTranspose<
+pub type Upsample<In, Out, const STRIDE: usize, S, C = Chips, X = Dram> = ConvolutionTranspose<
     Coefficients<
         In,
         Out,
@@ -121,12 +138,12 @@ pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> = Convoluti
     >,
     <X as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
     STRIDE,
-    Edge,
+    S,
 >;
 
 /// Three residual units of one kernel width, at dilations 1, 3 and 5.
-pub type Block<Channels, Tap, C = Chips, X = Dram> = AmpBlock<
-    Activation<Channels, C, X>,
+pub type Block<Channels, Tap, Wide, C = Chips, X = Dram> = AmpBlock<
+    Activation<Channels, Wide, C, X>,
     Dilated<Channels, Tap, 1, C, X>,
     Dilated<Channels, Tap, 3, C, X>,
     Dilated<Channels, Tap, 5, C, X>,
@@ -135,8 +152,8 @@ pub type Block<Channels, Tap, C = Chips, X = Dram> = AmpBlock<
 >;
 
 /// A residual unit of [`Block`].
-pub type Unit<Channels, Tap, const DILATION: usize, C = Chips, X = Dram> = AmpUnit<
-    Activation<Channels, C, X>,
+pub type Unit<Channels, Tap, const DILATION: usize, Wide, C = Chips, X = Dram> = AmpUnit<
+    Activation<Channels, Wide, C, X>,
     Dilated<Channels, Tap, DILATION, C, X>,
     Dilated<Channels, Tap, 1, C, X>,
     Sum,
@@ -154,13 +171,13 @@ pub type Dilated<Channels, Tap, const DILATION: usize, C = Chips, X = Dram> = Co
     <X as Memory>::Tensor<f32, C, m![{ Symbol<Produced<Channels>> }]>,
     1,
     DILATION,
-    Edge,
 >;
 
 /// The stored up/down filters around SnakeBeta, with all four storage kinds selected by `X`.
 /// The existing loader owns filter packing and the log-scale parameter conversion under `act`.
-pub type Activation<Channels, C = Chips, X = Dram> = AntiAliased<
+pub type Activation<Channels, Wide, C = Chips, X = Dram> = AntiAliased<
     Channels,
+    Wide,
     C,
     <X as Memory>::Tensor<bf16, C, m![Quad, Phase, Half, Split, Term, Lag]>,
     <X as Memory>::Tensor<bf16, C, m![Lane, Split, Term, Reach]>,
@@ -190,7 +207,7 @@ where
 
 /// Post activation, then the bias-free seven-tap output convolution and waveform clamp.
 pub type Head<C = Chips, X = Dram> = WaveformHead<
-    Activation<C8, C, X>,
+    Activation<C8, TwiceSamples, C, X>,
     Waveform<C8, C, <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>,
 >;
 
@@ -213,14 +230,12 @@ pub mod input {
 
     use super::Lifted;
     use crate::Module;
-    use crate::functional::convolution::frames::{Extent, Frames, Zero};
-    use crate::functional::convolution::{Bias, Coefficients, Produced};
-    use crate::modules::convolution::Convolution;
+    use crate::functional::convolution::frames::{Frames, Span};
+    use crate::functional::convolution::{Bias, Coefficients, Produced, conv1d};
     use crate::tensor::memory::{Dram, Memory, Transfer};
-    use crate::tensor::{Chip, Parameter, prelude::*, scalar::Bf16In};
+    use crate::tensor::{Chip, prelude::*, scalar::Bf16In, view};
     use core::borrow::Borrow;
     use core::fmt;
-    use core::marker::PhantomData;
 
     /// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
     pub type Input<C = Chip, X = Dram> = Folded<
@@ -249,23 +264,28 @@ pub mod input {
         }
     }
 
-    /// Reuse the public dense convolution, including its FP32 accumulation and zero output pads.
-    impl<'x, D, S: Extent, C: M, T, B> Module<&'x Frames<D, Lifted, S, C>> for Folded<C, T, B>
+    /// The dense convolution, accumulated in FP32, with zeros in the result's padding rows.
+    impl<'x, D, const ROWS: usize, const BLOCK: usize, const LIVE: usize, C: M, T, B>
+        Module<&'x Frames<D, Lifted, Span<ROWS, BLOCK, LIVE>, C>> for Folded<C, T, B>
     where
         D: Bf16In,
         T: Borrow<HbmTensor<bf16, C, Layout>>,
         B: Borrow<Bias<C1024, C>>,
     {
-        type Output = Frames<f32, C1024, S, C>;
+        type Output = Frames<f32, C1024, Span<ROWS, BLOCK, LIVE>, C>;
 
-        fn forward(&self, device: &mut Device, input: &'x Frames<D, Lifted, S, C>) -> Self::Output {
-            let convolution: Convolution<Coefficients<Lifted, C1024, K7, C, _>, _, 1, 1, Zero> =
-                Convolution {
-                    weight: Parameter::new(self.weight.tensor()),
-                    bias: self.bias.borrow(),
-                    pads: PhantomData,
-                };
-            convolution.forward(device, input)
+        fn forward(
+            &self,
+            device: &mut Device,
+            input: &'x Frames<D, Lifted, Span<ROWS, BLOCK, LIVE>, C>,
+        ) -> Self::Output {
+            let output = conv1d(
+                &mut *device,
+                (input, 1, self.weight.tensor(), self.bias.borrow()),
+            );
+            let mut output: Self::Output = view::relabel(output);
+            Span::zero(device, &mut output, LIVE);
+            output
         }
     }
 
@@ -287,50 +307,8 @@ pub type Hundredth = Span<20800, 104, 20700>;
 pub type TwoHundredth = Span<41600, 200, 41400>;
 pub type FourHundredth = Span<83200, 400, 82800>;
 pub type Samples = Span<166400, 800, 165600>;
-
-impl Scaled<Factor<5>> for LatentFrames {
-    type Output = Fifth;
-}
-impl Scaled<Factor<5>> for Fifth {
-    type Output = TwentyFifth;
-}
-impl Scaled<Factor<2>> for TwentyFifth {
-    type Output = Fiftieth;
-}
-impl Scaled<Factor<2>> for Fiftieth {
-    type Output = Hundredth;
-}
-impl Scaled<Factor<2>> for Hundredth {
-    type Output = TwoHundredth;
-}
-impl Scaled<Factor<2>> for TwoHundredth {
-    type Output = FourHundredth;
-}
-impl Scaled<Factor<2>> for FourHundredth {
-    type Output = Samples;
-}
-
-impl Scaled<Doubled> for Fifth {
-    type Output = Span<2080, 16, 2070>;
-}
-impl Scaled<Doubled> for TwentyFifth {
-    type Output = Span<10400, 80, 10350>;
-}
-impl Scaled<Doubled> for Fiftieth {
-    type Output = Span<20800, 160, 20700>;
-}
-impl Scaled<Doubled> for Hundredth {
-    type Output = Span<41600, 208, 41400>;
-}
-impl Scaled<Doubled> for TwoHundredth {
-    type Output = Span<83200, 400, 82800>;
-}
-impl Scaled<Doubled> for FourHundredth {
-    type Output = Span<166400, 800, 165600>;
-}
-impl Scaled<Doubled> for Samples {
-    type Output = Span<332800, 1600, 331200>;
-}
+/// The waveform's span at twice its rate, where the last activations run.
+pub type TwiceSamples = Span<332800, 1600, 331200>;
 
 axes![
     C512 = 512,
@@ -487,121 +465,174 @@ pub struct Snake<
 
 /// `u + sin^2(alpha u) / (beta + 1e-9)` as `u + (1 - cos(2 pi frac(alpha u / pi))) / (2 beta)`,
 /// a shift pair dropping the fixed-point period count's integer bits.
-impl<'x, C: AxisName, S: Extent, X: M, I, F> Module<&'x Upsampled<i32, C, S, X>>
-    for Snake<C, X, I, F>
+impl<'x, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M, I, F>
+    Module<&'x Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, X>> for Snake<C, X, I, F>
 where
     I: Borrow<HbmTensor<i32, X, m![C]>>,
     F: Borrow<HbmTensor<f32, X, m![C]>>,
 {
-    type Output = Upsampled<bf16, C, S, X>;
+    type Output = Upsampled<bf16, C, Span<ROWS, BLOCK, LIVE>, X>;
 
-    fn forward(&self, device: &mut Device, fixed: &'x Upsampled<i32, C, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        fixed: &'x Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
         type Parameter<D, S, C, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![C]>;
         type Operand<D, S, C, X> = VrfTensor<D, X, m![Stereo], Blocks<S>, m![C]>;
         let periods: &HbmTensor<i32, X, m![C]> = self.periods.borrow();
         let offset: &HbmTensor<i32, X, m![C]> = self.offset.borrow();
         let weight: &HbmTensor<f32, X, m![C]> = self.weight.borrow();
         type Order<C> = Packets<m![C / 8], m![C % 8]>;
+        type Samples<S, C> = m![{ Row<S> }, Phase, C / 8];
         let periods =
-            contramap::<Parameter<i32, S, C, X>, { Transport::Tdma }, (), _>(device, periods);
-        let periods = contramap::<Operand<i32, S, C, X>, { Transport::Direct(Tu::Sub) }, Order<C>, _>(
-            &mut *device,
-            periods.view(),
-        );
+            contramap::<Parameter<i32, Span<ROWS, BLOCK, LIVE>, C, X>, { Transport::Tdma }, (), _>(
+                device, periods,
+            );
+        let periods = contramap::<
+            Operand<i32, Span<ROWS, BLOCK, LIVE>, C, X>,
+            { Transport::Direct(Tu::Sub) },
+            Order<C>,
+            _,
+        >(&mut *device, periods.view());
         let offset =
-            contramap::<Parameter<i32, S, C, X>, { Transport::Tdma }, (), _>(device, offset);
-        let offset = contramap::<Operand<i32, S, C, X>, { Transport::Direct(Tu::Sub) }, Order<C>, _>(
-            &mut *device,
-            offset.view(),
-        );
+            contramap::<Parameter<i32, Span<ROWS, BLOCK, LIVE>, C, X>, { Transport::Tdma }, (), _>(
+                device, offset,
+            );
+        let offset = contramap::<
+            Operand<i32, Span<ROWS, BLOCK, LIVE>, C, X>,
+            { Transport::Direct(Tu::Sub) },
+            Order<C>,
+            _,
+        >(&mut *device, offset.view());
         let weight =
-            contramap::<Parameter<f32, S, C, X>, { Transport::Tdma }, (), _>(device, weight);
-        let weight = contramap::<Operand<f32, S, C, X>, { Transport::Direct(Tu::Sub) }, Order<C>, _>(
-            &mut *device,
-            weight.view(),
-        );
+            contramap::<Parameter<f32, Span<ROWS, BLOCK, LIVE>, C, X>, { Transport::Tdma }, (), _>(
+                device, weight,
+            );
+        let weight = contramap::<
+            Operand<f32, Span<ROWS, BLOCK, LIVE>, C, X>,
+            { Transport::Direct(Tu::Sub) },
+            Order<C>,
+            _,
+        >(&mut *device, weight.view());
         zip_with(
             device,
-            ZipWith::<Self::Output, Interleave<m![{ Row<S> }, Phase, C / 8]>>::words(|copies| {
-                let turns = copies
-                    .mul_fixed(&periods, ())
-                    .shl1(12, ())
-                    .shr1(11, ())
-                    .add((), &offset)
-                    .from_fixed(INTEGER)
-                    .fours()
-                    .mul(TAU, ());
-                cos_first(turns).mul1(&weight, ()).zip_add().eights()
-            }),
+            ZipWith::<Self::Output, Interleave<Samples<Span<ROWS, BLOCK, LIVE>, C>>>::words(
+                |copies| {
+                    let turns = copies
+                        .mul_fixed(&periods, ())
+                        .shl1(12, ())
+                        .shr1(11, ())
+                        .add((), &offset)
+                        .from_fixed(INTEGER)
+                        .fours()
+                        .mul(TAU, ());
+                    cos_first(turns).mul1(&weight, ()).zip_add().eights()
+                },
+            ),
             (fixed.view(), fixed.view()),
         )
     }
 }
 
 /// `down(snake(up(x)))` by two from checkpoint `upsample.filter`, `downsample.lowpass.filter` and
-/// `act`: `input` repeats its edge samples over its padding rows, the result's are zero.
+/// `act`: `input` repeats its edge samples over its padding rows, the result's are zero. `Wide` is
+/// the span of the signal at twice its rate.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct AntiAliased<
     C: AxisName,
+    Wide: AxisName,
     X: M = Chip,
     U = UpBand<X>,
     D = DownBand<X>,
     I = HbmTensor<i32, X, m![C]>,
     F = HbmTensor<f32, X, m![C]>,
 > {
-    pub up: ConvolutionTranspose<U, (), 2>,
+    pub up: ConvolutionTranspose<U, (), 2, Wide>,
     pub snake: Snake<C, X, I, F>,
     pub down: Convolution<D, (), 2>,
 }
 
-impl<'x, D: Bf16In, C: AxisName, S: Scaled<Doubled>, X: M, U, B, I, F>
-    Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+impl<
+    'x,
+    D: Bf16In,
+    C: AxisName,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    const WIDE_ROWS: usize,
+    const WIDE_BLOCK: usize,
+    const WIDE_LIVE: usize,
+    X: M,
+    U,
+    B,
+    I,
+    F,
+> Module<&'x Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>>
+    for AntiAliased<C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X, U, B, I, F>
 where
     U: Borrow<UpBand<X>>,
     B: Borrow<DownBand<X>>,
     I: Borrow<HbmTensor<i32, X, m![C]>>,
     F: Borrow<HbmTensor<f32, X, m![C]>>,
 {
-    type Output = Frames<bf16, C, S, X>;
+    type Output = Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
-        const {
-            assert!(
-                S::Output::SIZE == 2 * S::SIZE
-                    && S::Output::BLOCK == 2 * S::BLOCK
-                    && S::Output::SAMPLES == 2 * S::SAMPLES
-            )
-        };
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
+        const { assert!(WIDE_ROWS == 2 * ROWS && WIDE_BLOCK == 2 * BLOCK && WIDE_LIVE == 2 * LIVE) };
         let fixed = self.up.forward(&mut *device, input);
         let activated = self.snake.forward(&mut *device, &fixed);
         // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
-        let activated: Blocked<bf16, C, S::Output, X> = unsafe { activated.reshape() };
-        let mut upsampled = alloc::<Frames<bf16, C, S::Output, X>>();
-        <S::Output as Extent>::store(&mut *device, &activated, &mut upsampled);
-        frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
-        let filtered = self
-            .down
-            .forward(&mut *device, (&upsampled, PhantomData::<S>));
-        let mut output = alloc::<Frames<bf16, C, S, X>>();
-        S::store(&mut *device, &filtered, &mut output);
-        frames::Zero::fill(&mut *device, &mut output, S::SAMPLES);
+        let activated: Blocked<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X> =
+            unsafe { activated.reshape() };
+        let mut upsampled = alloc::<Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>>();
+        Span::store(&mut *device, &activated, &mut upsampled);
+        Span::replicate(&mut *device, &mut upsampled, WIDE_LIVE);
+        let filtered = self.down.forward(
+            &mut *device,
+            (&upsampled, PhantomData::<Span<ROWS, BLOCK, LIVE>>),
+        );
+        let mut output = alloc::<Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>>();
+        Span::store(&mut *device, &filtered, &mut output);
+        Span::zero(&mut *device, &mut output, LIVE);
         output
     }
 }
 
 /// Residual branches receive a reference to their input, which may already borrow its frame.
-impl<'x, 'a, D: Bf16In, C: AxisName, S: Scaled<Doubled>, X: M, U, B, I, F>
-    Module<&'x &'a Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+impl<
+    'x,
+    'a,
+    D: Bf16In,
+    C: AxisName,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    Wide: AxisName,
+    X: M,
+    U,
+    B,
+    I,
+    F,
+> Module<&'x &'a Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>> for AntiAliased<C, Wide, X, U, B, I, F>
 where
-    U: Borrow<UpBand<X>>,
-    B: Borrow<DownBand<X>>,
-    I: Borrow<HbmTensor<i32, X, m![C]>>,
-    F: Borrow<HbmTensor<f32, X, m![C]>>,
+    Self: for<'f> Module<
+            &'f Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>,
+            Output = Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>,
+        >,
 {
-    type Output = Frames<bf16, C, S, X>;
+    type Output = Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>;
 
-    fn forward(&self, device: &mut Device, input: &'x &'a Frames<D, C, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x &'a Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
         self.forward(device, *input)
     }
 }
@@ -609,58 +640,82 @@ where
 // # Transposed convolutions
 
 /// torch's transposed convolution `y[o, t] = b[o] + sum_c sum_k w[c, o, k] x[c, (t + pad - k) /
-/// STRIDE]` over `STRIDE`-divisible `t + pad - k`; padding rows hold what `P` reads.
+/// STRIDE]` over `STRIDE`-divisible `t + pad - k`, whose samples `t` are the span `S`.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
-pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
+pub struct ConvolutionTranspose<W, B, const STRIDE: usize, S: AxisName> {
     pub weight: W,
     pub bias: B,
-    pub pads: PhantomData<P>,
+    pub samples: PhantomData<S>,
 }
 
 /// Three taps into every phase of every output channel in FP32, the phases then unfolded into
-/// consecutive rows.
-impl<'x, In, Out, const STRIDE: usize, S, U, P, X, T, B> Module<&'x Frames<f32, In, S, X>>
-    for ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
+/// consecutive rows; the padding rows repeat an edge sample, for the activation that follows.
+impl<
+    'x,
+    In,
+    Out,
+    const STRIDE: usize,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    const OUT_ROWS: usize,
+    const OUT_BLOCK: usize,
+    const OUT_LIVE: usize,
+    X,
+    T,
+    B,
+> Module<&'x Frames<f32, In, Span<ROWS, BLOCK, LIVE>, X>>
+    for ConvolutionTranspose<
+        Coefficients<In, Out, STRIDE, X, T>,
+        B,
+        STRIDE,
+        Span<OUT_ROWS, OUT_BLOCK, OUT_LIVE>,
+    >
 where
     In: AxisName,
     Out: AxisName,
-    S: Scaled<Factor<STRIDE>, Output = U>,
-    U: Extent,
-    P: Pads,
     X: M,
     T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>>,
     B: Borrow<Bias<Out, STRIDE, X>>,
 {
-    type Output = Frames<f32, Out, U, X>;
+    type Output = Frames<f32, Out, Span<OUT_ROWS, OUT_BLOCK, OUT_LIVE>, X>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<f32, In, S, X>) -> Self::Output {
-        const {
-            assert!(matches!(
-                Strategy::of(1, STRIDE * Out::SIZE, Three::SIZE, 1),
-                Strategy::Dense
-            ));
-            assert!(U::SIZE == STRIDE * S::SIZE);
-        };
-        let phased = conv1d(
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Frames<f32, In, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
+        let mut output: Self::Output = conv_transpose1d(
             &mut *device,
-            (input, 1, self.weight.tensor(), self.bias.borrow()),
+            (input, self.weight.tensor(), self.bias.borrow()),
         );
-        let mut output = alloc::<Frames<f32, Out, U, X>>();
-        unfold(device, (&phased, &mut output));
-        P::fill(device, &mut output, S::SAMPLES);
+        Span::replicate(device, &mut output, LIVE);
         output
     }
 }
 
-impl<'x, D: Bf16In, C: AxisName, S: Extent, X: M, U> Module<&'x Frames<D, C, S, X>>
-    for ConvolutionTranspose<U, (), 2>
+impl<
+    'x,
+    D: Bf16In,
+    C: AxisName,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    Wide: AxisName,
+    X: M,
+    U,
+> Module<&'x Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>> for ConvolutionTranspose<U, (), 2, Wide>
 where
     U: Borrow<UpBand<X>>,
 {
-    type Output = frames::Upsampled<i32, C, S, X>;
+    type Output = Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
         interpolate(device, (input, self.weight.borrow()))
     }
 }
@@ -685,8 +740,10 @@ pub type Channels<S, X = Chip> = HbmTensor<f32, X, m![Stereo, Latent, { Symbol<S
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Lift;
 
-impl<'x, S: Extent, X: M> Module<&'x Channels<S, X>> for Lift {
-    type Output = Frames<f32, Lifted, S, X>;
+impl<'x, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
+    Module<&'x Channels<Span<ROWS, BLOCK, LIVE>, X>> for Lift
+{
+    type Output = Frames<f32, Lifted, Span<ROWS, BLOCK, LIVE>, X>;
 
     // The rows' chip mapping decides how many chips a decoder that starts here runs on.
     const TOPOLOGY: Topology = Topology {
@@ -694,21 +751,28 @@ impl<'x, S: Extent, X: M> Module<&'x Channels<S, X>> for Lift {
         pes: 8,
     };
 
-    fn forward(&self, device: &mut Device, latent: &'x Channels<S, X>) -> Self::Output {
-        type Block<S, X, E> = DmTensor<f32, X, m![Stereo], frames::Blocks<S>, E>;
-        let channels =
-            contramap::<Block<S, X, m![Latent, { frames::Row<S> }]>, { Transport::Tdma }, (), _>(
-                &mut *device,
-                latent,
-            );
-        let mut rows = alloc::<Block<S, X, m![{ frames::Row<S> }, Latent]>>();
+    fn forward(
+        &self,
+        device: &mut Device,
+        latent: &'x Channels<Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
+        type Block<S, X, E> = DmTensor<f32, X, m![Stereo], Blocks<S>, E>;
+        let channels = contramap::<
+            Block<Span<ROWS, BLOCK, LIVE>, X, m![Latent, { Row<Span<ROWS, BLOCK, LIVE>> }]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(&mut *device, latent);
+        let mut rows = alloc::<
+            Block<Span<ROWS, BLOCK, LIVE>, X, m![{ Row<Span<ROWS, BLOCK, LIVE>> }, Latent]>,
+        >();
         contramap::<
-            Block<S, X, m![{ frames::Row<S> }, Latent]>,
+            Block<Span<ROWS, BLOCK, LIVE>, X, m![{ Row<Span<ROWS, BLOCK, LIVE>> }, Latent]>,
             { Transport::Te(Tu::Main) },
-            Columns<f32, m![1], frames::Row<S>, m![Latent]>,
+            Columns<f32, m![1], Row<Span<ROWS, BLOCK, LIVE>>, m![Latent]>,
             _,
         >(&mut *device, (channels.view(), rows.view_mut()));
-        let mut lifted = alloc::<Frames<f32, Lifted, S, X>>();
+        let mut lifted = alloc::<Frames<f32, Lifted, Span<ROWS, BLOCK, LIVE>, X>>();
         let mut ones = contramap::<
             DmTensor<f32, X, m![1 # 2], m![1 # 256], m![Stereo, Latent]>,
             { Transport::Direct(Tu::Sub) },
@@ -729,15 +793,15 @@ impl<'x, S: Extent, X: M> Module<&'x Channels<S, X>> for Lift {
                 '_,
                 f32,
                 X,
-                m![Stereo, { Symbol<S> } #{!} ({ frames::FrameRows<S> }), Halves, Latent],
-            > = unsafe { S::interior(&mut lifted).reshape() };
+                m![Stereo, { Interior<Span<ROWS, BLOCK, LIVE>> }, Halves, Latent],
+            > = unsafe { Span::interior(&mut lifted).reshape() };
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     rows.view(),
                     interior.tile::<m![Halves], 1, m![
                         Stereo,
-                        { Symbol<S> } #{!} ({ frames::FrameRows<S> }),
+                        { Interior<Span<ROWS, BLOCK, LIVE>> },
                         Halves = 1 #{!} Halves,
                         Latent
                     ]>(0),
@@ -750,22 +814,22 @@ impl<'x, S: Extent, X: M> Module<&'x Channels<S, X>> for Lift {
                 '_,
                 f32,
                 X,
-                m![Stereo, { Symbol<S> } #{!} ({ frames::FrameRows<S> }), Halves, Latent],
-            > = unsafe { S::interior(&mut lifted).reshape() };
+                m![Stereo, { Interior<Span<ROWS, BLOCK, LIVE>> }, Halves, Latent],
+            > = unsafe { Span::interior(&mut lifted).reshape() };
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
                     ones.view(),
                     interior.tile::<m![Halves], 1, m![
                         Stereo,
-                        { Symbol<S> } #{!} ({ frames::FrameRows<S> }),
+                        { Interior<Span<ROWS, BLOCK, LIVE>> },
                         Halves = 1 #{!} Halves,
                         Latent
                     ]>(1),
                 ),
             );
         }
-        frames::Zero::fill(&mut *device, &mut lifted, S::SAMPLES);
+        Span::zero(&mut *device, &mut lifted, LIVE);
         lifted
     }
 }
@@ -792,61 +856,84 @@ impl<C: AxisName, X: M, T> Waveform<C, X, T> {
 }
 
 /// `clamp(sum_k sum_c w[k, c] x[t + k - 3, c], -1, 1)` for seven taps.
-impl<'x, C: AxisName, S: Extent, X: M, T> Module<&'x Frames<bf16, C, S, X>> for Waveform<C, X, T>
+impl<'x, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M, T>
+    Module<&'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>> for Waveform<C, X, T>
 where
     T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,
 {
-    type Output = HbmTensor<f32, X, m![Stereo, { Symbol<S> }]>;
+    type Output = HbmTensor<f32, X, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<bf16, C, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>,
+    ) -> Self::Output {
         const { assert!(C::SIZE > 0 && C::SIZE <= 16) };
         type Rows<C, S, X> =
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
         // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
-        let near: Rows<C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 3).reshape() };
-        let far: Rows<C, S, X> = unsafe { S::read(&mut *device, input, LEAD - 3 + 8).reshape() };
+        let near: Rows<C, Span<ROWS, BLOCK, LIVE>, X> =
+            unsafe { Span::read(&mut *device, input, LEAD - 3).reshape() };
+        let far: Rows<C, Span<ROWS, BLOCK, LIVE>, X> =
+            unsafe { Span::read(&mut *device, input, LEAD - 3 + 8).reshape() };
         let band = contramap::<
-            DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Lane, Term, Lag, C]>,
+            DmTensor<bf16, X, m![Stereo], Blocks<Span<ROWS, BLOCK, LIVE>>, m![Lane, Term, Lag, C]>,
             { Transport::Tdma },
             (),
             _,
         >(device, self.band.borrow());
-        let register: TrfTensor<bf16, X, m![Stereo], Blocks<S>, m![Lane], m![Term, Lag, C # 16]> =
-            contramap::<
-                TrfTensor<_, _, _, _, _, _>,
-                { Transport::Direct(Tu::Sub) },
-                Packets<m![Lane, Term, Lag], m![C # 16], m![C # 16], m![Lane, Term, Lag], m![C]>,
-                _,
-            >(device, band.view());
-        let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Symbol<Groups<S>> }, Lane]> =
-            contract(
-                device,
-                Contract::<
-                    DmTensor<f32, _, _, _, _>,
-                    { Transport::Direct(Tu::Main) },
-                    Nest<
-                        Interleaved<
-                            Term,
-                            Packets<
-                                m![{ Symbol<Groups<S>> }, Term, Lag],
-                                m![C # 16],
-                                m![C # 16],
-                                m![{ Symbol<Groups<S>> }, Term, Lag],
-                                m![C],
-                            >,
+        let register: TrfTensor<
+            bf16,
+            X,
+            m![Stereo],
+            Blocks<Span<ROWS, BLOCK, LIVE>>,
+            m![Lane],
+            m![Term, Lag, C # 16],
+        > = contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![Lane, Term, Lag], m![C # 16], m![C # 16], m![Lane, Term, Lag], m![C]>,
+            _,
+        >(device, band.view());
+        let samples: DmTensor<
+            f32,
+            X,
+            m![Stereo],
+            Blocks<Span<ROWS, BLOCK, LIVE>>,
+            m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }, Lane],
+        > = contract(
+            device,
+            Contract::<
+                DmTensor<f32, _, _, _, _>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Interleaved<
+                        Term,
+                        Packets<
+                            m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }, Term, Lag],
+                            m![C # 16],
+                            m![C # 16],
+                            m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }, Term, Lag],
+                            m![C],
                         >,
-                        Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>,
-                        Packets<m![{ Symbol<Groups<S>> }], m![1]>,
-                        Packets<m![{ Symbol<Groups<S>> }], m![Lane]>,
                     >,
-                >::then(LaneMode::Interleaved, |x| {
-                    x.plain().max(-1.0f32).min(1.0f32)
-                }),
-                ((near.view(), far.view()), &register, ()),
-            );
+                    Packets<m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }, Term, Lag], m![C # 16]>,
+                    Packets<m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }], m![1]>,
+                    Packets<m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }], m![Lane]>,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.plain().max(-1.0f32).min(1.0f32)
+            }),
+            ((near.view(), far.view()), &register, ()),
+        );
         // SAFETY: a group's eight lanes are the block's consecutive rows; only the axes are renamed.
-        let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Row<S> }]> =
-            unsafe { samples.reshape() };
+        let samples: DmTensor<
+            f32,
+            X,
+            m![Stereo],
+            Blocks<Span<ROWS, BLOCK, LIVE>>,
+            m![{ Row<Span<ROWS, BLOCK, LIVE>> }],
+        > = unsafe { samples.reshape() };
         contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &samples)
     }
 }
@@ -858,107 +945,149 @@ where
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Sum;
 
-/// The average of three parallel blocks' outputs, its padding rows prepared for `P`'s kind of
-/// consumer.
-#[derive(Debug, Default, DeviceSend, Transfer)]
-pub struct Mean<P = Zero>(pub PhantomData<P>);
-
-impl<P> Clone for Mean<P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<P> Copy for Mean<P> {}
+/// The average of three parallel blocks' outputs; the result's padding rows are zeros, for a
+/// convolution, or with `REPLICATE` repeat its edge samples, for an activation.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct Mean<const REPLICATE: bool = false>;
 
 /// `x + y` on every row of each block.
-impl<C: AxisName, S: Extent, X: M> Module<(&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ())>
-    for Sum
+impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
+    Module<(
+        &Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        &Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        (),
+    )> for Sum
 {
-    type Output = Blocked<f32, C, S, X>;
+    type Output = Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (x, y, ()): (&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ()),
-    ) -> Blocked<f32, C, S, X> {
-        let x = S::read(&mut *device, x, LEAD);
-        let y = S::read(&mut *device, y, LEAD);
+        (x, y, ()): (
+            &Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            &Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            (),
+        ),
+    ) -> Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X> {
+        let x = Span::read(&mut *device, x, LEAD);
+        let y = Span::read(&mut *device, y, LEAD);
         self.forward(device, ((&x, &y), 1.0))
     }
 }
 
-impl<C: AxisName, S: Extent, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32)>
-    for Sum
+impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
+    Module<(
+        (
+            &Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            &Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        ),
+        f32,
+    )> for Sum
 {
-    type Output = Blocked<f32, C, S, X>;
+    type Output = Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     fn forward(
         &self,
         device: &mut Device,
-        ((x, y), scale): ((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32),
+        ((x, y), scale): (
+            (
+                &Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+                &Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            ),
+            f32,
+        ),
     ) -> Self::Output {
         add(device, (x, y, scale))
     }
 }
 
-impl<'x, 'y, C: AxisName, S: Extent, X: M>
-    Module<(&'x Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
+impl<'x, 'y, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
+    Module<(
+        &'x Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        &'y Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+    )> for Sum
 {
-    type Output = Frames<f32, C, S, X>;
+    type Output = Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (x, y): (&'x Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>),
+        (x, y): (
+            &'x Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            &'y Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        ),
     ) -> Self::Output {
         let rows = self.forward(&mut *device, (x, y, ()));
-        let mut output = alloc::<Frames<f32, C, S, X>>();
-        S::store(&mut *device, &rows, &mut output);
-        Edge::fill(device, &mut output, S::SAMPLES);
+        let mut output = alloc::<Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>>();
+        Span::store(&mut *device, &rows, &mut output);
+        Span::replicate(device, &mut output, LIVE);
         output
     }
 }
 
 /// A residual composition may lend an already borrowed input alongside its owned branch.
-impl<'x, 'a, 'y, C: AxisName, S: Extent, X: M>
-    Module<(&'x &'a Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
+impl<'x, 'a, 'y, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
+    Module<(
+        &'x &'a Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        &'y Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+    )> for Sum
 {
-    type Output = Frames<f32, C, S, X>;
+    type Output = Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (x, y): (&'x &'a Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>),
+        (x, y): (
+            &'x &'a Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            &'y Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        ),
     ) -> Self::Output {
         self.forward(device, (*x, y))
     }
 }
 
-impl<'x, C: AxisName, S: Extent, P: Pads, X: M>
+impl<
+    'x,
+    C: AxisName,
+    const ROWS: usize,
+    const BLOCK: usize,
+    const LIVE: usize,
+    const REPLICATE: bool,
+    X: M,
+>
     Module<&'x (
-        Frames<f32, C, S, X>,
-        (Frames<f32, C, S, X>, Frames<f32, C, S, X>),
-    )> for Mean<P>
+        Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        (
+            Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+        ),
+    )> for Mean<REPLICATE>
 {
-    type Output = Frames<f32, C, S, X>;
+    type Output = Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     fn forward(
         &self,
         device: &mut Device,
         (a, (b, c)): &'x (
-            Frames<f32, C, S, X>,
-            (Frames<f32, C, S, X>, Frames<f32, C, S, X>),
+            Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            (
+                Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+                Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>,
+            ),
         ),
     ) -> Self::Output {
         let rows = {
             let partial = Sum.forward(&mut *device, (a, b, ()));
-            let c = S::read(&mut *device, c, LEAD);
+            let c = Span::read(&mut *device, c, LEAD);
             add(&mut *device, (&partial, &c, 1.0 / 3.0))
         };
-        let mut output = alloc::<Frames<f32, C, S, X>>();
-        S::store(&mut *device, &rows, &mut output);
-        P::fill(device, &mut output, S::SAMPLES);
+        let mut output = alloc::<Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>>();
+        Span::store(&mut *device, &rows, &mut output);
+        if REPLICATE {
+            Span::replicate(device, &mut output, LIVE);
+        } else {
+            Span::zero(device, &mut output, LIVE);
+        }
         output
     }
 }

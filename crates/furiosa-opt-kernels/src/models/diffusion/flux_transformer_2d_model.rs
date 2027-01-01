@@ -7,10 +7,10 @@
 pub use super::dit_transformer_2d_model::Width;
 use crate::Module;
 use crate::functional::attention::table::Offset;
-use crate::functional::convolution::image::{ChannelFirst, ChannelLast, Grid, Image};
+use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::convolution::{Double, image};
 use crate::functional::linear::affine::{Inputs, Outputs};
-use crate::functional::shape::{Sum, reshape};
+use crate::functional::shape::Sum;
 use crate::models::diffusion::autoencoder_kl;
 use crate::models::encoder::clip::text_model;
 use crate::models::encoder_decoder::t5;
@@ -25,9 +25,11 @@ use crate::modules::rotary::Adjacent;
 use crate::modules::sequence::Concat;
 use crate::modules::shape::Split;
 use crate::modules::{attention, diffusion, feedforward, linear};
+use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::{Optional, Rows};
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::Scalar;
+use crate::tensor::{hbm, view};
 use std::marker::PhantomData;
 
 /// Latent velocity predictor, with a learned-guidance embedding when `GUIDED`.
@@ -921,14 +923,7 @@ pub mod encode {
 /// Unpacks patches, reverses latent scaling/shift, and decodes clipped RGB pixels.
 #[derive(DeviceSend)]
 pub struct Decode {
-    pub unpatch: Unpatch<
-        autoencoder_kl::Channels<16>,
-        LatentHeight,
-        LatentWidth,
-        Width<2>,
-        Width<2>,
-        ChannelFirst,
-    >,
+    pub unpatch: Unpack,
     pub rescale: Rescale,
     pub decoder: Decoder,
     pub denormalize: Denormalize,
@@ -936,14 +931,7 @@ pub struct Decode {
 
 impl<I, U, R, D, O> Module<I> for Decode
 where
-    Unpatch<
-        autoencoder_kl::Channels<16>,
-        LatentHeight,
-        LatentWidth,
-        Width<2>,
-        Width<2>,
-        ChannelFirst,
-    >: Module<I, Output = U>,
+    Unpack: Module<I, Output = U>,
     Rescale: for<'u> Module<&'u U, Output = R>,
     Decoder: for<'r> Module<&'r R, Output = D>,
     Denormalize: for<'d> Module<&'d D, Output = O>,
@@ -957,6 +945,20 @@ where
         self.denormalize.forward(device, &decoded)
     }
 }
+
+/// Sixteen-channel latents from their 2×2 patches, each channel's rows together.
+pub type Unpack = Unpatch<
+    autoencoder_kl::Channels<16>,
+    LatentHeight,
+    LatentWidth,
+    Width<2>,
+    Width<2>,
+    m![
+        { Symbol<autoencoder_kl::Channels<16>> },
+        { Symbol<LatentHeight> } % ({ Symbol<Width<2>> }),
+        { Symbol<LatentWidth> } % ({ Symbol<Width<2>> })
+    ],
+>;
 
 /// Convolutional decoder of an unprojected sixteen-channel latent.
 pub type Decoder = autoencoder_kl::UnprojectedDecoder<
@@ -1024,18 +1026,18 @@ pub type LatentWidth = autoencoder_kl::Width<64>;
 
 /// Rearrange CHW images into nonoverlapping row-major patches whose payload is packed in `Order`.
 #[derive(DeviceSend)]
-pub struct Pack<Width, PatchHeight, PatchWidth, Order = ChannelLast>(
-    pub PhantomData<(Width, PatchHeight, PatchWidth, Order)>,
-);
+pub struct Pack<Width, PatchHeight, PatchWidth>(pub PhantomData<(Width, PatchHeight, PatchWidth)>);
 
-impl<Width, PatchHeight, PatchWidth, Order> Clone for Pack<Width, PatchHeight, PatchWidth, Order> {
+impl<Width, PatchHeight, PatchWidth> Clone for Pack<Width, PatchHeight, PatchWidth> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<Width, PatchHeight, PatchWidth, Order> Copy for Pack<Width, PatchHeight, PatchWidth, Order> {}
+impl<Width, PatchHeight, PatchWidth> Copy for Pack<Width, PatchHeight, PatchWidth> {}
 
+/// One permuting copy: patch `(h, w)` of channel `c` at row `h * (W / PatchWidth) + w`, feature
+/// `(c * PatchHeight + ph) * PatchWidth + pw`.
 impl<
     C: AxisName,
     H: AxisName,
@@ -1043,29 +1045,33 @@ impl<
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
-> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
-{
-    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
-
-    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
-        const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        todo!("NPU CHW to row-major patches; payload is patch-height, patch-width, channel")
-    }
-}
-
-impl<
-    C: AxisName,
-    H: AxisName,
-    W: AxisName,
-    Width: AxisName,
-    PatchHeight: AxisName,
-    PatchWidth: AxisName,
-> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
+> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth>
 {
     type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
 
     fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
-        reshape(device, (image, ChannelFirst))
+        let mut rows: Self::Output = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                image.view(),
+                view::relabel::<
+                    HbmTensorViewMut<
+                        _,
+                        m![1],
+                        m![
+                            H / PatchHeight,
+                            W / PatchWidth,
+                            C,
+                            H % PatchHeight,
+                            W % PatchWidth
+                        ],
+                    >,
+                    _,
+                >(rows.view_mut()),
+            ),
+        );
+        rows
     }
 }
 

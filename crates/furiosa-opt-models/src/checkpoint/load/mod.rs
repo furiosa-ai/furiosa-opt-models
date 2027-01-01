@@ -673,7 +673,9 @@ mod tests {
             ),
             (
                 "dense convolution",
-                digest::<audio_vae::Unit<audio_vae::C8, audio_vae::K3, 1, Chip>>(
+                digest::<
+                    audio_vae::Unit<audio_vae::C8, audio_vae::K3, 1, audio_vae::TwiceSamples, Chip>,
+                >(
                     plain(),
                     &[
                         ("activation.upsample.filter", &[1, 1, 12], FP32, Values),
@@ -701,10 +703,9 @@ mod tests {
             ),
             (
                 "transposed convolution",
-                digest::<audio_vae::Upsample<audio_vae::C16, audio_vae::C8, 2, Chip>>(
-                    plain(),
-                    normed,
-                ),
+                digest::<
+                    audio_vae::Upsample<audio_vae::C16, audio_vae::C8, 2, audio_vae::Samples, Chip>,
+                >(plain(), normed),
                 0x3b38_41a9_3141_30db,
             ),
             (
@@ -824,7 +825,7 @@ mod tests {
                 0xad9c_918b_efcb_93e1,
             ),
         ];
-        let _ = (RANK, std::mem::size_of::<(GateUp<()>, audio_vae::Edge)>());
+        let _ = (RANK, std::mem::size_of::<GateUp<()>>());
         let mut wrong = Vec::new();
         for (name, found, expected) in cases {
             match found {

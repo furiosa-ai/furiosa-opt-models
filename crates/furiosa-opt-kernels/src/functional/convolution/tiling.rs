@@ -1,60 +1,12 @@
-//! How a convolution maps onto a cluster: the strategy its contraction takes over a slice's lanes,
-//! and how a dense one's work splits over the slices (input channels a packet, output channels a
-//! slice, rows a slice and output slabs in turn), each the choice the slice's register file and
-//! device memory allow.
+//! How a dense convolution's work splits over a cluster's slices: input channels a packet, output
+//! channels a slice, rows a slice and output slabs in turn, each the choice the slice's register
+//! file and device memory allow.
 
 use core::marker::PhantomData;
 use core::mem;
 
 use crate::primitives::hardware::engine::{SLICES, TRF};
 use crate::tensor::prelude::*;
-
-/// How a convolution's contraction maps onto a slice's lanes.
-pub(crate) enum Strategy {
-    /// Eight output channels a lane: the input channels reduce in the packet, the taps in time.
-    Dense,
-    /// One output sample a lane, weighing its band of an input window pair: the input channels
-    /// reduce in the packet into one output channel.
-    Banded,
-    /// As banded, every channel filtered alone by one filter: the channels pass in the packet.
-    Depthwise,
-}
-
-/// Lanes of a slice's contraction: a dense convolution's output channels, a band's output samples.
-const LANES: usize = 8;
-
-impl Strategy {
-    /// The strategy of a convolution of `groups` groups into `outputs` channels over `taps` taps at
-    /// `stride`: a band when each channel is filtered alone or all reduce into one, else dense.
-    pub(crate) const fn of(groups: usize, outputs: usize, taps: usize, stride: usize) -> Self {
-        if groups == 1 && outputs != 1 {
-            assert!(
-                outputs.is_multiple_of(LANES),
-                "a dense convolution's lanes hold eight output channels each"
-            );
-            return Strategy::Dense;
-        }
-        assert!(
-            taps <= Strategy::reach(stride),
-            "a band holds the taps of its window pair"
-        );
-        if groups == 1 {
-            Strategy::Banded
-        } else {
-            assert!(
-                groups == outputs,
-                "a grouped convolution filters each channel alone"
-            );
-            Strategy::Depthwise
-        }
-    }
-
-    /// Taps a band holds at `stride`: lane `l` reads from `l` strides into a window pair twice
-    /// `LANES` strides long, which leaves the last lane `LANES` strides and one more.
-    pub(crate) const fn reach(stride: usize) -> usize {
-        (LANES + 1) * stride
-    }
-}
 
 /// BF16 weights a slice's tensor register file holds.
 const REGISTER: usize = TRF / mem::size_of::<bf16>();

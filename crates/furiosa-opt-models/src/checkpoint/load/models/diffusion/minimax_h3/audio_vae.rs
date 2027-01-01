@@ -7,9 +7,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::{
-    AmpBlock, AmpUnit, AntiAliased, Band, BigVGAN, C8, C16, C32, C64, C128, C256, C512,
-    Coefficients, ConvolutionTranspose, Edge, Lag, Lane, Latent, Lifted, Snake, Stage, Stages,
-    Term, Waveform,
+    AmpBlock, AmpUnit, AntiAliased, Band, BigVGAN, Coefficients, ConvolutionTranspose, Lag, Lane,
+    Latent, Lifted, Snake, Stage0, Stage1, Stage2, Stage3, Stage4, Stage5, Stage6, Stages, Term,
+    Waveform,
 };
 use furiosa_opt_kernels::modules::convolution::Convolution;
 use furiosa_opt_kernels::tensor::Parameter;
@@ -68,13 +68,13 @@ const STAGES: [&[(&str, &str)]; 7] = [
 
 impl<C: M + 'static, X: Memory> Load for Stages<C, X>
 where
-    Stage<C1024, C512, 5, C, X>: for<'a> Build<Loader<'a>>,
-    Stage<C512, C256, 5, C, X>: for<'a> Build<Loader<'a>>,
-    Stage<C256, C128, 2, C, X>: for<'a> Build<Loader<'a>>,
-    Stage<C128, C64, 2, C, X>: for<'a> Build<Loader<'a>>,
-    Stage<C64, C32, 2, C, X>: for<'a> Build<Loader<'a>>,
-    Stage<C32, C16, 2, C, X>: for<'a> Build<Loader<'a>>,
-    Stage<C16, C8, 2, C, X, Edge>: for<'a> Build<Loader<'a>>,
+    Stage0<C, X>: for<'a> Build<Loader<'a>>,
+    Stage1<C, X>: for<'a> Build<Loader<'a>>,
+    Stage2<C, X>: for<'a> Build<Loader<'a>>,
+    Stage3<C, X>: for<'a> Build<Loader<'a>>,
+    Stage4<C, X>: for<'a> Build<Loader<'a>>,
+    Stage5<C, X>: for<'a> Build<Loader<'a>>,
+    Stage6<C, X>: for<'a> Build<Loader<'a>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -293,10 +293,11 @@ impl<C: AxisName, Chips: M + 'static, I: M + 'static, F: M + 'static> Load
     }
 }
 
-impl<C, Chips, U, D, I, F> Load
-    for AntiAliased<C, Chips, Source<bf16, Chips, U>, Source<bf16, Chips, D>, I, F>
+impl<C, Wide, Chips, U, D, I, F> Load
+    for AntiAliased<C, Wide, Chips, Source<bf16, Chips, U>, Source<bf16, Chips, D>, I, F>
 where
     C: AxisName,
+    Wide: AxisName,
     Chips: M + 'static,
     U: M + 'static,
     D: M + 'static,
@@ -367,13 +368,12 @@ where
                 up: ConvolutionTranspose {
                     weight: up,
                     bias: (),
-                    pads: PhantomData,
+                    samples: PhantomData,
                 },
                 snake,
                 down: Convolution {
                     weight: down,
                     bias: (),
-                    pads: PhantomData,
                 },
             })
         })
@@ -382,16 +382,17 @@ where
 
 // # Transposed convolutions, whose taps a load orders by output phase
 
-impl<In, Out, const STRIDE: usize, Chips, W, B, P> Load
+impl<In, Out, const STRIDE: usize, S, Chips, W, B> Load
     for ConvolutionTranspose<
         Coefficients<In, Out, STRIDE, Chips, Source<bf16, Chips, W>>,
         Source<f32, Chips, B>,
         STRIDE,
-        P,
+        S,
     >
 where
     In: AxisName,
     Out: AxisName,
+    S: AxisName,
     Chips: M + 'static,
     W: M + 'static,
     B: M + 'static,
@@ -402,7 +403,7 @@ where
             Ok(Self {
                 weight: Coefficients::new(weight),
                 bias,
-                pads: PhantomData,
+                samples: PhantomData,
             })
         })
     }
@@ -497,7 +498,6 @@ impl<C: AxisName, Chips: M + 'static, E: M + 'static> Load
             Ok(Self {
                 weight: Band::new(weight),
                 bias: (),
-                pads: PhantomData,
             })
         })
     }
