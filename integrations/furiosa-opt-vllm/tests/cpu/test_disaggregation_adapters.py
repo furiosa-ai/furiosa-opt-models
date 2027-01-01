@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from operator import setitem
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -14,6 +16,9 @@ def test_staged_request_tracks_framework_blocks_in_bounded_pages() -> None:
     request = _StagedRequest.create(reservation, groups=2, source=True)
     request.add(([10, 11], [20]))
     first = request.map(([10, 11], [20]))
+
+    request.add(([10, 11, 11], [20]))
+    assert request.map(([10, 11], [20])) == first
 
     request.add(([10, 11, 12], [21]))
     extended = request.map(([10, 11, 12], [21]))
@@ -33,6 +38,27 @@ def test_staged_request_tracks_framework_blocks_in_bounded_pages() -> None:
     leases.finish(reservation, transport=True)
     leases.release(reservation)
     assert leases.idle()
+
+
+def test_staged_request_appends_decode_allocations_without_rescanning_prefix() -> None:
+    from furiosa_opt_models.serving.staging import PageLeasePool
+    from furiosa_opt_vllm.disaggregation.nixl import _StagedRequest
+
+    class TailOnly(list[int]):
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                assert index.start is not None and index.start >= 2
+            else:
+                assert index >= 2
+            return super().__getitem__(index)
+
+    reservation = PageLeasePool(3).reserve((0, 1, 2))
+    request = _StagedRequest.create(reservation, groups=1, source=True)
+    request.add(([10, 11],))
+    request.add((TailOnly([10, 11]),), append_only=True)
+    request.add((TailOnly([10, 11, 12]),), append_only=True)
+
+    assert request.map(([10, 11, 12],)) == ([0, 1, 2],)
 
 
 def test_mooncake_page_lease_spans_copy_and_transport() -> None:
@@ -72,12 +98,53 @@ def test_mooncake_page_lease_spans_copy_and_transport() -> None:
     assert seen == [(staged.device_pages_by_layer, True)]
     assert staged.device_pages_by_layer[4].device_pages == (12,)
     assert staged.device_pages_by_layer[4].host_pages == staged.reservation.pages
+    with pytest.raises(TypeError):
+        setitem(cast(Any, staged.device_pages_by_layer), 4, object())
+    with pytest.raises(TypeError):
+        setitem(cast(Any, staged.staging_pages_by_group[0]), 0, 10)
     staging.finish_copy(staged)
     staging.begin_send(staged)
     with pytest.raises(RuntimeError, match="active transfer"):
         leases.release(staged.reservation)
     staging.finish_send(staged)
     assert leases.idle()
+
+
+def test_nixl_page_conversion_matches_coordinate_encoded_layout() -> None:
+    import torch
+
+    from furiosa_opt_vllm.disaggregation.nixl import (
+        _engine_pages_to_nixl,
+        _nixl_pages_to_engine,
+    )
+
+    pages, tokens, heads, width = 2, 3, 2, 4
+    engine = torch.empty((pages, tokens, 2, heads, width), dtype=torch.int64)
+    for page in range(pages):
+        for token in range(tokens):
+            for key_value in range(2):
+                for head in range(heads):
+                    for column in range(width):
+                        engine[page, token, key_value, head, column] = (
+                            page * 10000 + token * 1000 + key_value * 100 + head * 10 + column
+                        )
+
+    nixl = torch.empty((pages, heads, tokens, 2 * width), dtype=torch.int64)
+    _engine_pages_to_nixl(engine, nixl)
+    for page in range(pages):
+        for head in range(heads):
+            for token in range(tokens):
+                for column in range(width):
+                    assert nixl[page, head, token, column] == engine[
+                        page, token, 0, head, column
+                    ]
+                    assert nixl[page, head, token, width + column] == engine[
+                        page, token, 1, head, column
+                    ]
+
+    restored = torch.empty_like(engine)
+    _nixl_pages_to_engine(nixl, restored)
+    assert torch.equal(restored, engine)
 
 
 def test_transfer_config_accepts_one_native_remote_connector_and_optional_offloader() -> None:
@@ -147,3 +214,31 @@ def test_native_offloader_composes_with_one_remote_connector() -> None:
     assert connectors[1]["kv_connector"] == "RNGDOffloadingConnector"
     assert supports_transfer(composed)
     assert transfer.cache_config.kv_offloading_size is None
+
+
+def test_mooncake_connector_initializes_receive_capacity_from_cache_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_vllm.disaggregation.mooncake as mooncake
+    import furiosa_opt_vllm.disaggregation.staging as staging
+
+    def initialize_parent(self, _config, _role, _cache_config) -> None:
+        self.connector_worker = None
+        self.connector_scheduler = object()
+
+    monkeypatch.setattr(mooncake._MooncakeConnector, "__init__", initialize_parent)
+    monkeypatch.setattr(mooncake, "mooncake_staging_budget_bytes", lambda _config: 128)
+    monkeypatch.setattr(
+        staging,
+        "layer_spec",
+        lambda _group, _layer: SimpleNamespace(page_size_bytes=64),
+    )
+    cache_config = SimpleNamespace(
+        num_blocks=12,
+        kv_cache_groups=[SimpleNamespace(layer_names=("layers.0", "layers.1"))],
+    )
+
+    connector = mooncake.FuriosaMooncakeConnector(object(), object(), cache_config)
+
+    assert connector._receive_pages is not None
+    assert connector._receive_pages.capacity_pages == 1

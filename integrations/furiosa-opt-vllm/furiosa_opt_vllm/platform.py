@@ -86,10 +86,7 @@ class FuriosaPlatform(Platform):
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
         _ = config.Section.parse(vllm_config)
-        if (offloading := config.offloading_transfer(vllm_config)) is not None:
-            vllm_config.kv_transfer_config = offloading
-            # vLLM derives its own connector's config after this check, from a size it still sees.
-            vllm_config.cache_config.kv_offloading_size = None
+        config.prepare_transfer(vllm_config)
         config.refuse_unserved(vllm_config)
         if vllm_config.speculative_config is not None:
             # Its proposers need the platform that vLLM is resolving as this module loads.

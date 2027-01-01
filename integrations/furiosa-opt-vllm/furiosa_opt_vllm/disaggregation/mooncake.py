@@ -10,9 +10,10 @@ import asyncio
 import copy
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -68,9 +69,9 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class _StagedPages:
     reservation: PageLease
-    device_pages_by_layer: dict[int, LayerPageRoutes]
-    staging_pages_by_group: list[list[int]]
-    device_pages_by_group: list[list[int]]
+    device_pages_by_layer: Mapping[int, LayerPageRoutes]
+    staging_pages_by_group: tuple[tuple[int, ...], ...]
+    device_pages_by_group: tuple[tuple[int, ...], ...]
 
 
 @dataclass(slots=True)
@@ -82,8 +83,15 @@ class _PreparedChunk:
     source_ptrs: list[int]
     destination_ptrs: list[int]
     lengths: list[int]
-    copy_done: bool = False
     copy_task: asyncio.Task[Any] | None = None
+
+
+def _mutable_pages(pages: Sequence[Sequence[int]]) -> list[list[int]]:
+    return [list(group) for group in pages]
+
+
+def _immutable_pages(pages: Sequence[Sequence[int]]) -> tuple[tuple[int, ...], ...]:
+    return tuple(tuple(group) for group in pages)
 
 
 class _ResponseCapture:
@@ -94,18 +102,6 @@ class _ResponseCapture:
 
     async def send_multipart(self, parts: Sequence[bytes]) -> None:
         self.messages.append(parts[-1])
-
-
-def _staging_capacity_pages(config: KVCacheConfig, budget_bytes: int) -> int:
-    page_bytes = sum(
-        layer_spec(group, name).page_size_bytes
-        for group in config.transfer_groups
-        for name in group.layer_names
-    )
-    capacity = min(config.num_blocks, budget_bytes // page_bytes) if page_bytes else 0
-    if capacity <= 0:
-        raise ValueError("Mooncake staging budget cannot hold one cache page")
-    return capacity
 
 
 class _CacheStaging:
@@ -194,23 +190,28 @@ class _CacheStaging:
         page_count = max(map(len, pages_by_group), default=0)
         if page_count == 0:
             raise ValueError("Mooncake cannot reserve staging for an empty request")
+        normalized = _immutable_pages(pages_by_group)
         reservation = self.leases.try_acquire(page_count)
         if reservation is None:
             return None
         try:
-            normalized = [list(pages) for pages in pages_by_group]
-            device_pages_by_layer = {
-                layer.index: LayerPageRoutes(
-                    normalized[layer.group],
-                    list(reservation.pages[: len(normalized[layer.group])]),
+            routes_by_group = {
+                group: LayerPageRoutes(
+                    device_pages,
+                    reservation.pages[: len(device_pages)],
                 )
+                for group, device_pages in enumerate(normalized)
+                if device_pages
+            }
+            device_pages_by_layer = {
+                layer.index: routes_by_group[layer.group]
                 for layer in self.layers.values()
                 if normalized[layer.group]
             }
             return _StagedPages(
                 reservation,
-                device_pages_by_layer,
-                [list(reservation.pages[: len(pages)]) for pages in normalized],
+                MappingProxyType(device_pages_by_layer),
+                tuple(reservation.pages[: len(pages)] for pages in normalized),
                 normalized,
             )
         except BaseException:
@@ -302,11 +303,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
             if kv_cache_config is None:
                 raise ValueError("Mooncake scheduler requires a KV cache config")
             budget_bytes = mooncake_staging_budget_bytes(vllm_config)
-            capacity_pages = _staging_capacity_pages(
-                kv_cache_config,
-                vllm_config.parallel_config.tensor_parallel_size,
-                budget_bytes,
-            )
+            _, capacity_pages = CacheStaging.configured_capacity(kv_cache_config, budget_bytes)
             self._receive_pages = PageLeasePool(capacity_pages)
 
     def register_engine_cache(
@@ -461,15 +458,20 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                     with self._staging_lifecycle_lock:
                         previous = self._receive_staging.get(request_id)
                         if previous is not None:
-                            originals[request_id] = previous.device_pages_by_group
-                            if blocks == previous.staging_pages_by_group:
+                            originals[request_id] = _mutable_pages(
+                                previous.device_pages_by_group
+                            )
+                            frozen_blocks = _immutable_pages(blocks)
+                            if frozen_blocks == previous.staging_pages_by_group:
                                 reserved.add(request_id)
                                 break
-                            if blocks != previous.device_pages_by_group:
+                            if frozen_blocks != previous.device_pages_by_group:
                                 raise RuntimeError(
                                     f"Mooncake has overlapping receives for request {request_id}"
                                 )
-                            request.local_block_ids = previous.staging_pages_by_group
+                            request.local_block_ids = _mutable_pages(
+                                previous.staging_pages_by_group
+                            )
                             reserved.add(request_id)
                             break
                         if self._shutdown_started:
@@ -478,7 +480,9 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                         staged = staging.try_receive(blocks)
                         if staged is not None:
                             self._receive_staging[request_id] = staged
-                            request.local_block_ids = staged.staging_pages_by_group
+                            request.local_block_ids = _mutable_pages(
+                                staged.staging_pages_by_group
+                            )
                             reserved.add(request_id)
                             break
 
@@ -620,118 +624,126 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
             asyncio.create_task(wait_ready(request_id, send_meta)): request_id
             for request_id, send_meta in pending_reqs.items()
         }
-        while wait_tasks:
-            done, pending = await asyncio.wait(
-                wait_tasks,
-                timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                for task in wait_tasks:
-                    task.cancel()
-                expired = list(wait_tasks.values())
-                await self._reply(
-                    worker,
-                    identity,
-                    socket,
-                    MooncakeXferResponseStatus.FINISH,
-                    err_reqs=expired,
-                    err_msg="Timeout waiting for P side ready.",
+        try:
+            while wait_tasks:
+                done, pending = await asyncio.wait(
+                    wait_tasks,
+                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                return
-
-            wait_tasks = {task: wait_tasks[task] for task in pending}
-            ready = [task.result() for task in done]
-            chunked: list[tuple[str, Any, str, list[list[int]]]] = []
-            ordinary: dict[str, tuple[str, list[list[int]]]] = {}
-            expired: list[str] = []
-            for request_id, send_meta in ready:
-                transfer_id = send_meta.transfer_id
-                if transfer_id not in worker.reqs_need_send:
-                    expired.append(request_id)
-                    continue
-                source_pages = send_meta.local_block_ids
-                is_chunked = (
-                    transfer_id in self._chunked_transfers
-                    or max(map(len, source_pages), default=0) > capacity
-                )
-                if is_chunked:
-                    remote_pages = requests[request_id][1]
-                    chunked.append((request_id, send_meta, transfer_id, remote_pages))
-                else:
-                    ordinary[request_id] = requests[request_id]
-
-            if ordinary:
-                capture = _ResponseCapture()
-                await native_send(identity, capture, self._transfer_metadata(metadata, ordinary))
-                for raw in capture.messages:
-                    response = worker._xfer_resp_decoder.decode(raw)
-                    if response.status == MooncakeXferResponseStatus.ERROR:
-                        await socket.send_multipart((identity, raw))
-                        return
-                    status = response.status
-                    if status == MooncakeXferResponseStatus.FINISH and (
-                        wait_tasks or chunked or expired
-                    ):
-                        status = MooncakeXferResponseStatus.CONTINUE
+                if not done:
+                    for task in wait_tasks:
+                        task.cancel()
+                    expired = list(wait_tasks.values())
                     await self._reply(
                         worker,
                         identity,
                         socket,
-                        status,
-                        ok_reqs=response.ok_reqs,
-                        err_reqs=response.err_reqs,
-                        err_msg=response.err_msg,
+                        MooncakeXferResponseStatus.FINISH,
+                        err_reqs=expired,
+                        err_msg="Timeout waiting for P side ready.",
                     )
+                    return
 
-            ok_reqs: list[str] = []
-            err_reqs: list[str] = []
-            err_msgs = ["producer request expired before staging"] if expired else []
-            for request_id, send_meta, _transfer_id, remote_pages in chunked:
-                send_meta.sending += 1
-                if not send_meta.need_send:
-                    remote_tp_ranks = worker.transfer_topo.handshake_target_ranks(
-                        metadata.remote_tp_size
+                wait_tasks = {task: wait_tasks[task] for task in pending}
+                ready = [task.result() for task in done]
+                chunked: list[tuple[str, Any, str, list[list[int]]]] = []
+                ordinary: dict[str, tuple[str, list[list[int]]]] = {}
+                expired: list[str] = []
+                for request_id, send_meta in ready:
+                    transfer_id = send_meta.transfer_id
+                    if transfer_id not in worker.reqs_need_send:
+                        expired.append(request_id)
+                        continue
+                    source_pages = send_meta.local_block_ids
+                    is_chunked = (
+                        transfer_id in self._chunked_transfers
+                        or max(map(len, source_pages), default=0) > capacity
                     )
-                    worker.resolve_need_send(send_meta, remote_tp_ranks, metadata.remote_pp_size)
-                try:
-                    error = await self._send_request_chunks(
+                    if is_chunked:
+                        remote_pages = requests[request_id][1]
+                        chunked.append((request_id, send_meta, transfer_id, remote_pages))
+                    else:
+                        ordinary[request_id] = requests[request_id]
+
+                if ordinary:
+                    capture = _ResponseCapture()
+                    await native_send(identity, capture, self._transfer_metadata(metadata, ordinary))
+                    for raw in capture.messages:
+                        response = worker._xfer_resp_decoder.decode(raw)
+                        if response.status == MooncakeXferResponseStatus.ERROR:
+                            await socket.send_multipart((identity, raw))
+                            return
+                        status = response.status
+                        if status == MooncakeXferResponseStatus.FINISH and (
+                            wait_tasks or chunked or expired
+                        ):
+                            status = MooncakeXferResponseStatus.CONTINUE
+                        await self._reply(
+                            worker,
+                            identity,
+                            socket,
+                            status,
+                            ok_reqs=response.ok_reqs,
+                            err_reqs=response.err_reqs,
+                            err_msg=response.err_msg,
+                        )
+
+                ok_reqs: list[str] = []
+                err_reqs: list[str] = []
+                err_msgs = ["producer request expired before staging"] if expired else []
+                for request_id, send_meta, _transfer_id, remote_pages in chunked:
+                    send_meta.sending += 1
+                    if not send_meta.need_send:
+                        remote_tp_ranks = worker.transfer_topo.handshake_target_ranks(
+                            metadata.remote_tp_size
+                        )
+                        worker.resolve_need_send(send_meta, remote_tp_ranks, metadata.remote_pp_size)
+                    try:
+                        error = await self._send_request_chunks(
+                            worker,
+                            identity,
+                            socket,
+                            metadata,
+                            request_id,
+                            send_meta,
+                            remote_pages,
+                        )
+                    finally:
+                        send_meta.sending -= 1
+
+                    if error is not None:
+                        err_reqs.append(request_id)
+                        err_msgs.append(error)
+                        continue
+
+                    send_meta.sent += 1
+                    if (
+                        send_meta.sent == send_meta.need_send
+                        and worker.reqs_need_send.pop(send_meta.transfer_id, None) is not None
+                    ):
+                        worker.finished_sending_reqs.add(send_meta.p_req_id)
+                    ok_reqs.append(request_id)
+
+                if chunked or expired:
+                    await self._reply(
                         worker,
                         identity,
                         socket,
-                        metadata,
-                        request_id,
-                        send_meta,
-                        remote_pages,
+                        MooncakeXferResponseStatus.CONTINUE
+                        if wait_tasks
+                        else MooncakeXferResponseStatus.FINISH,
+                        ok_reqs=ok_reqs,
+                        err_reqs=[*expired, *err_reqs],
+                        err_msg="; ".join(err_msgs) or None,
                     )
-                finally:
-                    send_meta.sending -= 1
-
-                if error is not None:
-                    err_reqs.append(request_id)
-                    err_msgs.append(error)
-                    continue
-
-                send_meta.sent += 1
-                if (
-                    send_meta.sent == send_meta.need_send
-                    and worker.reqs_need_send.pop(send_meta.transfer_id, None) is not None
-                ):
-                    worker.finished_sending_reqs.add(send_meta.p_req_id)
-                ok_reqs.append(request_id)
-
-            if chunked or expired:
-                await self._reply(
-                    worker,
-                    identity,
-                    socket,
-                    MooncakeXferResponseStatus.CONTINUE
-                    if wait_tasks
-                    else MooncakeXferResponseStatus.FINISH,
-                    ok_reqs=ok_reqs,
-                    err_reqs=[*expired, *err_reqs],
-                    err_msg="; ".join(err_msgs) or None,
-                )
+        finally:
+            pending_tasks = tuple(wait_tasks)
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     async def _send_request_chunks(
         self,
@@ -832,7 +844,8 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
 
         async def wait_for_copy(prepared: _PreparedChunk) -> None:
             # Copy completion may block on an accelerator event; wait off the sender event loop.
-            if prepared.copy_done:
+            if prepared.copy_task is not None and prepared.copy_task.done():
+                await prepared.copy_task
                 return
 
             async def wait_and_release() -> None:
@@ -844,7 +857,6 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
             if prepared.copy_task is None:
                 prepared.copy_task = asyncio.create_task(wait_and_release())
             await asyncio.shield(prepared.copy_task)
-            prepared.copy_done = True
 
         async def discard(prepared: _PreparedChunk) -> BaseException | None:
             copy_error: BaseException | None = None
@@ -898,7 +910,9 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                     metadata,
                     {request_id: (send_meta.transfer_id, destination_chunk)},
                 )
-                chunk_send_meta = replace(send_meta, local_block_ids=staged.staging_pages_by_group)
+                chunk_send_meta = replace(
+                    send_meta, local_block_ids=_mutable_pages(staged.staging_pages_by_group)
+                )
                 (
                     prepared.source_ptrs,
                     prepared.destination_ptrs,
@@ -1020,8 +1034,6 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                     if current_error is not None:
                         return current_error
                     return f"Mooncake staging copy failed: {copy_result}"
-                following.copy_done = True
-
                 current_error = await finish(current, transfer)
                 if current_error is not None:
                     await discard(following)
@@ -1094,7 +1106,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                 transport_started.add(staged.reservation.identifier)
                 native_sends[request_id] = (
                     transfer_id,
-                    staged.staging_pages_by_group,
+                    _mutable_pages(staged.staging_pages_by_group),
                 )
 
             for requests in getattr(metadata, "reqs_to_recv", {}).values():
@@ -1106,11 +1118,13 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                     with self._staging_lifecycle_lock:
                         previous = self._receive_staging.get(request_id)
                     if previous is not None:
-                        if previous.device_pages_by_group != blocks:
+                        if previous.device_pages_by_group != _immutable_pages(blocks):
                             raise RuntimeError(
                                 f"Mooncake has overlapping receives for request {request_id}"
                             )
-                        request.local_block_ids = previous.staging_pages_by_group
+                        request.local_block_ids = _mutable_pages(
+                            previous.staging_pages_by_group
+                        )
                         continue
                     original_receives[request_id] = blocks
 
@@ -1285,7 +1299,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                 transport_started.add(staged.reservation.identifier)
                 metadata.reqs_to_send[request_id] = (
                     transfer_id,
-                    staged.staging_pages_by_group,
+                    _mutable_pages(staged.staging_pages_by_group),
                 )
         except BaseException as submission_error:
             # Keep every acquired reservation reachable until its release succeeds, including one

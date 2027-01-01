@@ -119,64 +119,63 @@ def cache_views(runner: Runner, caches: tuple[Any, ...], config: KVCacheConfig) 
     return EngineCacheViews(runner, caches, config, nixl_staging_budget_bytes(runner.vllm_config))
 
 
-def _layer_specs(config: KVCacheConfig):
-    for group_index, group in enumerate(config.kv_cache_groups):
-        for name in group.layer_names:
-            yield name, group_index, layer_spec(group, name)
-
-
-def _staging_capacity(config: KVCacheConfig, budget_bytes: int) -> int:
-    page_bytes = sum(spec.page_size_bytes for _, _, spec in _layer_specs(config))
-    if page_bytes <= 0:
-        raise ValueError("NIXL staging requires at least one attention cache layer")
-    capacity = min(config.num_blocks, budget_bytes // page_bytes)
-    if capacity <= 0:
-        raise ValueError("NIXL staging budget cannot hold one vLLM cache page")
-    return capacity
+@dataclass(slots=True)
+class _GroupPages:
+    staging_by_device: dict[int, int]
+    device_order: list[int]
+    available_staging_pages: deque[int]
 
 
 @dataclass(slots=True)
 class _StagedRequest:
     reservation: PageLease
     source: bool
-    pages_by_group: list[dict[int, int]]
-    _page_ids_by_group: list[list[int]]
-    _free_pages_by_group: list[deque[int]]
+    groups: list[_GroupPages]
 
     @classmethod
     def create(cls, reservation: PageLease, groups: int, *, source: bool) -> _StagedRequest:
         return cls(
             reservation,
             source,
-            [{} for _ in range(groups)],
-            [[] for _ in range(groups)],
-            [deque(reservation.pages) for _ in range(groups)],
+            [
+                _GroupPages({}, [], deque(reservation.pages))
+                for _ in range(groups)
+            ],
         )
 
-    def add(self, block_ids: BlockIds) -> None:
-        if len(block_ids) != len(self.pages_by_group):
+    @property
+    def pages_by_group(self) -> tuple[dict[int, int], ...]:
+        return tuple(group.staging_by_device for group in self.groups)
+
+    def add(self, block_ids: BlockIds, *, append_only: bool = False) -> None:
+        if len(block_ids) != len(self.groups):
             raise ValueError("NIXL block groups differ from bounded staging groups")
-        for group, ids in enumerate(block_ids):
-            previous = self.pages_by_group[group]
+        for group, ids in zip(self.groups, block_ids, strict=True):
+            previous = group.staging_by_device
+            previous_ids = group.device_order
+            append = len(ids) >= len(previous_ids) and (
+                append_only
+                or all(
+                    page == existing
+                    for page, existing in zip(ids, previous_ids, strict=False)
+                )
+            )
+            if append:
+                # The decode allocation path guarantees unchanged or appended block tables;
+                # request_finished reconciles the final IDs through the general path.
+                free_pages = group.available_staging_pages
+                for page in ids[len(previous_ids) :]:
+                    if page in previous:
+                        continue
+                    if not free_pages:
+                        raise ValueError("NIXL request exceeds its bounded staging reservation")
+                    previous[page] = free_pages.popleft()
+                    previous_ids.append(page)
+                continue
+
             page_ids = list(dict.fromkeys(ids))
             if len(page_ids) > len(self.reservation.pages):
                 raise ValueError("NIXL request exceeds its bounded staging reservation")
-            previous_ids = self._page_ids_by_group[group]
-            if page_ids == previous_ids:
-                continue
-
-            if len(page_ids) > len(previous_ids) and all(
-                page == existing for page, existing in zip(page_ids, previous_ids, strict=False)
-            ):
-                free_pages = self._free_pages_by_group[group]
-                new_pages = page_ids[len(previous_ids) :]
-                if len(new_pages) > len(free_pages):
-                    raise ValueError("NIXL request exceeds its bounded staging reservation")
-                for page in new_pages:
-                    previous[page] = free_pages.popleft()
-                previous_ids.extend(new_pages)
-                continue
-
             current = {page: previous[page] for page in page_ids if page in previous}
             used = set(current.values())
             available = deque(page for page in self.reservation.pages if page not in used)
@@ -185,17 +184,17 @@ class _StagedRequest:
                     if not available:
                         raise ValueError("NIXL request exceeds its bounded staging reservation")
                     current[page] = available.popleft()
-            self.pages_by_group[group] = current
-            self._page_ids_by_group[group] = page_ids
-            self._free_pages_by_group[group] = available
+            group.staging_by_device = current
+            group.device_order = page_ids
+            group.available_staging_pages = available
 
     def map(self, block_ids: BlockIds) -> tuple[list[int], ...]:
-        if len(block_ids) != len(self.pages_by_group):
+        if len(block_ids) != len(self.groups):
             raise ValueError("NIXL block groups differ from bounded staging groups")
         try:
             return tuple(
-                [self.pages_by_group[group][block_id] for block_id in ids]
-                for group, ids in enumerate(block_ids)
+                [mapping[block_id] for block_id in ids]
+                for mapping, ids in zip(self.pages_by_group, block_ids, strict=True)
             )
         except KeyError as error:
             raise ValueError(f"NIXL block {error.args[0]} has no staging page") from None
@@ -212,7 +211,7 @@ class _BoundedScheduler:
     def __init__(self, config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig) -> None:
         super().__init__(config, engine_id, kv_cache_config)
         budget_bytes = nixl_staging_budget_bytes(config)
-        capacity_pages = _staging_capacity(kv_cache_config, budget_bytes)
+        _, capacity_pages = CacheStaging.configured_capacity(kv_cache_config, budget_bytes)
         self._staging_pages = PageLeasePool(capacity_pages)
         self._staged_requests: dict[str, _StagedRequest] = {}
         self._pending_receive_reservations: dict[str, PageLease] = {}
@@ -265,7 +264,7 @@ class _BoundedScheduler:
                 if state is None:
                     params["do_remote_decode"] = False
             if state is not None:
-                state.add(blocks.get_block_ids())
+                state.add(blocks.get_block_ids(), append_only=True)
         elif params.get("do_remote_prefill") and num_external_tokens > 0:
             state = self._reserve(
                 request_id, self._request_pages(num_external_tokens), source=False
@@ -483,13 +482,16 @@ class _BoundedNixlWorker:
         self, logical_pages: BlockIds, stage_pages: BlockIds, *, to_host: bool
     ) -> PageTransfer:
         views = self._engine_views
+        group_count = len(views.cache_staging.caches)
+        if len(logical_pages) != len(stage_pages) or len(logical_pages) != group_count:
+            raise ValueError("NIXL page map differs from the engine cache groups")
+        routes_by_group = {
+            group: LayerPageRoutes(logical_pages[group], stage_pages[group])
+            for group in range(group_count)
+        }
         transfers_by_layer: dict[int, LayerPageRoutes] = {}
         for _name, layer in views.layers.items():
-            device_pages = logical_pages[layer.group]
-            host_pages = stage_pages[layer.group]
-            if len(device_pages) != len(host_pages):
-                raise ValueError(f"NIXL page map differs for cache group {layer.group}")
-            transfers_by_layer[layer.index] = LayerPageRoutes(device_pages, host_pages)
+            transfers_by_layer[layer.index] = routes_by_group[layer.group]
 
         return views.staging.copy_pages(transfers_by_layer, to_host=to_host)
 
@@ -498,26 +500,26 @@ class _BoundedNixlWorker:
         scratch_bytes = torch.frombuffer(views._transform_scratch, dtype=torch.uint8)
         source_bytes = scratch_bytes[: views._transform_buffer_bytes]
         target_bytes = scratch_bytes[views._transform_buffer_bytes :]
-        batches_by_group: dict[int, list[tuple[int, ...]]] = {}
+        batches_by_group: dict[
+            int, list[tuple[tuple[int, ...], torch.Tensor | None]]
+        ] = {}
         for group, pages in enumerate(pages_by_group):
             unique_pages = tuple(dict.fromkeys(pages))
-            batches = []
+            batches: list[tuple[tuple[int, ...], torch.Tensor | None]] = []
             for offset in range(0, len(unique_pages), views._transform_batch_pages):
                 batch_pages = unique_pages[offset : offset + views._transform_batch_pages]
-                batches.append(batch_pages)
+                contiguous = all(
+                    following == previous + 1
+                    for previous, following in zip(batch_pages, batch_pages[1:], strict=False)
+                )
+                indices = None if contiguous else torch.tensor(batch_pages, dtype=torch.long)
+                batches.append((batch_pages, indices))
             batches_by_group[group] = batches
 
         with views._transform_lock:
             for layer in views.layers.values():
-                for batch_pages in batches_by_group[layer.group]:
+                for batch_pages, local_indices in batches_by_group[layer.group]:
                     count = len(batch_pages)
-                    contiguous = all(
-                        following == previous + 1
-                        for previous, following in zip(batch_pages, batch_pages[1:], strict=False)
-                    )
-                    local_indices = (
-                        None if contiguous else torch.tensor(batch_pages, dtype=torch.long)
-                    )
                     engine_pages = layer.raw.view(layer.dtype).view(
                         views.capacity_pages, *layer.shape
                     )

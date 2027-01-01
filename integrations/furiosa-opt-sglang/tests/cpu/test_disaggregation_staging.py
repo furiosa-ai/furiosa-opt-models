@@ -22,11 +22,38 @@ def test_page_leases_cannot_be_reused_until_local_copy_finishes() -> None:
     assert leases.idle()
 
 
+def test_page_lease_admission_pauses_atomically_and_resumes() -> None:
+    from furiosa_opt_models.serving.staging import PageLeasePool
+
+    leases = PageLeasePool(3)
+    first = leases.try_acquire(2)
+    assert first is not None and first.pages == (0, 1)
+    active = leases.reserve((2,))
+    assert not leases.pause_if_idle()
+    leases.release(active)
+    remaining = leases.try_acquire(1)
+    assert remaining is not None and remaining.pages == (2,)
+    leases.release(remaining)
+    leases.release(first)
+    assert leases.pause_if_idle()
+    with pytest.raises(RuntimeError, match="admission is closed"):
+        leases.try_acquire(1)
+    with pytest.raises(RuntimeError, match="admission is closed"):
+        leases.reserve((0,))
+    leases.resume()
+    resumed = leases.try_acquire(3)
+    assert resumed is not None and resumed.pages == (0, 1, 2)
+
+
 def test_manager_staging_release_is_atomic_when_a_ring_is_active() -> None:
     from furiosa_opt_sglang.disaggregation.staging import release_manager_staging
 
     buffers = [SimpleNamespace(idle=Mock(return_value=True), detach_cache=Mock()) for _ in range(2)]
     buffers[1].idle.return_value = False
+    buffers[0].pause_if_idle = Mock(return_value=True)
+    buffers[1].pause_if_idle = Mock(return_value=False)
+    for buffer in buffers:
+        buffer.resume = Mock()
     group = SimpleNamespace(close=Mock())
     manager = SimpleNamespace(
         _staging_group=group,
@@ -38,6 +65,8 @@ def test_manager_staging_release_is_atomic_when_a_ring_is_active() -> None:
 
     for buffer in buffers:
         buffer.detach_cache.assert_not_called()
+    buffers[0].resume.assert_called_once_with()
+    buffers[1].resume.assert_not_called()
     group.close.assert_not_called()
     assert manager._staging_group is group
 
@@ -46,6 +75,9 @@ def test_manager_staging_release_closes_native_copy_bridge() -> None:
     from furiosa_opt_sglang.disaggregation.staging import release_manager_staging
 
     buffers = [SimpleNamespace(idle=Mock(return_value=True), detach_cache=Mock()) for _ in range(2)]
+    for buffer in buffers:
+        buffer.pause_if_idle = Mock(return_value=True)
+        buffer.resume = Mock()
     group = SimpleNamespace(close=Mock())
     manager = SimpleNamespace(
         _staging_group=group,
@@ -58,6 +90,131 @@ def test_manager_staging_release_closes_native_copy_bridge() -> None:
         buffer.detach_cache.assert_called_once_with()
     group.close.assert_called_once_with()
     assert manager._staging_group is None
+
+
+def test_manager_staging_attach_rolls_back_partial_existing_group() -> None:
+    from furiosa_opt_sglang.disaggregation.staging import attach_manager_staging
+
+    cache = SimpleNamespace(storages=(object(),), accelerator=object())
+    group = SimpleNamespace(caches=cache.storages, close=Mock())
+
+    class Buffer:
+        def __init__(self, *, fail: bool = False) -> None:
+            self._group = None
+            self.fail = fail
+            self.detached = 0
+            self.resumed = 0
+
+        def attach_cache(self, _cache, attached_group) -> None:
+            self._group = attached_group
+            if self.fail:
+                raise RuntimeError("registration failed")
+
+        def detach_cache(self) -> None:
+            self._group = None
+            self.detached += 1
+
+        def resume(self) -> None:
+            self.resumed += 1
+
+    buffers = [Buffer(), Buffer(fail=True)]
+    manager = SimpleNamespace(
+        _staging_group=group,
+        _staging_ctx=SimpleNamespace(buffers=buffers, allocator=None),
+    )
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        attach_manager_staging(manager, cache)
+
+    assert [buffer.detached for buffer in buffers] == [1, 1]
+    assert [buffer.resumed for buffer in buffers] == [0, 0]
+    group.close.assert_not_called()
+    assert manager._staging_group is group
+
+
+def test_manager_staging_closes_lease_admission_before_detaching() -> None:
+    from furiosa_opt_models.serving.staging import PageLeasePool
+    from furiosa_opt_sglang.disaggregation.staging import release_manager_staging
+
+    leases = PageLeasePool(1)
+    buffer = SimpleNamespace(
+        lease_pool=leases,
+        idle=leases.idle,
+        pause_if_idle=leases.pause_if_idle,
+        resume=leases.resume,
+        detach_cache=Mock(),
+    )
+    group = SimpleNamespace(close=Mock())
+    manager = SimpleNamespace(
+        _staging_group=group,
+        _staging_ctx=SimpleNamespace(buffers=[buffer], allocator=None),
+    )
+
+    release_manager_staging(manager)
+
+    with pytest.raises(RuntimeError, match="admission is closed"):
+        leases.try_acquire(1)
+    buffer.detach_cache.assert_called_once_with()
+    group.close.assert_called_once_with()
+
+
+def test_staging_buffer_reuses_binding_within_one_cache_generation() -> None:
+    from furiosa_opt_sglang.disaggregation.staging import StagingBuffer
+
+    host = SimpleNamespace(regions=lambda: ((0x1000, 16),))
+    staging = SimpleNamespace(
+        capacity_pages=2,
+        page_bytes=8,
+        host=host,
+        regions=host.regions,
+    )
+    group = SimpleNamespace(
+        layout=SimpleNamespace(buffer_bytes=8),
+        attach=Mock(return_value=staging),
+    )
+    registered: list[tuple[int, int]] = []
+    buffer = StagingBuffer(16, lambda address, size: registered.append((address, size)))
+
+    first = buffer.attach_cache(object(), group)
+    second = buffer.attach_cache(object(), group)
+
+    assert first is second is staging
+    group.attach.assert_called_once()
+    assert registered == [(0x1000, 16)]
+
+
+def test_nixl_uncertain_submission_retains_lease_until_handle_settles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_sglang.disaggregation.nixl as nixl
+    from furiosa_opt_models.serving.staging import PageLeasePool
+
+    leases = PageLeasePool(1)
+    reservation = leases.try_acquire(1)
+    assert reservation is not None
+    leases.begin(reservation, transport=True)
+    handle = object()
+    manager = object.__new__(nixl.FuriosaNixlKVManager)
+    manager._staging_handles = {
+        id(handle): nixl._StagingHandle(SimpleNamespace(lease_pool=leases), reservation)
+    }
+    manager._uncertain_staging_handles = {id(handle): handle}
+    manager._staging_handle_lock = threading.Lock()
+    observed: list[list[object]] = []
+
+    def settled(self, handles, *, failure_seen):
+        observed.append(handles)
+        assert failure_seen
+        return True, True
+
+    monkeypatch.setattr(nixl.NixlKVManager, "_await_handles", settled)
+
+    assert manager._await_handles([], failure_seen=True) == (True, True)
+
+    assert observed == [[handle]]
+    assert leases.idle()
+    assert manager._staging_handles == {}
+    assert manager._uncertain_staging_handles == {}
 
 
 def test_cache_storage_lifecycle_releases_and_rebinds_transfer_manager(
@@ -117,6 +274,52 @@ def test_cache_refuses_to_drop_storage_when_transfer_release_fails(
         cache.storage = None
 
     assert cache.storages == (old_storage,)
+
+
+def test_mooncake_cache_item_lengths_restore_across_storage_reallocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_sglang.disaggregation.mooncake as mooncake
+
+    class Storage:
+        spec = SimpleNamespace(layers=(0,))
+
+    cache = SimpleNamespace(
+        storages=(Storage(),),
+        pages=SimpleNamespace(chips=1, heads=2),
+        page_size=4,
+        bind_transfer_manager=Mock(),
+    )
+    manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
+    manager.engine_cache = None
+    manager._remote_tp_sizes = {}
+    manager._remote_tp_sizes_lock = threading.Lock()
+    manager._packed_kv_item_lens = None
+    manager.is_mla_backend = False
+    manager.is_hybrid_mla_backend = False
+    manager.kv_args = SimpleNamespace(
+        kv_data_ptrs=[0x1000],
+        kv_data_lens=[8],
+        kv_item_lens=[8],
+        page_size=4,
+    )
+    layout = SimpleNamespace(buffer_bytes=8, layer_ranges=(((0, 8),),))
+    monkeypatch.setattr(mooncake, "PageLayout", SimpleNamespace(of=Mock(return_value=layout)))
+    attach = Mock()
+    release = Mock()
+    monkeypatch.setattr(mooncake, "attach_manager_staging", attach)
+    monkeypatch.setattr(mooncake, "release_manager_staging", release)
+
+    manager.attach_cache(cache)
+    assert manager.kv_args.kv_item_lens == [4, 4]
+    manager.release_cache(cache)
+    assert manager.kv_args.kv_item_lens == [8]
+
+    cache.storages = (Storage(),)
+    manager.attach_cache(cache)
+    assert manager.kv_args.kv_item_lens == [4, 4]
+    assert attach.call_count == 2
+    assert release.call_count == 1
 
 
 def test_shared_staging_routes_page_copies_through_the_native_bridge(
@@ -190,6 +393,30 @@ def test_staging_addresses_reject_pages_outside_the_registered_region() -> None:
         staging_page_addresses(0x1000, 16, 3, 8)
     with pytest.raises(ValueError, match="page IDs exceed"):
         staging_page_addresses(0x1000, 16, 1, 8, (2,))
+
+
+def test_invalid_page_routes_do_not_reserve_staging_pages() -> None:
+    from furiosa_opt_models.serving.staging import PageLeasePool
+    from furiosa_opt_sglang.disaggregation.staging import submit_packed_cache_pages
+
+    leases = PageLeasePool(2)
+    cache = SimpleNamespace(storages=[SimpleNamespace(spec=SimpleNamespace(layers=(0,)))])
+
+    with pytest.raises(ValueError, match="nonnegative"):
+        submit_packed_cache_pages(
+            object(),
+            object(),
+            object(),
+            cache,
+            [-1],
+            [0],
+            leases,
+            to_host=False,
+        )
+
+    assert leases.idle()
+    available = leases.try_acquire(2)
+    assert available is not None and available.pages == (0, 1)
 
 
 def test_decode_scatter_keeps_the_host_page_until_dma_completes() -> None:

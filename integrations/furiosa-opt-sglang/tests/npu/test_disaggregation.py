@@ -124,7 +124,7 @@ def test_retracted_decode_resumes_from_remote_prefill(
     """A decode request can retract, fetch its remote cache again and finish unchanged."""
     from sglang.srt.utils.network import get_free_port
 
-    common = [*MODEL.get("serve", []), "--context-length", "512"]
+    common = [*MODEL.get("serve", []), "--context-length", "512", "--enable-metrics"]
     env = {
         "MC_FORCE_TCP": "1",
         "SGLANG_DISAGG_STAGING_BUFFER": "1",
@@ -187,11 +187,23 @@ def test_retracted_decode_resumes_from_remote_prefill(
                     raise AssertionError("SGLang returned no streamed generation result")
                 return final
 
+        def retracted_requests() -> float:
+            with decode("/metrics") as response:
+                lines = response.read().decode().splitlines()
+            name = "sglang:num_retracted_requests_total"
+            return sum(
+                float(line.rsplit(" ", 1)[1])
+                for line in lines
+                if line.startswith((f"{name} ", f"{name}{{"))
+            )
+
         sent = clients.submit(prefill, "/generate", body | room, timeout=300)
         received = clients.submit(stream)
         assert started.wait(120), "decode did not reach the retract point"
+        retracted_before = retracted_requests()
         with decode("/pause_generation", {"mode": "retract"}) as response:
             assert response.status == 200
+        assert retracted_requests() > retracted_before, "SGLang did not retract an active request"
         with decode("/continue_generation", {}) as response:
             assert response.status == 200
         with sent.result() as response:

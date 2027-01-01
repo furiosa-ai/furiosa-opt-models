@@ -59,9 +59,9 @@ class CacheStaging:
         )
         if self.layout.fingerprint != allocated_layout.fingerprint:
             raise ValueError("staging layout differs from its allocated cache pages")
-        self.capacity_pages = min(config.num_blocks, budget_bytes // self.layout.buffer_bytes)
-        if self.capacity_pages <= 0:
-            raise ValueError("staging budget cannot hold one cache page")
+        configured_page_bytes, self.capacity_pages = self.configured_capacity(config, budget_bytes)
+        if configured_page_bytes != self.layout.buffer_bytes:
+            raise ValueError("configured KV cache layout differs from allocated engine pages")
         self.staging = PageStaging(
             self.caches, self.device, self.capacity_pages, layout=self.layout
         )
@@ -108,6 +108,23 @@ class CacheStaging:
         expected = {layer for cache in self.caches for layer in cache.spec.layers}
         if {layer.index for layer in self.layers.values()} != expected:
             raise ValueError("staging metadata does not cover every engine cache layer")
+
+    @staticmethod
+    def configured_capacity(config: Any, budget_bytes: int) -> tuple[int, int]:
+        """Return the configured physical page size and bounded page count."""
+        if type(budget_bytes) is not int or budget_bytes <= 0:
+            raise ValueError("staging budget must be a positive byte count")
+        page_bytes = sum(
+            layer_spec(group, name).page_size_bytes
+            for group in config.kv_cache_groups
+            for name in group.layer_names
+        )
+        if page_bytes <= 0:
+            raise ValueError("KV transfer staging requires at least one attention cache layer")
+        capacity_pages = min(config.num_blocks, budget_bytes // page_bytes)
+        if capacity_pages <= 0:
+            raise ValueError("staging budget cannot hold one cache page")
+        return page_bytes, capacity_pages
 
     def release_caches(self, caches: tuple[Any, ...]) -> None:
         """Drop HBM cache bindings without releasing registered host staging pages."""

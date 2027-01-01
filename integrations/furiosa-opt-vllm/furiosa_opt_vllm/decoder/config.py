@@ -5,7 +5,7 @@ the options a decoder loads with.
 - A `Contract` table holds what each vLLM option must be; `refuse_unserved` applies the tables.
 - `options` builds the keyword options of the engine root that serves a checkpoint, and `verify`
   loads its config alone, so that a refusal reaches the user before the engine core starts.
-- `offloading_transfer` turns `--kv-offloading-size` into the plugin's KV connector.
+- `prepare_transfer` mutates vLLM's KV transfer config to select this plugin's adapters.
 - `validate_request` admits token IDs decoded greedily, which `greedy` recognizes.
 """
 
@@ -654,15 +654,11 @@ def verify(config: VllmConfig) -> None:
         raise Refused("max_loras", f"supports max_loras up to {limits.slots}")
 
 
-def offloading_transfer(config: VllmConfig) -> KVTransferConfig | None:
-    """Select staged remote adapters and add RNGD host offload when its size is configured."""
-    size = config.cache_config.kv_offloading_size
+def prepare_transfer(config: VllmConfig) -> None:
+    """Mutate vLLM's transfer config to select staged adapters and compose host offload."""
     from furiosa_opt_vllm.disaggregation.transfer import prepare
 
     prepare(config)
-    if size is not None and config.cache_config.kv_offloading_size is None:
-        return config.kv_transfer_config
-    return None
 
 
 def greedy(params: SamplingParams) -> bool:

@@ -43,6 +43,7 @@ class FuriosaNixlKVManager(NixlKVManager):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.engine_cache: Cache | None = None
         self._staging_handles: dict[int, _StagingHandle] = {}
+        self._uncertain_staging_handles: dict[int, Any] = {}
         self._staging_handle_lock = threading.Lock()
         super().__init__(*args, **kwargs)
 
@@ -79,6 +80,14 @@ class FuriosaNixlKVManager(NixlKVManager):
             )
 
     def _await_handles(self, handles: list[Any], *, failure_seen: bool) -> tuple[bool, bool]:
+        handles = list(handles)
+        with self._staging_handle_lock:
+            known = {id(handle) for handle in handles}
+            handles.extend(
+                handle
+                for identifier, handle in self._uncertain_staging_handles.items()
+                if identifier not in known
+            )
         settled, failed = super()._await_handles(handles, failure_seen=failure_seen)
         if not settled:
             return settled, failed
@@ -95,6 +104,7 @@ class FuriosaNixlKVManager(NixlKVManager):
                     cleanup_errors.append(error)
                 else:
                     del self._staging_handles[id(handle)]
+                    self._uncertain_staging_handles.pop(id(handle), None)
         if cleanup_errors:
             raise BaseExceptionGroup(
                 "could not release completed NIXL staging pages", cleanup_errors
@@ -249,6 +259,7 @@ class FuriosaNixlKVManager(NixlKVManager):
             raise RuntimeError("SGLang NIXL staging pool is full")
         copy_started = False
         transport_started = False
+        uncertain_submission = False
         try:
             host_pages = reservation.pages
             routes = {
@@ -283,12 +294,25 @@ class FuriosaNixlKVManager(NixlKVManager):
             )
             if not handle:
                 raise RuntimeError("NIXL could not create the staging transfer")
-            if self.agent.transfer(handle) == "ERR":
-                raise RuntimeError("NIXL could not post the staging transfer")
+            staged = _StagingHandle(staging_buffer, reservation)
             with self._staging_handle_lock:
-                self._staging_handles[id(handle)] = _StagingHandle(staging_buffer, reservation)
+                self._staging_handles[id(handle)] = staged
+            try:
+                status = self.agent.transfer(handle)
+            except BaseException:
+                with self._staging_handle_lock:
+                    self._uncertain_staging_handles[id(handle)] = handle
+                uncertain_submission = True
+                raise
+            if status == "ERR":
+                with self._staging_handle_lock:
+                    self._uncertain_staging_handles[id(handle)] = handle
+                uncertain_submission = True
+                raise RuntimeError("NIXL could not post the staging transfer")
             return handle
         except BaseException as transfer_error:
+            if uncertain_submission:
+                raise
             cleanup_errors = []
             if transport_started:
                 try:

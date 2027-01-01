@@ -248,10 +248,11 @@ def test_offloader_reloads_a_remote_prefill_page(monkeypatch: pytest.MonkeyPatch
             {"model": MODEL, "prompt": FILLER, "max_tokens": 1, "temperature": 0}
         )
         _ = post(f"{decode}/v1/completions", filler, CompletionResponse)
+        loaded_before_reload = metric(decode, "vllm:kv_offload_load_bytes_total")
         reloaded = output_ids(complete(decode, ANSWER_TOKENS))
         stored = metric(decode, "vllm:kv_offload_store_bytes_total")
         loaded = metric(decode, "vllm:kv_offload_load_bytes_total")
 
     assert reloaded == expected
     assert stored > 0
-    assert loaded > 0
+    assert loaded > loaded_before_reload, "re-request did not reload the remote-prefilled KV pages"

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import heapq
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from threading import Lock
 from typing import final
@@ -46,11 +47,14 @@ class PageLeasePool:
             raise ValueError("staging capacity must contain at least one page")
         self.capacity: int = capacity
         self._free: set[int] = set(range(capacity))
+        self._free_heap = list(range(capacity))
+        heapq.heapify(self._free_heap)
         self._active: dict[int, PageLease] = {}
         self._copying: set[int] = set()
         self._transport: set[int] = set()
         self._next: int = 0
         self._lock: Lock = Lock()
+        self._accepting: bool = True
 
     @property
     def capacity_pages(self) -> int:
@@ -60,9 +64,17 @@ class PageLeasePool:
         if type(count) is not int or count <= 0:
             raise ValueError("staging leases need a positive page count")
         with self._lock:
+            if not self._accepting:
+                raise RuntimeError("staging page admission is closed")
             if count > len(self._free):
                 return None
-            return self._reserve_locked(tuple(sorted(self._free)[:count]))
+            pages: list[int] = []
+            while len(pages) < count:
+                page = heapq.heappop(self._free_heap)
+                if page in self._free:
+                    self._free.remove(page)
+                    pages.append(page)
+            return self._reserve_locked(tuple(pages))
 
     def reserve(self, pages: Sequence[int]) -> PageLease:
         pages = tuple(pages)
@@ -71,6 +83,8 @@ class PageLeasePool:
         if len(set(pages)) != len(pages) or any(page >= self.capacity for page in pages):
             raise ValueError("staging lease pages must be unique and inside the pool")
         with self._lock:
+            if not self._accepting:
+                raise RuntimeError("staging page admission is closed")
             if not set(pages) <= self._free:
                 raise ValueError("staging lease includes a page already in use")
             return self._reserve_locked(tuple(sorted(pages)))
@@ -82,6 +96,11 @@ class PageLeasePool:
                 raise RuntimeError("cannot release staging pages while a transfer is active")
             del self._active[lease.identifier]
             self._free.update(pages)
+            for page in pages:
+                heapq.heappush(self._free_heap, page)
+            if len(self._free_heap) > 2 * self.capacity:
+                self._free_heap = list(self._free)
+                heapq.heapify(self._free_heap)
 
     def begin(self, lease: PageLease, *, transport: bool) -> tuple[int, ...]:
         with self._lock:
@@ -104,6 +123,19 @@ class PageLeasePool:
     def idle(self) -> bool:
         with self._lock:
             return not self._active
+
+    def pause_if_idle(self) -> bool:
+        """Close admission atomically when no transfer owns staging pages."""
+        with self._lock:
+            if self._active:
+                return False
+            self._accepting = False
+            return True
+
+    def resume(self) -> None:
+        """Reopen admission after the cache generation has a valid copy binding."""
+        with self._lock:
+            self._accepting = True
 
     def _reserve_locked(self, pages: tuple[int, ...]) -> PageLease:
         self._free.difference_update(pages)
@@ -133,16 +165,16 @@ class PageStaging:
         layout: PageLayout | None = None,
         copies: PageCopies | None = None,
     ) -> None:
-        self.caches: tuple[decoder.Cache, ...] = tuple(caches)
-        if not self.caches:
+        caches = tuple(caches)
+        if not caches:
             raise ValueError("staging requires at least one cache")
         if type(capacity_pages) is not int or capacity_pages <= 0:
             raise ValueError("staging capacity must contain at least one page")
         self.device: Device = device
-        allocated_layout = layout or PageLayout.of(self.caches, len(device.placement.chips))
+        allocated_layout = layout or PageLayout.of(caches, len(device.placement.chips))
         self.layout: PageLayout = PageLayout.from_specs(
-            [cache.spec for cache in self.caches],
-            [cache.count for cache in self.caches],
+            [cache.spec for cache in caches],
+            [cache.count for cache in caches],
             len(device.placement.chips),
         )
         if self.layout.fingerprint != allocated_layout.fingerprint:
@@ -151,9 +183,18 @@ class PageStaging:
         if len(self.host) != capacity_pages or self.host.buffer_bytes != self.layout.buffer_bytes:
             raise ValueError("host pool geometry differs from the cache page layout")
         self._owns_copies: bool = copies is None
-        self.copies: PageCopies | None = copies or PageCopies(
-            self.caches, device, layout=self.layout
+        self._binding: _CacheCopyBinding | None = _CacheCopyBinding(
+            caches,
+            copies or PageCopies(caches, device, layout=self.layout),
         )
+
+    @property
+    def caches(self) -> tuple[decoder.Cache, ...]:
+        return self._binding.caches if self._binding is not None else ()
+
+    @property
+    def copies(self) -> PageCopies | None:
+        return self._binding.copies if self._binding is not None else None
 
     @property
     def capacity_pages(self) -> int:
@@ -168,14 +209,15 @@ class PageStaging:
 
     def copy_pages(
         self,
-        routes_by_layer: dict[int, LayerPageRoutes],
+        routes_by_layer: Mapping[int, LayerPageRoutes],
         *,
         to_host: bool,
     ) -> PageTransfer:
-        if not self.caches or self.copies is None:
+        binding = self._binding
+        if binding is None:
             raise RuntimeError("cache staging is released")
         host_routes: dict[int, list[tuple[int, int]]] = {}
-        for group, cache in enumerate(self.caches):
+        for group, cache in enumerate(binding.caches):
             routes = [routes_by_layer.get(layer) for layer in cache.spec.layers]
             if all(route is None for route in routes):
                 continue
@@ -194,34 +236,39 @@ class PageStaging:
         if not host_routes:
             raise ValueError("staging copy needs at least one cache page")
         pages: PageRoutes = [(page, entries) for page, entries in sorted(host_routes.items())]
-        operation = self.copies.copy_out if to_host else self.copies.copy_in
+        operation = binding.copies.copy_out if to_host else binding.copies.copy_in
         return operation(pages, self.host)
 
     def release_caches(self, caches: Iterable[decoder.Cache]) -> None:
         """Drop cache bindings while retaining the registered host page allocation."""
         if not self._owns_copies:
             raise RuntimeError("shared cache staging is released by its staging group")
+        binding = self._binding
         caches = tuple(caches)
-        if tuple(map(id, caches)) != tuple(map(id, self.caches)):
+        if binding is None or tuple(map(id, caches)) != tuple(map(id, binding.caches)):
             raise ValueError("cache staging release names a different cache generation")
-        if self.copies is not None:
-            self.copies.shutdown()
-            self.copies = None
-        self.caches = ()
+        binding.copies.shutdown()
+        self._binding = None
 
     def restore_caches(self, caches: Iterable[decoder.Cache]) -> None:
         """Bind a newly allocated cache generation to the existing host pages."""
         caches = tuple(caches)
-        if self.caches or self.copies is not None:
+        if self._binding is not None:
             raise RuntimeError("cache staging is already attached")
         if not caches:
             raise ValueError("cache staging needs at least one cache")
         layout = PageLayout.of(caches, len(self.device.placement.chips))
         if layout.fingerprint != self.layout.fingerprint:
             raise ValueError("replacement cache differs from the registered page layout")
-        copies = PageCopies(caches, self.device, layout=self.layout)
-        self.caches = caches
-        self.copies = copies
+        self._binding = _CacheCopyBinding(
+            caches, PageCopies(caches, self.device, layout=self.layout)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _CacheCopyBinding:
+    caches: tuple[decoder.Cache, ...]
+    copies: PageCopies
 
 
 @final

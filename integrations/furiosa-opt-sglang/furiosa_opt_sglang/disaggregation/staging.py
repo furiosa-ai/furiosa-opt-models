@@ -38,6 +38,7 @@ class StagingBuffer:
         self._register_memory: Callable[[int, int], None] | None = register_memory
         self._registered_regions: set[tuple[int, int]] = set()
         self._staging: PageStaging | None = None
+        self._group: PageStagingGroup | None = None
         self._host_pool = None
         self._leases: PageLeasePool | None = None
 
@@ -66,7 +67,16 @@ class StagingBuffer:
     def idle(self) -> bool:
         return self._leases is None or self._leases.idle()
 
+    def pause_if_idle(self) -> bool:
+        return self._leases is None or self._leases.pause_if_idle()
+
+    def resume(self) -> None:
+        if self._leases is not None:
+            self._leases.resume()
+
     def attach_cache(self, cache: Cache, group: PageStagingGroup) -> PageStaging:
+        if self._group is group and self._staging is not None:
+            return self._staging
         staging = self._staging
         if staging is None:
             capacity_pages, remainder = divmod(self.size_bytes, group.layout.buffer_bytes)
@@ -81,6 +91,7 @@ class StagingBuffer:
         if staging.capacity_pages * staging.page_bytes != self.size_bytes:
             raise ValueError("SGLang staging size differs from its native page allocation")
         self._staging = staging
+        self._group = group
         self._host_pool = staging.host
         if self._leases is None:
             self._leases = PageLeasePool(capacity_pages)
@@ -107,6 +118,7 @@ class StagingBuffer:
         if self._staging is not None:
             self._host_pool = self._staging.host
             self._staging = None
+            self._group = None
 
     def _require_staging(self) -> PageStaging:
         if self._staging is None:
@@ -135,20 +147,34 @@ def attach_manager_staging(manager: Any, cache: Cache) -> PageStagingGroup:
     created = group is None
     if created:
         group = PageStagingGroup(caches, cache.accelerator)
+    buffers = _manager_staging_buffers(manager)
+    newly_attached: list[StagingBuffer] = []
     try:
-        for buffer in _manager_staging_buffers(manager):
-            buffer.attach_cache(cache, group)
-    except BaseException as attach_error:
-        if created:
+        for buffer in buffers:
+            was_attached = buffer._group is group
             try:
+                buffer.attach_cache(cache, group)
+            except BaseException:
+                if not was_attached and buffer._group is group:
+                    newly_attached.append(buffer)
+                raise
+            if not was_attached:
+                newly_attached.append(buffer)
+    except BaseException as attach_error:
+        try:
+            for buffer in newly_attached:
+                buffer.detach_cache()
+            if created:
                 group.close()
-            except BaseException as close_error:
-                raise BaseExceptionGroup(
-                    "SGLang staging attachment and cleanup failed", [attach_error, close_error]
-                ) from None
-            raise
+        except BaseException as close_error:
+            raise BaseExceptionGroup(
+                "SGLang staging attachment and cleanup failed", [attach_error, close_error]
+            ) from None
+        raise
     if created:
         manager._staging_group = group
+    for buffer in buffers:
+        buffer.resume()
     return group
 
 
@@ -156,10 +182,15 @@ def manager_staging_group(manager: Any) -> PageStagingGroup | None:
     return getattr(manager, "_staging_group", None)
 
 
-def ensure_manager_staging_idle(manager: Any) -> None:
-    """Refuse to release registered pages while local copies or remote transfers own them."""
-    if any(not buffer.idle() for buffer in _manager_staging_buffers(manager)):
-        raise RuntimeError("cannot release SGLang cache staging with active page leases")
+def pause_manager_staging(manager: Any) -> None:
+    """Close lease admission atomically when no transfer owns the cache generation."""
+    paused: list[StagingBuffer] = []
+    for buffer in _manager_staging_buffers(manager):
+        if not buffer.pause_if_idle():
+            for previous in paused:
+                previous.resume()
+            raise RuntimeError("cannot release SGLang cache staging with active page leases")
+        paused.append(buffer)
 
 
 def release_manager_staging(manager: Any) -> None:
@@ -168,7 +199,7 @@ def release_manager_staging(manager: Any) -> None:
     if group is None:
         return
     buffers = _manager_staging_buffers(manager)
-    ensure_manager_staging_idle(manager)
+    pause_manager_staging(manager)
     for buffer in buffers:
         buffer.detach_cache()
     group.close()
@@ -275,12 +306,12 @@ def submit_packed_cache_pages(
 ) -> _TransferBatch:
     if len(page_ids) != len(host_pages):
         raise ValueError("SGLang cache and staging page lists must have equal lengths")
-    reservation = leases.reserve(host_pages)
     routes = {
         layer: LayerPageRoutes(page_ids, host_pages)
         for engine_cache in cache.storages
         for layer in engine_cache.spec.layers
     }
+    reservation = leases.reserve(host_pages)
     copy_started = False
     try:
         leases.begin(reservation, transport=False)

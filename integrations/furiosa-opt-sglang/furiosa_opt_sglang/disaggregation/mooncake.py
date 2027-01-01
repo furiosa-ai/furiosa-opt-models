@@ -19,10 +19,10 @@ from furiosa_opt_sglang.disaggregation.staging import (
     STAGING_BRANCH_TP_SENTINEL,
     StagingBuffer,
     attach_manager_staging,
-    ensure_manager_staging_idle,
     init_decode_staging_allocator,
     init_prefill_staging_buffers,
     manager_staging_group,
+    pause_manager_staging,
     release_manager_staging,
     staging_page_addresses,
 )
@@ -35,6 +35,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         self.engine_cache: Cache | None = None
         self._remote_tp_sizes: dict[str, int] = {}
         self._remote_tp_sizes_lock = threading.Lock()
+        self._packed_kv_item_lens: tuple[int, ...] | None = None
         super().__init__(*args, **kwargs)
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
@@ -46,7 +47,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
 
     def teardown(self) -> None:
         """Release local staging only after Mooncake stops using its registrations."""
-        ensure_manager_staging_idle(self)
+        pause_manager_staging(self)
         workers = tuple(getattr(self, "_worker_threads", ()))
         super().teardown()
         if any(worker.is_alive() for worker in workers):
@@ -80,6 +81,10 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         caches = tuple(cache.storages)
         if not caches:
             raise RuntimeError("SGLang Mooncake needs resident engine KV storage")
+        if self._packed_kv_item_lens is None:
+            self._packed_kv_item_lens = tuple(self.kv_args.kv_item_lens)
+        else:
+            self.kv_args.kv_item_lens = list(self._packed_kv_item_lens)
         layout = PageLayout.of(caches, cache.pages.chips)
         layer_sizes = {
             layer: size
@@ -124,6 +129,8 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         if self.engine_cache is not cache:
             raise RuntimeError("SGLang Mooncake cache release names a different token pool")
         release_manager_staging(self)
+        if self._packed_kv_item_lens is not None:
+            self.kv_args.kv_item_lens = list(self._packed_kv_item_lens)
 
     def _publish_peer_registration(self, mooncake_session_id: str, decode_kv_args: Any):
         """Select SGLang staging without changing the TP used for actual transfer math."""
@@ -253,14 +260,14 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         reservation = leases.try_acquire(len(page_ids))
         if reservation is None:
             raise RuntimeError("SGLang Mooncake staging buffer is already in use")
-        pages_by_layer = {
-            layer: LayerPageRoutes(page_ids, reservation.pages)
-            for storage in cache.storages
-            for layer in storage.spec.layers
-        }
         copy_started = False
         transport_started = False
         try:
+            pages_by_layer = {
+                layer: LayerPageRoutes(page_ids, reservation.pages)
+                for storage in cache.storages
+                for layer in storage.spec.layers
+            }
             leases.begin(reservation, transport=False)
             copy_started = True
             pool.copy_pages(pages_by_layer, to_host=True).wait()
