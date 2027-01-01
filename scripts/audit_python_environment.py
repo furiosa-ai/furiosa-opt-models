@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from threading import local
 
-from audit_embedded_npm import audit_npm_payload
+from audit_python_embedded_npm import audit_npm_payload
 from audit_python_bundle_components import audit_bundled_components
 from audit_python_license_metadata import (
     ROOT,

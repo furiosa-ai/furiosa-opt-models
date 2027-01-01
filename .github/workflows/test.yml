@@ -280,7 +280,7 @@ jobs:
           RUN_VLLM: ${{ inputs.run-vllm }}
           RUN_SGLANG: ${{ inputs.run-sglang }}
           PYTHON_LICENSE_METADATA_CACHE: ${{ runner.temp }}/python-license-pypi-cache.sqlite
-        run: python scripts/run_python_license_matrix.py
+        run: python scripts/audit_python_license_profiles.py
 
       - name: Retain Python dependency reports and notices
         if: always()

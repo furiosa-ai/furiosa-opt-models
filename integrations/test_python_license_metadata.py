@@ -256,7 +256,7 @@ def test_synthetic_npm_manifest_license_and_stale_omission_hash(
 ) -> None:
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
-    import audit_embedded_npm
+    import audit_python_embedded_npm
     import audit_python_environment
 
     payload = "nodejs_wheel/lib/node_modules/npm"
@@ -316,7 +316,7 @@ def test_synthetic_npm_manifest_license_and_stale_omission_hash(
                 return tmp_path
             return tmp_path / Path(str(path))
 
-    components, errors = audit_embedded_npm.audit_npm_payload(
+    components, errors = audit_python_embedded_npm.audit_npm_payload(
         [Distribution()],
         {"MIT"},
         metadata.spdx_licensing({"MIT"}),

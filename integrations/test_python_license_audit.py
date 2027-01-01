@@ -74,7 +74,7 @@ def test_development_only_node_bundle_is_rejected_only_in_product_scope(
 ) -> None:
     """Development scans retain the npm inventory without treating it as product content."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from audit_embedded_npm import npm_scope_issue
+    from audit_python_embedded_npm import npm_scope_issue
 
     assert npm_scope_issue("development", True, "24.19.0") is None
     assert npm_scope_issue("product", True, "24.19.0") == (
@@ -327,7 +327,7 @@ def test_source_reviewed_wheel_license_evidence_checks_archive_hash(
 def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.MonkeyPatch) -> None:
     """The vLLM-Omni profiles stop at the upstream package's Python 3.13 limit."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from audit_python_license_matrix import profile_python_versions
+    from audit_python_license_profiles import profile_python_versions
 
     versions = ["3.11", "3.12", "3.13", "3.14"]
     assert profile_python_versions("vllm", "omni", versions) == versions[:3]
@@ -338,7 +338,7 @@ def test_matrix_python_minor_range_comes_from_requires_python_upper_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from audit_python_license_matrix import python_versions
+    from audit_python_license_profiles import python_versions
 
     assert python_versions(">=3.11,<3.14") == ["3.11", "3.12", "3.13"]
     with pytest.raises(ValueError, match="finite upper"):
@@ -350,7 +350,7 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
 ) -> None:
     """Audit every declared plugin base, extra, and test dependency profile."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
-    from audit_python_license_matrix import matrix_rows
+    from audit_python_license_profiles import matrix_rows
 
     rows = matrix_rows(("vllm", "sglang"))
     keys = [(row["framework"], row["python"], row["profile"]) for row in rows]
