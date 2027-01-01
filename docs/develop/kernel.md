@@ -1,6 +1,6 @@
 # Writing a kernel
 
-Write the device kernel of a leaf operation that a model needs and the models crate does not implement yet.
+Write the device kernel of a leaf operation that a model needs and `furiosa-opt-kernels` does not implement yet.
 The example is `add`; to build a model from operations that already have kernels, see [Model composition](compose.md) and [Adding a model](add-model.md).
 Kernels are written in the Virtual ISA (VISA) of the [furiosa-opt SDK](https://github.com/furiosa-ai/furiosa-opt), whose documentation covers the tensors, mappings and engines on this page.
 
@@ -38,13 +38,13 @@ Give one computation one operation: what varies between its callers is a type or
 --8<-- "crates/furiosa-opt-kernels/src/functional/elementwise/add.rs:add"
 ```
 
-- HBM tensors reuse the elementwise kernel of `functional/elementwise/mod.rs`, which `mul` shares.
+- HBM tensors combine their two windows in one `Window::combine` pass, and keep their element type and layout.
 - DM rows (`Spread`) are the kernel itself.
-  The sub context loads `rhs` into the vector register file, and the main context streams `lhs` through the vector engine, adds `rhs`, casts the sum to bf16 and commits it to DM.
-- The vector engine computes on 32-bit lanes, so both terms are cast to f32 as they are fetched.
+  `contramap` reads `rhs` into an f32 `VrfTensor` with `Transport::Direct(Tu::Sub)`, then `map` adds it to each element of `lhs` and rounds the sum to bf16 in DM.
+- The vector engine computes on 32-bit lanes, so both terms are read as f32, and the sum rounds once on the way out.
 - The module `Add` also takes rows of one launch (`Live`): it unwraps them to the DM impl, and the sum keeps their live rows.
 
-The DM chain passes the data through the fetch, collect, vector, cast and commit engines of the Tensor Unit; the SDK documents each.
+`contramap` and `map` run the passes; the SDK documents the engines they drive.
 
 ## Operations without a kernel
 
@@ -64,7 +64,7 @@ Keep the impl's signature, which the compositions that use the operation compile
 
 ## Test the kernel on the chip
 
-A leaf's `forward` compiles into the `#[device]` entry that launches it, so a test launches the operation through an entry too.
+A leaf's `execute` compiles into the `#[device]` entry that launches it, so a test launches the operation through an entry too.
 Write the test in a `#[cfg(test)] mod tests` of the operation's file, following `adds_elementwise` in [`functional/elementwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/elementwise/add.rs).
 Its entry, `summed`, moves the operands from HBM into the DM rows `add` takes and writes the sum back to an HBM output that the host can read:
 
@@ -76,7 +76,7 @@ The test body runs on the host:
 
 1. Fix the axis sizes with `axes!`, here `Pinned = 1024`, so the entry compiles for one shape.
 2. Make the test a `#[tokio::test(flavor = "current_thread")]`, because uploads and launches are awaited.
-3. Open the device with `Device::new(summed.topology())`, then upload the operands and a zeroed output with `to_hbm(&mut device.pdma)`.
+3. Open the device with `crate::tests::open(summed.topology())`, which queues behind the host lock until enough chips are free, then upload the operands with `to_hbm(&mut device.pdma)`.
 4. Compute the expected values on the host from the doc comment's mathematics: `adds_elementwise` sums the bf16 terms in f32.
 5. `launch` the entry, read the output back with `to_host`, and compare each element within a tolerance that the contract's rounding allows ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 

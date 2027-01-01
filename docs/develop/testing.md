@@ -9,9 +9,12 @@ Test a model and run the framework tests. You need an RNGD device, `uv` (fixture
 Run the model type's tests on a chip. They load the checkpoint, decode on the device and check the output against Transformers:
 
 ```bash
-cargo furiosa-opt test -p furiosa-opt-models --release --test qwen3_bf16 \
+cargo furiosa-opt test -p furiosa-opt-models --release --test npu_qwen3 \
   -- --test-threads 1
 ```
+
+The model tests are the `npu_llama` and `npu_qwen3` binaries in `crates/furiosa-opt-models/tests/npu/`.
+The host-only config checks of published checkpoints are `cpu_config`, in `tests/cpu/config.rs`, and need no chip.
 
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a kernels test such as `adds_elementwise` with `-p furiosa-opt-kernels`.
@@ -98,7 +101,7 @@ To reproduce kernel and forward figures, run a checkpoint's forward test with `F
 
 ```bash
 FURIOSA_OPT_PROFILE=info cargo furiosa-opt test -p furiosa-opt-models \
-  --release --test forward {{ served.forward }} -- --include-ignored --test-threads 1
+  --release --test npu_benchmark {{ served.forward }} -- --include-ignored --test-threads 1
 ```
 
 The trace lands in `trace/<org>--<checkpoint>/forward.json`, a Chrome trace that [Perfetto](https://ui.perfetto.dev) opens.

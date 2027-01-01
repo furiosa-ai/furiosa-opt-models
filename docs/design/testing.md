@@ -100,7 +100,7 @@ A test is classified along independent axes, each stated in one place, so that n
 
 The shared harness in `tests/integrations/` derives the first three at collection, so a test never writes them.
 A module that opens one fixed checkpoint names it with `checkpoint(id=...)` and takes the `checkpoint` fixture, which finds it through the model inventory; `source="local"` reads the copy that `--checkpoint` names and skips the test without one.
-Marks take keyword arguments, which `-m` selects by. They need pytest 8.3 or later, as each plugin's `test` extra requires.
+Marks take keyword arguments, which `-m` selects by. They need pytest 8.3 or later, below 9.2, as each plugin's `test` extra requires.
 
 ### Hardware
 

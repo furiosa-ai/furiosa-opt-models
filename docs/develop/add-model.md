@@ -33,15 +33,15 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 |---|---|
 | `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
 | `primitives` | The seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`; the only code that runs a pass of a Tensor Unit |
-| `functional` | The 32 canonical operations, grouped under the twelve `torch.nn.functional` modules, with no register, transport or `unsafe` |
-| `modules` | `torch.nn.Module` mirrors that several models compose: weight-owning blocks, with no register and no free function in shipped code, and no model constants |
-| `models` | Sized models |
+| `functional` | PyTorch stateless tensor ops: the 32 canonical operations, grouped under the twelve `torch.nn.functional` modules. No strategy traits or enums, no host packing, no paged KV, and no `furiosa_opt_std`, raw views or `unsafe` |
+| `modules` | `nn.Module` mirrors that several models compose: weight-owning blocks, with no traits, no free functions, no strategy enums and no callbacks |
+| `models` | Sized models under their Hugging Face or Diffusers names: `llama` is the shared origin, with thin aliases such as `qwen3.rs` and `mistral3.rs`; `minimax_h3` holds its four Diffusers components; `vision_language/gemma4` |
 
 ### Where the file goes
 
 Three rules fix a model's place in `models/`:
 
-1. **A directory directly under `models/` is a `model_kind`.** There are five: `decoder`, `encoder`, `encoder_decoder`, `vision_language` and `diffusion`. A block that several models of other kinds share goes to `modules`. The shared decoder programs, `dense.rs` and `channel_scaled.rs`, stay in `models/decoder/` beside the decoders that run them.
+1. **A directory directly under `models/` is a `model_kind`.** There are five: `decoder`, `encoder`, `encoder_decoder`, `vision_language` and `diffusion`. A block that several models of other kinds share goes to `modules`. The shared decoder forms live in `models/decoder/llama/` (`mod.rs` and `schedule.rs`), beside the decoders that bind them.
 2. **A model's module is named by its upstream.** Use the `model_type` of its Hugging Face config as it is, such as `qwen3_moe`, or for a Diffusers model its `_class_name` in snake case, such as `autoencoder_kl`. A model is a directory `<model_type>/` holding `mod.rs`, its composition, and `schedule.rs`, its flat program, or one file `<model_type>.rs` while no schedule runs it.
 3. **The kernels name no checkpoint size.** They state dimensions, and a name such as `8B` appears in the registry alone. Weight formats are types inside the model, never part of its name either.
 
@@ -51,18 +51,7 @@ A decoder's dimensions are one `Config`, a constant of plain numbers that is a c
 It lists only independent numbers, as the checkpoint's config does:
 
 ```rust
-pub const CONFIG: Config = Config {
-    hidden: 5120,
-    intermediate: 14336,
-    vocabulary: 131072,
-    compiled_vocabulary: 131072,
-    kv_heads: 8,
-    head_dim: 128,
-    groups: 4,
-    rotated: 128,
-    windows: 32,
-    layers: 40,
-};
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs:config"
 ```
 
 Widths that follow from these, such as `query_width()`, are methods of `Config`, so no two numbers can disagree.
@@ -132,17 +121,10 @@ Add it to [`checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-model
 
 A struct that derives `Transfer` loads each field under the field's name, with nothing to write.
 When the checkpoint names some of them otherwise, mark the struct `#[transfer(manual)]` and implement the crate-internal `checkpoint::Load` for it in [`checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs).
-The derived `build` asks for each field, so the impl states only the names that differ:
+The derived `build` asks for each field, so the impl lists only the names that differ, as the modulated layer of diffusion transformers does:
 
 ```rust
-impl<Attention: Load, FeedForward: Load> Load for Block<Attention, FeedForward> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[("attention", "attn"), ("feedforward", "mlp")],
-            Self::build,
-        )
-    }
-}
+--8<-- "crates/furiosa-opt-models/src/checkpoint/load/modules/diffusion.rs:load"
 ```
 
 A checkpoint tensor that no field reads fails the load unless an `ignore` prefix covers it, so declare the prefixes of the tensors the model leaves unused.
@@ -226,5 +208,7 @@ The page holds only a title and the benchmark include; the include renders the s
 
 ## Test it
 
-Test the model type in `crates/furiosa-opt-models/tests/<model_type>.rs`, following [`qwen3_bf16.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/tests/qwen3_bf16.rs): load the checkpoint, compare a greedy continuation with Transformers' on the same checkpoint, and pin each refusal.
+Test the model type in `crates/furiosa-opt-models/tests/npu/<model_type>.rs`, following [`tests/npu/qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/tests/npu/qwen3.rs), and register it as a `[[test]]` in `crates/furiosa-opt-models/Cargo.toml`.
+The test loads the checkpoint, compares a greedy continuation with Transformers' on the same checkpoint, and pins each refusal.
+Config checks that fetch no weights go to `tests/cpu/`.
 [Test a model](testing.md#test-a-model) runs the tests on a chip.

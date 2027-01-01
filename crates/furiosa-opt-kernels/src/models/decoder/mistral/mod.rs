@@ -66,6 +66,7 @@ type Scaled<In, Out, D = bf16> = TensorWeight<In, Out, D>;
 
 type Norm<Hidden, const EPSILON: usize = NORM_EPSILON> = RmsNorm<Hidden, F32<EPSILON>>;
 
+// --8<-- [start:config]
 /// The served checkpoint's dimensions.
 pub const CONFIG: Config = Config {
     hidden: 5120,
@@ -80,6 +81,7 @@ pub const CONFIG: Config = Config {
     layers: 40,
     tempered: false,
 };
+// --8<-- [end:config]
 
 /// Decoder layer count in checkpoint order.
 pub const LAYERS: usize = CONFIG.layers;

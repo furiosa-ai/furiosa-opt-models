@@ -45,7 +45,7 @@ Pass `--max-model-len -1` so that vLLM takes the longest length that fits, or pa
 ### An option is refused
 
 ```text
-furiosa_opt_vllm.Refused: furiosa-opt-vllm serves no LoRA adapter
+furiosa_opt_vllm.Refused: furiosa-opt-vllm serves no expert parallelism
 ```
 
 The plugin cannot honor the option, and the message states what it accepts.
@@ -54,7 +54,7 @@ Remove the option, or set a value from [vLLM options](../serving/vllm.md#options
 ### The checkpoint has no compiled cache dtype
 
 ```text
-the model has no specialization for cache dtype ..., compiled ...
+the implementation caches keys and values in ...
 ```
 
 The decoder is compiled without that KV cache dtype.

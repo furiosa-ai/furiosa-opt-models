@@ -43,7 +43,7 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     metadata = model.metadata([sequence], caches).to_device(device)
     ```
 
-A scheduler step can hold more rows than one call takes, so the plugin splits it into bounded calls in order.
+A scheduler step can hold more rows than one launch takes, and `metadata` splits it into launches that run in order, so the plugin issues one call per step.
 The plugin then calls `model.forward(device, input, metadata, caches)`, where `input` is `furiosa_opt_models.decoder.Input.ids(tokens)`, the rows of every sequence in turn. It keeps the `Device` beside the model and its caches: neither holds it.
 `metadata` runs on the host alone, so the plugin packs a step while the device still runs the one before ([Metadata](../design/architecture.md#metadata)).
 

@@ -17,11 +17,11 @@ Four limits come from compilation:
 | Limit | Bounds | Where you meet it |
 | --- | --- | --- |
 | Context window | Prompt and output tokens of one request | Startup names the window when the context length exceeds it |
-| Rows per call | Tokens one device call processes, prompt chunks and decode rows together | The plugin splits a larger scheduler step into several calls |
+| Rows per call | Tokens one device call processes, prompt chunks and decode rows together | `metadata` splits a larger scheduler step into several launches, in order |
 | Cache block | Tokens per KV cache block | vLLM's `--block-size` must equal it, and the SGLang plugin sets the page size to it |
 | Chips | Chips the model is compiled to split over | A refused tensor-parallel degree names the accepted ones |
 
-A step split into several calls runs them one after another, so its time grows with its rows.
+A step that takes several launches runs them one after another, so its time grows with its rows.
 
 ## The framework and furiosa-opt-models
 

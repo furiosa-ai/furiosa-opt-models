@@ -115,7 +115,8 @@ Its message pins an older Arctic Inference release; the extra pins the one the p
 ## Speculate with a draft model
 
 A smaller causal language model that shares the target's tokenizer drafts tokens for the target to verify.
-vLLM places the draft model on a separate chip beside the target; SGLang loads it on the target's chips and shares their memory:
+Both plugins load the draft model on the target's chips by default and share their memory.
+Each also takes a disjoint placement for it: vLLM through `additional_config.furiosa.draft_placement`, and SGLang through `FURIOSA_DRAFT_PLACEMENT`:
 
 === "vLLM"
 

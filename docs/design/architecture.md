@@ -94,7 +94,7 @@ A call takes three steps:
 | --- | --- | --- | --- |
 | `decoder` | From `sequences` and `caches`: each row's position and cache entry, its attention work, the rows to return | One transfer for each call | `forward(device, &input, &metadata, &mut caches)` |
 | `encoder` | From `images`: the launches that embed them, each patch's place in its frame | One transfer for each call | `forward(device, &images, &metadata)`; `Audio` packs nothing and takes its `clips` alone |
-| `diffusion` | From `input`: the positions and prompt every denoising step of a request shares | Places the arrays and conditions the prompt, once for each request | `denoiser.forward(device, &step, &metadata)`, once for each step |
+| `diffusion` | From `input`: the positions and prompt every denoising step of a request shares | Copies the arrays without launching; the first step refines and conditions the prompt, once for each request | `denoiser.forward(device, &step, &metadata)`, once for each step |
 
 **Overlap.** A decoder's metadata names no token ID, because the IDs a call samples stay on the device and become the next call's input.
 Call `t + 1` can therefore be packed and its copy submitted while call `t` runs, and the device goes from one to the next without waiting for the host:
@@ -109,7 +109,7 @@ A `Denoiser` differs. Each step's latents pass through host memory to be laid ou
 
 **Waiting.** Metadata's `to_device` in Python returns once the copy is submitted for a decoder or an encoder, and a launch that reads the metadata waits for it on the device.
 In Rust it is `Prepared` work: `.await` completes it, `.submit()` only starts it, and `.output(&mut placed)` writes into metadata placed earlier.
-A diffusion request's `to_device` returns once its prompt is conditioned.
+A diffusion request's `to_device` returns once its arrays are copied, without launching anything; the first denoising step refines and conditions the prompt, and later steps reuse it.
 
 ## Model taxonomy
 
@@ -133,9 +133,9 @@ Pure device computation, with no checkpoint, host staging, serving or Python dep
 - **Five layers make up the crate, in strict dependency order: `tensor` < `primitives` < `functional` < `modules` < `models`.** A layer names only the layers before it, and [`tests/architecture.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/tests/architecture.rs) enforces the order.
   - `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches) and runs nothing.
   - `primitives` holds the seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`. They are the only code that runs a pass of a Tensor Unit.
-  - `functional` holds the 32 canonical operations, grouped into the twelve `torch.nn.functional` modules, with no register, transport or `unsafe`.
-  - `modules` mirrors `torch.nn.Module`: each owns its weights, and its shipped code names no register or free function.
-  - `models` holds the sized models: `<model_kind>/<model_type>/` with its `mod.rs` and `schedule.rs`, or `<model_type>.rs` for a sequential-only model, and the shared decoder forms.
+  - `functional` holds PyTorch stateless tensor ops: the 32 canonical operations, grouped into the twelve `torch.nn.functional` modules. It has no strategy traits or enums, no host packing, no paged KV, and no `furiosa_opt_std`, raw views or `unsafe`.
+  - `modules` holds `nn.Module` mirrors: each owns its weights. It has no traits, no free functions, no strategy enums and no callbacks.
+  - `models` holds the sized models under their Hugging Face or Diffusers names. `llama` is the shared origin, with thin aliases such as `qwen3.rs` and `mistral3.rs`; `minimax_h3` holds its four Diffusers components, and `vision_language/gemma4` sits beside the other vision-language models.
 - **`Module<Args>` is the only public device trait.** Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chips and PEs it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Execution order is apart from the model tree.** A model runs as a `Sequential` walk of its tree or as a `Scheduled` flat program from its own `schedule.rs`, and `registry/` picks the form ([Execution order](../develop/compose.md#execution-order)).
 

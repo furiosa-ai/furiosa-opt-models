@@ -4,6 +4,7 @@ use crate::Error;
 use crate::checkpoint::{Load, Loader};
 use furiosa_opt_kernels::modules::diffusion::Adaptive;
 
+// --8<-- [start:load]
 impl<
     Modulation: Load,
     Attention: Load,
@@ -26,3 +27,4 @@ impl<
         )
     }
 }
+// --8<-- [end:load]

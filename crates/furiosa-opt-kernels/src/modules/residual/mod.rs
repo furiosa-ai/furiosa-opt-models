@@ -7,6 +7,7 @@ use crate::tensor::{memory::Transfer, prelude::*};
 #[derive(DeviceSend, Transfer)]
 pub struct Residual<Norm, Branch, Add>(pub Norm, pub Branch, pub Add);
 
+// --8<-- [start:residual]
 impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
 where
     Norm: for<'x> Module<&'x X, Output = Y>,
@@ -21,6 +22,7 @@ where
         self.2.forward(device, (input, &branch))
     }
 }
+// --8<-- [end:residual]
 
 impl<X, Y, Z, O, Ctx, Norm, Branch, Add> Module<(X, Ctx)> for Residual<Norm, Branch, Add>
 where
