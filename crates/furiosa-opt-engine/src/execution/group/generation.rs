@@ -444,7 +444,10 @@ pub(super) async fn execute_step(
                 && state.pressure_sequence.is_none()
                 && state.sequences.len() > 1
             {
-                let chosen = executed_work[0].sequence();
+                let chosen = capacity_pressure_sequence(
+                    &state.sequences,
+                    executed_work.iter().map(|item| item.sequence()),
+                )?;
                 for (&id, sequence) in &mut state.sequences {
                     if id == chosen {
                         continue;
@@ -531,6 +534,39 @@ pub(super) async fn execute_step(
         .increment(detokenize_tokens);
 
     publish_step_outputs(state, &executed_work, &rows)
+}
+
+/// Preserve the active request closest to completion when KV pressure serializes the group.
+/// Ties favor the earliest admitted sequence rather than scheduler iteration order.
+fn capacity_pressure_sequence(
+    sequences: &BTreeMap<SequenceId, RuntimeSequence>,
+    candidates: impl IntoIterator<Item = SequenceId>,
+) -> Result<SequenceId, EngineError> {
+    let mut selected = None;
+    for id in candidates {
+        let sequence = sequences.get(&id).ok_or_else(|| {
+            EngineError::Internal(format!(
+                "capacity victim selection lost sequence {}",
+                id.get()
+            ))
+        })?;
+        let priority = (
+            sequence
+                .max_output_tokens
+                .saturating_sub(sequence.generated_tokens.len()),
+            sequence.started_at,
+            id.get(),
+        );
+        if selected
+            .as_ref()
+            .is_none_or(|(_, selected_priority)| priority < *selected_priority)
+        {
+            selected = Some((id, priority));
+        }
+    }
+    selected
+        .map(|(id, _)| id)
+        .ok_or_else(|| EngineError::Internal("capacity victim selection has no candidates".into()))
 }
 
 /// Validate and publish the completed rows only after cache ownership and scheduler commit settle.
@@ -847,6 +883,35 @@ mod cancellation_tests {
             cancel,
             events,
         }
+    }
+
+    #[test]
+    fn capacity_pressure_preserves_near_completion_then_fifo() {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default()).unwrap();
+        let first_id = scheduler.enqueue(1).unwrap();
+        let second_id = scheduler.enqueue(1).unwrap();
+        let mut sequences = BTreeMap::new();
+        let (first_events, _) = mpsc::channel(1);
+        let (second_events, _) = mpsc::channel(1);
+        let mut first = runtime_sequence(CancellationToken::new(), first_events);
+        let mut second = runtime_sequence(CancellationToken::new(), second_events);
+        first.max_output_tokens = 10;
+        first.generated_tokens = vec![1];
+        second.max_output_tokens = 10;
+        second.generated_tokens = vec![1; 8];
+        sequences.insert(first_id, first);
+        sequences.insert(second_id, second);
+
+        assert_eq!(
+            capacity_pressure_sequence(&sequences, [first_id, second_id]).unwrap(),
+            second_id
+        );
+
+        sequences.get_mut(&first_id).unwrap().generated_tokens = vec![1; 8];
+        assert_eq!(
+            capacity_pressure_sequence(&sequences, [second_id, first_id]).unwrap(),
+            first_id
+        );
     }
 
     #[tokio::test]
