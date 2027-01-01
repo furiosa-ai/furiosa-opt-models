@@ -53,7 +53,7 @@ jobs:
              else [] end) as $served |
             (if $forward then
               [.models[] | .forward // empty | "test(=\(.))"] |
-              if length > 0 then "binary(=forward) & (\(join(" | ")))" else "" end
+              if length > 0 then "binary(=npu_benchmark) & (\(join(" | ")))" else "" end
              else "" end) as $filter |
             "served=\($served | tojson)",
             "forward-filter=\($filter)"
@@ -116,7 +116,7 @@ jobs:
           cargo nextest list --archive-file rust.tar.zst --workspace-remap . --run-ignored all --message-format json |
             jq -e --slurpfile inv docs/models/inventory.json '
               ([$inv[0].models[].forward | strings]) as $want |
-              ([.["rust-suites"][] | select(.["binary-name"] == "forward") | .testcases | keys[]]) as $have |
+              ([.["rust-suites"][] | select(.["binary-name"] == "npu_benchmark") | .testcases | keys[]]) as $have |
               ($want - $have) | length == 0' >/dev/null
 
           cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored all --test-threads 1 -E "$CASES"

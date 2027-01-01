@@ -7,6 +7,7 @@ description = "Serving-framework backend for FuriosaAI NPUs"
 repository = "https://github.com/furiosa-ai/furiosa-opt-models"
 homepage = "https://developer.furiosa.ai/furiosa-opt-models/"
 readme = "README.md"
+autotests = false
 
 [package.metadata.furiosa-opt]
 
@@ -36,3 +37,19 @@ tempfile = "3"
 tracing-chrometrace = "0.2"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[[test]]
+name = "cpu_config"
+path = "tests/cpu/config.rs"
+
+[[test]]
+name = "npu_llama"
+path = "tests/npu/llama.rs"
+
+[[test]]
+name = "npu_qwen3"
+path = "tests/npu/qwen3.rs"
+
+[[test]]
+name = "npu_benchmark"
+path = "tests/npu/benchmark.rs"
