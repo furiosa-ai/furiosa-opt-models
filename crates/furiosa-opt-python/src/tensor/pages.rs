@@ -186,7 +186,11 @@ impl PagePool {
         let address = self
             .address
             .checked_add(range.start)
-            .ok_or_else(|| Error::InvalidInput("host page address overflows usize".into()))?;
+            .ok_or_else(|| {
+                Error::from(std::io::Error::other(
+                    "host page address overflows usize",
+                ))
+            })?;
         Ok((address, range.len()))
     }
     fn regions(&self) -> Vec<(usize, usize)> {
