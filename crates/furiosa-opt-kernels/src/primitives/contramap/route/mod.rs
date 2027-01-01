@@ -62,7 +62,7 @@ where
     DstCluster: M,
     SrcSlice: Switched,
     SrcElem: Cells,
-    DstSlice: M + 'static,
+    DstSlice: Cells,
     DstElem: M + 'static,
 {
     type Output = DmTensor<D, Chips, DstCluster, DstSlice, DstElem>;
@@ -82,7 +82,59 @@ where
         }
         let view: DmTensorView<'_, D, Chips, DstCluster, SrcSlice, SrcElem> =
             view::relabel(input.view());
-        let unit = &mut device.sub;
+        Self::between(&mut device.sub, view)
+    }
+}
+
+impl<D, Chips, SrcCluster, DstCluster, SrcSlice, SrcElem, DstSlice, DstElem>
+    Command<&DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>>
+    for Contramap<
+        DmTensor<D, Chips, DstCluster, DstSlice, DstElem>,
+        { Transport::Switch(Tu::Main) },
+    >
+where
+    D: MaterializableScalar,
+    Chips: M,
+    SrcCluster: M,
+    DstCluster: M,
+    SrcSlice: Switched,
+    SrcElem: Cells,
+    DstSlice: Cells,
+    DstElem: M + 'static,
+{
+    type Output = DmTensor<D, Chips, DstCluster, DstSlice, DstElem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        input: &DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                SrcCluster::SIZE == DstCluster::SIZE,
+                "Switch Dm -> Dm cluster count must match"
+            );
+        }
+        let view: DmTensorView<'_, D, Chips, DstCluster, SrcSlice, SrcElem> =
+            view::relabel(input.view());
+        Self::between(&mut device.main, view)
+    }
+}
+
+impl<D, Chips, DstCluster, DstSlice, DstElem, const BY: Transport>
+    Contramap<DmTensor<D, Chips, DstCluster, DstSlice, DstElem>, BY>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    DstCluster: M,
+    DstSlice: Cells,
+    DstElem: M + 'static,
+{
+    /// The pass whose route the two mappings decide.
+    fn between<const T: Tu, SrcSlice: Switched, SrcElem: M + 'static>(
+        unit: &mut TuContext<T>,
+        view: DmTensorView<'_, D, Chips, DstCluster, SrcSlice, SrcElem>,
+    ) -> DmTensor<D, Chips, DstCluster, DstSlice, DstElem> {
         type Pkt<D> = Symbol<Packet<D>>;
         type Aligned<S, To> = <S as Switched>::NamedBy<To>;
         type FlatElem<E> = Symbol<SizeOf<E>>;
@@ -143,13 +195,25 @@ where
                             FlatElem<SrcElem>,
                         >()
                 };
-                Contramap::<DmTensor<_, _, _, _, FlatElem<DstElem>>, { Transport::Switch(Tu::Sub) }>::pass::<_, _, _, PktTime<D, FlatElem<SrcElem>>, PktTime<D, FlatElem<DstElem>>>(unit, flat, config)
+                Contramap::<DmTensor<_, _, _, _, FlatElem<DstElem>>, BY>::pass::<
+                    _,
+                    _,
+                    _,
+                    PktTime<D, FlatElem<SrcElem>>,
+                    PktTime<D, FlatElem<DstElem>>,
+                >(unit, flat, config)
             } else {
                 // SAFETY: identical slice count and flat element count; slice routing preserves Elem.
                 let flat = unsafe {
                     view.reshape::<Chips, DstCluster, Aligned<SrcSlice, DstSlice>, FlatElem<SrcElem>>()
                 };
-                Contramap::<DmTensor<_, _, _, _, FlatElem<DstElem>>, { Transport::Switch(Tu::Sub) }>::pass::<_, _, _, PktTime<D, FlatElem<SrcElem>>, PktTime<D, FlatElem<DstElem>>>(unit, flat, config)
+                Contramap::<DmTensor<_, _, _, _, FlatElem<DstElem>>, BY>::pass::<
+                    _,
+                    _,
+                    _,
+                    PktTime<D, FlatElem<SrcElem>>,
+                    PktTime<D, FlatElem<DstElem>>,
+                >(unit, flat, config)
             };
             // SAFETY: SrcElem == DstElem and FlatElem<DstElem>::SIZE == DstElem::SIZE.
             return unsafe { out.reshape::<Chips, DstCluster, DstSlice, DstElem>() };
@@ -283,4 +347,15 @@ impl<D: MaterializableScalar, X: M, C: M, To: M, Elem: M, O, const BY: Transport
             .commit_trim::<PktElem<D, Elem>>()
             .commit()
     }
+}
+
+/// The route from the packets of one mapping to those of another.
+pub(crate) const fn switch_config<SrcSlice, SrcTime, DstSlice, DstTime>() -> SwitchConfig
+where
+    SrcSlice: Switched,
+    SrcTime: M + 'static,
+    DstSlice: Cells,
+    DstTime: M + 'static,
+{
+    Route::between::<SrcSlice, SrcTime, DstSlice, DstTime>()
 }
