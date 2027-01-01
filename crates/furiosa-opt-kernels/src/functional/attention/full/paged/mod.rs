@@ -71,10 +71,10 @@ pub struct Context<
     W: AxisName,
     R,
 > {
-    work: &'a Work<Sequences, KvHeads, G, Head, Waves, W>,
-    items: Live<(), R>,
-    shape: Shape,
-    chunks: usize,
+    pub(crate) work: &'a Work<Sequences, KvHeads, G, Head, Waves, W>,
+    pub(crate) items: Live<(), R>,
+    pub(crate) shape: Shape,
+    pub(crate) chunks: usize,
 }
 
 impl<

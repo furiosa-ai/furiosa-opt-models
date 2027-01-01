@@ -94,9 +94,9 @@ pub struct Items<
 /// The counts of an [`Items`], which a launch reads once, at its start.
 #[derive(Clone, Copy)]
 pub struct Shape<S = ()> {
-    packed: packed::Shape,
-    wide: wide::Shape,
-    slots: S,
+    pub(crate) packed: packed::Shape,
+    pub(crate) wide: wide::Shape,
+    pub(crate) slots: S,
 }
 
 pub type ItemsShape<S = ()> = Shape<S>;
