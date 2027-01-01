@@ -249,6 +249,72 @@ async fn text_completion_route_fans_out_two_choices_with_distinct_indexes() {
     engine.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn completion_echo_decodes_single_and_batched_token_id_prompts_in_both_modes() {
+    for (prompt, prefixes) in [
+        (json!([11, 12]), vec!["Reply Continue"]),
+        (json!([[12], [9]]), vec!["Continue", "First"]),
+    ] {
+        for streaming in [false, true] {
+            let executor = std::sync::Arc::new(GenerationCapture::default());
+            let engine = std::sync::Arc::new(crate::engine::test_support::engine(
+                crate::EngineConfig::default(),
+                executor,
+            ));
+            let request: CompletionRequest = serde_json::from_value(json!({
+                "model": "transport-fixture",
+                "prompt": prompt.clone(),
+                "echo": true,
+                "stream": streaming,
+                "max_tokens": 1
+            }))
+            .unwrap();
+
+            let response = completions(state(&engine), Ok(Json(request)))
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let actual = if streaming {
+                let body = String::from_utf8(bytes.to_vec()).unwrap();
+                let mut texts = vec![String::new(); prefixes.len()];
+                for line in body.lines() {
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim_start();
+                    if data == "[DONE]" {
+                        continue;
+                    }
+                    let value: Value = serde_json::from_str(data).unwrap();
+                    for choice in value["choices"].as_array().into_iter().flatten() {
+                        let index = choice["index"].as_u64().unwrap() as usize;
+                        if let Some(text) = choice["text"].as_str() {
+                            texts[index].push_str(text);
+                        }
+                    }
+                }
+                texts
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                body["choices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|choice| choice["text"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            let expected = prefixes
+                .iter()
+                .map(|prefix| format!("{prefix}ok"))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "prompt={prompt}, stream={streaming}");
+            engine.shutdown().await.unwrap();
+        }
+    }
+}
+
 #[test]
 fn decoder_media_is_rejected_before_payload_decoding_or_network_io() {
     for part in [

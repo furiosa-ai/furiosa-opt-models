@@ -13,7 +13,7 @@ use crate::{
         DecoderStepError,
     },
     lifecycle::check_lifecycle,
-    request::{FinishReason, GenerationEvent},
+    request::{FinishReason, GenerationEvent, SamplingOptions, TokenStopSequence},
     scheduling::SequenceId,
     scheduling::{ScheduledWork, Scheduler, StepPlan, WorkKind},
 };
@@ -47,11 +47,13 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         .iter()
         .map(|&token| i64::from(token))
         .collect::<Vec<_>>();
-    if let Err(error) = furiosa_opt_models::decoder::validate_token_ids(
-        &ids,
-        state.group.profile().decoder().vocabulary(),
-    ) {
+    let vocabulary = state.group.profile().decoder().vocabulary();
+    if let Err(error) = furiosa_opt_models::decoder::validate_token_ids(&ids, vocabulary) {
         let _ = accepted.send(Err(error.into()));
+        return;
+    }
+    if let Err(error) = validate_stopping_token_ids(&sampling, &stop_sequences, vocabulary) {
+        let _ = accepted.send(Err(error));
         return;
     }
     let request_id = context.id().clone();
@@ -166,6 +168,21 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     state.sequences.insert(id, sequence);
     state.cancelled_sequences.track(id, sequence_cancel);
     let _ = accepted.send(Ok(()));
+}
+
+fn validate_stopping_token_ids(
+    sampling: &SamplingOptions,
+    stop_sequences: &[TokenStopSequence],
+    vocabulary: usize,
+) -> Result<(), EngineError> {
+    for token_id in sampling.stop_token_ids.iter().copied().chain(
+        stop_sequences
+            .iter()
+            .flat_map(|sequence| sequence.token_ids.iter().copied()),
+    ) {
+        furiosa_opt_models::decoder::validate_token_ids(&[i64::from(token_id)], vocabulary)?;
+    }
+    Ok(())
 }
 
 pub(super) enum CancelledSequenceIds {
@@ -782,6 +799,47 @@ fn checked_output_token(token: i32) -> Result<u32, EngineError> {
     u32::try_from(token).map_err(|_| {
         EngineError::Device(format!("native decoder returned invalid token ID {token}"))
     })
+}
+
+#[cfg(test)]
+mod stopping_token_validation_tests {
+    use super::*;
+
+    #[test]
+    fn direct_stop_ids_accept_the_last_vocabulary_id_and_reject_the_first_outside_id() {
+        let last_valid = SamplingOptions {
+            stop_token_ids: vec![7],
+            ..SamplingOptions::default()
+        };
+        assert!(validate_stopping_token_ids(&last_valid, &[], 8).is_ok());
+
+        let outside_vocabulary = SamplingOptions {
+            stop_token_ids: vec![8],
+            ..SamplingOptions::default()
+        };
+        assert!(matches!(
+            validate_stopping_token_ids(&outside_vocabulary, &[], 8),
+            Err(EngineError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn tokenized_stop_sequences_accept_the_last_vocabulary_id_and_reject_the_first_outside_id() {
+        let last_valid = TokenStopSequence {
+            token_ids: vec![7],
+            include_in_output: false,
+        };
+        assert!(validate_stopping_token_ids(&SamplingOptions::default(), &[last_valid], 8).is_ok());
+
+        let outside_vocabulary = TokenStopSequence {
+            token_ids: vec![8],
+            include_in_output: false,
+        };
+        assert!(matches!(
+            validate_stopping_token_ids(&SamplingOptions::default(), &[outside_vocabulary], 8),
+            Err(EngineError::InvalidRequest(_))
+        ));
+    }
 }
 
 fn finish_sequence(

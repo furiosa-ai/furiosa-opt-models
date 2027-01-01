@@ -246,22 +246,26 @@ pub(crate) async fn completions(
         .unwrap_or(false);
     let model = wire.model;
     let max_output_tokens = wire.max_tokens.unwrap_or(COMPLETION_DEFAULT_MAX_TOKENS);
-    let echo_prefixes = prompts
-        .iter()
-        .map(|(_, prefix)| prefix.clone())
-        .collect::<Vec<_>>();
     let text_processor = engine.text_processors.get(&model)?;
     let processor = text_processor.processor_handle();
     let skip_special_tokens = sampling.skip_special_tokens;
     let cancel = CancellationToken::new();
     let mut prepared_prompts = Vec::with_capacity(prompts.len());
-    for (prompt, _) in prompts {
-        prepared_prompts.push(
-            engine
-                .text_processors
-                .prepare_generation(&model, prompt, max_output_tokens, sampling.clone(), &cancel)
-                .await?,
-        );
+    let mut echo_prefixes = Vec::with_capacity(prompts.len());
+    for (prompt, requested_prefix) in prompts {
+        let prepared = engine
+            .text_processors
+            .prepare_generation(&model, prompt, max_output_tokens, sampling.clone(), &cancel)
+            .await?;
+        let echo_prefix = match requested_prefix {
+            Some(prefix) => Some(prefix),
+            None if echo => Some(
+                processor.detokenize_tokens(prepared.input.prompt_tokens(), skip_special_tokens)?,
+            ),
+            None => None,
+        };
+        echo_prefixes.push(echo_prefix);
+        prepared_prompts.push(prepared);
     }
     let metadata = RequestMetadata::default()
         .with_id(request_id)

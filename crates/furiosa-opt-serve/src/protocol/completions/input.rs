@@ -17,14 +17,7 @@ pub(super) fn completion_prompts(
             let prefix = echo.then(|| text.clone());
             Ok(vec![(Prompt::Text(text), prefix)])
         }
-        CompletionPrompt::TokenIds(token_ids) => {
-            if echo {
-                return Err(EngineError::Unsupported(
-                    "completion echo for token-ID prompts requires tokenizer decoding".into(),
-                ));
-            }
-            Ok(vec![(Prompt::TokenIds(token_ids), None)])
-        }
+        CompletionPrompt::TokenIds(token_ids) => Ok(vec![(Prompt::TokenIds(token_ids), None)]),
         CompletionPrompt::TextBatch(texts) => {
             if texts.is_empty() {
                 return Err(EngineError::InvalidRequest(
@@ -43,11 +36,6 @@ pub(super) fn completion_prompts(
             if token_ids.is_empty() {
                 return Err(EngineError::InvalidRequest(
                     "prompt batch must contain at least one prompt".into(),
-                ));
-            }
-            if echo {
-                return Err(EngineError::Unsupported(
-                    "completion echo for token-ID prompts requires tokenizer decoding".into(),
                 ));
             }
             Ok(token_ids
