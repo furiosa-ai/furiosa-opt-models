@@ -5,7 +5,7 @@ from __future__ import annotations
 import heapq
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum
 from threading import Lock
 from typing import final
 
@@ -42,8 +42,8 @@ class LayerPageRoutes:
 class TransferKind(Enum):
     """The one active operation that keeps a staging lease from being released."""
 
-    COPY = auto()
-    TRANSPORT = auto()
+    COPY = 1
+    TRANSPORT = 2
 
 
 @final

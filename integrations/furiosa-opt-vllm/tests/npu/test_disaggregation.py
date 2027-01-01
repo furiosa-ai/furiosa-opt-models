@@ -254,9 +254,10 @@ def test_offloader_reloads_a_remote_prefill_page(
         arguments += ["--kv-transfer-config", json.dumps(config)]
         return serve(arguments)
 
-    with connected("kv_producer") as prefill, connected(
-        "kv_consumer", offload=True, offloading_first=offloading_first
-    ) as decode:
+    with (
+        connected("kv_producer") as prefill,
+        connected("kv_consumer", offload=True, offloading_first=offloading_first) as decode,
+    ):
         request_id = f"furiosa-opt-offload-{uuid4()}"
         prefill_request: Routed = {
             "request_id": request_id,

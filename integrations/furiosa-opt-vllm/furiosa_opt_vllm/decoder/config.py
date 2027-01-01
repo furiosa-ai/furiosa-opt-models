@@ -448,9 +448,7 @@ TRANSFER: Final[tuple[Contract[KVTransferConfig], ...]] = (
     Contract(
         "kv_connector_extra_config",
         lambda t: all(
-            supported_offloading_spec(leaf)
-            for leaf in connector_leaves(t)
-            if is_offloading(leaf)
+            supported_offloading_spec(leaf) for leaf in connector_leaves(t) if is_offloading(leaf)
         ),
         (
             "uses CPUOffloadingSpec for host memory or TieringOffloadingSpec for "

@@ -529,9 +529,7 @@ def test_remote_prefill_uses_decode_radix_cache_for_generated_prefix(
         ) as response:
             answer_ids = json.load(response)["output_ids"]
         later = first + answer_ids + tokenizer.encode(" Name one more.", add_special_tokens=False)
-        with local(
-            "/generate", {"input_ids": later, "sampling_params": SAMPLING}
-        ) as response:
+        with local("/generate", {"input_ids": later, "sampling_params": SAMPLING}) as response:
             expected = json.load(response)["output_ids"]
 
     with (
