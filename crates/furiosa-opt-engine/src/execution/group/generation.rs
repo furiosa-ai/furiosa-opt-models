@@ -18,7 +18,7 @@ use crate::{
     scheduling::{ScheduledWork, Scheduler, StepPlan, WorkKind},
 };
 
-use super::{Command, PendingDelta, PreparedGeneration, RuntimeSequence, WorkerState};
+use super::{Command, PreparedGeneration, RuntimeSequence, WorkerState};
 
 pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     metrics::histogram!("opt_serve_group_mailbox_wait_seconds")

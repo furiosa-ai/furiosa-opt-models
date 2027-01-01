@@ -6,7 +6,6 @@ mod schedule;
 mod teacache;
 pub(crate) use executor::H3VideoExecutor;
 pub(crate) use layout::H3LatentLayout;
-pub(crate) use schedule::H3DenoiseSchedule;
 pub(crate) use teacache::TeaCacheState;
 
 use crate::{
@@ -205,7 +204,7 @@ impl H3PipelineInstance {
         audio: Vec<f32>,
         context: &RequestContext,
         cancel: &CancellationToken,
-    ) -> Result<(Tensor<host::Dram>, Tensor<host::Dram>), EngineError> {
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         let decode_cancel = cancel.clone();
         let deadline = context.deadline();
         let (video_bytes, audio_bytes) = crate::lifecycle::spawn_blocking(
@@ -239,12 +238,10 @@ impl H3PipelineInstance {
             Dtype::F32,
         )
         .await?;
-        let video = model
-            .video()
-            .forward(device, &video)
-            .await?
-            .to_host(device)
-            .await?;
+        let video = model.video().forward(device, &video).await?;
+        let video = read_f32_values(&video, device)
+            .await
+            .map_err(|error| EngineError::Device(error.to_string()))?;
         crate::lifecycle::check_lifecycle(cancel, context.deadline())?;
         let audio = upload(
             device,
@@ -256,7 +253,10 @@ impl H3PipelineInstance {
         let vae = model
             .audio()
             .ok_or_else(|| EngineError::Internal("H3 has no audio decoder".into()))?;
-        let audio = vae.forward(device, &audio).await?.to_host(device).await?;
+        let audio = vae.forward(device, &audio).await?;
+        let audio = read_f32_values(&audio, device)
+            .await
+            .map_err(|error| EngineError::Device(error.to_string()))?;
         Ok((video, audio))
     }
 }

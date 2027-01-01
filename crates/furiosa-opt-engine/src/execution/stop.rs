@@ -56,7 +56,8 @@ impl GenerationStopMatcher {
         let eligible = self.observed_tokens >= self.conditions.min_tokens;
         if eligible && self.conditions.token_ids.contains(&token_id) {
             self.stopped = Some(StopReason::StopTokenId);
-            return self.decision(std::mem::take(&mut self.pending));
+            let released = std::mem::take(&mut self.pending);
+            return self.decision(released);
         }
         self.observed_tokens = self.observed_tokens.saturating_add(1);
         self.pending.push(token_id);

@@ -25,13 +25,11 @@ pub use config::{
     DecodeProfile, DpRoutingProfile, EngineConfig, InputLimits, ModelConfig, ModelExecution,
     RequestLimits,
 };
-pub use devices::Devices;
 pub use engine::{
     GenerationStream, InspectionModel, InspectionReport, ServingEngine, TopologyInfo,
 };
 pub use error::{EngineError, Result};
 pub use execution::ModelInfo;
-pub use placement::ModelPlacement;
 pub use ports::{
     ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, Executor, GenerationExecutor,
     ModelController, RerankExecutor, VideoGenerationExecutor,
@@ -41,6 +39,6 @@ pub use profiles::{
     ScoringTaskProfile, SpeculationConfig, TeaCacheConfig,
 };
 pub use request::*;
-pub use scheduling::{SchedulerConfig, SequenceId};
+pub use scheduling::SchedulerConfig;
 pub use tasks::TaskKind;
 pub use topology::{ModelTopology, TopologyError};
