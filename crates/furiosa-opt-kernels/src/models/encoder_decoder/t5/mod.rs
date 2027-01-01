@@ -76,7 +76,7 @@ pub type RelativeTable<Buckets, Heads> =
 
 /// Explicit logical positions of query and key rows.
 #[derive(Clone, DeviceSend)]
-pub struct RelativePositions<Query = Vec<usize>, Key = Query> {
+pub struct RelativePositions<Query, Key = Query> {
     /// Query token positions.
     pub query: Query,
     /// Key token positions.

@@ -3,7 +3,7 @@
 pub use crate::functional::elementwise::multiply::Temperature;
 pub use crate::functional::rotary::group::{InputHalf, OutputHalf};
 use crate::functional::rotary::rotate;
-pub use crate::functional::rotary::{PairFrequencies, Rotation, Row};
+pub use crate::functional::rotary::{Rotation, Row};
 use crate::tensor::{Chip, live::Live, memory::Transfer, prelude::*};
 use core::marker::PhantomData;
 pub use phases::{Adjacent, Frequencies};

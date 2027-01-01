@@ -9,16 +9,17 @@ use crate::models::forward;
 use crate::tensor::block_on;
 use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::text_encoder;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Chips, DEFAULT_MAX_TEXT};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::Chips;
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
-use text_encoder::Prepared as HostPrompt;
-use text_encoder::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens, diagonal_mask};
+use prompt::Image;
+use text_encoder::{DiagonalMask, HiddenChunk, RotationTable, Tokens};
 
 mod budget;
+mod prompt;
 
 /// Text encoder owning an HBM prefix of layers and host copies of the remaining streamed layers.
 pub(crate) struct Encoder {
@@ -44,9 +45,9 @@ impl Encoder {
             &text_encoder::Layer<&Dram>,
             (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
         )>::load(forward, device)?;
-        let mask = replicate(diagonal_mask::<ChunkRows>());
+        let mask = replicate(prompt::mask());
         let mask: DiagonalMask = block_on(mask.to_hbm(&mut device.pdma).into_future())?;
-        let [low, high] = ChunkRows::rotation(TextEncoder::ROPE_THETA);
+        let [low, high] = prompt::rotation(TextEncoder::ROPE_THETA);
         let rotation: RotationTable = (
             block_on(replicate(low).to_hbm(&mut device.pdma).into_future())?,
             block_on(replicate(high).to_hbm(&mut device.pdma).into_future())?,
@@ -56,7 +57,7 @@ impl Encoder {
         let mut layers = Vec::from(parameters.layers);
         let layer = budget::footprint::<text_encoder::Layer>(&layers[0], device);
         let prompt = [
-            HostPrompt::IMAGE_BYTES * Chips::SIZE,
+            Image::BYTES * Chips::SIZE,
             HiddenChunk::size(),
             HiddenChunk::size(),
         ];
@@ -88,10 +89,7 @@ impl Encoder {
         device: &mut Device,
         tokens: &[i32],
     ) -> Result<HbmBuffer, Error> {
-        let packed = HostPrompt::new(tokens, DEFAULT_MAX_TEXT)?;
-        let image = HostBuffer::from_vec(packed.image().repeat(Chips::SIZE));
-        let storage = image.to_hbm(&mut device.pdma).await?;
-        let (_, prompt) = packed.bind(&storage)?;
+        let prompt = Image::new(tokens)?.upload(device).await?;
         let embedding = borrow::<text_encoder::Embedding>(&self.embedding);
         let work = launch(forward, (&mut *device, &embedding, &prompt)).submit();
         let mut next = match self.resident.is_empty() {

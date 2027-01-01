@@ -51,6 +51,7 @@ pub mod checkpoint;
 mod error;
 pub(crate) mod models;
 pub(crate) mod registry;
+mod rotary;
 pub(crate) mod tensor;
 
 pub use checkpoint::Checkpoint;

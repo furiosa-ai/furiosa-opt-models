@@ -5,7 +5,8 @@
 //! `rope_scaling`. Two spellings of one value must agree.
 
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
-use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Temperature};
+use crate::rotary::PairFrequencies;
+use furiosa_opt_kernels::modules::rotary::Temperature;
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -394,9 +395,11 @@ mod tests {
             json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1e4, "factor": null}});
         let plain = Rotary::read(&json!({"rope_theta": 1e4})).unwrap();
         assert_eq!(Rotary::read(&absent).unwrap(), plain);
+        let bound = plain.unscaled().unwrap().bind::<Head>().unwrap();
+        let unscaled = PairFrequencies::<Head>::unscaled::<Head>(1e4).unwrap();
         assert_eq!(
-            plain.unscaled().unwrap().bind::<Head>().unwrap(),
-            PairFrequencies::unscaled::<Head>(1e4).unwrap()
+            (bound.pairs(), bound.amplitude()),
+            (unscaled.pairs(), unscaled.amplitude())
         );
     }
 

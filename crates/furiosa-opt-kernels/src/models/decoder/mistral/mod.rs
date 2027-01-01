@@ -292,46 +292,6 @@ pub mod nemo {
         pub pages: AttnPages,
     }
 
-    /// Packs row-major `[Chips, Out, In]` FP8 weights into `(Po=4, Pk=16)` single-panel DM slabs.
-    pub fn pack_slab(
-        src: &[f8e4m3],
-        chips: usize,
-        out_size: usize,
-        in_size: usize,
-        blocks: usize,
-        parts: usize,
-    ) -> Vec<f8e4m3> {
-        let half_out = out_size / 2;
-        let block = half_out / blocks;
-        let chunk = in_size / parts;
-        assert_eq!(src.len(), chips * out_size * in_size);
-        assert!(block.is_multiple_of(4) && chunk.is_multiple_of(16));
-        let mut dst = vec![f8e4m3::from_f32(0.0); src.len()];
-        let mut idx = 0usize;
-        for c in 0..chips {
-            let chip_off = c * out_size * in_size;
-            for cl in 0..2 {
-                for b in 0..blocks {
-                    let o_base = cl * half_out + b * block;
-                    for p in 0..parts {
-                        let i_base = p * chunk;
-                        for o4 in 0..(block / 4) {
-                            for i16 in 0..(chunk / 16) {
-                                for om in 0..4 {
-                                    let row = o_base + o4 * 4 + om;
-                                    let off = chip_off + row * in_size + i_base + i16 * 16;
-                                    dst[idx..idx + 16].copy_from_slice(&src[off..off + 16]);
-                                    idx += 16;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        dst
-    }
-
     /// Orders the 24 heads of a chip's fused projection: a slice holds two query heads, then a key
     /// head on cluster 0 or a value head on cluster 1.
     pub const fn fused_head(position: usize) -> usize {

@@ -8,6 +8,7 @@ use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::packed::Array;
 use crate::models::{parameters, submit, typed};
+use crate::rotary::{PairFrequencies, turns};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Input;
@@ -17,7 +18,6 @@ use furiosa_opt_kernels::models::decoder::mistral::nemo::{
 };
 use furiosa_opt_kernels::models::decoder::mistral::{Groups, Head};
 use furiosa_opt_kernels::models::decoder::paged::{ReachRows, Waves, WideTime128};
-use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
@@ -100,8 +100,9 @@ impl Work {
             (block * AttnBlocks::BLOCK_BYTES + position % Block::SIZE * AttnBlocks::ROW_BYTES)
                 as i32
         });
+        let pairs = PairFrequencies::<Head>::rounded(THETA);
         let (low, high): (Vec<_>, Vec<_>) = each()
-            .map(|(request, row)| Rotation::<Head>::coefficients(request.cached + row, THETA))
+            .map(|(request, row)| <(_, _)>::from(turns(pairs.pairs(), request.cached + row)))
             .unzip();
         let kept = packed.kept(each().map(|(request, row)| request.rows.start + row));
         // A launch reads one valid work item even when its rows are a chunk.

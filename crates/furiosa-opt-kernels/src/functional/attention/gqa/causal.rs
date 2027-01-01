@@ -36,7 +36,8 @@ type QueryTile<Query, LocalKv, Groups, Head> =
 type QueryTileMut<Query, LocalKv, Groups, Head> =
     m![Query / Tile = 1 #{!} (Query / Tile), Query % Tile, LocalKv, Groups, Head];
 type MaskTiles = Rows<{ Panel::SIZE / Tile::SIZE }>;
-pub(crate) type Mask<Query> = m![MaskTiles, Query % Tile, Panel];
+/// The mask's rows by query tile, each over the panel's keys.
+pub type Mask<Query> = m![MaskTiles, Query % Tile, Panel];
 
 type Clusters<Query> = m![Query % Tile / 32];
 type QueryLanes<Query, LocalKv> = m![LocalKv, Query % Tile % 32];
@@ -232,7 +233,6 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::models::diffusion::minimax_h3::text_encoder::Causal;
-    use crate::models::diffusion::minimax_h3::text_encoder::diagonal_mask;
     use crate::tensor::scalar::Index;
     use furiosa_opt_std::runtime::launch;
 
@@ -292,7 +292,13 @@ mod tests {
         };
 
         let mut device = crate::tests::open(attend.topology());
-        let mask = diagonal_mask::<Capacity>()
+        let mask =
+            HostTensor::<f32, Mask<Capacity>>::from_vec((0..Panel::SIZE * Panel::SIZE).map(|at| {
+                match at % Panel::SIZE <= at / Panel::SIZE {
+                    true => 0.0,
+                    false => f32::NEG_INFINITY,
+                }
+            }))
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();

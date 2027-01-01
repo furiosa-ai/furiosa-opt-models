@@ -7,10 +7,10 @@
 //! support the pipeline's shared weight residency without changing the numerical composition.
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 //!
-//! A launch reads a prompt's rows, checked on the host before their upload, for the embedding or one
-//! layer.
+//! A launch reads a prompt's rows for the embedding or one layer.
 
 use super::transformer::{Chips, DEFAULT_MAX_TEXT};
+use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::geometry;
@@ -23,7 +23,6 @@ use crate::functional::linear::panels::{Count, FeaturePanels};
 use crate::functional::linear::rows::panels::PromptRows;
 use crate::functional::linear::sharded::Sharded;
 use crate::functional::normalization::Chunk as NormChunk;
-use crate::functional::rotary::Rotation;
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
 use crate::modules::activation::Silu;
@@ -37,13 +36,11 @@ use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language, linear, transformer};
-use crate::tensor::layout::Packet;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::{F32, Index};
-use crate::tensor::{Buffer, Parameter, hbm};
-use crate::{Error, Module};
+use crate::tensor::{Parameter, hbm};
 use std::borrow::Borrow;
 use std::fmt;
 use std::marker::PhantomData;
@@ -439,33 +436,18 @@ impl AxisName for ChunkRows {
     const SIZE: usize = DEFAULT_MAX_TEXT;
 }
 
-impl ChunkRows {
-    /// Build the static `[low, high]` rotary coefficient tables of every row.
-    pub fn rotation(theta: f32) -> [HostRotation; 2] {
-        let (mut low, mut high) = (
-            Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
-            Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
-        );
-        for row in 0..ChunkRows::SIZE {
-            let (l, h) = Rotation::<Head>::coefficients(row, theta);
-            low.extend(l);
-            high.extend(h);
-        }
-        [HostTensor::from_vec(low), HostTensor::from_vec(high)]
-    }
-}
-
 /// The replicated vocabulary IDs and checked panel count shared by the prompt launches. The
 /// count's chips broadcast, so every chip runs the same panels and their exchanges pair.
 #[derive(Debug, DeviceSend)]
 pub struct Tokens {
-    pub(crate) ids: Ids<ChunkRows, Chips>,
-    pub(crate) blocks: Index<m![4]>,
+    pub ids: Ids<ChunkRows, Chips>,
+    pub blocks: Index<m![4]>,
 }
 
 pub type HiddenChunk = Features<Hidden>;
 pub type RotationTable = (Features<Head>, Features<Head>);
-pub type HostRotation = HostTensor<bf16, m![ChunkRows, Head]>;
+/// The host's order of a [`DiagonalMask`].
+pub type MaskRows = causal::Mask<ChunkRows>;
 pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 
 /// Gathers the prompt's padded embedding panels; padding uses a valid vocabulary ID.
@@ -519,87 +501,14 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for Layer<&
     }
 }
 
-type KeyPanel = crate::functional::attention::full::paged::chunks::Cache;
+/// The rows whose keys a launch attends at once.
+pub type KeyPanel = crate::functional::attention::full::paged::chunks::Cache;
 
 type PanelCount = Count<ChunkRows, KeyPanel>;
 type Panels = m![PanelCount];
 type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
 type Work = Live<(), ChunkRows, KeyPanel>;
 type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
-
-pub struct Prepared {
-    image: Vec<u8>,
-    rows: usize,
-}
-
-impl fmt::Debug for Prepared {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Prepared")
-            .field("rows", &self.rows)
-            .finish_non_exhaustive()
-    }
-}
-
-const WORD: usize = size_of::<i32>();
-const IDS: usize = Packet::<i32>::SIZE * WORD;
-const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
-
-impl Prepared {
-    /// The fixed allocation for prompt metadata, including padding for a full panel.
-    pub const IMAGE_BYTES: usize = BYTES;
-
-    pub fn new(tokens: &[i32], capacity: usize) -> Result<Self, Error> {
-        let rows = tokens.len();
-        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity)
-            || !(1..=capacity).contains(&rows)
-            || tokens
-                .iter()
-                .any(|&id| !(0..Vocabulary::SIZE as i32).contains(&id))
-        {
-            return Err(Error::invalid(
-                "H3 text requires nonempty in-vocabulary tokens within its configured capacity (at most 2048)",
-            ));
-        }
-        let mut image = vec![0; Self::IMAGE_BYTES];
-        let blocks = rows.div_ceil(KeyPanel::SIZE) as i32;
-        image[..WORD].copy_from_slice(&blocks.to_le_bytes());
-        for (row, &id) in tokens.iter().enumerate() {
-            image[IDS + row * WORD..IDS + (row + 1) * WORD].copy_from_slice(&id.to_le_bytes());
-        }
-        Ok(Self { image, rows })
-    }
-
-    /// Host image to replicate on the selected chips.
-    pub fn image(&self) -> &[u8] {
-        &self.image
-    }
-
-    /// Bind the launch operands after uploading this prompt's image.
-    pub fn bind(self, storage: &Buffer) -> Result<(usize, Tokens), Error> {
-        let tokens = Tokens {
-            blocks: HbmTensor::try_from(storage.alias(0..WORD)?)?,
-            ids: HbmTensor::try_from(storage.alias(IDS..Self::IMAGE_BYTES)?)?,
-        };
-        Ok((self.rows, tokens))
-    }
-}
-
-/// Build the common additive mask for the diagonal key panel.
-pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, causal::Mask<Query>> {
-    const {
-        assert!(Query::SIZE > 0 && Query::SIZE.is_multiple_of(causal::Panel::SIZE));
-        assert!(causal::Panel::SIZE.is_multiple_of(causal::Tile::SIZE));
-    }
-    let bias = (0..causal::Panel::SIZE * causal::Panel::SIZE).map(|at| {
-        if at % causal::Panel::SIZE <= at / causal::Panel::SIZE {
-            0.0
-        } else {
-            f32::NEG_INFINITY
-        }
-    });
-    HostTensor::from_vec(bias)
-}
 
 #[cfg(test)]
 mod tests {
@@ -609,49 +518,6 @@ mod tests {
     use furiosa_opt_std::prelude::HbmBuffer;
     use furiosa_opt_std::prelude::HostBufferSlice;
     use furiosa_opt_std::runtime::launch;
-
-    #[test]
-    fn encodes_panel_count_and_preserves_token_order() {
-        for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
-            let tokens: Vec<i32> = (1..=rows as i32).collect();
-            let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
-            let word = |offset| {
-                i32::from_le_bytes(prompt.image()[offset..offset + WORD].try_into().unwrap())
-            };
-
-            assert_eq!(word(0), panels);
-            for (row, expected) in tokens
-                .iter()
-                .copied()
-                .chain(std::iter::repeat_n(0, DEFAULT_MAX_TEXT - rows))
-                .enumerate()
-            {
-                assert_eq!(word(IDS + row * WORD), expected);
-            }
-        }
-    }
-
-    #[test]
-    fn validates_formatted_tokens_before_device_allocation() {
-        for tokens in [
-            vec![0],
-            vec![(Vocabulary::SIZE - 1) as i32; DEFAULT_MAX_TEXT],
-        ] {
-            assert!(Prepared::new(&tokens, DEFAULT_MAX_TEXT).is_ok());
-        }
-        for (tokens, capacity) in [
-            (vec![], DEFAULT_MAX_TEXT),
-            (vec![-1], DEFAULT_MAX_TEXT),
-            (vec![Vocabulary::SIZE as i32], DEFAULT_MAX_TEXT),
-            (vec![0; DEFAULT_MAX_TEXT + 1], DEFAULT_MAX_TEXT),
-            (vec![0, 1], 1),
-            (vec![0], 0),
-            (vec![0], DEFAULT_MAX_TEXT + 1),
-        ] {
-            let error = Prepared::new(&tokens, capacity).expect_err("invalid text accepted");
-            assert!(matches!(error, Error::Invalid(_)));
-        }
-    }
 
     #[device(chip = 4)]
     fn embed_prompt(device: &mut Device, table: &Embedding<&Dram>, prompt: &Tokens) -> HiddenChunk {
@@ -693,18 +559,17 @@ mod tests {
             let ids: Vec<i32> = (0..count)
                 .map(|row| ((row * 3 + 1) % (TABLE_ROWS - 1) + 1) as i32)
                 .collect();
-            let prepared = Prepared::new(&ids, DEFAULT_MAX_TEXT).unwrap();
-            let mut request = HbmBuffer::alloc(&device, Prepared::IMAGE_BYTES).unwrap();
-            let image = prepared.image().repeat(Chips::SIZE);
-            device
-                .pdma
-                .to_hbm([(
-                    HostBufferSlice::from(&image[..]),
-                    request.slice_mut(.., ..).unwrap(),
-                )])
-                .await
-                .unwrap();
-            let (_, prompt) = prepared.bind(&request).unwrap();
+            let mut padded = ids.clone();
+            padded.resize(ChunkRows::SIZE, 0);
+            let blocks =
+                HostTensor::<i32, m![1]>::from_vec([count.div_ceil(KeyPanel::SIZE) as i32]);
+            let prompt = Tokens {
+                ids: HostTensor::<i32, m![ChunkRows]>::from_vec(padded)
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+                blocks: blocks.to_hbm(&mut device.pdma).await.unwrap(),
+            };
 
             let result = launch(embed_prompt, (&mut device, &embedding, &prompt))
                 .await

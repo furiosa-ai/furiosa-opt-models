@@ -42,7 +42,7 @@ axes![
 /// # use furiosa_opt_std::prelude::*;
 /// # axes![Heads = 8, Head = 128];
 /// fn cache() -> Blocks<Heads, Head> {
-///     Blocks { tokens: Vec::new().into() }
+///     Blocks { tokens: [].into_iter().collect() }
 /// }
 /// ```
 #[derive(DeviceSend)]
@@ -81,43 +81,30 @@ impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
     pub unsafe fn from_buffers(
         layers: impl IntoIterator<Item = Buffer>,
     ) -> Result<Self, crate::Error> {
-        let layers = (layers.into_iter())
-            .map(Self::split)
-            .collect::<Result<Vec<Vec<_>>, _>>()?;
-        let entries = layers.first().map_or(0, Vec::len);
-        if layers.iter().any(|layer| layer.len() != entries) {
-            return Err(crate::Error::invalid("cache layers hold unequal blocks"));
-        }
-        if entries > Self::CAPACITY {
-            return Err(crate::Error::invalid(
-                "cache blocks exceed signed byte offsets",
-            ));
-        }
-        Ok(Self {
-            tokens: layers.into_iter().flatten().collect(),
-        })
-    }
-
-    /// The blocks of one layer's storage, in order.
-    fn split(
-        buffer: Buffer,
-    ) -> Result<Vec<HbmTensor<D, Chip, m![Block, KeyValue, Heads, Dimension]>>, crate::Error> {
         let bytes = Self::BLOCK_BYTES;
-        if !buffer.addr().is_multiple_of(8) || !buffer.size().is_multiple_of(bytes) {
+        let layers: Slice<Buffer> = layers.into_iter().collect();
+        let whole =
+            |layer: &Buffer| layer.addr().is_multiple_of(8) && layer.size().is_multiple_of(bytes);
+        if !layers.iter().all(whole) {
             return Err(crate::Error::invalid(
                 "storage does not contain complete aligned blocks",
             ));
         }
-        let count = buffer.size() / bytes;
-        let (blocks, _) = (0..count).try_fold(
-            (Vec::with_capacity(count), buffer),
-            |(mut blocks, rest), _| {
-                let (block, rest) = rest.split_at(bytes)?;
-                blocks.push(HbmTensor::try_from(block)?);
-                Ok::<_, crate::Error>((blocks, rest))
-            },
-        )?;
-        Ok(blocks)
+        let size = layers.first().map_or(0, Buffer::size);
+        if layers.iter().any(|layer| layer.size() != size) {
+            return Err(crate::Error::invalid("cache layers hold unequal blocks"));
+        }
+        if size / bytes > Self::CAPACITY {
+            return Err(crate::Error::invalid(
+                "cache blocks exceed signed byte offsets",
+            ));
+        }
+        let blocks = (layers.iter())
+            .flat_map(|layer| (0..size / bytes).map(move |at| (layer, at * bytes)))
+            .map(|(layer, at)| Ok(layer.alias(at..at + bytes)?.try_into()?));
+        Ok(Self {
+            tokens: blocks.collect::<Result<_, crate::Error>>()?,
+        })
     }
 }
 

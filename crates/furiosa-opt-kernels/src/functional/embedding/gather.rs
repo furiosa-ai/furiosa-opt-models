@@ -2,13 +2,11 @@
 
 use crate::functional::embedding::{Embedding, embedding};
 use crate::functional::normalization::{Blocked, Offset, Spread};
-use crate::primitives::contramap::upload;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::{
     Chip, dm, hbm, layout::RowGroups as Layout, live, live::Live, prelude::*, scalar::Index, view,
 };
-use std::io;
 use std::marker::PhantomData;
 
 /// Runtime list of individually retained contiguous rows.
@@ -23,32 +21,13 @@ type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 /// The rows of a slice, the live rows `0..len` of an `R`-row envelope.
 #[derive(DeviceSend)]
 pub struct Rows<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static = Chip> {
-    source: &'a RowStorage<W, D, Chips>,
-    /// The source's row count, which the device reads at the launch's start.
-    count: Index<Chips>,
-    shape: PhantomData<R>,
+    pub source: &'a RowStorage<W, D, Chips>,
+    /// The source's row count, at most `R`, which the device reads at the launch's start.
+    pub count: Index<Chips>,
+    pub shape: PhantomData<R>,
 }
 
-impl<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static> Rows<'a, D, W, R, Chips> {
-    /// Borrow `source` and upload its row count; refuse more rows than the envelope holds.
-    pub async fn new(device: &mut Device, source: &'a RowStorage<W, D, Chips>) -> io::Result<Self> {
-        if source.len() > R::SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "rows exceed the compiled envelope",
-            ));
-        }
-        let rows = i32::try_from(source.len()).expect("an envelope's rows fit I32");
-        let count = upload(device, &HostTensor::<i32, m![1]>::from_vec([rows]))
-            .await
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            source,
-            count,
-            shape: PhantomData,
-        })
-    }
-
+impl<D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static> Rows<'_, D, W, R, Chips> {
     /// The rows the source holds, read by the device from the uploaded count.
     pub(crate) fn live(&self) -> Live<(), R> {
         Live::<(), R>::read(&self.count)

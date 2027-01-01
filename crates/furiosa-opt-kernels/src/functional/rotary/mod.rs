@@ -47,26 +47,6 @@ type Sixteens<Outer, Width> = Packets<
     m![{ Width } % 16],
 >;
 
-impl<Head: AxisName> Rotation<Head> {
-    /// Host coefficients with FP32 angles rounded to BF16.
-    pub fn coefficients(position: usize, theta: f32) -> (Vec<bf16>, Vec<bf16>) {
-        let half = Head::SIZE / 2;
-        let angle = |index: usize| {
-            let inverse = 1.0f32 / theta.powf(2.0 * (index % half) as f32 / Head::SIZE as f32);
-            position as f32 * inverse
-        };
-        let row = |low: fn(f32) -> f32, high: fn(f32) -> f32| {
-            (0..Head::SIZE)
-                .map(|index| {
-                    let table = if index < half { low } else { high };
-                    bf16::from_f32(table(angle(index)))
-                })
-                .collect()
-        };
-        (row(f32::cos, f32::sin), row(|angle| -angle.sin(), f32::cos))
-    }
-}
-
 /// Whole heads within each rotary DM slice.
 pub(crate) type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
     DmTensor<D, Chips, Cluster, m![{Heads} # 256], m![Head]>;
@@ -105,80 +85,6 @@ pub type Phases<Rows, Head> = (
 
 type Dense<Width, Rows> = HbmTensor<f32, m![1], m![Rows, Width]>;
 pub(crate) type Qkv<Width, Rows> = (Dense<Width, Rows>, Dense<Width, Rows>, Dense<Width, Rows>);
-
-/// The `R / 2` rotated pairs' frequencies in radians per position and every rotation's amplitude,
-/// positive and finite in FP32; coordinates `i` and `i + R / 2` turn at pair `i`'s.
-#[derive(Debug)]
-pub struct PairFrequencies<R> {
-    pairs: Vec<f32>,
-    amplitude: f32,
-    rotated: core::marker::PhantomData<fn() -> R>,
-}
-
-impl<R> Clone for PairFrequencies<R> {
-    fn clone(&self) -> Self {
-        Self {
-            pairs: self.pairs.clone(),
-            amplitude: self.amplitude,
-            rotated: core::marker::PhantomData,
-        }
-    }
-}
-
-impl<R> PartialEq for PairFrequencies<R> {
-    fn eq(&self, other: &Self) -> bool {
-        (&self.pairs, self.amplitude) == (&other.pairs, other.amplitude)
-    }
-}
-
-impl<R: AxisName> PairFrequencies<R> {
-    /// The frequencies of `pairs` at `amplitude`, rounded to FP32; another count than `R / 2`, or
-    /// a frequency or amplitude FP32 does not hold as a positive finite value, is refused.
-    pub fn new(pairs: &[f64], amplitude: f64) -> std::io::Result<Self> {
-        let held = |value: f32| value.is_normal() && value > 0.0;
-        let rounded: Vec<f32> = pairs.iter().map(|&frequency| frequency as f32).collect();
-        match pairs.len() * 2 == R::SIZE && rounded.iter().all(|&f| held(f)) {
-            true if held(amplitude as f32) => Ok(Self {
-                pairs: rounded,
-                amplitude: amplitude as f32,
-                rotated: core::marker::PhantomData,
-            }),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!(
-                    "rotary frequencies: found {pairs:?} at amplitude {amplitude}, compiled {} \
-                     positive finite pairs at a positive finite amplitude",
-                    R::SIZE / 2
-                ),
-            )),
-        }
-    }
-
-    /// The unscaled spectrum of base `theta` over a `Head`-wide head: pair `i` turns at
-    /// `theta^(-2i / Head)`, at amplitude one.
-    pub fn unscaled<Head: AxisName>(theta: f32) -> std::io::Result<Self> {
-        let theta = f64::from(theta);
-        let pairs: Vec<f64> = (0..R::SIZE / 2)
-            .map(|pair| theta.powf(-2.0 * pair as f64 / Head::SIZE as f64))
-            .collect();
-        Self::new(&pairs, 1.0)
-    }
-
-    /// The frequency of each pair.
-    pub fn pairs(&self) -> &[f32] {
-        &self.pairs
-    }
-
-    /// The amplitude every pair's rotation scales by.
-    pub fn amplitude(&self) -> f32 {
-        self.amplitude
-    }
-
-    /// The frequency of each of the `R` coordinates.
-    pub fn coordinates(&self) -> Vec<f32> {
-        [self.pairs.as_slice(), self.pairs.as_slice()].concat()
-    }
-}
 
 pub mod group;
 
@@ -1722,43 +1628,5 @@ mod tests {
         let mut device = crate::tests::open(rotate.topology());
         check_products::<Full, Full>(&mut device).await;
         check_products::<Partial, Head>(&mut device).await;
-    }
-}
-
-#[cfg(test)]
-mod frequencies {
-    use super::PairFrequencies;
-    use crate::functional::attention::tests::Head;
-    use furiosa_opt_std::prelude::*;
-    use std::io::ErrorKind;
-
-    /// A spectrum binds the FP32 frequency of each of its pairs, the first pair's too, from the
-    /// largest to the smallest one FP32 holds, and its amplitude; another pair count, or a
-    /// frequency or amplitude FP32 rounds to zero or infinity, is refused.
-    #[test]
-    fn binds_every_pair_frequency() {
-        let pairs = |first: f64, last: f64| {
-            let mut pairs = vec![1.0; Head::SIZE / 2];
-            (pairs[0], pairs[Head::SIZE / 2 - 1]) = (first, last);
-            pairs
-        };
-        let held = PairFrequencies::<Head>::new(&pairs(0.5, 1e-30), 1.25).unwrap();
-        assert_eq!(
-            (held.pairs()[0], held.pairs()[Head::SIZE / 2 - 1]),
-            (0.5, 1e-30)
-        );
-        assert_eq!(held.amplitude(), 1.25);
-        assert_eq!(held.coordinates().len(), Head::SIZE);
-        for (refused, amplitude) in [
-            (pairs(1.0, 1e-50), 1.0),
-            (pairs(1e40, 1.0), 1.0),
-            (pairs(0.0, 1.0), 1.0),
-            (vec![1.0; 3], 1.0),
-            (pairs(1.0, 1.0), 0.0),
-            (pairs(1.0, 1.0), 1e40),
-        ] {
-            let refusal = PairFrequencies::<Head>::new(&refused, amplitude).unwrap_err();
-            assert_eq!(refusal.kind(), ErrorKind::Unsupported, "{refusal}");
-        }
     }
 }

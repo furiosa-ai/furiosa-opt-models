@@ -1,6 +1,7 @@
 //! One value on every chip, or one fixed when the kernel compiles.
 
 use furiosa_opt_std::prelude::*;
+use std::iter::repeat_n;
 
 use super::Chip;
 use super::layout::{BroadcastClusters, BroadcastSlices};
@@ -42,7 +43,7 @@ impl<const BITS: usize> F32<BITS> {
     /// The value in every element on every chip of `C`, for a leaf a load places, as no
     /// checkpoint stores it.
     pub fn host<C: M + 'static, S: M + 'static>() -> HostTensor<f32, m![{ C }, { S }]> {
-        HostTensor::from_vec(vec![f32::from(Self); C::SIZE * S::SIZE])
+        HostTensor::from_vec(repeat_n(f32::from(Self), C::SIZE * S::SIZE))
     }
 }
 

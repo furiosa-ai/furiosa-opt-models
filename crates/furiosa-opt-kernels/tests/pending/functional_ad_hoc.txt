@@ -156,7 +156,6 @@ src/functional/normalization/rms_norm/kernel.rs: struct Held
 src/functional/quantization/nvfp4.rs: struct Layout
 src/functional/rotary/group.rs: struct Gather
 src/functional/rotary/group.rs: struct Tempered
-src/functional/rotary/mod.rs: struct PairFrequencies
 src/functional/rotary/mod.rs: struct Rotation
 src/functional/rotary/mod.rs: trait HeadSlice
 src/functional/rotary/mod.rs: trait RowAxis

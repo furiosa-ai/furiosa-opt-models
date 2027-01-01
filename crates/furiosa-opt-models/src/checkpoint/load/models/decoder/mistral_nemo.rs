@@ -10,7 +10,7 @@ use crate::tensor::TensorView;
 use crate::{Dtype, Error};
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     Chips, DownSlabs, EPSILON, ForCausalLM, HalfHidden, Layers, LocalHidden, MlpSlabs, OSlabs,
-    QkvScaleElem, QkvSlabs, ScaleScalar, fused_head, pack_slab,
+    QkvScaleElem, QkvSlabs, ScaleScalar, fused_head,
 };
 use furiosa_opt_kernels::models::decoder::mistral::{
     Head, Hidden, Intermediate, KvWidth, QueryWidth, Vocabulary,
@@ -30,6 +30,31 @@ const QKV: [(&str, usize); 3] = [
     ("k_proj", KvWidth::SIZE),
     ("v_proj", KvWidth::SIZE),
 ];
+
+/// Row blocks of a cluster, each on slices of its own.
+const BLOCKS: usize = 4;
+/// Column runs of a row block, one a slice.
+const PARTS: usize = 64;
+
+/// A chip's row-major codes, `width` a row, slab by slab: a cluster takes half of the rows, a slice
+/// a run of the columns of a block of them, and a slab packs four rows by sixteen columns at a time.
+fn slabs(codes: &[f8e4m3], width: usize) -> Vec<f8e4m3> {
+    let rows = codes.len() / width;
+    assert!(rows.is_multiple_of(2 * BLOCKS * 4) && width.is_multiple_of(PARTS * 16));
+    let (block, run) = (rows / 2 / BLOCKS, width / PARTS);
+    let slab = |first: usize, part: usize| {
+        let columns = move || (part * run..(part + 1) * run).step_by(16);
+        (first..first + block).step_by(4).flat_map(move |four| {
+            columns().flat_map(move |column| (four..four + 4).map(move |row| row * width + column))
+        })
+    };
+    let blocks = (0..rows).step_by(block);
+    let mut packed = Vec::with_capacity(codes.len());
+    for at in blocks.flat_map(|first| (0..PARTS).flat_map(move |part| slab(first, part))) {
+        packed.extend_from_slice(&codes[at..at + 16]);
+    }
+    packed
+}
 
 /// Each chip's half of the columns of `width`-wide rows, chip by chip.
 fn columns<T: Copy>(rows: &[T], width: usize) -> [Vec<T>; 2] {
@@ -55,22 +80,21 @@ fn codes(loader: &mut Loader<'_>, out: usize, width: usize) -> Result<Reader<Vec
     )
 }
 
-/// Projection `name`'s codes, each chip's `half` of them packed for its slices.
-fn projection<const BLOCKS: usize>(
+/// Projection `name`'s codes, each chip's `half` of them, `packed` a row, in its slices' slabs.
+fn projection(
     loader: &mut Loader<'_>,
     name: &str,
     [out, width]: [usize; 2],
     half: impl Fn(&[f8e4m3], usize) -> [Vec<f8e4m3>; 2] + Send + Sync + 'static,
-    packed: [usize; 2],
+    packed: usize,
 ) -> Result<Reader<Vec<f8e4m3>>, Error> {
     let codes = loader.field(name, name, |l| {
         l.field("weight", "weight", |l| codes(l, out, width))
     })?;
     Ok(Reader::new(move || {
-        let [rows, columns] = packed;
         let halves = half(&codes.read()?, width);
         Ok((halves.iter())
-            .flat_map(|half| pack_slab(half, 1, rows, columns, BLOCKS, 64))
+            .flat_map(|half| slabs(half, packed))
             .collect())
     }))
 }
@@ -225,7 +249,7 @@ where
                                     .flat_map(|at| &local[fused_head(at) * head..][..head])
                                     .copied()
                                     .collect();
-                                pack_slab(&ordered, 1, ordered.len() / HIDDEN, HIDDEN, 4, 64)
+                                slabs(&ordered, HIDDEN)
                             })
                             .collect())
                     }))
@@ -238,20 +262,17 @@ where
             };
             let o_codes = children.ask(l.field("o_codes", ATTENTION, |l| {
                 let shape = [HIDDEN, QueryWidth::SIZE];
-                let packed = [HIDDEN / 2, QueryWidth::SIZE];
-                l.leaf(|l| projection::<4>(l, "o_proj", shape, halves, packed))
+                l.leaf(|l| projection(l, "o_proj", shape, halves, QueryWidth::SIZE))
             }))?;
             let mut widened = |children: &mut Children, tree, name| {
                 children.ask(l.field(tree, MLP, |l| {
-                    let packed = [INNER / 2, HIDDEN];
-                    l.leaf(|l| projection::<4>(l, name, [INNER, HIDDEN], halves, packed))
+                    l.leaf(|l| projection(l, name, [INNER, HIDDEN], halves, HIDDEN))
                 }))
             };
             let gate_codes = widened(&mut children, "gate_codes", "gate_proj")?;
             let up_codes = widened(&mut children, "up_codes", "up_proj")?;
             let down_codes = children.ask(l.field("down_codes", MLP, |l| {
-                let packed = [HIDDEN, INNER / 2];
-                l.leaf(|l| projection::<4>(l, "down_proj", [HIDDEN, INNER], columns, packed))
+                l.leaf(|l| projection(l, "down_proj", [HIDDEN, INNER], columns, INNER / 2))
             }))?;
             let layers = || {
                 Some(Self {
@@ -381,6 +402,24 @@ mod tests {
             }
         }
         tensors
+    }
+
+    /// Every code lies in the slab of its row block and column run, four rows by sixteen columns.
+    #[test]
+    fn packs_codes_by_the_slices_that_hold_them() {
+        let (rows, width) = (64, 2048);
+        let (block, run) = (rows / 2 / BLOCKS, width / PARTS);
+        let code = |row: usize, column: usize| (row * 31 + column * 7 + column / 128) as u8;
+        let codes: Vec<_> = (0..rows * width)
+            .map(|at| <f8e4m3 as ScalarBytes>::from_le_bytes(&[code(at / width, at % width)]))
+            .collect();
+        let packed = f8e4m3::to_buf(&slabs(&codes, width));
+        for (row, column) in (0..rows).flat_map(|row| (0..width).map(move |at| (row, at))) {
+            let slab = (row / block * PARTS + column / run) * block * run;
+            let tile = (row % block / 4 * (run / 16) + column % run / 16) * 64;
+            let at = slab + tile + row % 4 * 16 + column % 16;
+            assert_eq!(packed[at], code(row, column), "row {row}, column {column}");
+        }
     }
 
     /// The model reads every tensor its checkpoint stores and no other, names an absent one, and

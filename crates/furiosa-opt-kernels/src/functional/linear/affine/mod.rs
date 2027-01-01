@@ -267,8 +267,13 @@ mod tests {
             },
         );
         let output = HbmBuffer::alloc(device, Envelope::SIZE * COLUMNS * size_of::<f32>()).unwrap();
+        let count = HostTensor::<i32, m![1]>::from_vec([live as i32]);
         let mut context = Context::<X, Width, Envelope> {
-            input: Rows::new(device, &source).await.unwrap(),
+            input: Rows {
+                source: &source,
+                count: count.to_hbm(&mut device.pdma).await.unwrap(),
+                shape: PhantomData,
+            },
             output: output.alias(..).unwrap().try_into().unwrap(),
         };
         launch(forward, (&mut *device, &head, &mut context))

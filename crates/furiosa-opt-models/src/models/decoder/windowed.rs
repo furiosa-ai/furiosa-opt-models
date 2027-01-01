@@ -8,12 +8,13 @@ use crate::Error;
 use crate::checkpoint::{Load, Transfer};
 use crate::models::packed::{Array, ArrayPack};
 use crate::models::{parameters, submit, typed};
+use crate::rotary::{PairFrequencies, turns};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
 use furiosa_opt_kernels::models::decoder::{BlockIndex, Input, PADDING_BIAS, muse_glimmer};
-use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Rotation};
+use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -94,17 +95,6 @@ fn layers<K: AxisName, H: AxisName, const N: usize>(
         .map(|layer| unsafe { Blocks::from_buffers([layer]) })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((blocks.try_into().ok()).unwrap_or_else(|| unreachable!("the limits list {N} layers")))
-}
-
-/// The rotation of a row at `position` by the frequency of each pair, as [`Rotation`] holds a row.
-fn turns(pairs: &[f32], position: usize) -> [Vec<bf16>; 2] {
-    let row = |low: fn(f32) -> f32, high: fn(f32) -> f32| {
-        let half = |table: fn(f32) -> f32| {
-            (pairs.iter()).map(move |pair| bf16::from_f32(table(position as f32 * pair)))
-        };
-        half(low).chain(half(high)).collect()
-    };
-    [row(f32::cos, f32::sin), row(|angle| -angle.sin(), f32::cos)]
 }
 
 /// The next two of `views` as one group's rotation.
@@ -478,23 +468,6 @@ mod tests {
             type Pass = muse_glimmer::Pass;
             for (longest, _) in passes::<Batch, Pass, Pass>(&arrays) {
                 assert_eq!(longest, expected);
-            }
-        }
-    }
-
-    /// A row's rotation is the one the kernels' own tables hold.
-    #[test]
-    fn turns_each_pair_by_its_angle() {
-        let pairs = PairFrequencies::<Head>::unscaled::<Head>(1e4).unwrap();
-        for position in [0, 1, 777, 131_071] {
-            let (low, high) = Rotation::<Head>::coefficients(position, 1e4);
-            let [cosines, sines] = turns(pairs.pairs(), position);
-            for (ours, theirs) in cosines.iter().chain(&sines).zip(low.iter().chain(&high)) {
-                let far = (ours.to_f32() - theirs.to_f32()).abs();
-                assert!(
-                    far < 0.05,
-                    "position {position}: {ours:?} against {theirs:?}"
-                );
             }
         }
     }

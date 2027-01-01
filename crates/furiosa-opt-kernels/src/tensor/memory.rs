@@ -8,6 +8,7 @@
 //! - [`Transfer`] visits the leaves of a tree in order: a [`Visit`] makes the tree in another
 //!   memory, and a [`Patch`] updates it in place.
 
+use std::array;
 use std::convert::Infallible;
 use std::marker::PhantomData;
 
@@ -216,9 +217,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
-        let items = from.iter().map(|item| T::map::<Old, New, V>(item, visitor));
-        let items = items.collect::<Result<Vec<_>, V::Error>>()?;
-        Ok(items.try_into().ok().expect("one item per element"))
+        array::try_from_fn(|at| T::map::<Old, New, V>(&from[at], visitor))
     }
 
     fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(

@@ -6,6 +6,7 @@
 #![feature(inherent_associated_types)]
 #![feature(adt_const_params, unsized_const_params)]
 #![feature(const_cmp, const_trait_impl)]
+#![feature(array_try_from_fn)]
 #![cfg_attr(test, feature(float_erf))]
 #![register_tool(furiosa_opt)]
 #![expect(
