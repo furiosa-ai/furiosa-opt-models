@@ -85,6 +85,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     };
     let namespace = crate::execution::request_namespace(
         &state.cache_namespace_prefix,
+        &state.model_config.alias,
         context.tenant().unwrap_or("default"),
         context.adapter(),
     );
@@ -154,6 +155,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         .events
         .try_send(Ok(GenerationEvent::Started { id: request_id }));
     state.sequences.insert(id, sequence);
+    super::record_scheduler_replica_load(state);
     let _ = accepted.send(Ok(()));
 }
 
@@ -441,6 +443,7 @@ pub(super) async fn execute_step(
     restore_completed_sequences(state, completed_sequences)?;
     let admitted_queue_waits = plan.admitted_queue_waits().to_vec();
     state.scheduler.commit_step(plan)?;
+    super::record_scheduler_replica_load(state);
     for wait in admitted_queue_waits {
         metrics::histogram!("opt_serve_scheduler_queue_wait_seconds").record(wait.as_secs_f64());
     }
@@ -784,6 +787,7 @@ fn finish_sequence(
     metrics::histogram!("opt_serve_generation_worker_lifetime_seconds")
         .record(sequence.started_at.elapsed().as_secs_f64());
     state.scheduler.finish(id);
+    super::record_scheduler_replica_load(state);
     if state.pressure_sequence == Some(id) {
         state.pressure_sequence = None;
     }

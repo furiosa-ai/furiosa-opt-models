@@ -1,5 +1,6 @@
+use crate::execution::cache::PrefixEventJournal;
 use crate::topology::ModelTopology;
-use crate::{ServeError, checkpoint::CheckpointSnapshot};
+use crate::{ServeError, checkpoint::CheckpointSnapshot, config::KvEventPublisherConfig};
 use furiosa_opt_std::prelude::Placement;
 use std::num::NonZeroUsize;
 
@@ -36,6 +37,9 @@ pub struct DecoderGroupLoadPlan {
     cache_budget: CacheBudget,
     keep_host: bool,
     host_kv_bytes: usize,
+    data_parallel_rank: u32,
+    model_alias: String,
+    kv_event_publisher: Option<KvEventPublisherConfig>,
 }
 
 impl DecoderGroupLoadPlan {
@@ -45,6 +49,7 @@ impl DecoderGroupLoadPlan {
         topology: ModelTopology,
         placement: ModelGroupPlacement,
         cache_budget: CacheBudget,
+        data_parallel_rank: u32,
         model: &crate::ModelConfig,
     ) -> Result<Self, ServeError> {
         if topology.pipeline_parallel() != 1 {
@@ -71,6 +76,9 @@ impl DecoderGroupLoadPlan {
             cache_budget,
             keep_host: model.enable_sleep_mode,
             host_kv_bytes: model.host_kv_cache_bytes,
+            data_parallel_rank,
+            model_alias: model.alias.clone(),
+            kv_event_publisher: model.kv_event_publisher.clone(),
         })
     }
 
@@ -96,13 +104,44 @@ impl DecoderGroupLoadPlan {
             topology: self.topology,
             decoder: decoder.profile(),
         };
-        let layout = CacheLayout::new(decoder.cache_spec(), self.cache_budget.blocks.get())?;
+        let prefix_events = self
+            .kv_event_publisher
+            .as_ref()
+            .map(|_| PrefixEventJournal::new(self.data_parallel_rank));
+        let layout = match &prefix_events {
+            Some(events) => CacheLayout::new_with_events(
+                decoder.cache_spec(),
+                self.cache_budget.blocks.get(),
+                events.clone(),
+            )?,
+            None => CacheLayout::new(decoder.cache_spec(), self.cache_budget.blocks.get())?,
+        };
         layout.attach_decoder(&mut decoder)?;
+        let kv_event_publisher = self
+            .kv_event_publisher
+            .map(|config| {
+                let (pub_bind_address, snapshot_bind_address) =
+                    config.endpoints_for_rank(self.data_parallel_rank)?;
+                crate::execution::cache::LlmdEventPublisher::start(
+                    layout.cache.clone(),
+                    config.pod_id,
+                    self.model_alias.clone(),
+                    pub_bind_address,
+                    snapshot_bind_address,
+                )
+            })
+            .transpose()?;
+        let prefix_block_size_tokens = kv_event_publisher
+            .as_ref()
+            .and_then(|_| layout.cache.prefix_block_size_tokens());
         Ok(DecoderGroupInstance {
             decoder,
             draft: None,
             device,
             cache: layout.cache,
+            kv_event_publisher,
+            prefix_events,
+            prefix_block_size_tokens,
             profile,
             poisoned: false,
             host_prefixes: super::offload::HostPrefixes::new(self.host_kv_bytes),
@@ -149,6 +188,7 @@ mod tests {
             placement.decoder_topology().unwrap(),
             placement.decoder_group(0).unwrap().clone(),
             CacheBudget::new(1, 1).unwrap(),
+            0,
             &model,
         );
         assert!(matches!(result, Err(ServeError::Unsupported(message))

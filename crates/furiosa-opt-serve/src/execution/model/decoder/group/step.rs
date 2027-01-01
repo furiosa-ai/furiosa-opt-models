@@ -35,7 +35,7 @@ impl DecoderGroupInstance {
             Err(DecoderStepError::FailedAfterAccept(_)) => "failed_after_accept",
         };
         metrics::histogram!(
-            "opt_engine_decoder_group_step_duration_seconds",
+            "opt_serve_decoder_group_step_duration_seconds",
             "tensor_parallel" => tensor_parallel,
             "pipeline_parallel" => pipeline_parallel,
             "output" => decoder_output_name(self.profile.decoder().output()),

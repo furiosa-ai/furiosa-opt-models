@@ -89,6 +89,7 @@ pub(crate) struct DecoderExecutor {
     task: TaskKind,
     scoring_profile: Option<ScoringTaskProfile>,
     cache_namespace_prefix: String,
+    model_alias: String,
 }
 
 struct DecoderGroupHandle {
@@ -214,6 +215,7 @@ impl DecoderExecutor {
                 topology,
                 first_group,
                 cache_budget,
+                0,
                 &plan_model,
             )
         })
@@ -225,8 +227,10 @@ impl DecoderExecutor {
         let task = task_for_output(output, scoring_profile.as_ref())?;
         drop(selected);
         let cache_namespace_prefix = cache_namespace_prefix(&model, &snapshot);
+        let model_alias = model.alias.clone();
         let mut workers = Vec::with_capacity(model.data_parallel);
         let mut route_states = Vec::with_capacity(model.data_parallel);
+        let mut cache_block_sizes = Vec::with_capacity(model.data_parallel);
         let mut common_info = None;
         let accepting = Arc::new(AtomicBool::new(true));
 
@@ -240,6 +244,7 @@ impl DecoderExecutor {
             let healthy = Arc::new(AtomicBool::new(false));
             let task = tokio::spawn(run_group_actor(
                 model.clone(),
+                group_index,
                 snapshot.clone(),
                 topology,
                 group_placement,
@@ -286,12 +291,16 @@ impl DecoderExecutor {
                 info.window != startup.window
                     || info.rows != startup.rows
                     || info.output != startup.output
+                    || info.cache_block_size_tokens != startup.cache_block_size_tokens
             }) {
                 workers.push(worker);
                 stop_decoder_groups(&workers).await;
                 return Err(ServeError::Unsupported(
-                    "DP replicas expose different decoder limits".into(),
+                    "DP replicas expose different decoder limits or KV cache block sizes".into(),
                 ));
+            }
+            if let Some(block_size_tokens) = startup.cache_block_size_tokens {
+                cache_block_sizes.push((group_index, block_size_tokens));
             }
             common_info = Some(startup);
             let id = GroupId::new(group_index as u32);
@@ -306,7 +315,14 @@ impl DecoderExecutor {
                 "loaded opt-models decoder group"
             );
         }
-        let router = DpRouter::new(router_profile, route_states)?;
+        for (group_index, block_size_tokens) in cache_block_sizes {
+            crate::metrics::record_kv_cache_block_size_tokens(
+                &model.alias,
+                group_index,
+                block_size_tokens,
+            );
+        }
+        let router = DpRouter::new(router_profile, model.alias.clone(), route_states)?;
         let info = common_info.expect("positive DP degree has at least one group");
         Ok(Arc::new(Self {
             workers,
@@ -322,6 +338,7 @@ impl DecoderExecutor {
             task,
             scoring_profile,
             cache_namespace_prefix,
+            model_alias,
         }))
     }
 
@@ -361,7 +378,12 @@ impl DecoderExecutor {
             .ok_or_else(|| ServeError::InvalidRequest("score token count overflows".into()))?;
         check_lifecycle(cancel, context.deadline())?;
         let tenant = context.tenant().unwrap_or("default").to_owned();
-        let namespace = request_namespace(&self.cache_namespace_prefix, &tenant, context.adapter());
+        let namespace = request_namespace(
+            &self.cache_namespace_prefix,
+            &self.model_alias,
+            &tenant,
+            context.adapter(),
+        );
         let probe_inputs = inputs
             .iter()
             .map(|tokens| Arc::<[u32]>::from(tokens.clone()))
@@ -470,6 +492,13 @@ impl GenerationExecutor for DecoderExecutor {
                 ));
             }
         }
+        let namespace = request_namespace(
+            &self.cache_namespace_prefix,
+            &self.model_alias,
+            context.tenant().unwrap_or("default"),
+            context.adapter(),
+        );
+        validate_llmd_cache_salt(&namespace, context.llmd_cache_salt())?;
         let deadline = context.deadline();
         let processor = self.processor.clone();
         let limits = self.limits.input.clone();
@@ -501,11 +530,6 @@ impl GenerationExecutor for DecoderExecutor {
             }
         }
         drop(request);
-        let namespace = request_namespace(
-            &self.cache_namespace_prefix,
-            context.tenant().unwrap_or("default"),
-            context.adapter(),
-        );
         let token_ids: Arc<[u32]> = token_ids.into();
         let replies = join_all(self.workers.iter().map(|worker| async {
             (
@@ -758,11 +782,41 @@ fn cache_namespace_prefix(model: &ModelConfig, snapshot: &CheckpointSnapshot) ->
     format!("{}:{}", model.alias, snapshot.identity())
 }
 
-fn request_namespace(model: &str, tenant: &str, adapter: Option<&str>) -> CacheNamespace {
-    CacheNamespace::new(
-        serde_json::to_string(&(model, tenant, adapter))
-            .expect("request namespace strings serialize"),
-    )
+pub(super) fn request_namespace(
+    model_revision: &str,
+    model_alias: &str,
+    tenant: &str,
+    adapter: Option<&str>,
+) -> CacheNamespace {
+    let scope = serde_json::to_string(&(model_revision, tenant, adapter))
+        .expect("request namespace strings serialize");
+    let llmd_cache_salt = tenant.to_owned();
+    CacheNamespace::new(scope).with_event_identity(crate::execution::cache::CacheEventIdentity {
+        model_name: model_alias.to_owned(),
+        llmd_cache_salt,
+        llmd_lora_name: adapter.map(str::to_owned),
+    })
+}
+
+pub(crate) fn validate_llmd_cache_salt(
+    namespace: &CacheNamespace,
+    supplied: Option<&str>,
+) -> Result<(), ServeError> {
+    let Some(supplied) = supplied else {
+        return Ok(());
+    };
+    let expected = namespace
+        .event_identity()
+        .map(|identity| identity.llmd_cache_salt.as_str())
+        .ok_or_else(|| {
+            ServeError::Internal("llm-d request has no canonical event cache identity".into())
+        })?;
+    if supplied != expected {
+        return Err(ServeError::InvalidRequest(
+            "llm-d cache_salt must match the request user tenant".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -793,21 +847,40 @@ mod tests {
     #[test]
     fn prefixes_are_separate_for_models_tenants_and_adapters_without_delimiter_collisions() {
         assert_ne!(
-            request_namespace("a:b", "c", None),
-            request_namespace("a", "b:c", None)
+            request_namespace("a:b", "a", "c", None),
+            request_namespace("a", "a", "b:c", None)
         );
         assert_ne!(
-            request_namespace("m", "a", None),
-            request_namespace("m", "b", None)
+            request_namespace("m", "m", "a", None),
+            request_namespace("m", "m", "b", None)
         );
         assert_ne!(
-            request_namespace("m", "a", None),
-            request_namespace("m", "a", Some("adapter"))
+            request_namespace("m", "m", "a", None),
+            request_namespace("m", "m", "a", Some("adapter"))
         );
         assert_ne!(
-            request_namespace("m", "a", Some("x")),
-            request_namespace("m", "a", Some("y"))
+            request_namespace("m", "m", "a", Some("x")),
+            request_namespace("m", "m", "a", Some("y"))
         );
+    }
+
+    #[test]
+    fn external_event_identity_maps_model_and_tenant_without_changing_native_scope() {
+        let namespace = request_namespace(
+            "chat-model:file://checkpoint-revision",
+            "chat-model",
+            "tenant-a",
+            Some("adapter-a"),
+        );
+        let identity = namespace.event_identity().unwrap();
+        assert_eq!(identity.model_name, "chat-model");
+        assert_eq!(identity.llmd_cache_salt, "tenant-a");
+        assert_eq!(identity.llmd_lora_name.as_deref(), Some("adapter-a"));
+        assert!(validate_llmd_cache_salt(&namespace, Some(&identity.llmd_cache_salt)).is_ok());
+        assert!(matches!(
+            validate_llmd_cache_salt(&namespace, Some("tenant-b")),
+            Err(ServeError::InvalidRequest(_))
+        ));
     }
 
     #[test]

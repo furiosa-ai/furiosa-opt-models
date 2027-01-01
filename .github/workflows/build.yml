@@ -113,6 +113,24 @@ jobs:
           printf 'cold-rust=%s\ncold-python=%s\narchive-source=%s\n' \
             "$cold_rust" "$cold_python" "$archive" >> "$GITHUB_OUTPUT"
 
+  llmd-integration:
+    if: inputs.wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Set up Go for the pinned llm-d test module
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: integrations/tests/llm-d/go.mod
+
+      - name: Test llm-d event hashes and furiosa-opt-serve metrics
+        working-directory: integrations/tests/llm-d
+        run: go test -mod=readonly ./...
+
   rust:
     needs: compiler
     if: inputs.suites || inputs.reference

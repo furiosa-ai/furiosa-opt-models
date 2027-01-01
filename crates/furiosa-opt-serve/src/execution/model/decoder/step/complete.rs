@@ -18,7 +18,7 @@ pub(super) fn submit(
     let started = Instant::now();
     let result = instance.forward(device, input, metadata);
     record_decoder_phase(
-        "opt_engine_decoder_submission_duration_seconds",
+        "opt_serve_decoder_submission_duration_seconds",
         instance.profile().output(),
         if result.is_ok() {
             "accepted"
@@ -140,7 +140,7 @@ fn record_output_transfer<T>(
     started: Instant,
 ) {
     record_decoder_phase(
-        "opt_engine_decoder_output_transfer_duration_seconds",
+        "opt_serve_decoder_output_transfer_duration_seconds",
         profile.output(),
         if result.is_ok() { "success" } else { "failed" },
         started.elapsed().as_secs_f64(),

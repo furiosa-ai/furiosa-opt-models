@@ -1,3 +1,5 @@
+//! Server, model, and HTTP trust-boundary configuration.
+
 use std::{collections::HashSet, path::Path};
 
 use serde::{Deserialize, Serialize};
@@ -133,6 +135,87 @@ pub struct ModelConfig {
     /// Decoder/encoder IDs use (DP, PP, TP) order; pipeline IDs form one pipeline-declared group.
     #[serde(default)]
     pub chips: Vec<usize>,
+    /// Publish exact decoder prefix-cache events for external replica routers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_event_publisher: Option<KvEventPublisherConfig>,
+}
+
+/// vLLM-compatible KV-event endpoints consumed by event sources such as llm-d.
+///
+/// The port at `data_parallel_rank == 0` is the base; each additional local
+/// DP group uses the next port. Configure distinct bases for every model in a
+/// process because the upstream topic and snapshot identity are model-scoped.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvEventPublisherConfig {
+    pub pod_id: String,
+    /// vLLM-compatible KV event stream. Cache salts are raw vLLM `extra_keys`.
+    pub pub_bind_address: String,
+    pub snapshot_bind_address: String,
+}
+
+impl KvEventPublisherConfig {
+    pub(crate) fn validate(
+        &self,
+        model_alias: &str,
+        data_parallel: usize,
+    ) -> Result<(), ServeError> {
+        if self.pod_id.trim().is_empty() || self.pod_id.contains('@') || model_alias.contains('@') {
+            return Err(ServeError::Config(
+                "KV event pod ID and model alias must be nonempty topic components without '@'"
+                    .into(),
+            ));
+        }
+        let last_rank = u32::try_from(data_parallel.saturating_sub(1))
+            .map_err(|_| ServeError::Config("KV event data-parallel rank exceeds u32".into()))?;
+        endpoint_with_rank(&self.pub_bind_address, last_rank)?;
+        endpoint_with_rank(&self.snapshot_bind_address, last_rank)?;
+        Ok(())
+    }
+
+    pub(crate) fn endpoints_for_rank(&self, rank: u32) -> Result<(String, String), ServeError> {
+        Ok((
+            endpoint_with_rank(&self.pub_bind_address, rank)?,
+            endpoint_with_rank(&self.snapshot_bind_address, rank)?,
+        ))
+    }
+}
+
+fn endpoint_with_rank(endpoint: &str, rank: u32) -> Result<String, ServeError> {
+    let Some((transport, address)) = endpoint.split_once("://") else {
+        return Err(ServeError::Config(format!(
+            "KV event endpoint {endpoint:?} must use tcp://"
+        )));
+    };
+    if transport != "tcp" {
+        return Err(ServeError::Config(format!(
+            "KV event endpoint {endpoint:?} must use tcp://"
+        )));
+    }
+    let Some((host, base_port)) = address.rsplit_once(':') else {
+        return Err(ServeError::Config(format!(
+            "KV event endpoint {endpoint:?} must include a TCP port"
+        )));
+    };
+    let base_port = base_port.parse::<u16>().map_err(|error| {
+        ServeError::Config(format!(
+            "invalid port in KV event endpoint {endpoint:?}: {error}"
+        ))
+    })?;
+    if base_port == 0 || host.is_empty() {
+        return Err(ServeError::Config(format!(
+            "KV event endpoint {endpoint:?} needs a host and nonzero base port"
+        )));
+    }
+    let port = u32::from(base_port)
+        .checked_add(rank)
+        .filter(|port| *port <= u32::from(u16::MAX))
+        .ok_or_else(|| {
+            ServeError::Config(format!(
+                "KV event endpoint {endpoint:?} has no port for DP rank {rank}"
+            ))
+        })?;
+    Ok(format!("tcp://{host}:{port}"))
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -233,6 +316,9 @@ impl ModelConfig {
     pub fn validate(&self) -> Result<(), ServeError> {
         if let Some(config) = &self.tea_cache {
             config.validate()?;
+        }
+        if let Some(config) = &self.kv_event_publisher {
+            config.validate(&self.alias, self.data_parallel)?;
         }
 
         self.resolve_placement().map(|_| ())
@@ -601,7 +687,9 @@ impl SchedulerConfig {
 
 #[cfg(test)]
 mod request_limits_tests {
-    use super::{InputLimits, RequestLimits, ServeError, default_cpu_workers};
+    use super::{
+        InputLimits, KvEventPublisherConfig, RequestLimits, ServeError, default_cpu_workers,
+    };
 
     fn deserialize_limits(text_limit: Option<usize>) -> RequestLimits {
         let text_limit = text_limit
@@ -642,6 +730,24 @@ mod request_limits_tests {
         let limits: RequestLimits = toml::from_str("max_batch_items = 8").unwrap();
 
         assert_eq!(limits.cpu_workers, default_cpu_workers());
+    }
+
+    #[test]
+    fn vllm_compatible_event_config_is_valid() {
+        let config: KvEventPublisherConfig = toml::from_str(
+            r#"
+                pod_id = "opt-serve-0"
+                pub_bind_address = "tcp://0.0.0.0:5557"
+                snapshot_bind_address = "tcp://0.0.0.0:5558"
+            "#,
+        )
+        .unwrap();
+
+        config.validate("model", 1).unwrap();
+        assert_eq!(
+            config.endpoints_for_rank(0).unwrap(),
+            ("tcp://0.0.0.0:5557".into(), "tcp://0.0.0.0:5558".into(),)
+        );
     }
 }
 

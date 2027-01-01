@@ -40,6 +40,7 @@ pub struct GroupRouteState {
 
 #[derive(Clone, Debug)]
 pub struct DpRouter {
+    model: String,
     profile: DpRoutingProfile,
     groups: BTreeMap<GroupId, GroupRouteState>,
     reservations: BTreeMap<GroupId, usize>,
@@ -48,6 +49,7 @@ pub struct DpRouter {
 impl DpRouter {
     pub fn new(
         profile: DpRoutingProfile,
+        model: impl Into<String>,
         groups: impl IntoIterator<Item = (GroupId, GroupRouteState)>,
     ) -> Result<Self, ServeError> {
         let mut map = BTreeMap::new();
@@ -65,6 +67,7 @@ impl DpRouter {
             ));
         }
         Ok(Self {
+            model: model.into(),
             profile,
             groups: map,
             reservations: BTreeMap::new(),
@@ -126,6 +129,7 @@ impl DpRouter {
             .entry(group)
             .and_modify(|reserved| *reserved = reserved.saturating_add(prompt_tokens))
             .or_insert(prompt_tokens);
+        self.record_reserved_tokens(group);
         Ok(group)
     }
 
@@ -139,18 +143,29 @@ impl DpRouter {
         *reserved = reserved
             .saturating_sub(reserved_prompt_tokens)
             .saturating_add(actual_prompt_tokens);
+        self.record_reserved_tokens(group);
     }
 
     fn complete(&mut self, group: GroupId, prompt_and_generated_tokens: usize) {
         if let Some(reserved) = self.reservations.get_mut(&group) {
             *reserved = reserved.saturating_sub(prompt_and_generated_tokens);
         }
+        self.record_reserved_tokens(group);
     }
 
     fn record_generated_tokens(&mut self, group: GroupId, count: usize) {
         self.reservations
             .entry(group)
             .and_modify(|reserved| *reserved = reserved.saturating_add(count));
+        self.record_reserved_tokens(group);
+    }
+
+    fn record_reserved_tokens(&self, group: GroupId) {
+        crate::metrics::record_reserved_replica_tokens(
+            &self.model,
+            group.get() as usize,
+            self.reservations.get(&group).copied().unwrap_or(0),
+        );
     }
 
     pub(crate) fn set_health(&mut self, group: GroupId, healthy: bool) -> Result<(), ServeError> {
@@ -245,6 +260,7 @@ mod tests {
     fn router(profile: DpRoutingProfile) -> DpRouter {
         DpRouter::new(
             profile,
+            "test-model",
             [
                 (GroupId::new(0), GroupRouteState { healthy: true }),
                 (GroupId::new(1), GroupRouteState { healthy: true }),

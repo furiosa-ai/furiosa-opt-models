@@ -1,19 +1,97 @@
 //! OpenAI routes translate wire requests into typed service calls.
 
 use super::*;
+use axum::Json;
 use std::sync::Arc;
 
 pub(crate) async fn chat_completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
-    request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
-    let wire = crate::api::http::parse_json(request)?;
+    let body = crate::api::http::parse_json(request)?;
+    let (wire, routing) = parse_chat_completion(body)?;
+    chat_completions_inner(engine, wire, routing).await
+}
+
+struct ChatRoutingContext {
+    prompt_token_ids: Vec<u32>,
+    cache_salt: String,
+}
+
+fn parse_chat_completion(
+    mut body: Value,
+) -> Result<(ChatCompletionRequest, Option<ChatRoutingContext>), ServeError> {
+    let object = body
+        .as_object_mut()
+        .ok_or_else(|| ServeError::InvalidRequest("chat request must be a JSON object".into()))?;
+    let llmd_routing = parse_llmd_routing(object)?;
+    let routing = llmd_routing.map(|(prompt_token_ids, cache_salt)| ChatRoutingContext {
+        prompt_token_ids,
+        cache_salt,
+    });
+    let request: ChatCompletionRequest = serde_json::from_value(body)?;
+    Ok((request, routing))
+}
+
+fn parse_llmd_routing(
+    object: &mut serde_json::Map<String, Value>,
+) -> Result<Option<(Vec<u32>, String)>, ServeError> {
+    let cache_salt = object.remove("cache_salt");
+    let transfer = object.remove("kv_transfer_params");
+    if cache_salt.is_none() && transfer.is_none() {
+        return Ok(None);
+    }
+    let cache_salt = cache_salt
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ServeError::InvalidRequest("llm-d cache_salt must be a nonempty string".into())
+        })?;
+    let mut transfer = transfer
+        .and_then(|value| value.as_object().cloned())
+        .ok_or_else(|| {
+            ServeError::InvalidRequest(
+                "llm-d routing requires kv_transfer_params.prompt_token_ids".into(),
+            )
+        })?;
+    if transfer.len() != 1 {
+        return Err(ServeError::InvalidRequest(
+            "furiosa-opt-serve accepts only prompt_token_ids in kv_transfer_params".into(),
+        ));
+    }
+    let token_ids: Vec<u32> =
+        serde_json::from_value(transfer.remove("prompt_token_ids").ok_or_else(|| {
+            ServeError::InvalidRequest(
+                "llm-d routing requires kv_transfer_params.prompt_token_ids".into(),
+            )
+        })?)?;
+    if token_ids.is_empty() {
+        return Err(ServeError::InvalidRequest(
+            "llm-d prompt_token_ids must not be empty".into(),
+        ));
+    }
+    Ok(Some((token_ids, cache_salt)))
+}
+
+async fn chat_completions_inner(
+    engine: Arc<ServingEngine>,
+    wire: ChatCompletionRequest,
+    routing: Option<ChatRoutingContext>,
+) -> Result<Response, ServeError> {
+    if routing
+        .as_ref()
+        .is_some_and(|routing| wire.user.as_deref().unwrap_or("default") != routing.cache_salt)
+    {
+        return Err(ServeError::InvalidRequest(
+            "llm-d cache_salt must match the request user tenant".into(),
+        ));
+    }
     if wire.logprobs.unwrap_or(false)
         || wire.top_logprobs.is_some_and(|value| value != 0)
         || wire.prompt_logprobs.is_some()
     {
         return Err(ServeError::Unsupported(
-            "logprobs are unsupported by this greedy serving engine".into(),
+            "logprobs are unsupported by this greedy frontend".into(),
         ));
     }
     let request_id = parse_request_id(wire.request_id)?;
@@ -114,16 +192,22 @@ pub(crate) async fn chat_completions(
 
     if output_constraint.is_some() {
         return Err(ServeError::Unsupported(
-            "structured generation is unsupported by this greedy serving engine".into(),
+            "structured generation is unsupported by this greedy frontend".into(),
         ));
     }
-    let prompt = prompt(
-        wire.messages,
-        tool_context
-            .as_ref()
-            .filter(|context| !context.tools.is_empty())
-            .map(|context| context.tools.clone()),
-    )?;
+    let prompt = match routing
+        .as_ref()
+        .map(|routing| routing.prompt_token_ids.clone())
+    {
+        Some(token_ids) => crate::request::Prompt::TokenIds(token_ids),
+        None => prompt(
+            wire.messages,
+            tool_context
+                .as_ref()
+                .filter(|context| !context.tools.is_empty())
+                .map(|context| context.tools.clone()),
+        )?,
+    };
     let max_output_tokens = match (wire.max_tokens, wire.max_completion_tokens) {
         (Some(old), Some(new)) if old != new => {
             return Err(ServeError::InvalidRequest(
@@ -148,12 +232,15 @@ pub(crate) async fn chat_completions(
         Some(constraint) => input.with_constraint(constraint),
         None => input,
     };
-    let request = ServiceRequest::new(model.clone(), input)?.with_metadata(
-        RequestMetadata::default()
-            .with_id(request_id)
-            .with_tenant(wire.user)
-            .with_adapter(wire.adapter),
-    );
+    let llmd_cache_salt = routing.map(|routing| routing.cache_salt);
+    let mut metadata = RequestMetadata::default()
+        .with_id(request_id)
+        .with_tenant(wire.user)
+        .with_adapter(wire.adapter);
+    if let Some(cache_salt) = llmd_cache_salt {
+        metadata = metadata.with_llmd_cache_salt(cache_salt);
+    }
+    let request = ServiceRequest::new(model.clone(), input)?.with_metadata(metadata);
     let created = unix_seconds();
     let cancel_on_drop = cancel.clone().drop_guard();
     let generation = engine
@@ -194,6 +281,62 @@ pub(crate) async fn chat_completions(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat_body() -> Value {
+        serde_json::json!({
+            "model": "model-alias",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+        })
+    }
+
+    #[test]
+    fn ordinary_chat_body_uses_the_standard_request_without_routing_context() {
+        let (request, routing) = parse_chat_completion(chat_body()).unwrap();
+        assert_eq!(request.model, "model-alias");
+        assert!(routing.is_none());
+    }
+
+    #[test]
+    fn llmd_fields_are_optional_on_the_standard_chat_route() {
+        let mut body = chat_body();
+        body.as_object_mut().unwrap().extend([
+            ("cache_salt".into(), Value::String("tenant-a".into())),
+            (
+                "kv_transfer_params".into(),
+                serde_json::json!({"prompt_token_ids": [11, 12, 13]}),
+            ),
+        ]);
+        let (request, routing) = parse_chat_completion(body).unwrap();
+        let routing = routing.unwrap();
+        assert_eq!(request.model, "model-alias");
+        assert_eq!(routing.prompt_token_ids, [11, 12, 13]);
+        assert_eq!(routing.cache_salt, "tenant-a");
+    }
+
+    #[test]
+    fn chat_route_rejects_partial_llmd_routing_context() {
+        let mut partial = chat_body();
+        partial
+            .as_object_mut()
+            .unwrap()
+            .insert("cache_salt".into(), Value::String("tenant-a".into()));
+        assert!(parse_chat_completion(partial).is_err());
+    }
+
+    #[test]
+    fn unrecognized_public_fields_remain_rejected() {
+        let mut body = chat_body();
+        body.as_object_mut()
+            .unwrap()
+            .insert("prompt_token_ids".into(), serde_json::json!([11, 12, 13]));
+        assert!(parse_chat_completion(body).is_err());
+    }
+}
+
 pub(crate) async fn completions(
     axum::extract::State(engine): axum::extract::State<Arc<ServingEngine>>,
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
@@ -201,7 +344,7 @@ pub(crate) async fn completions(
     let wire = crate::api::http::parse_json(request)?;
     if wire.logprobs.is_some() || wire.prompt_logprobs.is_some() {
         return Err(ServeError::Unsupported(
-            "logprobs are unsupported by this greedy serving engine".into(),
+            "logprobs are unsupported by this greedy frontend".into(),
         ));
     }
     let request_id = parse_request_id(wire.request_id)?;

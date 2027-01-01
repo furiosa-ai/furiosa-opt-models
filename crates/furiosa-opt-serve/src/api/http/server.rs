@@ -205,6 +205,7 @@ pub(super) fn token_matches(token: &str, expected_hash: &[u8; 32]) -> bool {
 
 async fn metrics_endpoint(Extension(handle): Extension<PrometheusHandle>) -> Response {
     crate::execution::cache::record_kv_cache_occupancy();
+    crate::metrics::refresh_replica_load_metrics();
     let mut response = handle.render().into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -281,9 +282,14 @@ fn status_class(status: StatusCode) -> &'static str {
 mod tests {
     use super::*;
     use crate::{
+        RequestId,
         config::ServingEngineConfig,
+        execution::{
+            cache::{PagedCache, PagedPoolConfig, PrefixEventJournal},
+            request_namespace, validate_llmd_cache_salt,
+        },
         ports::{Executor, GenerationExecutor, GenerationStream},
-        request::{GenerateInput, RequestContext},
+        request::{FinishReason, GenerateInput, GenerationEvent, Prompt, RequestContext},
     };
     use axum::http::HeaderMap;
     use sha2::{Digest, Sha256};
@@ -318,6 +324,204 @@ mod tests {
         ) -> Result<GenerationStream, ServeError> {
             Err(ServeError::Unsupported("transport fixture".into()))
         }
+    }
+
+    struct LlmdRouteProbe {
+        cache: PagedCache,
+        checkpoint_identity: String,
+        captured: tokio::sync::mpsc::UnboundedSender<CapturedLlmdRequest>,
+    }
+
+    struct CapturedLlmdRequest {
+        token_ids: Vec<u32>,
+        tenant: Option<String>,
+        cache_salt: Option<String>,
+        snapshot: crate::execution::cache::PrefixEventSnapshot,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for LlmdRouteProbe {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), ServeError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GenerationExecutor for LlmdRouteProbe {
+        fn context_window(&self) -> usize {
+            64
+        }
+
+        async fn generate(
+            &self,
+            input: GenerateInput,
+            context: RequestContext,
+            _cancel: CancellationToken,
+        ) -> Result<GenerationStream, ServeError> {
+            let token_ids = match input.prompt() {
+                Prompt::TokenIds(tokens) => tokens.clone(),
+                _ => {
+                    return Err(ServeError::InvalidRequest(
+                        "llm-d route did not preserve token IDs".into(),
+                    ));
+                }
+            };
+            let model_revision = format!("transport-fixture:{}", self.checkpoint_identity);
+            let namespace = request_namespace(
+                &model_revision,
+                "transport-fixture",
+                context.tenant().unwrap_or("default"),
+                context.adapter(),
+            );
+            validate_llmd_cache_salt(&namespace, context.llmd_cache_salt())?;
+            let mut sequence = self.cache.reserve_sequence(namespace, token_ids.clone())?;
+            sequence.reserve_append(0, &token_ids)?;
+            sequence.commit_append(0, token_ids.len())?;
+            drop(sequence);
+            let snapshot = self.cache.prefix_event_snapshot()?;
+            self.captured
+                .send(CapturedLlmdRequest {
+                    token_ids,
+                    tenant: context.tenant().map(str::to_owned),
+                    cache_salt: context.llmd_cache_salt().map(str::to_owned),
+                    snapshot,
+                })
+                .map_err(|error| ServeError::Internal(error.to_string()))?;
+            let events = vec![
+                Ok(GenerationEvent::Started {
+                    id: RequestId::new(),
+                }),
+                Ok(GenerationEvent::Delta {
+                    choice: 0,
+                    token_ids: vec![3],
+                    text: "ok".into(),
+                }),
+                Ok(GenerationEvent::Finished {
+                    choice: 0,
+                    reason: FinishReason::Stop,
+                }),
+                Ok(GenerationEvent::Usage {
+                    prompt_tokens: 4,
+                    cached_tokens: 0,
+                    completion_tokens: 1,
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn llmd_fields_use_the_standard_chat_route_and_cache_namespace_events() {
+        use reqwest::StatusCode;
+        use serde_json::{Value, json};
+        use std::time::Duration;
+
+        const REVISION: &str = "hf://org/model@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TENANT_A_SALT: &str = "tenant-a";
+
+        let mut config = ServingEngineConfig::default();
+        config.models.push(
+            serde_json::from_value(json!({
+                "alias": "transport-fixture",
+                "checkpoint": "org/model",
+                "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            }))
+            .unwrap(),
+        );
+        let cache = PagedCache::new_with_event_journal(
+            vec![PagedPoolConfig::new(2, 8).unwrap()],
+            PrefixEventJournal::new(0),
+        )
+        .unwrap();
+        let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel();
+        let executor = LlmdRouteProbe {
+            cache: cache.clone(),
+            checkpoint_identity: REVISION.into(),
+            captured: captured_tx,
+        };
+        let engine = crate::service::test_support::engine(config, Arc::new(executor));
+        let http = HttpServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..HttpServerConfig::default()
+        };
+        let (listener, app, metrics) = HttpServer::bind(&engine, http).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let signal = shutdown.clone().cancelled_owned();
+        let server = tokio::spawn(async move { run_http(listener, app, metrics, signal).await });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let request_body = |tenant: &str, cache_salt: &str| {
+            json!({
+                "model": "transport-fixture",
+                "messages": [{"role": "user", "content": "the trusted IDs are authoritative"}],
+                "user": tenant,
+                "cache_salt": cache_salt,
+                "kv_transfer_params": {"prompt_token_ids": [1, 2, 3, 4]},
+                "temperature": 0,
+                "max_tokens": 1,
+            })
+        };
+
+        let response = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .json(&request_body("tenant-a", TENANT_A_SALT))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _: Value = response.json().await.unwrap();
+        let captured = captured_rx.recv().await.unwrap();
+        assert_eq!(captured.token_ids, [1, 2, 3, 4]);
+        assert_eq!(captured.tenant.as_deref(), Some("tenant-a"));
+        assert_eq!(captured.cache_salt.as_deref(), Some(TENANT_A_SALT));
+        assert_eq!(captured.snapshot.blocks.len(), 2);
+        for block in &captured.snapshot.blocks {
+            assert_eq!(block.token_ids.len(), 2);
+            assert_eq!(
+                block.namespace.event_identity().unwrap().llmd_cache_salt,
+                TENANT_A_SALT
+            );
+        }
+
+        let tenant_a = request_namespace(
+            &format!("transport-fixture:{REVISION}"),
+            "transport-fixture",
+            "tenant-a",
+            None,
+        );
+        let tenant_b = request_namespace(
+            &format!("transport-fixture:{REVISION}"),
+            "transport-fixture",
+            "tenant-b",
+            None,
+        );
+        // Prefix probes exclude the final token because its KV may not be reusable.
+        assert_eq!(cache.probe_prefix(&tenant_a, &[1, 2, 3, 4]), 2);
+        assert_eq!(cache.probe_prefix(&tenant_b, &[1, 2, 3, 4]), 0);
+
+        let wrong_tenant = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .json(&request_body("tenant-b", TENANT_A_SALT))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_tenant.status(), StatusCode::BAD_REQUEST);
+        assert!(captured_rx.try_recv().is_err());
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -390,7 +594,8 @@ mod tests {
             max_request_bytes: 1024,
             api_key_env: None,
         };
-        assert!(auth_state(&loopback).unwrap().api_key_hash.is_none());
+        let state = auth_state(&loopback).unwrap();
+        assert!(state.api_key_hash.is_none());
 
         let network = HttpServerConfig {
             bind: "0.0.0.0:8000".parse().unwrap(),

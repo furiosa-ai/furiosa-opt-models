@@ -1,3 +1,5 @@
+//! Typed failures shared by the HTTP, serving, and device-execution layers.
+
 use axum::http::StatusCode;
 use thiserror::Error;
 
@@ -5,6 +7,8 @@ pub type Result<T, E = ServeError> = std::result::Result<T, E>;
 
 #[derive(Debug, Error)]
 pub enum ServeError {
+    #[error("authentication failed: {0}")]
+    Unauthorized(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("unsupported operation: {0}")]
@@ -43,7 +47,10 @@ impl ServeError {
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::InvalidRequest(_) | Self::Unsupported(_) | Self::Config(_) => 2,
+            Self::Unauthorized(_)
+            | Self::InvalidRequest(_)
+            | Self::Unsupported(_)
+            | Self::Config(_) => 2,
             Self::Capacity(_) | Self::RequestTooLarge(_) => 3,
             Self::Timeout => 4,
             Self::Cancelled => 5,
@@ -61,6 +68,7 @@ impl ServeError {
     #[must_use]
     pub const fn http_status(&self) -> axum::http::StatusCode {
         match self {
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unsupported(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
@@ -83,6 +91,7 @@ impl ServeError {
     #[must_use]
     pub const fn api_error_type(&self) -> &'static str {
         match self {
+            Self::Unauthorized(_) => "authentication_error",
             Self::NotFound(_) => "not_found_error",
             Self::InvalidRequest(_) | Self::Config(_) | Self::Json(_) | Self::Toml(_) => {
                 "invalid_request_error"

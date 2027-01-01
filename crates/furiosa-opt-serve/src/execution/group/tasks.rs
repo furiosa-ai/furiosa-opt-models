@@ -57,6 +57,7 @@ pub(super) async fn execute_scores(
         .ok_or_else(|| ServeError::InvalidRequest("task token count overflows".into()))?;
     let namespace = crate::execution::request_namespace(
         &state.cache_namespace_prefix,
+        &state.model_config.alias,
         &tenant,
         adapter_name.as_deref(),
     );

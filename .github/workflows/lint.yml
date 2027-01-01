@@ -60,7 +60,7 @@ jobs:
             --remap 'https://github.com/furiosa-ai/furiosa-opt-models/(blob|tree)/[^/]+/(.*) file://${{ github.workspace }}/$2'
             --remap 'https?://developer.furiosa.ai/furiosa-opt-models/(.*) file://${{ github.workspace }}/site/$1'
             --remap 'file://${{ github.workspace }}/site/furiosa-opt-models(.*) file://${{ github.workspace }}/site$1'
-            'site/**/*.html' README.md 'crates/*/README.md' 'integrations/*/README.md'
+            'site/**/*.html' README.md 'crates/*/README.md' 'crates/*/python/README.md' 'integrations/*/README.md'
 
   clippy:
     if: inputs.clippy

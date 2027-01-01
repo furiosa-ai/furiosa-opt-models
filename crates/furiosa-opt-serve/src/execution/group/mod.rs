@@ -75,6 +75,7 @@ struct PendingDelta {
 }
 
 struct WorkerState {
+    group_index: usize,
     sequences: BTreeMap<SequenceId, RuntimeSequence>,
     group: DecoderGroupInstance,
     scheduler: Scheduler,
@@ -95,6 +96,7 @@ pub(super) struct WorkerInfo {
     pub(super) rows: usize,
     pub(super) output_width: Option<usize>,
     pub(super) output: DecoderOutput,
+    pub(super) cache_block_size_tokens: Option<usize>,
 }
 
 impl DecoderGroupHandle {
@@ -227,6 +229,7 @@ impl DecoderGroupHandle {
 
 pub(super) async fn run_group_actor(
     model: ModelConfig,
+    group_index: usize,
     snapshot: CheckpointSnapshot,
     topology: ModelTopology,
     placement: ModelGroupPlacement,
@@ -246,6 +249,7 @@ pub(super) async fn run_group_actor(
     let result = std::panic::AssertUnwindSafe(async {
         let (mut state, info) = match initialize_worker(
             &model,
+            group_index,
             &snapshot,
             topology,
             placement,
@@ -324,12 +328,14 @@ pub(super) async fn run_group_actor(
             let _ = ready.send(Err(failure));
         }
     }
+    crate::metrics::record_scheduler_replica_load(&model.alias, group_index, 0, 0);
     healthy.store(false, Ordering::Release);
     stopped.send_replace(true);
 }
 
 async fn initialize_worker(
     model: &ModelConfig,
+    group_index: usize,
     snapshot: &CheckpointSnapshot,
     topology: ModelTopology,
     placement: ModelGroupPlacement,
@@ -422,6 +428,8 @@ async fn initialize_worker(
             topology,
             placement,
             cache_budget,
+            u32::try_from(group_index)
+                .map_err(|_| ServeError::Config("data-parallel rank exceeds u32".into()))?,
             &plan_model,
         )
     })
@@ -457,8 +465,10 @@ async fn initialize_worker(
     let step_budget = effective_scheduler.step_token_budget;
     let scheduler = Scheduler::new(effective_scheduler)?.with_prompt_slots(profile.prompt_slots());
     let cache_namespace_prefix = cache_namespace_prefix(model, snapshot);
+    let cache_block_size_tokens = group.prefix_block_size_tokens();
     Ok((
         WorkerState {
+            group_index,
             group,
             scheduler,
             processor,
@@ -477,6 +487,7 @@ async fn initialize_worker(
             rows: profile.row_limit(),
             output_width: profile.output_width(),
             output,
+            cache_block_size_tokens,
         },
     ))
 }
@@ -486,6 +497,7 @@ async fn run_worker(
     mut commands: mpsc::Receiver<WorkerMessage>,
     healthy: &AtomicBool,
 ) {
+    record_scheduler_replica_load(&state);
     let mut commands_closed = false;
     loop {
         match commands.try_recv() {
@@ -620,6 +632,15 @@ async fn run_worker(
             return;
         }
     }
+}
+
+fn record_scheduler_replica_load(state: &WorkerState) {
+    crate::metrics::record_scheduler_replica_load(
+        &state.model_config.alias,
+        state.group_index,
+        state.scheduler.queued_len(),
+        state.scheduler.active_len(),
+    );
 }
 
 async fn handle_message(

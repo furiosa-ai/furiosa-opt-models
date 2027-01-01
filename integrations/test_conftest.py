@@ -538,7 +538,7 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_every_integration_test_file_lives_under_known_root() -> None:
-    """Every pytest file under `integrations/` belongs to the MECE root, cpu, or npu directory."""
+    """Every pytest file belongs to a repo, frontend CPU/NPU, or integration-package test root."""
     root = Path(__file__).resolve().parent
     ignored = {"__pycache__", "build", "dist"}
     found: list[Path] = []
