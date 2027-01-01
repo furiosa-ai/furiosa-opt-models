@@ -11,7 +11,7 @@ from threading import RLock
 
 import furiosa_opt_models as models
 from furiosa_opt_models.decoder.cache import PageCopies as _NativePageCopies
-from furiosa_opt_models.decoder.cache import PageLayout, PageTransfer
+from furiosa_opt_models.decoder.cache import PageLayout, PagePlan, PageTransfer
 from furiosa_opt_models.serving.cache_io import (
     PagePool,
     PageRoutes,
@@ -23,6 +23,7 @@ from furiosa_opt_models.serving.cache_io import (
 __all__ = [
     "PageCopies",
     "PageLayout",
+    "PagePlan",
     "PagePool",
     "PageRoutes",
     "PageTransfer",

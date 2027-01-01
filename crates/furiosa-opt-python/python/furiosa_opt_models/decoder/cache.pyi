@@ -12,6 +12,7 @@ import furiosa_opt_models
 __all__ = [
     "Cache",
     "PageCopies",
+    "PagePlan",
     "PageLayout",
     "PagePool",
     "PageTransfer",
@@ -122,6 +123,24 @@ class PageCopies:
     def shutdown(self) -> None: ...
 
 @typing.final
+class PagePlan:
+    r"""
+    One validated page-copy operation, with named route and byte-range fields.
+    """
+    @property
+    def group(self) -> builtins.int: ...
+    @property
+    def layer_index(self) -> builtins.int: ...
+    @property
+    def layer_id(self) -> builtins.int: ...
+    @property
+    def entry(self) -> builtins.int: ...
+    @property
+    def host_offset(self) -> builtins.int: ...
+    @property
+    def byte_length(self) -> builtins.int: ...
+
+@typing.final
 class PageLayout:
     r"""
     A model-neutral whole-entry layout, computed and validated by opt-models.
@@ -157,12 +176,10 @@ class PageLayout:
         *,
         loading: builtins.bool = True,
         layer_id: builtins.int | None = None,
-    ) -> builtins.list[
-        tuple[builtins.int, builtins.int, builtins.int, builtins.int, builtins.int, builtins.int]
-    ]:
+    ) -> builtins.list[PagePlan]:
         r"""
         Inspect a validated plan without slicing tensors or opening a device.
-        Each row is `(group, layer_index, layer_id, entry, host_offset, byte_length)`.
+        Each entry names its group, layer index and ID, cache entry, host offset and byte length.
         """
 
 @typing.final

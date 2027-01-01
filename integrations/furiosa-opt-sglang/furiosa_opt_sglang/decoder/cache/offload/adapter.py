@@ -105,6 +105,15 @@ class _CopyBatch:
     load_routes: dict[tuple[int, int], _LoadRoute] = field(default_factory=dict)
 
 
+class _CopyBatchState(local):
+    """Each transfer thread's currently open copy batch, if any."""
+
+    active: _CopyBatch | None
+
+    def __init__(self) -> None:
+        self.active = None
+
+
 def _storage_backend_options(
     options: dict[str, object] | None,
 ) -> dict[str, object] | None:
@@ -249,6 +258,8 @@ class Strategy(StackStrategy):
 class Host(HostKVCache):
     """A host tier of `cache`'s pages, `ratio` times its tokens or `size` GB when that is set."""
 
+    _copy_batch: _CopyBatchState | None = None
+
     def __init__(self, cache: Cache, ratio: float, size: int, page_size: int) -> None:
         assert cache.storage is not None, "a token pool holds its storage until it is released"
         self.storage_layout = PageLayout.of(cache.storages, cache.pages.chips)
@@ -262,6 +273,7 @@ class Host(HostKVCache):
         self.layer_num = self.target_layer_num = cache.layer_num
         self.layer_ids = tuple(cache.pages.spec.layers)
         self.transfer_engine = None
+        self._copy_batch: _CopyBatchState | None = None
         size_per_token = page_bytes // page_size
         if size > 0:
             self._host_budget_bytes = int(size * 1000000000)
@@ -451,12 +463,12 @@ class Host(HostKVCache):
     @override
     def init_kv_buffer(self) -> list[PagePool]:
         self.host_cache = PagePool(self.storage_layout.buffer_bytes, self.page_num)
-        self._copy_batch = local()
+        self._copy_batch = _CopyBatchState()
         return [self.host_cache]
 
     def _active_copy_batch(self) -> _CopyBatch | None:
-        state = getattr(self, "_copy_batch", None)
-        return None if state is None else getattr(state, "active", None)
+        state = self._copy_batch
+        return None if state is None else state.active
 
     @override
     def get_hybrid_pool_buffer(self) -> list[PagePool]:
@@ -567,22 +579,22 @@ class Host(HostKVCache):
             copy.wait()
 
     def begin_async_copy_batch(self, reservation: _HostPageReservation | None = None) -> None:
-        state = getattr(self, "_copy_batch", None)
+        state = self._copy_batch
         if state is None:
             raise RuntimeError("SGLang host page pool is not initialized")
-        if getattr(state, "active", None) is not None:
+        if state.active is not None:
             raise RuntimeError("nested SGLang cache copy batch")
         state.active = _CopyBatch(reservation)
 
     def finish_async_copy_batch(self) -> list[PendingTransfer]:
-        state = getattr(self, "_copy_batch", None)
+        state = self._copy_batch
         if state is None:
             return []
-        batch = getattr(state, "active", None)
+        batch = state.active
         if batch is None:
             return []
         batch.copies.extend(copy for copies in batch.layer_copies.values() for copy in copies)
-        del state.active
+        state.active = None
         return batch.copies
 
     def finish_layer_copy_batch(self, layer_id: int) -> list[PendingTransfer]:

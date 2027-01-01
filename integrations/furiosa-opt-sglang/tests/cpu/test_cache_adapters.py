@@ -124,11 +124,11 @@ def test_layer_load_callbacks_submit_one_copy_per_layer() -> None:
 
 
 def test_async_layer_copies_can_be_settled_individually() -> None:
-    from threading import Lock, local
+    from threading import Lock
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host, _CopyBatchState
 
     class Copy:
         def wait(self) -> None:
@@ -153,7 +153,7 @@ def test_async_layer_copies_can_be_settled_individually() -> None:
     host.host_cache = object()
     host.copier = Copier()
     host.engine_group_indices = (0,)
-    host._copy_batch = local()
+    host._copy_batch = _CopyBatchState()
     host.begin_async_copy_batch()
     host_indices = torch.tensor([4, 5], dtype=torch.int64)
     device_indices = torch.tensor([2, 3], dtype=torch.int64)

@@ -12,11 +12,53 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PagePlan>()?;
     module.add_class::<PageLayout>()?;
     module.add_class::<PagePool>()?;
     module.add_class::<PageTransfer>()?;
     module.add_class::<PageCopies>()?;
     Ok(())
+}
+
+/// One validated page-copy operation, with named route and byte-range fields.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "furiosa_opt_models.decoder.cache")]
+pub(crate) struct PagePlan {
+    group: usize,
+    layer_index: usize,
+    layer_id: usize,
+    entry: usize,
+    host_offset: usize,
+    byte_length: usize,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl PagePlan {
+    #[getter]
+    fn group(&self) -> usize {
+        self.group
+    }
+    #[getter]
+    fn layer_index(&self) -> usize {
+        self.layer_index
+    }
+    #[getter]
+    fn layer_id(&self) -> usize {
+        self.layer_id
+    }
+    #[getter]
+    fn entry(&self) -> usize {
+        self.entry
+    }
+    #[getter]
+    fn host_offset(&self) -> usize {
+        self.host_offset
+    }
+    #[getter]
+    fn byte_length(&self) -> usize {
+        self.byte_length
+    }
 }
 
 /// A model-neutral whole-entry layout, computed and validated by opt-models.
@@ -87,7 +129,7 @@ impl PageLayout {
     }
 
     /// Inspect a validated plan without slicing tensors or opening a device.
-    /// Each row is `(group, layer_index, layer_id, entry, host_offset, byte_length)`.
+    /// Each entry names its group, layer index and ID, cache entry, host offset and byte length.
     #[pyo3(signature = (pages, count, *, loading=true, layer_id=None))]
     fn plan(
         &self,
@@ -95,21 +137,19 @@ impl PageLayout {
         count: usize,
         loading: bool,
         layer_id: Option<usize>,
-    ) -> Result<Vec<(usize, usize, usize, usize, usize, usize)>, Error> {
+    ) -> Result<Vec<PagePlan>, Error> {
         let routes = routes(pages);
         Ok(self
             .layout
             .plan(&routes, count, loading, layer_id)?
             .into_iter()
-            .map(|copy| {
-                (
-                    copy.key.group,
-                    copy.layer_index,
-                    copy.key.layer,
-                    copy.key.entry,
-                    copy.host.start,
-                    copy.host.len(),
-                )
+            .map(|copy| PagePlan {
+                group: copy.key.group,
+                layer_index: copy.layer_index,
+                layer_id: copy.key.layer,
+                entry: copy.key.entry,
+                host_offset: copy.host.start,
+                byte_length: copy.host.len(),
             })
             .collect())
     }

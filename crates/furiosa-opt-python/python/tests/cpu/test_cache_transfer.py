@@ -22,16 +22,60 @@ def layout(specs=None, counts=None, chips=2):
     return bridge.PageLayout.from_specs(specs, counts or [4] * len(specs), chips)
 
 
+def plan_fields(plans):
+    return [
+        {
+            "group": plan.group,
+            "layer_index": plan.layer_index,
+            "layer_id": plan.layer_id,
+            "entry": plan.entry,
+            "host_offset": plan.host_offset,
+            "byte_length": plan.byte_length,
+        }
+        for plan in plans
+    ]
+
+
 def test_native_layout_and_routes_preserve_group_layer_chip_page_order():
     held = layout(counts=[2, 4])
     assert held.buffer_bytes == 64
     assert held.layer_ranges == (((0, 16), (16, 16)), ((32, 32),))
-    assert held.plan([(1, [(1, 3), (0, 1)])], 2) == [
-        (1, 0, 2, 3, 96, 32),
-        (0, 0, 3, 1, 64, 16),
-        (0, 1, 0, 1, 80, 16),
+    assert plan_fields(held.plan([(1, [(1, 3), (0, 1)])], 2)) == [
+        {
+            "group": 1,
+            "layer_index": 0,
+            "layer_id": 2,
+            "entry": 3,
+            "host_offset": 96,
+            "byte_length": 32,
+        },
+        {
+            "group": 0,
+            "layer_index": 0,
+            "layer_id": 3,
+            "entry": 1,
+            "host_offset": 64,
+            "byte_length": 16,
+        },
+        {
+            "group": 0,
+            "layer_index": 1,
+            "layer_id": 0,
+            "entry": 1,
+            "host_offset": 80,
+            "byte_length": 16,
+        },
     ]
-    assert held.plan([(1, [(1, 3), (0, 1)])], 2, layer_id=0) == [(0, 1, 0, 1, 80, 16)]
+    assert plan_fields(held.plan([(1, [(1, 3), (0, 1)])], 2, layer_id=0)) == [
+        {
+            "group": 0,
+            "layer_index": 1,
+            "layer_id": 0,
+            "entry": 1,
+            "host_offset": 80,
+            "byte_length": 16,
+        }
+    ]
     with pytest.raises(ValueError, match="entry outside"):
         held.plan([(0, [(0, 2)])], 2)
 
@@ -53,7 +97,24 @@ def test_each_paged_window_and_recurrent_entry_has_the_same_route_contract(windo
         [2, 4],
         1,
     )
-    assert held.plan([(1, [(1, 3), (0, 1)])], 2) == [(1, 0, 0, 3, 24, 8), (0, 0, 3, 1, 16, 8)]
+    assert plan_fields(held.plan([(1, [(1, 3), (0, 1)])], 2)) == [
+        {
+            "group": 1,
+            "layer_index": 0,
+            "layer_id": 0,
+            "entry": 3,
+            "host_offset": 24,
+            "byte_length": 8,
+        },
+        {
+            "group": 0,
+            "layer_index": 0,
+            "layer_id": 3,
+            "entry": 1,
+            "host_offset": 16,
+            "byte_length": 8,
+        },
+    ]
 
 
 @pytest.mark.parametrize(
@@ -97,9 +158,23 @@ def test_different_groups_can_name_the_same_model_layer():
         [2, 4],
         1,
     )
-    assert held.plan([(0, [(0, 1), (1, 3)])], 1, layer_id=0) == [
-        (0, 0, 0, 1, 0, 8),
-        (1, 0, 0, 3, 8, 16),
+    assert plan_fields(held.plan([(0, [(0, 1), (1, 3)])], 1, layer_id=0)) == [
+        {
+            "group": 0,
+            "layer_index": 0,
+            "layer_id": 0,
+            "entry": 1,
+            "host_offset": 0,
+            "byte_length": 8,
+        },
+        {
+            "group": 1,
+            "layer_index": 0,
+            "layer_id": 0,
+            "entry": 3,
+            "host_offset": 8,
+            "byte_length": 16,
+        },
     ]
 
 
