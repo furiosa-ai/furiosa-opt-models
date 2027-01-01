@@ -355,7 +355,7 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
     rows = matrix_rows(("vllm", "sglang"))
     keys = [(row["framework"], row["python"], row["profile"]) for row in rows]
 
-    assert len(keys) == 23
+    assert len(keys) == 29
     assert len(keys) == len(set(keys))
     assert {row["framework"] for row in rows} == {"vllm", "sglang"}
     assert {row["profile"] for row in rows if row["framework"] == "vllm"} == {
@@ -363,14 +363,15 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
         "diffusion",
         "omni",
         "suffix",
+        "deployment",
         "test",
     }
     assert {row["profile"] for row in rows if row["framework"] == "sglang"} == {
         "base",
         "diffusion",
+        "deployment",
         "test",
     }
-    assert not any("deployment" in row for row in rows)
     assert all("source_required" not in row for row in rows)
     assert all(
         row["scope"] == ("development" if row["profile"] == "test" else "product") for row in rows
@@ -382,6 +383,12 @@ def test_license_matrix_has_each_exact_framework_python_profile_once(
         ]
         == []
     )
+    assert next(
+        row for row in rows if row["framework"] == "vllm" and row["profile"] == "deployment"
+    )["extras"] == ["diffusion", "omni", "suffix"]
+    assert next(
+        row for row in rows if row["framework"] == "sglang" and row["profile"] == "deployment"
+    )["extras"] == ["diffusion"]
 
 
 def test_embedded_python_component_license_is_written_to_archive(
