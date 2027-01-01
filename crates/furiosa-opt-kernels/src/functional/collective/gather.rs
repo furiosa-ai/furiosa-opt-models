@@ -96,7 +96,7 @@ mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Part<Vocabulary, 2>> }]>,
     ) -> HbmTensor<bf16, ChipMap<2>, m![Vocabulary]> {
-        AllGather::<2>::default().forward(device, input)
+        AllGather::<2>.forward(device, input)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -132,7 +132,7 @@ mod tests {
         device: &mut Device,
         input: &Rows<bf16, 4, Small, Width>,
     ) -> Rows<bf16, 4, Pieces<Small, 4>, Width> {
-        AllGather::<4>::default().forward(device, input)
+        AllGather::<4>.forward(device, input)
     }
 
     /// The gathered rows are every chip's part in chip order, on every chip.

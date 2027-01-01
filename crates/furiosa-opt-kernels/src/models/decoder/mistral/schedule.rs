@@ -118,7 +118,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks)>
         for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
             let half = lookup(device, &hidden, selected, at);
             let half = Store.forward(device, &half);
-            let halves = collective::AllGather::<2>::default().forward(device, &half);
+            let halves = collective::AllGather::<2>.forward(device, &half);
             // SAFETY: both chips hold the first half of every row, then the second one.
             let halves = unsafe {
                 halves
