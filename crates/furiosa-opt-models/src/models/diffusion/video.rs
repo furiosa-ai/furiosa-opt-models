@@ -7,7 +7,7 @@ mod stitch;
 pub(super) mod tiling;
 
 use super::{occupied, replicate};
-use crate::checkpoint::tree::{borrow, download, overwrite, replace};
+use crate::checkpoint::transfer::{borrow, download, overwrite, replace};
 use crate::models::forward;
 use crate::tensor::block_on;
 use crate::{Error, host};

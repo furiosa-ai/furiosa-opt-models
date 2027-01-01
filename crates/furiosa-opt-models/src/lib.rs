@@ -2,8 +2,8 @@
 //! [`device::Dram`], and run them for a serving framework.
 //!
 //! - A [`Checkpoint`] is JSON documents and tensors by name, given in memory or opened from a
-//!   directory, where [`checkpoint::configs`] reads the first without any weight file; a weight
-//!   tree loads from it onto a device tensor by tensor.
+//!   directory, where [`checkpoint::configs`] reads the first without any file of tensors; a tree
+//!   of parameters loads from it onto a device tensor by tensor.
 //! - A [`Memory`] is a place and its medium. A [`Tensor`] or model root in [`host::Storage`] reads
 //!   its checkpoint, in [`host::Dram`] is staged for upload, and in [`device::Dram`] runs.
 //! - The `registry` lists every upstream architecture name with the decoders, media encoders, and

@@ -2,10 +2,10 @@
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video_vae};
 use crate::Error;
-use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::{
     CLIP_FRAMES, LATENT_CHANNELS as CHANNELS, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
 };
+use crate::checkpoint::split;
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::*;
 use video_vae::{Parts, TOKENS};

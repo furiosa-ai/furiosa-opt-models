@@ -1,9 +1,8 @@
 //! [`Load`] implementations for the audio decoder and its BigVGAN.
 
 use crate::Error;
-use crate::checkpoint::codec::split;
-use crate::checkpoint::load::Target;
-use crate::checkpoint::{Children, Load, Loader, Reader};
+use crate::checkpoint::transfer::Source;
+use crate::checkpoint::{Children, Load, Loader, Reader, split};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
@@ -13,6 +12,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::{
     Term, Waveform,
 };
 use furiosa_opt_kernels::modules::convolution::Convolution;
+use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::{Build, Memory};
 use furiosa_opt_std::prelude::*;
 use std::f64::consts::PI;
@@ -80,13 +80,13 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let stages = (
-                children.ask(l.field("stage0", "", |l| l.rename(STAGES[0], Build::build)))?,
-                children.ask(l.field("stage1", "", |l| l.rename(STAGES[1], Build::build)))?,
-                children.ask(l.field("stage2", "", |l| l.rename(STAGES[2], Build::build)))?,
-                children.ask(l.field("stage3", "", |l| l.rename(STAGES[3], Build::build)))?,
-                children.ask(l.field("stage4", "", |l| l.rename(STAGES[4], Build::build)))?,
-                children.ask(l.field("stage5", "", |l| l.rename(STAGES[5], Build::build)))?,
-                children.ask(l.field("stage6", "", |l| l.rename(STAGES[6], Build::build)))?,
+                children.ask(l.tree(STAGES[0], Build::build))?,
+                children.ask(l.tree(STAGES[1], Build::build))?,
+                children.ask(l.tree(STAGES[2], Build::build))?,
+                children.ask(l.tree(STAGES[3], Build::build))?,
+                children.ask(l.tree(STAGES[4], Build::build))?,
+                children.ask(l.tree(STAGES[5], Build::build))?,
+                children.ask(l.tree(STAGES[6], Build::build))?,
             );
             children.node(match stages {
                 (
@@ -114,77 +114,80 @@ where
 
 // Folded
 
-impl<C: M + 'static, T, B> Load for Folded<C, T, B>
-where
-    T: Target<Reader<HostTensor<bf16, m![{ C }, { Layout }]>>>,
-    B: Target<Reader<HostTensor<f32, m![{ C }, { BiasLayout }]>>>,
+impl<C: M + 'static, T: M + 'static, B: M + 'static> Load
+    for Folded<C, Source<bf16, C, T>, Source<f32, C, B>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "", |l| {
+            let weight = children.ask(l.leaf(fold::<C>))?;
+            let bias = children.ask(l.field("decoder.conv_pre.bias", |l| {
                 l.leaf(|l| {
-                    let mut children = Children::default();
-                    let projection =
-                        children.ask(l.field("dec_in_proj.weight", "dec_in_proj.weight", |l| {
-                            l.floats(&[PROJECTED, Latent::SIZE, 1])
-                        }))?;
-                    let bias =
-                        children.ask(l.field("dec_in_proj.bias", "dec_in_proj.bias", |l| {
-                            l.floats(&[PROJECTED])
-                        }))?;
-                    let pre =
-                        children.ask(l.field("decoder.conv_pre", "decoder.conv_pre", |l| {
-                            l.normed(&[C1024::SIZE, PROJECTED, K7::SIZE])
-                        }))?;
-                    let ((projection, bias), pre) = children.node(projection.zip(bias).zip(pre))?;
-                    Ok(Reader::new(move || {
-                        let (projection, bias, pre) =
-                            (projection.read()?, bias.read()?, pre.read()?);
-                        let mut lifted = vec![0.0_f64; PROJECTED * Lifted::SIZE];
-                        for row in 0..PROJECTED {
-                            let weights = &projection[row * Latent::SIZE..][..Latent::SIZE];
-                            for channel in 0..Latent::SIZE {
-                                lifted[row * Lifted::SIZE + channel] = f64::from(weights[channel]);
-                            }
-                            lifted[row * Lifted::SIZE + Latent::SIZE] = f64::from(bias[row]);
-                        }
-                        let mut folded = vec![0.0_f64; C1024::SIZE * K7::SIZE * Lifted::SIZE];
-                        for out in 0..C1024::SIZE {
-                            for tap in 0..K7::SIZE {
-                                let to = &mut folded[(out * K7::SIZE + tap) * Lifted::SIZE..]
-                                    [..Lifted::SIZE];
-                                for middle in 0..PROJECTED {
-                                    let weight = pre[(out * PROJECTED + middle) * K7::SIZE + tap];
-                                    for (sum, &value) in to[..=Latent::SIZE]
-                                        .iter_mut()
-                                        .zip(&lifted[middle * Lifted::SIZE..][..=Latent::SIZE])
-                                    {
-                                        *sum += weight * value;
-                                    }
-                                }
-                            }
-                        }
-                        let coefficients = folded.iter().map(|&value| bf16::from_f32(value as f32));
-                        let coefficients: Vec<bf16> = coefficients.collect();
-                        Ok(HostTensor::from_vec(coefficients.repeat(C::SIZE)))
-                    }))
+                    Ok(l.floats(&[C1024::SIZE])?
+                        .replicated::<C, m![{ C }, { BiasLayout }]>())
                 })
             }))?;
-            let bias = children.ask(l.field("bias", "decoder.conv_pre.bias", |l| {
-                l.leaf(|l| Ok(l.floats(&[C1024::SIZE])?.replicated::<C, _>()))
-            }))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self { weight, bias })
+            Ok(Self {
+                weight: Parameter::new(weight),
+                bias,
+            })
         })
     }
+}
+
+/// The coefficients of the first convolution after the input projection, whose bias is one more input.
+fn fold<C: M + 'static>(
+    loader: &mut Loader<'_>,
+) -> Result<Reader<HostTensor<bf16, m![{ C }, { Layout }]>>, Error> {
+    let mut children = Children::default();
+    let projection = children.ask(loader.field("dec_in_proj.weight", |l| {
+        l.floats(&[PROJECTED, Latent::SIZE, 1])
+    }))?;
+    let bias = children.ask(loader.field("dec_in_proj.bias", |l| l.floats(&[PROJECTED])))?;
+    let pre = children.ask(loader.field("decoder.conv_pre", |l| {
+        l.normed(&[C1024::SIZE, PROJECTED, K7::SIZE])
+    }))?;
+    let ((projection, bias), pre) = children.node(projection.zip(bias).zip(pre))?;
+    Ok(Reader::new(move || {
+        let (projection, bias, pre) = (projection.read()?, bias.read()?, pre.read()?);
+        let mut lifted = vec![0.0_f64; PROJECTED * Lifted::SIZE];
+        for row in 0..PROJECTED {
+            let weights = &projection[row * Latent::SIZE..][..Latent::SIZE];
+            for channel in 0..Latent::SIZE {
+                lifted[row * Lifted::SIZE + channel] = f64::from(weights[channel]);
+            }
+            lifted[row * Lifted::SIZE + Latent::SIZE] = f64::from(bias[row]);
+        }
+        let mut folded = vec![0.0_f64; C1024::SIZE * K7::SIZE * Lifted::SIZE];
+        for out in 0..C1024::SIZE {
+            for tap in 0..K7::SIZE {
+                let to = &mut folded[(out * K7::SIZE + tap) * Lifted::SIZE..][..Lifted::SIZE];
+                for middle in 0..PROJECTED {
+                    let weight = pre[(out * PROJECTED + middle) * K7::SIZE + tap];
+                    for (sum, &value) in to[..=Latent::SIZE]
+                        .iter_mut()
+                        .zip(&lifted[middle * Lifted::SIZE..][..=Latent::SIZE])
+                    {
+                        *sum += weight * value;
+                    }
+                }
+            }
+        }
+        let coefficients = folded.iter().map(|&value| bf16::from_f32(value as f32));
+        let coefficients: Vec<bf16> = coefficients.collect();
+        let coefficients = coefficients.repeat(C::SIZE);
+        Ok(HostTensor::<bf16, m![{ C }, { Layout }]>::from_vec(
+            coefficients,
+        ))
+    }))
 }
 
 impl<Normalization: Load, Convolution: Load, Stages: Load, Waveform: Load> Load
     for BigVGAN<Normalization, Convolution, Stages, Waveform>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
+        loader.tree(
             &[("stages", "decoder"), ("waveform", "decoder")],
             Self::build,
         )
@@ -197,13 +200,13 @@ fn unit<Activation: Load, Dilated: Load, Undilated: Load, Add: Load>(
 ) -> Result<AmpUnit<Activation, Dilated, Undilated, Add>, Error> {
     let activation = |at: usize| format!("activations.{}", 2 * index + at);
     let mut children = Children::default();
-    let first = children.ask(loader.field("activation", &activation(0), Activation::load))?;
+    let first = children.ask(loader.field(&activation(0), Activation::load))?;
     let dilated = &format!("convs1.{index}");
-    let dilated = children.ask(loader.field("dilated", dilated, Dilated::load))?;
-    let next = children.ask(loader.field("next", &activation(1), Activation::load))?;
+    let dilated = children.ask(loader.field(dilated, Dilated::load))?;
+    let next = children.ask(loader.field(&activation(1), Activation::load))?;
     let undilated = &format!("convs2.{index}");
-    let undilated = children.ask(loader.field("undilated", undilated, Undilated::load))?;
-    let add = children.ask(loader.field("add", "", Add::load))?;
+    let undilated = children.ask(loader.field(undilated, Undilated::load))?;
+    let add = children.ask(Add::load(loader))?;
     children
         .node(first.zip(dilated).zip(next.zip(undilated)).zip(add))
         .map(
@@ -223,9 +226,9 @@ impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, 
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let first = children.ask(l.field("first", "", |l| unit(l, 0)))?;
-            let second = children.ask(l.field("second", "", |l| unit(l, 1)))?;
-            let third = children.ask(l.field("third", "", |l| unit(l, 2)))?;
+            let first = children.ask(unit(l, 0))?;
+            let second = children.ask(unit(l, 1))?;
+            let third = children.ask(unit(l, 2))?;
             children
                 .node(first.zip(second).zip(third))
                 .map(|((first, second), third)| Self {
@@ -239,20 +242,15 @@ impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, 
 
 // # The periodic activation: its fixed-point periods and its filter bands
 
-impl<C: AxisName, Chips: M + 'static, I, F> Load for Snake<C, Chips, I, F>
-where
-    (I, I, F): Target<(
-        Reader<HostTensor<i32, m![{ Chips }, { m![C] }]>>,
-        Reader<HostTensor<i32, m![{ Chips }, { m![C] }]>>,
-        Reader<HostTensor<f32, m![{ Chips }, { m![C] }]>>,
-    )>,
+impl<C: AxisName, Chips: M + 'static, I: M + 'static, F: M + 'static> Load
+    for Snake<C, Chips, Source<i32, Chips, I>, Source<f32, Chips, F>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (periods, offset, weight) = l.leaf(|l| {
+            let layers = l.joint(Source::<i32, Chips, I>::depth(), |l| {
                 let mut children = Children::default();
-                let alpha = children.ask(l.field("alpha", "alpha", |l| l.floats(&[C::SIZE])))?;
-                let beta = children.ask(l.field("beta", "beta", |l| l.floats(&[C::SIZE])))?;
+                let alpha = children.ask(l.field("alpha", |l| l.floats(&[C::SIZE])))?;
+                let beta = children.ask(l.field("beta", |l| l.floats(&[C::SIZE])))?;
                 let (alpha, beta) = children.node(alpha.zip(beta))?;
                 fn fixed(value: f64, bits: i32) -> i32 {
                     (value * 2f64.powi(bits)).round_ties_even() as i32
@@ -275,35 +273,44 @@ where
                         .collect::<Vec<_>>()
                 });
                 Ok((
-                    periods.replicated::<Chips, _>(),
-                    offset.replicated::<Chips, _>(),
-                    weight.replicated::<Chips, _>(),
+                    [periods, offset]
+                        .map(|values| values.replicated::<Chips, m![{ Chips }, { m![C] }]>()),
+                    weight.replicated::<Chips, m![{ Chips }, { m![C] }]>(),
                 ))
             })?;
+            let (integers, weight): (Vec<_>, Vec<_>) =
+                layers.into_iter().map(Option::unzip).unzip();
+            let (periods, offset): (Vec<_>, Vec<_>) = (integers.into_iter())
+                .map(|integers| integers.map(|[periods, offset]| (periods, offset)).unzip())
+                .unzip();
             Ok(Self {
-                periods,
-                offset,
-                weight,
+                periods: Source::parsed(periods, None),
+                offset: Source::parsed(offset, None),
+                weight: Source::parsed(weight, None),
                 shape: PhantomData,
             })
         })
     }
 }
 
-impl<C: AxisName, Chips: M + 'static, U, D, I, F> Load for AntiAliased<C, Chips, U, D, I, F>
+impl<C, Chips, U, D, I, F> Load
+    for AntiAliased<C, Chips, Source<bf16, Chips, U>, Source<bf16, Chips, D>, I, F>
 where
-    (U, D): Target<(Reader<Vec<bf16>>, Reader<Vec<bf16>>)>,
+    C: AxisName,
+    Chips: M + 'static,
+    U: M + 'static,
+    D: M + 'static,
     Snake<C, Chips, I, F>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let bands = children.ask(l.leaf(|l| {
+            let bands = children.ask(l.pair(|l| {
                 let mut children = Children::default();
                 let shape = [1, 1, 12];
-                let up = children.ask(l.field("up", "upsample.filter", |l| l.floats(&shape)))?;
-                let down = children
-                    .ask(l.field("down", "downsample.lowpass.filter", |l| l.floats(&shape)))?;
+                let up = children.ask(l.field("upsample.filter", |l| l.floats(&shape)))?;
+                let down =
+                    children.ask(l.field("downsample.lowpass.filter", |l| l.floats(&shape)))?;
                 let (up, down) = children.node(up.zip(down))?;
                 Ok((
                     up.map(|taps| {
@@ -354,7 +361,7 @@ where
                     }),
                 ))
             }))?;
-            let snake = children.ask(l.field("snake", "act", Snake::<C, Chips, I, F>::load))?;
+            let snake = children.ask(l.field("act", Snake::<C, Chips, I, F>::load))?;
             let ((up, down), snake) = children.node(bands.zip(snake))?;
             Ok(Self {
                 up: ConvolutionTranspose {
@@ -375,18 +382,40 @@ where
 
 // # Transposed convolutions, whose taps a load orders by output phase
 
-impl<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static, T, B, P> Load
-    for ConvolutionTranspose<Coefficients<In, Out, STRIDE, Chips, T>, B, STRIDE, P>
+impl<In, Out, const STRIDE: usize, Chips, W, B, P> Load
+    for ConvolutionTranspose<
+        Coefficients<In, Out, STRIDE, Chips, Source<bf16, Chips, W>>,
+        Source<f32, Chips, B>,
+        STRIDE,
+        P,
+    >
 where
-    (T, B): Target<(Reader<Vec<bf16>>, Reader<Vec<f32>>)>,
+    In: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    W: M + 'static,
+    B: M + 'static,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = l.leaf(|l| {
+            let (weight, bias) = l.pair(phases::<In, Out, Chips, STRIDE>)?;
+            Ok(Self {
+                weight: Coefficients::new(weight),
+                bias,
+                pads: PhantomData,
+            })
+        })
+    }
+}
+
+/// Three taps for every phase of every output channel, and the bias of each phase.
+fn phases<In: AxisName, Out: AxisName, Chips: M, const STRIDE: usize>(
+    loader: &mut Loader<'_>,
+) -> Result<(Reader<Vec<bf16>>, Reader<Vec<f32>>), Error> {
     const THREE: usize = 3;
     let (inputs, outputs) = (In::SIZE, Out::SIZE);
-    let direction = l.field("weight_v", "weight_v", |l| l.name());
-    let stored = l
+    let direction = loader.field("weight_v", |l| l.name());
+    let stored = loader
         .checkpoint()
         .tensors
         .get(&direction)
@@ -394,7 +423,7 @@ where
     let kernel = match stored.as_deref() {
         Some(&[i, o, kernel]) if i == inputs && o == outputs && kernel >= STRIDE => kernel,
         Some(shape) => {
-            l.read(&direction);
+            loader.read(&direction);
             return Err(Error::InvalidData {
                 name: direction,
                 reason: format!(
@@ -405,8 +434,8 @@ where
         None => 0,
     };
     let mut children = Children::default();
-    let weight = children.ask(l.normed(&[inputs, outputs, kernel]))?;
-    let bias = children.ask(l.field("bias", "bias", |l| l.floats(&[outputs])))?;
+    let weight = children.ask(loader.normed(&[inputs, outputs, kernel]))?;
+    let bias = children.ask(loader.field("bias", |l| l.floats(&[outputs])))?;
     let (weight, bias) = children.node(weight.zip(bias))?;
     let padding = (kernel - STRIDE) / 2;
     let phased = weight.map(move |weight| {
@@ -430,14 +459,6 @@ where
     });
     let bias = bias.map(|bias| bias.repeat(STRIDE * Chips::SIZE));
     Ok((phased, bias))
-})?;
-            Ok(Self {
-                weight: Coefficients::new(weight),
-                bias,
-                pads: PhantomData,
-            })
-        })
-    }
 }
 
 // # The last convolution, a band over the channels of each sample
@@ -467,14 +488,14 @@ fn band_values<C: AxisName, Chips: M + 'static>(
     }))
 }
 
-impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load
-    for Convolution<Band<C, Chips, T>>
+impl<C: AxisName, Chips: M + 'static, E: M + 'static> Load
+    for Convolution<Band<C, Chips, Source<bf16, Chips, E>>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let weight = l.field("weight", "", |l| l.leaf(band_values::<C, Chips>))?;
+            let weight = l.leaf(band_values::<C, Chips>)?;
             Ok(Self {
-                weight,
+                weight: Band::new(weight),
                 bias: (),
                 pads: PhantomData,
             })
@@ -482,10 +503,12 @@ impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load
     }
 }
 
-impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load for Waveform<C, Chips, T> {
+impl<C: AxisName, Chips: M + 'static, E: M + 'static> Load
+    for Waveform<C, Chips, Source<bf16, Chips, E>>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let band = l.field("band", "", |l| l.leaf(band_values::<C, Chips>))?;
+            let band = l.leaf(band_values::<C, Chips>)?;
             Ok(Self {
                 band,
                 shape: PhantomData,
@@ -497,7 +520,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<Reader<Vec<bf16>>>> Load for Wav
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::{Checkpoint, Loader, Transfer, tree};
+    use crate::checkpoint::{Checkpoint, Loader, Transfer, transfer};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::{
@@ -544,7 +567,7 @@ mod tests {
         ]);
         let source = Loader::new(&Checkpoint::from_tensors(tensors))
             .load_at::<<Waveform<Channels> as Transfer>::In<host::Storage>>("conv_post");
-        tree::load::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
+        transfer::load::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
     }
 
     /// Every tap in isolation checks orientation, stereo order, slice seams, and both padded

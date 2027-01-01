@@ -1,43 +1,36 @@
 //! [`Load`] implementations for the heads that read a decoder's kept rows.
 
-use super::embedding::embedding_table;
+use super::embedding::{embedding_table, vocab_size};
 use crate::Error;
 use crate::checkpoint::config::common::classifier::Tokens;
-use crate::checkpoint::load::{Target, padded};
+use crate::checkpoint::load::padded;
+use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
+use crate::tensor::host;
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
 use furiosa_opt_kernels::modules::linear::Linear;
-use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-impl<H: AxisName, V: AxisName, Chips: M, W, B, I> Load
-    for Greedy<H, V, Linear<W, B>, Argmax<V, Chips, I>>
-where
-    W: Target<Reader<HostTensor<bf16, m![V, H]>>>,
-    B: Target<Reader<HostTensor<f32, m![V]>>>,
-    Argmax<V, Chips, I>: Load,
+impl<H: AxisName, V: AxisName, C: M + 'static, W: M + 'static, B: M + 'static, Select: Load> Load
+    for Greedy<H, V, Linear<Source<bf16, C, W>, Source<f32, C, B>>, Select>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field("head", "", |l| {
-                l.field("weight", "weight", |l| l.leaf(embedding_table::<V, H>))
-            }))?;
+            let weight = children.ask(l.field("weight", |l| l.leaf(embedding_table::<V, H>)))?;
             // Zero for live tokens and f32::MIN for padded rows so bias differences never form NaN.
-            let bias = children.ask(l.field("head", "", |l| {
-                l.field("bias", "bias", |l| {
-                    l.constant(|l| {
-                        let tokens = l.vocab_size(V::SIZE)?;
-                        let values = (0..V::SIZE)
-                            .map(|row| if row < tokens { 0.0 } else { f32::MIN })
-                            .collect::<Vec<_>>();
-                        Ok(Reader::ready(values).host::<m![V]>())
-                    })
+            let bias = children.ask(l.field("bias", |l| {
+                l.constant(|l| {
+                    let tokens = vocab_size(l, V::SIZE)?;
+                    let values = (0..V::SIZE)
+                        .map(|row| if row < tokens { 0.0 } else { f32::MIN })
+                        .collect::<Vec<_>>();
+                    Ok(Reader::ready(values).host::<m![V]>())
                 })
             }))?;
-            let argmax = children.ask(l.field("argmax", "argmax", Argmax::<V, Chips, I>::load))?;
+            let argmax = children.ask(l.field("argmax", Select::load))?;
             children
                 .node(weight.zip(bias).zip(argmax))
                 .map(|((weight, bias), argmax)| Greedy::new(Linear::new(weight, bias), argmax))
@@ -45,10 +38,12 @@ where
     }
 }
 
-impl<V: AxisName, Chips: M, Indices: Target<Reader<Vec<i32>>>> Load for Argmax<V, Chips, Indices> {
+impl<V: AxisName, Chips: M, C: M + 'static, E: M + 'static> Load
+    for Argmax<V, Chips, Source<i32, C, E>>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let indices = l.field("indices", "indices", |l| {
+            let indices = l.field("indices", |l| {
                 l.constant(|_| {
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
@@ -67,22 +62,14 @@ impl<V: AxisName, Chips: M, Indices: Target<Reader<Vec<i32>>>> Load for Argmax<V
 /// The document that gives a vocabulary's tokens their IDs.
 const TOKENIZER: &str = "tokenizer.json";
 
-impl<H: AxisName, X: Memory> Load for Classifier<H, X>
-where
-    X::Tensor<f32, m![1], m![H]>: Target<Reader<HostTensor<f32, m![H]>>>,
-    X::Tensor<f32, m![1], m![4]>: Target<Reader<HostTensor<f32, m![4]>>>,
-{
+impl<H: AxisName> Load for Classifier<H, host::Storage> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         /// One leaf a label.
-        fn labels<E: M + 'static, T: Target<Reader<HostTensor<f32, E>>>>(
+        fn labels<E: M + 'static>(
             loader: &mut Loader<'_>,
             rows: Vec<Reader<Vec<f32>>>,
-        ) -> Result<Slice<T>, Error> {
-            let leaves = rows.into_iter().enumerate().map(|(label, row)| {
-                loader.field(&label.to_string(), "", |l| {
-                    l.leaf(|_| Ok(row.clone().host::<E>()))
-                })
-            });
+        ) -> Result<Slice<Source<f32, m![1], E>>, Error> {
+            let leaves = (rows.into_iter()).map(|row| loader.leaf(|_| Ok(row.clone().host::<E>())));
             Ok(Slice::from(leaves.collect::<Result<Vec<_>, _>>()?))
         }
 
@@ -92,7 +79,7 @@ where
                 let (checkpoint, (_, config)) = (l.checkpoint(), l.document());
                 let tokens = Tokens::read(config)?;
                 let name = match (&tokens, config["tie_word_embeddings"].as_bool()) {
-                    (None, _) => l.field("weight", "weight", |l| l.name()),
+                    (None, _) => l.field("weight", |l| l.name()),
                     (Some(_), Some(true)) => l.sibling("model.embed_tokens.weight"),
                     (Some(_), _) => l.sibling("lm_head.weight"),
                 };
@@ -170,7 +157,7 @@ where
                     labels(l, Vec::new())?
                 }
                 // Each bias in lane 0 of 4; none when the checkpoint holds none.
-                None => l.field("bias", "bias", |l| {
+                None => l.field("bias", |l| {
                     let name = l.name();
                     let Some(stored) = l.checkpoint().tensors.get(&name) else {
                         return labels(l, Vec::new());
@@ -213,7 +200,7 @@ mod tests {
     use super::*;
     use crate::checkpoint::Checkpoint;
     use crate::checkpoint::load::test::values;
-    use crate::{Dtype, Tensor, host};
+    use crate::{Dtype, Tensor};
     use serde_json::json;
 
     /// A head read from vocabulary tokens takes their rows by the IDs `tokenizer.json` gives them,

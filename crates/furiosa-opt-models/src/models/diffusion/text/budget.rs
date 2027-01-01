@@ -1,7 +1,7 @@
 //! How many encoder layers stay in device memory beside everything a call may allocate.
 
 use crate::Error;
-use crate::checkpoint::tree::HostLeaf;
+use crate::checkpoint::transfer::Source;
 use crate::host;
 use furiosa_opt_kernels::tensor::memory::{Transfer, Visit};
 use furiosa_opt_std::prelude::*;
@@ -45,8 +45,8 @@ impl<'a> Visit<'a, host::Dram, host::Dram> for Footprint {
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
-        from: &'a HostLeaf<D, Chip, Element>,
-    ) -> Result<HostLeaf<D, Chip, Element>, Infallible> {
+        from: &'a Source<D, Chip, Element>,
+    ) -> Result<Source<D, Chip, Element>, Infallible> {
         let bytes = HbmTensor::<D, Chip, Element>::size() / Chip::SIZE;
         self.bytes += bytes.next_multiple_of(self.alignment);
         Ok(from.clone())
@@ -56,18 +56,18 @@ impl<'a> Visit<'a, host::Dram, host::Dram> for Footprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::transfer::{Layer, upload};
 
     /// A leaf counts what one upload of it takes from every chip.
     #[test]
     fn counts_the_bytes_an_upload_takes() -> Result<(), Error> {
         axes![Out = 3, In = 100];
         type Leaf = HbmTensor<bf16, m![1], m![Out, In]>;
-        type Host = HostLeaf<bf16, m![1], m![Out, In]>;
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let image = Host::pack_layer(HostBuffer::zero(Out::SIZE * In::SIZE * 2));
-        let host = Host::new(vec![image], None);
+        let image = HostBuffer::zero(Out::SIZE * In::SIZE * 2);
+        let host = Source::<bf16, m![1], m![Out, In]>::new(vec![Layer::hold::<m![1]>(image)], None);
         let before = device.memory().usage().available;
-        let leaf = crate::checkpoint::tree::upload::<Leaf>(&host, &mut device)?;
+        let leaf = upload::<Leaf>(&host, &mut device)?;
         let taken = before - device.memory().usage().available;
         assert_eq!(taken, footprint::<Leaf>(&host, &device));
         drop(leaf);

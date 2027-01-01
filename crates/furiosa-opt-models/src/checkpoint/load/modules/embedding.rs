@@ -1,12 +1,34 @@
 //! [`Load`] of a vocabulary's table, for its embedding and the head that shares its form.
 
 use crate::Error;
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::load::Target;
-use crate::checkpoint::{Load, Loader, Reader};
+use crate::checkpoint::transfer::Source;
+use crate::checkpoint::{Load, Loader, Reader, TensorView};
 use furiosa_opt_kernels::modules::language::Embedding;
+use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
+
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, C: M + 'static, S: M + 'static> Load
+    for Embedding<Vocabulary, Hidden, Chips, Source<bf16, C, S>>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            l.field("weight", |l| l.leaf(embedding_table::<Vocabulary, Hidden>))
+                .map(Self::new)
+        })
+    }
+}
+
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, E: M, H: M, C: M + 'static, S: M + 'static>
+    Load for Embedding<Vocabulary, Hidden, Chips, Parameter<E, H, Source<bf16, C, S>>>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            l.field("weight", |l| l.leaf(embedding_table::<Vocabulary, Hidden>))
+                .map(|table| Self::new(Parameter::new(table)))
+        })
+    }
+}
 
 /// The BF16 rows of a vocabulary's tokens, then zero rows up to `Vocabulary`.
 pub(in crate::checkpoint::load) fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
@@ -14,7 +36,7 @@ pub(in crate::checkpoint::load) fn embedding_table<Vocabulary: AxisName, Hidden:
 ) -> Result<Reader<HostTensor<bf16, m![Vocabulary, Hidden]>>, Error> {
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (_, (_, shape)) = loader.header()?;
-    let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
+    let rows = vocab_rows(loader, shape, Vocabulary::SIZE)?;
     let (name, dtype) = loader.expect_shape(&[rows, Hidden::SIZE])?;
     TensorView::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
@@ -27,17 +49,53 @@ pub(in crate::checkpoint::load) fn embedding_table<Vocabulary: AxisName, Hidden:
     }))
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, P> Load
-    for Embedding<Vocabulary, Hidden, Chips, P>
-where
-    P: Target<Reader<HostTensor<bf16, m![Vocabulary, Hidden]>>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("weight", "weight", |l| {
-                l.leaf(embedding_table::<Vocabulary, Hidden>)
-            })
-            .map(Self::new)
+/// The rows a vocabulary's table of `shape` holds, at most `capacity`: the config's `vocab_size`, or
+/// those stored in an update, which has no config.
+fn vocab_rows(loader: &mut Loader<'_>, shape: &[usize], capacity: usize) -> Result<usize, Error> {
+    if !loader.is_optional() || !loader.document().1.is_null() {
+        return vocab_size(loader, capacity);
+    }
+    let rows = shape.first().copied();
+    rows.filter(|rows| (1..=capacity).contains(rows))
+        .ok_or_else(|| Error::InvalidData {
+            name: loader.name(),
+            reason: format!("shape {shape:?} holds no token count of at most {capacity}"),
         })
+}
+
+/// The config's `vocab_size`, a token count of at most `capacity`.
+pub(super) fn vocab_size(loader: &mut Loader<'_>, capacity: usize) -> Result<usize, Error> {
+    let (name, tokens) = loader.config_value("vocab_size")?;
+    tokens
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|count| (1..=capacity).contains(count))
+        .ok_or_else(|| Error::InvalidData {
+            name,
+            reason: format!("{tokens} is not a token count of at most {capacity}"),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vocab_rows;
+    use crate::Error;
+    use crate::checkpoint::{Checkpoint, Loader};
+
+    /// A vocabulary table of an update, which has no config, holds the rows it stores, at most the
+    /// leaf's; one of a whole checkpoint needs the config's count.
+    #[test]
+    fn counts_the_vocabulary_rows_of_an_update() {
+        let empty = Checkpoint::default();
+        let rows = |mut loader: Loader<'_>, rows| vocab_rows(&mut loader, &[rows, 4], 8);
+        assert_eq!(rows(Loader::delta(&empty), 6).unwrap(), 6);
+        assert!(matches!(
+            rows(Loader::delta(&empty), 9),
+            Err(Error::InvalidData { .. })
+        ));
+        assert!(matches!(
+            rows(Loader::new(&empty), 6),
+            Err(Error::Missing(names)) if names == ["config.json:vocab_size"]
+        ));
     }
 }

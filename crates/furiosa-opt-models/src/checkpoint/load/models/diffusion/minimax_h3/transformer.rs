@@ -1,13 +1,12 @@
 //! [`Load`] implementations for the denoiser: its joint blocks, tied heads and split projections.
 
 use crate::Error;
-use crate::checkpoint::codec::split;
-use crate::checkpoint::load::Target;
-use crate::checkpoint::{Children, Load, Loader, Reader};
+use crate::checkpoint::transfer::Source;
+use crate::checkpoint::{Children, Load, Loader, Reader, split};
+use crate::tensor::host;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::block::{
     AdalnLayout, BlockWeights, Chip, ChipAxis, DownLayout, FullMod, Head as HeadWidth,
-    HeadNormLayout, NormLayout, OutLayout, QkvLayout, Time, TimeFeatures, UpLayout, Width,
-    bounds_scores,
+    HeadNormLayout, OutLayout, QkvLayout, Time, TimeFeatures, UpLayout, Width, bounds_scores,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
@@ -16,8 +15,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     Attended, Expanded, Heads, PairedHead, TiedHeads,
 };
 use furiosa_opt_kernels::modules::diffusion::Head;
+use furiosa_opt_kernels::modules::linear::Linear;
+use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::live::Rows;
-use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -28,10 +28,9 @@ fn head<Modulation: Load, Norm: Load, Projection: Load>(
     projection: &str,
 ) -> Result<Head<Modulation, Norm, Projection>, Error> {
     let mut children = Children::default();
-    let modulation =
-        children.ask(loader.field("modulation", "adaln_proj.linear", Modulation::load))?;
-    let norm = children.ask(loader.field("norm", "norm", Norm::load))?;
-    let projection = children.ask(loader.field("projection", projection, Projection::load))?;
+    let modulation = children.ask(loader.field("adaln_proj.linear", Modulation::load))?;
+    let norm = children.ask(loader.field("norm", Norm::load))?;
+    let projection = children.ask(loader.field(projection, Projection::load))?;
     children
         .node(modulation.zip(norm).zip(projection))
         .map(|((modulation, norm), projection)| Head {
@@ -46,12 +45,12 @@ impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            l.field("final_layer", "final_layer", |l| {
+            l.field("final_layer", |l| {
                 // Both heads read these checkpoint subtrees at the same physical prefix.
-                l.ties(&["adaln_proj.linear", "norm"], |l| {
+                l.share(&["adaln_proj.linear", "norm"], |l| {
                     let mut children = Children::default();
-                    let video = children.ask(l.field("video", "", |l| head(l, "video_out")))?;
-                    let audio = children.ask(l.tied("audio", "", "", |l| head(l, "audio_out")))?;
+                    let video = children.ask(head(l, "video_out"))?;
+                    let audio = children.ask(l.tied("", "", |l| head(l, "audio_out")))?;
                     children
                         .node(video.zip(audio))
                         .map(|(video, audio)| Self(PairedHead { video, audio }))
@@ -65,34 +64,25 @@ impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
 
 /// The BF16 values of the tensor `S` stored as `name`.
 fn stored<S: M + 'static>(loader: &mut Loader<'_>, name: &str) -> Result<Reader<Vec<bf16>>, Error> {
-    let values = loader.field(name, name, |l| l.host::<bf16, S, S>())?;
+    let values = loader.field(name, |l| l.host::<bf16, S, S>())?;
     Ok(values.map(HostTensor::into_vec))
 }
 
 /// A leaf that `pack` lays the stored `S` out as.
-fn packed<
-    S: M + 'static,
-    E: M + 'static,
-    T: Target<Reader<HostTensor<bf16, m![{ Chip }, { E }]>>>,
->(
+fn packed<S: M + 'static, E: M + 'static>(
     loader: &mut Loader<'_>,
     name: &str,
     pack: fn(&[bf16]) -> HostTensor<bf16, m![{ Chip }, { E }]>,
-) -> Result<T, Error> {
+) -> Result<Source<bf16, Chip, E>, Error> {
     loader.leaf(|l| Ok(stored::<S>(l, name)?.map(move |values| pack(&values))))
 }
 
 /// A leaf that `pack` lays the stored `A` and `B` out as, refused together when either is absent.
-fn joined<
-    A: M + 'static,
-    B: M + 'static,
-    E: M + 'static,
-    T: Target<Reader<HostTensor<bf16, m![{ Chip }, { E }]>>>,
->(
+fn joined<A: M + 'static, B: M + 'static, E: M + 'static>(
     loader: &mut Loader<'_>,
     [first, second]: [&str; 2],
     pack: fn(&[bf16], &[bf16]) -> HostTensor<bf16, m![{ Chip }, { E }]>,
-) -> Result<T, Error> {
+) -> Result<Source<bf16, Chip, E>, Error> {
     loader.leaf(|l| {
         let mut children = Children::default();
         let first = children.ask(stored::<A>(l, first))?;
@@ -105,56 +95,36 @@ fn joined<
 }
 
 /// The halves of the stored `S`, each a leaf that `pack` lays out.
-fn halves<
-    S: M + 'static,
-    E: M + 'static,
-    T: Target<Reader<HostTensor<bf16, m![{ Chip }, { E }]>>>,
->(
+fn halves<S: M + 'static, E: M + 'static>(
     loader: &mut Loader<'_>,
     name: &str,
     pack: fn(&[bf16], usize) -> HostTensor<bf16, m![{ Chip }, { E }]>,
-) -> Result<[T; 2], Error> {
-    let (first, second) = loader.leaf(|l| {
+) -> Result<[Source<bf16, Chip, E>; 2], Error> {
+    loader.several(|l| {
         let values = stored::<S>(l, name)?;
         let half = |half| values.clone().map(move |values| pack(&values, half));
-        Ok((half(0), half(1)))
-    })?;
-    Ok([first, second])
+        Ok([half(0), half(1)])
+    })
 }
 
 /// Every leaf is packed from the checkpoint on its own, when a later stage takes it.
-impl<X: Memory> Load for BlockWeights<X>
-where
-    X::Tensor<bf16, Chip, AdalnLayout>:
-        Target<Reader<HostTensor<bf16, m![{ Chip }, { AdalnLayout }]>>>,
-    X::Tensor<bf16, Chip, NormLayout>:
-        Target<Reader<HostTensor<bf16, m![{ Chip }, { NormLayout }]>>>,
-    X::Tensor<bf16, Chip, QkvLayout>: Target<Reader<HostTensor<bf16, m![{ Chip }, { QkvLayout }]>>>,
-    X::Tensor<bf16, Chip, HeadNormLayout>:
-        Target<Reader<HostTensor<bf16, m![{ Chip }, { HeadNormLayout }]>>>,
-    X::Tensor<bf16, Chip, OutLayout>: Target<Reader<HostTensor<bf16, m![{ Chip }, { OutLayout }]>>>,
-    X::Tensor<bf16, Chip, UpLayout>: Target<Reader<HostTensor<bf16, m![{ Chip }, { UpLayout }]>>>,
-    X::Tensor<bf16, Chip, DownLayout>:
-        Target<Reader<HostTensor<bf16, m![{ Chip }, { DownLayout }]>>>,
-    X::Tensor<i32, Chip, m![1]>: Target<Reader<HostTensor<i32, m![{ Chip }, 1]>>>,
-{
+impl Load for BlockWeights<host::Storage> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let adaln = children.ask(joined::<m![FullMod, TimeFeatures], m![FullMod], _, _>(
+            let adaln = children.ask(joined::<m![FullMod, TimeFeatures], m![FullMod], _>(
                 l,
                 ["adaln_proj.linear.weight", "adaln_proj.linear.bias"],
                 pack_adaln,
             ))?;
-            let norm1 = children.ask(packed::<m![Width], _, _>(l, "norm1.weight", |gain| {
+            let norm1 = children.ask(packed::<m![Width], _>(l, "norm1.weight", |gain| {
                 HostTensor::from_vec(gain.repeat(Chip::SIZE))
             }))?;
             let qkv_proj = children.ask(packed::<
                 m![{ Symbol<Rows<{ 3 * Attended::SIZE }>> }, Width],
                 _,
-                _,
             >(l, "attn.qkv_proj.weight", pack_qkv))?;
-            let head_norms = children.ask(l.leaf(|l| {
+            let head_norms = children.ask(l.pair(|l| {
                 let mut children = Children::default();
                 let query = children.ask(stored::<m![HeadWidth]>(l, "attn.q_norm.weight"))?;
                 let key = children.ask(stored::<m![HeadWidth]>(l, "attn.k_norm.weight"))?;
@@ -164,30 +134,29 @@ where
                     Reader::new(move || Ok(pack_head_norms(&gains.0.read()?, &gains.1.read()?))),
                     Reader::new(move || {
                         let bounded = bounds_scores(&bounded.0.read()?, &bounded.1.read()?);
-                        Ok(HostTensor::from_vec(vec![i32::from(bounded); Chip::SIZE]))
+                        let bounded = vec![i32::from(bounded); Chip::SIZE];
+                        Ok(HostTensor::<i32, m![{ Chip }, 1]>::from_vec(bounded))
                     }),
                 ))
             }))?;
-            let out_proj = children.ask(packed::<m![Width, Attended], _, _>(
+            let out_proj = children.ask(packed::<m![Width, Attended], _>(
                 l,
                 "attn.out_proj.weight",
                 pack_out,
             ))?;
-            let norm2 = children.ask(packed::<m![Width], _, _>(l, "norm2.weight", |gain| {
+            let norm2 = children.ask(packed::<m![Width], _>(l, "norm2.weight", |gain| {
                 HostTensor::from_vec(gain.repeat(Chip::SIZE))
             }))?;
             let up = "mlp.fc1.weight";
             let gate_proj = children.ask(halves::<
                 m![{ Symbol<Rows<{ 2 * Expanded::SIZE }>> }, Width],
                 _,
-                _,
             >(l, up, pack_wide::<false>))?;
             let up_proj = children.ask(halves::<
                 m![{ Symbol<Rows<{ 2 * Expanded::SIZE }>> }, Width],
                 _,
-                _,
             >(l, up, pack_wide::<true>))?;
-            let down_proj = children.ask(halves::<m![Width, Expanded], _, _>(
+            let down_proj = children.ask(halves::<m![Width, Expanded], _>(
                 l,
                 "mlp.fc2.weight",
                 pack_down,
@@ -352,24 +321,27 @@ fn read_stored<In: AxisName, Out: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<(Reader<Vec<f32>>, Reader<Vec<f32>>), Error> {
     let mut children = Children::default();
-    let weight =
-        children.ask(loader.field("weight", "weight", |l| l.floats(&[Out::SIZE, In::SIZE])))?;
-    let bias = children.ask(loader.field("bias", "bias", |l| l.floats(&[Out::SIZE])))?;
+    let weight = children.ask(loader.field("weight", |l| l.floats(&[Out::SIZE, In::SIZE])))?;
+    let bias = children.ask(loader.field("bias", |l| l.floats(&[Out::SIZE])))?;
     children.node(weight.zip(bias))
 }
 
 // Precise
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
-    for Precise<In, Out, Chips, Matrix, Offset>
+impl<In, Out, Chips, WI, WO, C, W, O> Load
+    for Precise<In, Out, Chips, Linear<Weight<WI, WO, C, Source<bf16, C, W>>>, Source<f32, C, O>>
 where
-    (Matrix, Offset): Target<(
-        Reader<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, In]>>,
-        Reader<HostTensor<f32, m![Out]>>,
-    )>,
+    In: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    WI: AxisName,
+    WO: AxisName,
+    C: M + 'static,
+    W: M + 'static,
+    O: M + 'static,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (weight, bias) = loader.leaf(|l| {
+        let (weight, bias) = loader.pair(|l| {
             let (weight, bias) = read_stored::<In, Out>(l)?;
             let stacked = weight.map(|weight| {
                 let (high, low) = weight
@@ -384,7 +356,7 @@ where
             ))
         })?;
         Ok(Self {
-            weight,
+            weight: Linear::new(Weight::new(weight), ()),
             bias,
             shape: PhantomData,
         })
@@ -393,16 +365,20 @@ where
 
 // Embedding
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
-    for Embedding<In, Out, Chips, Matrix, Offset>
+impl<In, Out, Chips, WI, WO, C, W, O> Load
+    for Embedding<In, Out, Chips, Linear<Weight<WI, WO, C, Source<bf16, C, W>>>, Source<f32, C, O>>
 where
-    (Matrix, Offset): Target<(
-        Reader<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
-        Reader<HostTensor<f32, m![Out]>>,
-    )>,
+    In: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    WI: AxisName,
+    WO: AxisName,
+    C: M + 'static,
+    W: M + 'static,
+    O: M + 'static,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (weight, bias) = loader.leaf(|l| {
+        let (weight, bias) = loader.pair(|l| {
             let (weight, bias) = read_stored::<In, Out>(l)?;
             let coefficients = weight.map(|weight| {
                 let (high, low) = weight
@@ -421,10 +397,13 @@ where
                 }
                 coefficients
             });
-            Ok((coefficients.host(), bias.host()))
+            Ok((
+                coefficients.host::<m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>(),
+                bias.host::<m![Out]>(),
+            ))
         })?;
         Ok(Self {
-            weight,
+            weight: Linear::new(Weight::new(weight), ()),
             bias,
             shape: PhantomData,
         })
@@ -433,20 +412,24 @@ where
 
 // TimeEmbedding
 
-impl<Hidden: AxisName, Out: AxisName, Chips: M + 'static, First, Second, Frequencies> Load
-    for TimeEmbedding<Hidden, Out, Chips, First, Second, Frequencies>
+impl<Hidden, Out, Chips, First, Second, C, F> Load
+    for TimeEmbedding<Hidden, Out, Chips, First, Second, Source<f32, C, F>>
 where
+    Hidden: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
     First: Load,
     Second: Load,
-    Frequencies: Target<Reader<HostTensor<f32, m![Frequency]>>>,
+    C: M + 'static,
+    F: M + 'static,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let first = children.ask(l.field("first", "proj_in", First::load))?;
-            let second = children.ask(l.field("second", "proj_out", Second::load))?;
+            let first = children.ask(l.field("proj_in", First::load))?;
+            let second = children.ask(l.field("proj_out", Second::load))?;
             let (first, second) = children.node(first.zip(second))?;
-            let frequencies = l.field("frequencies", "frequencies", |l| {
+            let frequencies = l.field("frequencies", |l| {
                 l.constant(|_| {
                     let values: Vec<f32> = (0..Frequency::SIZE)
                         .map(|j| (-(10000f32.ln()) * j as f32 / Frequency::SIZE as f32).exp())

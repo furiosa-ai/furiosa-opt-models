@@ -9,7 +9,7 @@ use super::parameters::Trees;
 use super::request::{Prompt, Request};
 use super::{Input, Latent, Output, Program, Step, audio, condition, denoiser, text, video};
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::checkpoint::tree::{download, overwrite, replace, upload};
+use crate::checkpoint::transfer::{download, overwrite, replace, upload};
 use crate::models::{Erased, Parameters, parameters, typed};
 use crate::tensor::alias;
 use crate::{Dtype, Error, Memory, Tensor, device, host};

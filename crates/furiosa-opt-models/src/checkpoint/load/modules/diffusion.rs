@@ -14,7 +14,7 @@ impl<
 > Load for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
+        loader.tree(
             &[
                 ("modulation", "adaln_proj.linear"),
                 ("attention", "attn"),

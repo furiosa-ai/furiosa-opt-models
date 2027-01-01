@@ -1,4 +1,4 @@
-//! What the encoder's launches read beside its weights, packed on the host: a prompt's tokens, and
+//! What the encoder's launches read beside its parameters, packed on the host: a prompt's tokens, and
 //! the rotary table and causal mask that every prompt shares.
 
 use crate::Error;

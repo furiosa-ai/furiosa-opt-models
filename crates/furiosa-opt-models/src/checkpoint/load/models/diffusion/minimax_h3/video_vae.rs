@@ -1,14 +1,12 @@
 //! [`Load`] implementations for the video decoder.
 
 use crate::Error;
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::LATENT_CHANNELS as CHANNELS;
-use crate::checkpoint::load::{Layers, Target};
-use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::tensor::Dtype;
+use crate::checkpoint::transfer::Source;
+use crate::checkpoint::{Children, Load, Loader, Reader, TensorView, split};
+use crate::tensor::{Dtype, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video_vae::{
-    AttentionWidth, Bf16Rounded, Dense, EPSILON, Folded, Fused, Gate, HeadWidth, Heads, Hidden,
+    AttentionWidth, Bf16Rounded, Dense, EPSILON, Folded, Fused, HeadWidth, Heads, Hidden,
     InputBiasLayout, InputLayout, OutputNorm, Parts, QkvBiasLayout, QkvWeightLayout, Readout,
     RegisterShape, Registers, Rotated, Scale, VideoDecoder, VideoEmbedding, VideoLayer,
 };
@@ -18,7 +16,7 @@ use furiosa_opt_kernels::modules::feedforward::Mlp;
 use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::normalization::LayerNorm;
 use furiosa_opt_kernels::modules::rotary::Rotary;
-use furiosa_opt_kernels::tensor::memory::{Child, Memory};
+use furiosa_opt_kernels::tensor::memory::Child;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use std::marker::PhantomData;
@@ -27,7 +25,7 @@ impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
     for VideoDecoder<Embedding, Layers, Norm, Head>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
+        loader.tree(
             &[
                 ("layers", "decoder.transformer_blocks"),
                 ("norm", "decoder.norm_out"),
@@ -40,25 +38,22 @@ impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
 
 impl<Input: Load, Registers: Load> Load for VideoEmbedding<Input, Registers> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(&[("registers", "decoder.register_tokens")], Self::build)
+        loader.tree(&[("registers", "decoder.register_tokens")], Self::build)
     }
 }
 
 /// The checkpoint packs the gate and up projections as one.
-impl<In, GateUp, Product, Out, C, X> Load
-    for Mlp<Dense<In, GateUp, C, X>, SwiGlu, Dense<Product, Out, C, X>>
+impl<In, GateUp, Product, Out, C> Load
+    for Mlp<Dense<In, GateUp, C, host::Storage>, SwiGlu, Dense<Product, Out, C, host::Storage>>
 where
     In: AxisName,
     GateUp: AxisName,
     Product: AxisName,
     Out: AxisName,
     C: M + 'static,
-    X: Memory,
-    Dense<In, GateUp, C, X>: Load,
-    Dense<Product, Out, C, X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(|loader| {
+        loader.tree(&[], |loader| {
             let (fc1, fc2) = (loader.child("fc1"), loader.child("fc2"));
             Some(Self {
                 fc1: fc1?,
@@ -74,43 +69,29 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let names = &[("out_proj", "to_out"), ("fc1", "w1"), ("fc2", "w2")];
-        loader.family(names, |l| l.tree(Self::build))
+        loader.family(names, |l| l.tree(&[], Self::build))
     }
 }
 
 // video::input::Folded
 
-impl<C: M + 'static, T, B> Load for Folded<C, T, B>
-where
-    (T, B): Target<(
-        Reader<HostTensor<bf16, m![{ C }, { InputLayout }]>>,
-        Reader<HostTensor<f32, m![{ C }, { InputBiasLayout }]>>,
-    )>,
+impl<C: M + 'static, T: M + 'static, B: M + 'static> Load
+    for Folded<C, Source<bf16, C, T>, Source<f32, C, B>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = l.leaf(|l| {
+            let (weight, bias) = l.pair(|l| {
                 let mut children = Children::default();
-                let quant = children.ask(l.field(
-                    "post_quant_conv.weight",
-                    "post_quant_conv.weight",
-                    |l| rounded(l, &[CHANNELS, CHANNELS, 1, 1, 1]),
-                ))?;
-                let quant_bias = children.ask(l.field(
-                    "post_quant_conv.bias",
-                    "post_quant_conv.bias",
-                    |l| rounded(l, &[CHANNELS]),
-                ))?;
-                let embed = children.ask(l.field(
-                    "decoder.x_embedder.weight",
-                    "decoder.x_embedder.weight",
-                    |l| rounded(l, &[Hidden::SIZE, CHANNELS]),
-                ))?;
-                let bias = children.ask(l.field(
-                    "decoder.x_embedder.bias",
-                    "decoder.x_embedder.bias",
-                    |l| rounded(l, &[Hidden::SIZE]),
-                ))?;
+                let quant = children.ask(l.field("post_quant_conv.weight", |l| {
+                    rounded(l, &[CHANNELS, CHANNELS, 1, 1, 1])
+                }))?;
+                let quant_bias =
+                    children.ask(l.field("post_quant_conv.bias", |l| rounded(l, &[CHANNELS])))?;
+                let embed = children.ask(l.field("decoder.x_embedder.weight", |l| {
+                    rounded(l, &[Hidden::SIZE, CHANNELS])
+                }))?;
+                let bias = children
+                    .ask(l.field("decoder.x_embedder.bias", |l| rounded(l, &[Hidden::SIZE])))?;
                 let (((quant, quant_bias), embed), bias) =
                     children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
                 let embedding = embed.clone();
@@ -149,7 +130,10 @@ where
                         })
                         .collect::<Vec<_>>())
                 });
-                Ok((weight.replicated::<C, _>(), bias.replicated::<C, _>()))
+                Ok((
+                    weight.replicated::<C, m![{ C }, { InputLayout }]>(),
+                    bias.replicated::<C, m![{ C }, { InputBiasLayout }]>(),
+                ))
             })?;
             Ok(Self {
                 weight,
@@ -162,20 +146,16 @@ where
 
 // video::parameters::Dense
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Dense<In, Out, C, X>
-where
-    X::Tensor<bf16, C, m![Out, In]>: Load,
-    Bf16Rounded<C, m![Out], X>: Load,
-{
+impl<In: AxisName, Out: AxisName, C: M + 'static> Load for Dense<In, Out, C, host::Storage> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", |l| {
-                // An absent weight is the leaf's to report, or an update's to leave out.
+            let weight = children.ask(l.field("weight", |l| {
+                // An absent matrix is the leaf's to report, or an update's to leave out.
                 l.optional(|l| l.expect_shape(&[Out::SIZE, In::SIZE]))?;
-                <X::Tensor<bf16, C, m![Out, In]> as Load>::load(l)
+                Source::load(l)
             }))?;
-            let bias = children.ask(l.field("bias", "bias", Bf16Rounded::load))?;
+            let bias = children.ask(l.field("bias", Bf16Rounded::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
                 weight,
@@ -188,26 +168,17 @@ where
 
 // video::parameters::Readout
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Readout<In, Out, C, X>
-where
-    Dense<In, Out, C, X>: Load,
-{
+impl<In: AxisName, Out: AxisName, C: M + 'static> Load for Readout<In, Out, C, host::Storage> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field("0", "", Dense::load).map(Self))
+        loader.strict(|l| Dense::load(l).map(Self))
     }
 }
 
 // video::parameters::Scale
 
-impl<C: M + 'static, X: Memory> Load for Scale<C, X>
-where
-    Bf16Rounded<C, m![Hidden], X, Gate>: Load,
-{
+impl<C: M + 'static> Load for Scale<C, host::Storage> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("weight", "", Bf16Rounded::load)
-                .map(|weight| Self { weight })
-        })
+        loader.strict(|l| Bf16Rounded::load(l).map(|weight| Self { weight }))
     }
 }
 
@@ -219,16 +190,12 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            l.field("norm", "", |l| {
-                for name in ["weight", "bias"] {
-                    l.field(name, name, |l| {
-                        l.optional(|l| l.expect_shape(&[Hidden::SIZE]))
-                    })?;
-                }
-                Ok(Self {
-                    norm: LayerNorm::load(l)?,
-                    shape: PhantomData,
-                })
+            for name in ["weight", "bias"] {
+                l.field(name, |l| l.optional(|l| l.expect_shape(&[Hidden::SIZE])))?;
+            }
+            Ok(Self {
+                norm: LayerNorm::load(l)?,
+                shape: PhantomData,
             })
         })
     }
@@ -236,24 +203,14 @@ where
 
 // video::qkv::Fused
 
-impl<C: M + 'static, T, B> Load for Fused<C, T, B>
-where
-    (T, T, T): Target<(
-        Reader<HostTensor<bf16, QkvWeightLayout>>,
-        Reader<HostTensor<bf16, QkvWeightLayout>>,
-        Reader<HostTensor<bf16, QkvWeightLayout>>,
-    )>,
-    (B, B, B): Target<(
-        Reader<HostTensor<f32, QkvBiasLayout>>,
-        Reader<HostTensor<f32, QkvBiasLayout>>,
-        Reader<HostTensor<f32, QkvBiasLayout>>,
-    )>,
+impl<C: M + 'static, T: M + 'static, B: M + 'static> Load
+    for Fused<C, Source<bf16, C, T>, Source<f32, C, B>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weights = children.ask(l.field("weight", "to_qkv.weight", |l| {
-                l.leaf(|l| {
+            let weights = children.ask(l.field("to_qkv.weight", |l| {
+                l.several(|l| {
                     let mut part = |part| {
                         l.reader(
                             |dtype, stored| {
@@ -281,15 +238,15 @@ where
                                         );
                                     },
                                 );
-                                TensorView::packed(rows)
+                                TensorView::packed::<bf16, QkvWeightLayout>(rows)
                             },
                         )
                     };
-                    Ok((part(0)?, part(1)?, part(2)?))
+                    Ok([part(0)?, part(1)?, part(2)?])
                 })
             }))?;
-            let biases = children.ask(l.field("bias", "to_qkv.bias", |l| {
-                l.leaf(|l| {
+            let biases = children.ask(l.field("to_qkv.bias", |l| {
+                l.several(|l| {
                     let bias = rounded(l, &[3 * AttentionWidth::SIZE])?;
                     let part = |part| {
                         let split = move |bias: Vec<f32>| {
@@ -299,12 +256,12 @@ where
                             }
                             rows
                         };
-                        bias.clone().map(split).host()
+                        bias.clone().map(split).host::<QkvBiasLayout>()
                     };
-                    Ok((part(0), part(1), part(2)))
+                    Ok([part(0), part(1), part(2)])
                 })
             }))?;
-            let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
+            let ([qw, kw, vw], [qb, kb, vb]) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {
                     q_proj: Linear::new(qw, qb),
@@ -342,25 +299,54 @@ fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Reader<Vec<f32>>,
 
 // # Learned rows
 
-impl<
+impl<W, const AT: usize, const N: usize, Chips, C, E, const SHAPE: RegisterShape> Load
+    for Registers<W, AT, N, Chips, Source<f32, C, E>, SHAPE>
+where
     W: AxisName,
-    const AT: usize,
-    const N: usize,
     Chips: M + 'static,
-    T: Target<Reader<Vec<f32>>>,
-    const SHAPE: RegisterShape,
-> Load for Registers<W, AT, N, Chips, T, SHAPE>
+    C: M + 'static,
+    E: M + 'static,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let rows = l.field("rows", "", |l| {
-                l.leaf(|l| {
-                    const {
-                        if let RegisterShape::Batched(learned) = SHAPE {
-                            assert!(learned <= N);
-                        }
-                    }
-                    l.reader(
+        let rows = loader.leaf(registers::<W, N, Chips, SHAPE>)?;
+        Ok(Self {
+            rows,
+            shape: PhantomData,
+        })
+    }
+}
+
+impl<W, const AT: usize, const N: usize, Chips, C, S, E, const SHAPE: RegisterShape> Load
+    for Registers<W, AT, N, Chips, Bf16Rounded<C, S, host::Storage, E>, SHAPE>
+where
+    W: AxisName,
+    Chips: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        let rows = loader.leaf(|l| {
+            let rows = registers::<W, N, Chips, SHAPE>(l)?;
+            Ok(rows.map(|rows| rows.into_iter().map(round_f32).collect::<Vec<_>>()))
+        })?;
+        Ok(Self {
+            rows: Bf16Rounded::new(rows),
+            shape: PhantomData,
+        })
+    }
+}
+
+/// The learned rows of `W` features at the current name, then zero rows up to `N`, on each chip.
+fn registers<W: AxisName, const N: usize, Chips: M, const SHAPE: RegisterShape>(
+    loader: &mut Loader<'_>,
+) -> Result<Reader<Vec<f32>>, Error> {
+    const {
+        if let RegisterShape::Batched(learned) = SHAPE {
+            assert!(learned <= N);
+        }
+    }
+    loader.reader(
         |dtype, shape| {
             match SHAPE {
                 RegisterShape::Flattened => {
@@ -386,14 +372,6 @@ impl<
             Ok(values.repeat(Chips::SIZE))
         },
     )
-                })
-            })?;
-            Ok(Self {
-                rows,
-                shape: PhantomData,
-            })
-        })
-    }
 }
 
 // # FP32 values of BF16 precision
@@ -403,55 +381,17 @@ fn round_f32(value: f32) -> f32 {
     bf16::from_f32(value).to_f32()
 }
 
-impl<C: M + 'static, A: AxisName, E: M + 'static, X: Memory> Load for Bf16Rounded<C, m![A], X, E>
-where
-    X::Tensor<f32, C, E>: Target<Reader<HostTensor<f32, m![{ C }, { E }]>>>,
-{
+impl<C: M + 'static, A: AxisName, E: M + 'static> Load for Bf16Rounded<C, m![A], host::Storage, E> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let tensor = l.leaf(|l| {
                 l.expect_shape(&[A::SIZE])?;
-                Ok(l.host::<f32, m![A], m![{ C }, { E }]>()?
-                    .map(|host| HostTensor::from_vec(host.into_vec().into_iter().map(round_f32))))
+                Ok(l.host::<f32, m![A], m![{ C }, { E }]>()?.map(|host| {
+                    let rounded = host.into_vec().into_iter().map(round_f32);
+                    HostTensor::<f32, m![{ C }, { E }]>::from_vec(rounded)
+                }))
             })?;
             Ok(Self::new(tensor))
         })
-    }
-}
-
-impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<Reader<Vec<f32>>>
-    for Bf16Rounded<C, S, X, E>
-where
-    X::Tensor<f32, C, E>: Target<Reader<Vec<f32>>>,
-{
-    fn depth() -> Option<usize> {
-        <X::Tensor<f32, C, E> as Target<Reader<Vec<f32>>>>::depth()
-    }
-
-    fn fill(layers: Layers<Reader<Vec<f32>>>) -> Self {
-        let rounded =
-            layers.map(|values| values.map(|values| values.into_iter().map(round_f32).collect()));
-        Self::new(<X::Tensor<f32, C, E> as Target<Reader<Vec<f32>>>>::fill(
-            rounded,
-        ))
-    }
-}
-
-impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
-    Target<Reader<HostTensor<f32, L>>> for Bf16Rounded<C, S, X, E>
-where
-    X::Tensor<f32, C, E>: Target<Reader<HostTensor<f32, L>>>,
-{
-    fn depth() -> Option<usize> {
-        <X::Tensor<f32, C, E> as Target<Reader<HostTensor<f32, L>>>>::depth()
-    }
-
-    fn fill(layers: Layers<Reader<HostTensor<f32, L>>>) -> Self {
-        let rounded = layers.map(|host| {
-            host.map(|host| HostTensor::from_vec(host.into_vec().into_iter().map(round_f32)))
-        });
-        Self::new(<X::Tensor<f32, C, E> as Target<
-            Reader<HostTensor<f32, L>>,
-        >>::fill(rounded))
     }
 }

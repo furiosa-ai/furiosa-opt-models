@@ -1,4 +1,4 @@
-//! Readers of the E4M3 codes and the scales a checkpoint stores for one weight.
+//! Readers of the E4M3 codes and the scales a checkpoint stores for one parameter.
 
 use std::iter;
 
@@ -11,7 +11,7 @@ use crate::tensor::Dtype;
 /// The outputs and inputs of a block that shares one scale.
 pub(super) const GROUP: usize = 128;
 
-/// Accepted weight-scale spellings, canonical first: both multiply the E4M3 weight.
+/// The names a scale is stored under, canonical first: both multiply the E4M3 codes.
 pub(super) const SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 
 /// A reader of the native `[Out, In]` E4M3 codes at `loader`'s current position, each finite.

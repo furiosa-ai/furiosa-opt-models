@@ -1,7 +1,7 @@
 //! What the config of a served model's checkpoint must declare.
 //!
 //! - Each model reads the fields it compiles into a plain struct and compares them with
-//!   [`fixed`], so a checkpoint its kernels would compute wrongly is refused before a weight is
+//!   [`fixed`], so a checkpoint its kernels would compute wrongly is refused before a parameter is
 //!   read. A field no model reads is not checked.
 //! - A [`Refusal`] is `Invalid` for a malformed value and `Unsupported` for a well-formed one that
 //!   the compiled model does not hold.

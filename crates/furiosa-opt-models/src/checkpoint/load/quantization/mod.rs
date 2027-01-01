@@ -1,4 +1,4 @@
-//! Quantized weights: the forms a checkpoint stores, and those a load makes of BF16 ones.
+//! Quantized parameters: the forms a checkpoint stores, and those a load makes of BF16 ones.
 //!
 //! - [`fp8`] reads E4M3 codes with channel or block scales, and [`nvfp4`] E2M1 codes with tensor
 //!   scales.

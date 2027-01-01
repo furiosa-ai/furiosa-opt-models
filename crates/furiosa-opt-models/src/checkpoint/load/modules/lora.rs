@@ -1,7 +1,7 @@
 //! [`Load`] implementations for the terms of LoRA adapters.
 
 use crate::Error;
-use crate::checkpoint::tree::Source;
+use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
@@ -24,8 +24,7 @@ impl StoredLora {
         (inputs, outputs): (usize, usize),
         columns: usize,
     ) -> Result<Option<Self>, Error> {
-        let [a, b] = [("lora_a.weight", FACTORS[0]), ("lora_b.weight", FACTORS[1])]
-            .map(|(tree, factor)| loader.field(tree, factor, Loader::header));
+        let [a, b] = FACTORS.map(|factor| loader.field(factor, Loader::header));
         let ((a_name, (a_dtype, a)), (b_name, (b_dtype, b))) = match (a, b) {
             (Err(Error::Missing(_)), Err(Error::Missing(_))) => return Ok(None),
             (a, b) => {
@@ -100,8 +99,8 @@ impl StoredLora {
             Ok(b)
         });
         Term {
-            lora_a: Linear::new(Source::new([Some(a.bytes())]), ()),
-            lora_b: Linear::new(Source::new([Some(b.bytes())]), ()),
+            lora_a: Linear::new(Source::parsed(vec![Some(a)], None), ()),
+            lora_b: Linear::new(Source::parsed(vec![Some(b)], None), ()),
         }
     }
 }
@@ -124,8 +123,7 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
         const { assert!(K::SIZE == 2 * RANK && Out::SIZE.is_multiple_of(2)) };
         let rows = Out::SIZE / 2;
         loader.strict(|l| {
-            let mut part =
-                |name| l.field(name, name, |l| StoredLora::read(l, (In::SIZE, rows), RANK));
+            let mut part = |name| l.field(name, |l| StoredLora::read(l, (In::SIZE, rows), RANK));
             let stored = [part("gate_proj")?, part("up_proj")?];
             Ok(GateUp(StoredLora::join(stored, RANK)))
         })
@@ -136,7 +134,7 @@ impl<Query: Load, Key: Load, Value: Load, Output: Load, GateUp: Load, Down: Load
     for Layer<Query, Key, Value, Output, GateUp, Down>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
+        loader.tree(
             &[
                 ("q_proj", "self_attn.q_proj"),
                 ("k_proj", "self_attn.k_proj"),

@@ -3,7 +3,7 @@
 
 use super::interleaved;
 use crate::Error;
-use crate::checkpoint::tree::Source;
+use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader};
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{ForCausalLM, Layers, ScaledQueryNorm};
 use furiosa_opt_kernels::modules::elementwise::Scale;
@@ -16,10 +16,9 @@ impl<Norm: Load, Factor: Load> Load for ScaledQueryNorm<Norm, Scale<Factor>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let norm = children.ask(l.field("0", "", Norm::load))?;
+            let norm = children.ask(Norm::load(l))?;
             // The key names the factor itself: a field below it would read a tensor.
-            let factor =
-                children.ask(l.field("1", "", |l| l.config("qk_scale_factor", Factor::load)))?;
+            let factor = children.ask(l.config("qk_scale_factor", Factor::load))?;
             children
                 .node(norm.zip(factor))
                 .map(|(norm, factor)| Self(norm, Scale(factor)))
@@ -41,8 +40,8 @@ impl<Width: AxisName, S: M + 'static, Chips: M + 'static, P: Load> Load
                 "rms_norm_eps"
             };
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", P::load))?;
-            let epsilon = children.ask(l.field("epsilon", "", |l| l.config(key, Source::load)))?;
+            let weight = children.ask(l.field("weight", P::load))?;
+            let epsilon = children.ask(l.config(key, Source::load))?;
             children
                 .node(weight.zip(epsilon))
                 .map(|(weight, epsilon)| Self {
@@ -80,8 +79,8 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
                 "model"
             };
             let mut children = Children::default();
-            let body = children.ask(l.field("model", prefix, Body::load))?;
-            let head = children.ask(l.field("lm_head", "lm_head", Head::load))?;
+            let body = children.ask(l.field(prefix, Body::load))?;
+            let head = children.ask(l.field("lm_head", Head::load))?;
             children
                 .node(body.zip(head))
                 .map(|(body, head)| Self(Readout(body, head)))
@@ -92,7 +91,7 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
 #[cfg(test)]
 mod tests {
     use crate::checkpoint::load::test::values;
-    use crate::checkpoint::tree::Source;
+    use crate::checkpoint::transfer::Source;
     use crate::checkpoint::{Checkpoint, Loader, Transfer};
     use crate::tensor::{Tensor, host};
     use crate::{Dtype, Error};

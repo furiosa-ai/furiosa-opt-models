@@ -3,7 +3,7 @@
 use super::metadata::{Batch, ItemRows, Metadata};
 use super::{Clip, Image};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Load, Transfer, tree};
+use crate::checkpoint::{Checkpoint, Load, Transfer, transfer};
 use crate::models::packed::ArrayPack;
 use crate::models::{parameters, submit, typed};
 use crate::registry::Entry;
@@ -274,7 +274,7 @@ where
     let y: Offsets<R> = alias(y, ..)?;
     let patches: LaunchTensor<R, E::Patch> = alias(input, ..)?;
     let mut rows: LaunchTensor<R, E::Text> = alias(output, ..)?;
-    let model = tree::borrow::<E>(encoder);
+    let model = transfer::borrow::<E>(encoder);
     let input = (&patches, &x, &y, &mut rows);
     let mut state = E::VisionState::default();
     submit(device, &model, (input, &mut state), &mut ())
@@ -293,7 +293,7 @@ where
 {
     let frames: LaunchTensor<R, E::Samples> = alias(input, ..)?;
     let mut rows: LaunchTensor<R, E::Text> = alias(output, ..)?;
-    let model = tree::borrow::<E>(encoder);
+    let model = transfer::borrow::<E>(encoder);
     let mut state = E::AudioState::default();
     submit(device, &model, ((&frames, &mut rows), &mut state), &mut ())
 }

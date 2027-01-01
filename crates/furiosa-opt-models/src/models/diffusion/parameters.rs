@@ -2,7 +2,7 @@
 
 use crate::checkpoint::config::diffusion::minimax_h3::{Inputs, Layout};
 use crate::checkpoint::pipeline::Component;
-use crate::checkpoint::tree::{replace_host, share_host, stage};
+use crate::checkpoint::transfer::{restage, share, stage};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::{Error, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
@@ -59,11 +59,10 @@ impl Trees<host::Storage> {
         /// A component's tree, whose parameters under `unread` no component reads.
         fn component<T: Load>(
             loader: &mut Loader<'_>,
-            tree: &str,
             component: &Component,
             unread: &[&str],
         ) -> Result<T, Error> {
-            loader.field(tree, &component.prefix, |l| {
+            loader.field(&component.prefix, |l| {
                 l.strict(|l| {
                     for prefix in unread {
                         l.ignore(prefix);
@@ -76,11 +75,11 @@ impl Trees<host::Storage> {
         let mut children = Children::default();
         // Rotations come from the config's base, not the stored inverse frequencies.
         let unread = ["rope.inv_freq"];
-        let denoiser = children.ask(component(loader, "denoiser", &layout.transformer, &unread))?;
+        let denoiser = children.ask(component(loader, &layout.transformer, &unread))?;
         let unread = ["encoder", "quant_conv", "decoder.mask_token"];
-        let video = children.ask(component(loader, "video", &layout.video_vae, &unread))?;
+        let video = children.ask(component(loader, &layout.video_vae, &unread))?;
         let unread = ["encoder", "pre_block", "logs_proj", "mean_proj"];
-        let audio = children.ask(component(loader, "audio", &layout.audio_vae, &unread))?;
+        let audio = children.ask(component(loader, &layout.audio_vae, &unread))?;
         let ((denoiser, video), audio) = children.node(denoiser.zip(video).zip(audio))?;
         Ok(Self {
             denoiser,
@@ -98,7 +97,7 @@ impl Trees<host::Storage> {
     ) -> Result<text_encoder::Body<host::Storage>, Error> {
         /// What the language model names the output projection of its attention.
         const NAMES: &[(&str, &str)] = &[("out_proj", "o_proj")];
-        loader.field("text_encoder", &inputs.layout.text_encoder.prefix, |l| {
+        loader.field(&inputs.layout.text_encoder.prefix, |l| {
             l.strict(|l| {
                 for prefix in [
                     "model.visual",
@@ -111,9 +110,7 @@ impl Trees<host::Storage> {
                 for at in text_encoder::LAYERS..inputs.text_encoder.layers {
                     l.ignore(&format!("model.language_model.layers.{at}"));
                 }
-                l.family(NAMES, |l| {
-                    l.field("body", "model.language_model", Load::load)
-                })
+                l.family(NAMES, |l| l.field("model.language_model", Load::load))
             })
         })
     }
@@ -132,10 +129,10 @@ impl Trees<host::Storage> {
 impl Clone for Trees<host::Dram> {
     fn clone(&self) -> Self {
         Self {
-            denoiser: share_host::<Denoiser>(&self.denoiser),
-            video: share_host::<video_vae::Decoder>(&self.video),
-            audio: share_host::<audio_vae::Decoder>(&self.audio),
-            text: share_host::<text_encoder::Body>(&self.text),
+            denoiser: share::<Denoiser>(&self.denoiser),
+            video: share::<video_vae::Decoder>(&self.video),
+            audio: share::<audio_vae::Decoder>(&self.audio),
+            text: share::<text_encoder::Body>(&self.text),
         }
     }
 }
@@ -143,10 +140,10 @@ impl Clone for Trees<host::Dram> {
 impl Trees<host::Dram> {
     pub(super) fn replace(&self, delta: &Trees<host::Storage>) -> Result<Self, Error> {
         Ok(Self {
-            denoiser: replace_host::<Denoiser>(&self.denoiser, &delta.denoiser)?,
-            video: replace_host::<video_vae::Decoder>(&self.video, &delta.video)?,
-            audio: replace_host::<audio_vae::Decoder>(&self.audio, &delta.audio)?,
-            text: replace_host::<text_encoder::Body>(&self.text, &delta.text)?,
+            denoiser: restage::<Denoiser>(&self.denoiser, &delta.denoiser)?,
+            video: restage::<video_vae::Decoder>(&self.video, &delta.video)?,
+            audio: restage::<audio_vae::Decoder>(&self.audio, &delta.audio)?,
+            text: restage::<text_encoder::Body>(&self.text, &delta.text)?,
         })
     }
 }
@@ -160,7 +157,7 @@ mod tests {
     /// An update reads the parameters of any component without a document, passes over those no
     /// component reads, and refuses a name or a shape the pipeline does not hold.
     #[test]
-    fn parses_an_update_of_some_weights() {
+    fn parses_an_update_of_some_parameters() {
         // An unoptimized build moves the trees through frames larger than a test thread's stack.
         let parse = std::thread::Builder::new().stack_size(64 << 20);
         let parsed = parse.spawn(check_update).unwrap().join().unwrap();

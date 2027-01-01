@@ -1,148 +1,16 @@
-//! Weights of linear projections: ordinary ones and those packed in groups.
+//! [`Load`] implementation for the coefficients of a projection packed in groups.
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::modules::linear::Linear;
-use furiosa_opt_kernels::modules::linear::grouped::{self, Chunk, Grouped};
-use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::modules::linear::grouped::{self, Grouped};
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
-use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::load::{Layers, Target};
-use crate::checkpoint::{Load, Loader, Reader};
+use crate::checkpoint::{Load, Loader, TensorView};
+use crate::tensor::host;
 
-const GROUPED_OUTPUT_BLOCK: usize = 32;
-
-impl<S: M, Chips: M, T: Target<Reader<Vec<bf16>>>> Target<Reader<Vec<bf16>>>
-    for Parameter<S, Chips, T>
-{
-    fn depth() -> Option<usize> {
-        T::depth()
-    }
-
-    fn fill(layers: Layers<Reader<Vec<bf16>>>) -> Self {
-        Self::new(T::fill(layers))
-    }
-}
-
-impl<S: M, Chips: M, E: M + 'static, T: Target<Reader<HostTensor<bf16, E>>>>
-    Target<Reader<HostTensor<bf16, E>>> for Parameter<S, Chips, T>
-{
-    fn depth() -> Option<usize> {
-        T::depth()
-    }
-
-    fn fill(layers: Layers<Reader<HostTensor<bf16, E>>>) -> Self {
-        Self::new(T::fill(layers))
-    }
-}
-
-impl<V, W: Target<V>> Target<V> for Linear<W> {
-    fn depth() -> Option<usize> {
-        W::depth()
-    }
-
-    fn fill(layers: Layers<V>) -> Self {
-        Self::new(W::fill(layers), ())
-    }
-}
-
-// grouped
-
-/// Packs the chip-major `[Out, In]` BF16 matrices of `chips` into K-grouped output blocks, preserving
-/// every bit.
-fn pack_host<In: AxisName, Out: AxisName, S: M, E: M>(
-    host: HostTensor<bf16, S>,
-    chips: usize,
-) -> HostTensor<bf16, E> {
-    const {
-        assert!(
-            Out::SIZE > 0
-                && Out::SIZE.is_multiple_of(GROUPED_OUTPUT_BLOCK)
-                && Chunk::<In, Out>::SIZE > 0
-                && In::SIZE.is_multiple_of(Chunk::<In, Out>::SIZE)
-        );
-    }
-    let src = host.into_buffer();
-    let chunk = Chunk::<In, Out>::SIZE;
-    let parts = In::SIZE / chunk;
-    let blocks = Out::SIZE / GROUPED_OUTPUT_BLOCK;
-    let width = size_of::<bf16>();
-    let run = chunk * width;
-    let row = In::SIZE * width;
-    let block_bytes = GROUPED_OUTPUT_BLOCK * row;
-    let chip_bytes = Out::SIZE * row;
-    assert_eq!(src.len(), chips * chip_bytes);
-
-    let mut dst = vec![0_u8; src.len()];
-    dst.par_chunks_exact_mut(block_bytes)
-        .enumerate()
-        .for_each(|(idx, target)| {
-            let chip = idx / blocks;
-            let block = idx % blocks;
-            let chip_src = &src[chip * chip_bytes..][..chip_bytes];
-            for part in 0..parts {
-                for r in 0..GROUPED_OUTPUT_BLOCK {
-                    let from = (block * GROUPED_OUTPUT_BLOCK + r) * row + part * run;
-                    let to = (part * GROUPED_OUTPUT_BLOCK + r) * run;
-                    target[to..][..run].copy_from_slice(&chip_src[from..][..run]);
-                }
-            }
-        });
-    HostTensor::try_from(HostBuffer::from_vec(dst)).expect("layout preserves byte length")
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory>
-    Target<Reader<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>> for Grouped<In, Out, Chips, X>
-where
-    X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
-        Target<Reader<HostTensor<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>>,
-{
-    fn depth() -> Option<usize> {
-        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<
-            Reader<HostTensor<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>,
-        >>::depth()
-    }
-
-    fn fill(layers: Layers<Reader<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>>) -> Self {
-        let packed =
-            layers.map(|host| host.map(|host| pack_host::<In, Out, _, _>(host, Chips::SIZE)));
-        Self {
-            weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
-            shape: PhantomData,
-        }
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory>
-    Target<Reader<HostTensor<bf16, m![Out, In]>>> for Grouped<In, Out, Chips, X>
-where
-    X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
-        Target<Reader<HostTensor<bf16, grouped::Layout<In, Out>>>>,
-{
-    fn depth() -> Option<usize> {
-        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<
-            Reader<HostTensor<bf16, grouped::Layout<In, Out>>>,
-        >>::depth()
-    }
-
-    fn fill(layers: Layers<Reader<HostTensor<bf16, m![Out, In]>>>) -> Self {
-        let packed = layers.map(|host| host.map(|host| pack_host::<In, Out, _, _>(host, 1)));
-        Self {
-            weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
-            shape: PhantomData,
-        }
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load for Grouped<In, Out, Chips, X>
-where
-    X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
-        Target<Reader<HostTensor<bf16, grouped::Layout<In, Out>>>>,
+impl<In: AxisName, Out: AxisName, Chips: M + 'static> Load
+    for Grouped<In, Out, Chips, host::Storage>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -158,36 +26,5 @@ where
                 shape: PhantomData,
             })
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each chip's grouped blocks, transposed back by the tensor library, hold its stored bits.
-    #[test]
-    fn packing_preserves_coefficients_on_each_chip() {
-        axes![In = 128, Out = 2048];
-        type Chips = m![2];
-        let original: Vec<bf16> = (0..2 * In::SIZE * Out::SIZE)
-            .map(|i| bf16::from_bits(i.wrapping_mul(40503) as u16))
-            .collect();
-        type Stored = m![{ Chips }, { m![Out, In] }];
-        type Packed = m![{ Chips }, { grouped::Layout<In, Out> }];
-        let packed = pack_host::<In, Out, Stored, Packed>(
-            HostTensor::from_vec(original.clone()),
-            Chips::SIZE,
-        );
-        let packed = Tensor::<bf16, Packed>::from_vec(packed.into_vec());
-        let restored = packed
-            .transpose::<m![{ Chips }, { m![Out, In] }]>(false)
-            .into_vec();
-        assert!(
-            original
-                .iter()
-                .zip(restored)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
     }
 }

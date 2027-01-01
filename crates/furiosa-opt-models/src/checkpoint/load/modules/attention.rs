@@ -1,4 +1,4 @@
-//! [`Load`] implementation for the weight of a joint query, key and value projection.
+//! [`Load`] implementation for the coefficients of a joint query, key and value projection.
 
 use furiosa_opt_kernels::modules::linear::{Joint, JointWeight};
 use furiosa_opt_kernels::modules::rotary::Rotary;
@@ -7,15 +7,18 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 
 use crate::Error;
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::load::Target;
-use crate::checkpoint::{Load, Loader, Reader};
+use crate::checkpoint::transfer::Source;
+use crate::checkpoint::{Load, Loader, Reader, TensorView};
 
 /// Projects every row on each chip, so each takes all heads.
-impl<In: AxisName, W: AxisName, Chips: M + 'static, T, Head: AxisName, Rotated: AxisName> Load
-    for JointWeight<Weight<In, Joint<W>, Chips, T>, Head, Rotated>
-where
-    T: Target<Reader<HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>>,
+impl<
+    In: AxisName,
+    W: AxisName,
+    Chips: M + 'static,
+    Element: M + 'static,
+    Head: AxisName,
+    Rotated: AxisName,
+> Load for JointWeight<Weight<In, Joint<W>, Chips, Source<bf16, Chips, Element>>, Head, Rotated>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -51,12 +54,15 @@ where
                                 }
                             }
                             let joint = joint.repeat(Chips::SIZE);
-                            TensorView::typed(HostBuffer::from_vec(joint), &name)
+                            TensorView::typed::<
+                                bf16,
+                                m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }],
+                            >(HostBuffer::from_vec(joint), &name)
                         }))
                     },
                 )
             })
-            .map(Self::new)
+            .map(|joint| Self::new(Weight::new(joint)))
         })
     }
 }

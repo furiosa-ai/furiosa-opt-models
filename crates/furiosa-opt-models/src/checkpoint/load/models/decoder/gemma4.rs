@@ -3,7 +3,8 @@
 
 use super::interleaved;
 use crate::Error;
-use crate::checkpoint::load::{Target, padded, quantization::nvfp4};
+use crate::checkpoint::load::{padded, quantization::nvfp4};
+use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::gemma4::{
     ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
@@ -14,21 +15,18 @@ use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 /// The table's rows scale by the square root of their width, rounded to BF16.
-impl<V: AxisName, H: AxisName, W, Factor> Load
-    for ScaledEmbedding<Embedding<V, H, Chip, W>, Scale<Factor>>
+impl<V: AxisName, H: AxisName, W, C: M + 'static, E: M + 'static> Load
+    for ScaledEmbedding<Embedding<V, H, Chip, W>, Scale<Source<f32, C, E>>>
 where
     Embedding<V, H, Chip, W>: Load,
-    Factor: Target<Reader<Vec<f32>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let table = children.ask(l.field("table", "", Load::load))?;
-            let factor = children.ask(l.field("scale", "", |l| {
-                l.constant(|_| {
-                    let factor = bf16::from_f32((H::SIZE as f32).sqrt()).to_f32();
-                    Ok(Reader::ready(padded::<8>([factor])))
-                })
+            let table = children.ask(Load::load(l))?;
+            let factor = children.ask(l.constant(|_| {
+                let factor = bf16::from_f32((H::SIZE as f32).sqrt()).to_f32();
+                Ok(Reader::ready(padded::<8>([factor])))
             }))?;
             children
                 .node(table.zip(factor))
@@ -43,10 +41,10 @@ where
 /// The gate and its factor quantize their input once, so a layer whose two scales differ is refused.
 impl<Layer: Load, Scale: Load> Load for ScaledLayer<Layer, Scale> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let layer = loader.tree(Self::build)?;
+        let layer = loader.tree(&[], Self::build)?;
         let mut scale = |projection: &str| {
             let name = format!("mlp.{projection}");
-            loader.field(&name, &name, |l| nvfp4::scales(l, ["input_scale"]))
+            loader.field(&name, |l| nvfp4::scales(l, ["input_scale"]))
         };
         let (gate, up) = (scale("gate_proj")?, scale("up_proj")?);
         match gate == up {
@@ -61,10 +59,7 @@ impl<Layer: Load, Scale: Load> Load for ScaledLayer<Layer, Scale> {
 
 impl<Heads: Load> Load for ByKey<Heads> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("0", "", |l| l.beside("k_proj", Heads::load))
-                .map(Self)
-        })
+        loader.strict(|l| l.beside("k_proj", Heads::load).map(Self))
     }
 }
 
@@ -95,10 +90,10 @@ impl<Body: Load, Head: Load> Load for Gemma4ForCausalLM<Readout<Body, Head>> {
                     l.ignore(&format!("model.{vision}"));
                 }
             }
-            l.ties(&[table], |l| {
+            l.share(&[table], |l| {
                 let mut children = Children::default();
-                let body = children.ask(l.field("model", prefix, Body::load))?;
-                let head = children.ask(l.tied("lm_head", "lm_head", table, Head::load))?;
+                let body = children.ask(l.field(prefix, Body::load))?;
+                let head = children.ask(l.tied("lm_head", table, Head::load))?;
                 children
                     .node(body.zip(head))
                     .map(|(body, head)| Self(Readout(body, head)))
@@ -112,7 +107,6 @@ mod tests {
     use super::*;
     use crate::Dtype;
     use crate::checkpoint::load::test::values;
-    use crate::checkpoint::tree::Source;
     use crate::checkpoint::{Checkpoint, Loader, Transfer};
     use crate::tensor::{Tensor, host};
     use furiosa_opt_kernels::models::decoder::gemma4::{
@@ -200,7 +194,7 @@ mod tests {
     }
 
     /// The model reads every language tensor its checkpoint stores and no other: full layers take
-    /// their values from the key weight, and the head shares the embedding's table.
+    /// their values from the key projection, and the head shares the embedding's table.
     #[test]
     fn takes_the_tensors_its_checkpoint_stores() {
         // An unoptimized build moves the tree through frames larger than a test thread's stack.

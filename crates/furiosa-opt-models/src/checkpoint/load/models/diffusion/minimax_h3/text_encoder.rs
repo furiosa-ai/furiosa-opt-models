@@ -1,20 +1,16 @@
-//! The text encoder's weights that its chips split; its other leaves are shared modules.
+//! The text encoder's parameters that its chips split; its other leaves are shared modules.
 
 use std::marker::PhantomData;
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::text_encoder::Sharded;
-use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::load::Target;
-use crate::checkpoint::{Load, Loader, Reader};
+use crate::checkpoint::{Load, Loader, Reader, TensorView};
+use crate::tensor::host;
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Load
-    for Sharded<In, Out, WI, WO, C, X>
-where
-    X::Tensor<bf16, C, m![Out, In]>: Target<Reader<HostTensor<bf16, m![{ C }, { m![Out, In] }]>>>,
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static> Load
+    for Sharded<In, Out, WI, WO, C, host::Storage>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const {
@@ -25,21 +21,22 @@ where
             );
         }
         loader.strict(|l| {
-            let tensor =
-                l.leaf::<Reader<HostTensor<bf16, m![{ C }, { m![Out, In] }]>>, _>(|l| {
-                    let name = l.name();
-                    let layout = if const { WI::SIZE == In::SIZE } {
-                        type ByOutput<WO, Out, WI> =
-                            m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
-                        ByOutput::<WO, Out, WI>::to_value()
-                    } else {
-                        type ByInput<WI, In, WO> =
-                            m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
-                        ByInput::<WI, In, WO>::to_value()
-                    };
-                    let image = l.image::<bf16>(<m![WO, WI]>::to_value(), layout)?;
-                    Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
-                })?;
+            let tensor = l.leaf(|l| {
+                let name = l.name();
+                let layout = if const { WI::SIZE == In::SIZE } {
+                    type ByOutput<WO, Out, WI> =
+                        m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
+                    ByOutput::<WO, Out, WI>::to_value()
+                } else {
+                    type ByInput<WI, In, WO> = m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
+                    ByInput::<WI, In, WO>::to_value()
+                };
+                let image = l.image::<bf16>(<m![WO, WI]>::to_value(), layout)?;
+                Ok(Reader::new(move || {
+                    let image = image.read()?;
+                    TensorView::typed::<bf16, m![{ C }, { m![Out, In] }]>(image, &name)
+                }))
+            })?;
             Ok(Self {
                 tensor,
                 shape: PhantomData,

@@ -4,7 +4,7 @@ use crate::Error;
 use crate::checkpoint::config::common::rotary::Rotary;
 use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::load::quantization::nvfp4;
-use crate::checkpoint::tree::Source;
+use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::{
     Config, ForCausalLM, Head, HeadNorm, Positions, Rotations,
@@ -25,17 +25,17 @@ impl<const C: Config, Inner: Load, Logits: Load, const TIED: bool> Load
             false => &[],
         };
         loader.strict(|l| {
-            l.ties(targets, |l| {
+            l.share(targets, |l| {
                 let mut children = Children::default();
-                let model = children.ask(l.field("model", "model", Inner::load))?;
+                let model = children.ask(l.field("model", Inner::load))?;
                 let lm_head = children.ask({
                     let check = match l.is_optional() {
                         true => Ok(()),
-                        false => l.tying("tie_word_embeddings", TIED),
+                        false => tying(l, TIED),
                     };
                     check.and_then(|()| match TIED {
-                        true => l.tied("lm_head", "lm_head", "model.embed_tokens", Logits::load),
-                        false => l.field("lm_head", "lm_head", Logits::load),
+                        true => l.tied("lm_head", "model.embed_tokens", Logits::load),
+                        false => l.field("lm_head", Logits::load),
                     })
                 })?;
                 let scheme = &l.document().1["quantization_config"]["kv_cache_scheme"];
@@ -52,6 +52,17 @@ impl<const C: Config, Inner: Load, Logits: Load, const TIED: bool> Load
     }
 }
 
+/// Refuses a config whose `tie_word_embeddings` is not `tied`, which the model type fixes.
+fn tying(loader: &mut Loader<'_>, tied: bool) -> Result<(), Error> {
+    let (name, value) = loader.config_value("tie_word_embeddings")?;
+    let invalid = |reason: String| Error::InvalidData { name, reason };
+    match value.as_bool() {
+        Some(actual) if actual == tied => Ok(()),
+        Some(actual) => Err(invalid(format!("{actual}, the model type ties: {tied}"))),
+        None => Err(invalid(format!("{value} is not a boolean"))),
+    }
+}
+
 // HeadNorm
 
 /// The norm of `q_proj`'s heads is stored beside it, as `q_norm`.
@@ -62,8 +73,8 @@ impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
             let own = name.rsplit('.').next().unwrap_or_default();
             let beside = own.replace("_proj", "_norm");
             let mut children = Children::default();
-            let heads = children.ask(l.field("heads", "", Heads::load))?;
-            let norm = children.ask(l.field("norm", "", |l| l.beside(&beside, Norm::load)))?;
+            let heads = children.ask(Heads::load(l))?;
+            let norm = children.ask(l.beside(&beside, Norm::load))?;
             children
                 .node(heads.zip(norm))
                 .map(|(heads, norm)| Self { heads, norm })
@@ -79,7 +90,7 @@ fn cache_scales(loader: &mut Loader<'_>, layers: usize) -> Result<(), Error> {
     for layer in 0..layers {
         for (kind, leaf) in [("k", "k_scale"), ("v", "v_scale")] {
             let path = format!("model.layers.{layer}.self_attn.{kind}_proj");
-            let scale = loader.field("cache", &path, |l| nvfp4::scales(l, [leaf]).map(drop));
+            let scale = loader.field(&path, |l| nvfp4::scales(l, [leaf]).map(drop));
             read = children.ask(scale)?.and(read);
         }
     }
@@ -101,8 +112,8 @@ impl<const C: Config> Load
     >
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let table = |frequency| Self {
-            frequency: Source::new([frequency]),
+        let table = |frequency: Option<Reader<Vec<bf16>>>| Self {
+            frequency: Source::parsed(vec![frequency], None),
             head: PhantomData,
         };
         loader.strict(|l| {
@@ -133,7 +144,7 @@ impl<const C: Config> Load
                 });
                 Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
             });
-            Ok(table(Some(values.bytes())))
+            Ok(table(Some(values)))
         })
     }
 }

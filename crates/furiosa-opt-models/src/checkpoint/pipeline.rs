@@ -1,7 +1,7 @@
 //! Where the components of a pipeline's checkpoint lie.
 //!
 //! The index names each component's class, and may give it another folder; the config of a wrapper may
-//! place its weights one folder below.
+//! place its parameters one folder below.
 
 use super::Checkpoint;
 use crate::Error;
@@ -11,15 +11,15 @@ use std::path::{self, Path};
 /// The document that makes a folder a pipeline's and declares its components.
 pub(crate) const INDEX: &str = "model_index.json";
 
-/// A component's folder and weight prefix in the checkpoint, both from the checkpoint root and with
+/// A component's folder and tensor prefix in the checkpoint, both from the checkpoint root and with
 /// the wrapper's `source_path`, if any, under the folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Component {
     /// The folder of the wrapper's documents.
     folder: String,
-    /// The folder of the weights and the documents beside them.
-    weights: String,
-    /// The prefix of the weights' tensor names.
+    /// The folder of the parameters and the documents beside them.
+    stored: String,
+    /// The prefix of the parameters' names.
     pub(crate) prefix: String,
 }
 
@@ -29,9 +29,9 @@ impl Component {
         format!("{}/config.json", self.folder)
     }
 
-    /// The document `name` beside the weights.
-    pub(crate) fn weights_name(&self, name: &str) -> String {
-        format!("{}/{name}", self.weights)
+    /// The document `name` beside the parameters.
+    pub(crate) fn stored_name(&self, name: &str) -> String {
+        format!("{}/{name}", self.stored)
     }
 
     /// Where the index of `source` places the component `name`, refused unless it is of `class`.
@@ -90,7 +90,7 @@ impl Component {
         };
         Ok(Self {
             folder: folder.to_owned(),
-            weights: nested("/"),
+            stored: nested("/"),
             prefix: nested("."),
         })
     }

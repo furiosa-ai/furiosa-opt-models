@@ -5,7 +5,7 @@
 
 use super::occupied;
 use crate::Error;
-use crate::checkpoint::tree::{borrow, download, overwrite, replace};
+use crate::checkpoint::transfer::{borrow, download, overwrite, replace};
 use crate::models::forward;
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::Latent as Channels;

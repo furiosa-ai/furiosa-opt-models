@@ -1,26 +1,18 @@
-//! Mistral-NeMo's FP8 weights in the two-chip layouts of its kernel: a chip holds half of the hidden
+//! Mistral-NeMo's FP8 parameters in the two-chip layouts of its kernel: a chip holds half of the hidden
 //! features of the embedding and layer norms, and half of the heads and output rows, or of the down
 //! projection's inputs.
 
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::codec::positive;
 use crate::checkpoint::load::modules::embedding::embedding_table;
-use crate::checkpoint::load::{Target, padded};
-use crate::checkpoint::{Children, Load, Loader, Reader};
-use crate::{Dtype, Error};
+use crate::checkpoint::load::padded;
+use crate::checkpoint::{Children, Load, Loader, Reader, TensorView, positive};
+use crate::{Dtype, Error, host};
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
-    Chips, DownSlabs, EPSILON, ForCausalLM, HalfHidden, Layers, LocalHidden, MlpSlabs, OSlabs,
-    QkvScaleElem, QkvSlabs, ScaleScalar, fused_head,
+    Chips, ForCausalLM, Layers, QkvScaleElem, ScaleScalar, fused_head,
 };
 use furiosa_opt_kernels::models::decoder::mistral::{
     Head, Hidden, Intermediate, KvWidth, QueryWidth, Vocabulary,
 };
-use furiosa_opt_kernels::modules::language::{Argmax, Greedy};
-use furiosa_opt_kernels::modules::linear::Linear;
-use furiosa_opt_kernels::modules::normalization::RmsNorm;
-use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::memory::Memory;
-use furiosa_opt_kernels::tensor::scalar::F32;
+use furiosa_opt_kernels::tensor::memory::Depth;
 use furiosa_opt_std::prelude::*;
 
 const HIDDEN: usize = Hidden::SIZE;
@@ -88,9 +80,7 @@ fn projection(
     half: impl Fn(&[f8e4m3], usize) -> [Vec<f8e4m3>; 2] + Send + Sync + 'static,
     packed: usize,
 ) -> Result<Reader<Vec<f8e4m3>>, Error> {
-    let codes = loader.field(name, name, |l| {
-        l.field("weight", "weight", |l| codes(l, out, width))
-    })?;
+    let codes = loader.field(name, |l| l.field("weight", |l| codes(l, out, width)))?;
     Ok(Reader::new(move || {
         let halves = half(&codes.read()?, width);
         Ok((halves.iter())
@@ -104,8 +94,8 @@ fn scales(loader: &mut Loader<'_>, names: &[&str], leaf: &str) -> Result<Vec<f32
     let mut children = Children::default();
     let read = (names.iter())
         .map(|name| {
-            children.ask(loader.field(name, name, |l| {
-                l.field(leaf, leaf, |l| {
+            children.ask(loader.field(name, |l| {
+                l.field(leaf, |l| {
                     let [scale] = l.floats(&[])?.read()?[..] else {
                         unreachable!("a scalar holds one value");
                     };
@@ -165,38 +155,27 @@ fn gains(loader: &mut Loader<'_>) -> Result<Reader<Vec<bf16>>, Error> {
     }))
 }
 
-impl<X: Memory> Load for Layers<X>
-where
-    X::Tensor<bf16, Chips, HalfHidden>: Target<Reader<Vec<bf16>>>,
-    X::Tensor<f32, Chips, ScaleScalar>: Target<Reader<Vec<f32>>>,
-    X::Tensor<f32, Chips, QkvScaleElem>: Target<Reader<Vec<f32>>>,
-    X::Tensor<f8e4m3, Chips, QkvSlabs>: Target<Reader<Vec<f8e4m3>>>,
-    X::Tensor<f8e4m3, Chips, OSlabs>: Target<Reader<Vec<f8e4m3>>>,
-    X::Tensor<f8e4m3, Chips, MlpSlabs>: Target<Reader<Vec<f8e4m3>>>,
-    X::Tensor<f8e4m3, Chips, DownSlabs>: Target<Reader<Vec<f8e4m3>>>,
-{
+impl<const N: usize> Load for Layers<(Depth<N>, host::Storage)> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         const ATTENTION: &str = "self_attn";
         const MLP: &str = "mlp";
         let names = QKV.map(|(name, _)| name);
         loader.strict(|l| {
             let mut children = Children::default();
-            let input_norm = children.ask(l.field("input_norm", "input_layernorm", |l| {
-                l.field("weight", "weight", |l| l.leaf(gains))
+            let input_norm = children
+                .ask(l.field("input_layernorm", |l| l.field("weight", |l| l.leaf(gains))))?;
+            let post_norm = children.ask(l.field("post_attention_layernorm", |l| {
+                l.field("weight", |l| l.leaf(gains))
             }))?;
-            let post_norm =
-                children.ask(l.field("post_norm", "post_attention_layernorm", |l| {
-                    l.field("weight", "weight", |l| l.leaf(gains))
-                }))?;
-            let mut inverted = |children: &mut Children, tree, module, names: &[&str]| {
-                children.ask(l.field(tree, module, |l| l.leaf(|l| inverse(l, names))))
+            let mut inverted = |children: &mut Children, module, names: &[&str]| {
+                children.ask(l.field(module, |l| l.leaf(|l| inverse(l, names))))
             };
-            let qkv_inv = inverted(&mut children, "qkv_inv", ATTENTION, &names)?;
-            let o_inv = inverted(&mut children, "o_inv", ATTENTION, &["o_proj"])?;
-            let mlp_inv = inverted(&mut children, "mlp_inv", MLP, &["gate_proj", "up_proj"])?;
-            let down_inv = inverted(&mut children, "down_inv", MLP, &["down_proj"])?;
-            let mut scaled = |children: &mut Children, tree, module, name| {
-                children.ask(l.field(tree, module, |l| {
+            let qkv_inv = inverted(&mut children, ATTENTION, &names)?;
+            let o_inv = inverted(&mut children, ATTENTION, &["o_proj"])?;
+            let mlp_inv = inverted(&mut children, MLP, &["gate_proj", "up_proj"])?;
+            let down_inv = inverted(&mut children, MLP, &["down_proj"])?;
+            let mut scaled = |children: &mut Children, module, name| {
+                children.ask(l.field(module, |l| {
                     l.leaf(|l| {
                         let scale = combined(l, &[name])?[0];
                         Ok(Reader::ready(padded::<{ ScaleScalar::SIZE }>(
@@ -205,11 +184,11 @@ where
                     })
                 }))
             };
-            let o_scale = scaled(&mut children, "o_scale", ATTENTION, "o_proj")?;
-            let gate_scale = scaled(&mut children, "gate_scale", MLP, "gate_proj")?;
-            let up_scale = scaled(&mut children, "up_scale", MLP, "up_proj")?;
-            let down_scale = scaled(&mut children, "down_scale", MLP, "down_proj")?;
-            let qkv_scale = children.ask(l.field("qkv_scale", ATTENTION, |l| {
+            let o_scale = scaled(&mut children, ATTENTION, "o_proj")?;
+            let gate_scale = scaled(&mut children, MLP, "gate_proj")?;
+            let up_scale = scaled(&mut children, MLP, "up_proj")?;
+            let down_scale = scaled(&mut children, MLP, "down_proj")?;
+            let qkv_scale = children.ask(l.field(ATTENTION, |l| {
                 l.leaf(|l| {
                     let scales = combined(l, &names)?;
                     let heads: Vec<f32> = (0..QkvScaleElem::SIZE)
@@ -222,13 +201,12 @@ where
                     Ok(Reader::ready(heads.repeat(Chips::SIZE)))
                 })
             }))?;
-            let qkv_codes = children.ask(l.field("qkv_codes", ATTENTION, |l| {
+            let qkv_codes = children.ask(l.field(ATTENTION, |l| {
                 l.leaf(|l| {
                     let mut children = Children::default();
                     let read = QKV.map(|(name, out)| {
-                        children.ask(l.field(name, name, |l| {
-                            l.field("weight", "weight", |l| codes(l, out, HIDDEN))
-                        }))
+                        children
+                            .ask(l.field(name, |l| l.field("weight", |l| codes(l, out, HIDDEN))))
                     });
                     let read: Vec<_> = read.into_iter().collect::<Result<_, _>>()?;
                     let read = children.node(read.into_iter().collect::<Option<Vec<_>>>())?;
@@ -251,7 +229,7 @@ where
                                     .collect();
                                 slabs(&ordered, HIDDEN)
                             })
-                            .collect())
+                            .collect::<Vec<_>>())
                     }))
                 })
             }))?;
@@ -260,18 +238,18 @@ where
                 let (first, second) = rows.split_at(rows.len() / 2);
                 [first.to_vec(), second.to_vec()]
             };
-            let o_codes = children.ask(l.field("o_codes", ATTENTION, |l| {
+            let o_codes = children.ask(l.field(ATTENTION, |l| {
                 let shape = [HIDDEN, QueryWidth::SIZE];
                 l.leaf(|l| projection(l, "o_proj", shape, halves, QueryWidth::SIZE))
             }))?;
-            let mut widened = |children: &mut Children, tree, name| {
-                children.ask(l.field(tree, MLP, |l| {
+            let mut widened = |children: &mut Children, name| {
+                children.ask(l.field(MLP, |l| {
                     l.leaf(|l| projection(l, name, [INNER, HIDDEN], halves, HIDDEN))
                 }))
             };
-            let gate_codes = widened(&mut children, "gate_codes", "gate_proj")?;
-            let up_codes = widened(&mut children, "up_codes", "up_proj")?;
-            let down_codes = children.ask(l.field("down_codes", MLP, |l| {
+            let gate_codes = widened(&mut children, "gate_proj")?;
+            let up_codes = widened(&mut children, "up_proj")?;
+            let down_codes = children.ask(l.field(MLP, |l| {
                 l.leaf(|l| projection(l, "down_proj", [HIDDEN, INNER], columns, INNER / 2))
             }))?;
             let layers = || {
@@ -299,43 +277,23 @@ where
     }
 }
 
-impl<X: Memory, Stack: Load> Load for ForCausalLM<X, Stack>
-where
-    <X as Memory>::Tensor<bf16, Chips, m![Vocabulary, { Symbol<LocalHidden> }]>:
-        Target<Reader<Vec<bf16>>>,
-    RmsNorm<
-        Hidden,
-        F32<EPSILON>,
-        Chips,
-        Parameter<m![Hidden], Chips, X::Tensor<bf16, Chips, m![Hidden]>>,
-    >: Load,
-    Greedy<
-        Hidden,
-        Vocabulary,
-        Linear<
-            X::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
-            X::Tensor<f32, Chips, m![Vocabulary]>,
-        >,
-        Argmax<Vocabulary, Chips, X::Tensor<i32, Chips, m![Vocabulary]>>,
-    >: Load,
-{
+impl<Stack: Load> Load for ForCausalLM<host::Storage, Stack> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let embed_tokens =
-                children.ask(l.field("embed_tokens", "model.embed_tokens", |l| {
-                    l.field("weight", "weight", |l| {
-                        l.leaf(|l| {
-                            let table = embedding_table::<Vocabulary, Hidden>(l)?;
-                            Ok(Reader::new(move || {
-                                Ok(columns(&table.read()?.into_vec(), HIDDEN).concat())
-                            }))
-                        })
+            let embed_tokens = children.ask(l.field("model.embed_tokens", |l| {
+                l.field("weight", |l| {
+                    l.leaf(|l| {
+                        let table = embedding_table::<Vocabulary, Hidden>(l)?;
+                        Ok(Reader::new(move || {
+                            Ok(columns(&table.read()?.into_vec(), HIDDEN).concat())
+                        }))
                     })
-                }))?;
-            let layers = children.ask(l.layered("layers", "model.layers", Stack::load))?;
-            let norm = children.ask(l.field("norm", "model.norm", Load::load))?;
-            let lm_head = children.ask(l.field("lm_head", "lm_head", Load::load))?;
+                })
+            }))?;
+            let layers = children.ask(l.field("model.layers", |l| l.stacked(Stack::load)))?;
+            let norm = children.ask(l.field("model.norm", Load::load))?;
+            let lm_head = children.ask(l.field("lm_head", Load::load))?;
             let model = || {
                 Some(Self {
                     embed_tokens: embed_tokens?,
@@ -353,7 +311,7 @@ where
 mod tests {
     use super::*;
     use crate::checkpoint::{Checkpoint, Loader};
-    use crate::tensor::{Tensor, host};
+    use crate::tensor::Tensor;
     use furiosa_opt_kernels::models::decoder::mistral::nemo::DEPTH;
     use std::collections::BTreeMap;
 

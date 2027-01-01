@@ -318,7 +318,7 @@ fn video(config: &Value) -> Result<Statistics<LATENT_CHANNELS>, Refusal> {
     Statistics::read(config)
 }
 
-/// Checks the config beside the video decoder's weights.
+/// Checks the config beside the video decoder's parameters.
 fn video_source(config: &Value) -> Result<(), Refusal> {
     #[derive(Deserialize)]
     struct Source {
@@ -395,7 +395,7 @@ fn audio(config: &Value) -> Result<Statistics<32>, Refusal> {
     Statistics::read(config)
 }
 
-/// Checks the metadata beside the audio decoder's weights.
+/// Checks the metadata beside the audio decoder's parameters.
 fn audio_source(document: &Value) -> Result<(), Refusal> {
     #[derive(Deserialize)]
     struct Document {
@@ -451,7 +451,7 @@ pub(crate) struct Inputs {
 }
 
 /// Checks the pipeline index, each component's `config.json`, and the documents beside the video and
-/// audio weights.
+/// audio parameters.
 pub(crate) fn check(source: &Checkpoint) -> Result<Inputs, Error> {
     /// What `parse` takes from the document `name`.
     fn read<T>(
@@ -483,12 +483,12 @@ pub(crate) fn check(source: &Checkpoint) -> Result<Inputs, Error> {
     let layout = &inputs.layout;
     read(
         source,
-        &layout.video_vae.weights_name("config.json"),
+        &layout.video_vae.stored_name("config.json"),
         video_source,
     )?;
     read(
         source,
-        &layout.audio_vae.weights_name("metadata.json"),
+        &layout.audio_vae.stored_name("metadata.json"),
         audio_source,
     )?;
     Ok(inputs)
@@ -501,7 +501,7 @@ pub(crate) mod tests {
     use serde_json::json;
     use std::fmt::Debug;
 
-    /// Synthetic configuration values only: no weights, outputs or captured latent statistics.
+    /// Synthetic configuration values only: no parameters, outputs or captured latent statistics.
     pub(crate) fn documents() -> Checkpoint {
         let index = json!({
             "_class_name": "MiniMaxH3Pipeline",
@@ -785,9 +785,9 @@ pub(crate) mod tests {
         assert_eq!(video(&document).unwrap().mean[0], 0.12345678901234568);
     }
 
-    /// The published pipeline gives each component's weights under the folder that stores them.
+    /// The published pipeline gives each component's parameters under the folder that stores them.
     #[test]
-    fn reads_the_weights_at_their_stored_prefixes() {
+    fn reads_the_parameters_at_their_stored_prefixes() {
         let inputs = check(&documents()).unwrap();
         let layout = &inputs.layout;
         assert_eq!(layout.transformer.prefix, "transformer");
@@ -863,7 +863,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `subfolder` and `source_path` move where a component's documents and weights are read.
+    /// `subfolder` and `source_path` move where a component's documents and parameters are read.
     #[test]
     fn resolves_modular_folders_and_sources_without_renaming_tensors() {
         let mut checkpoint = documents();
@@ -888,7 +888,7 @@ pub(crate) mod tests {
         let inputs = check(&checkpoint).unwrap();
         assert_eq!(inputs.layout.video_vae.prefix, "video.weights");
         assert_eq!(inputs.layout.audio_vae.prefix, "audio_vae.weights");
-        // Metadata beside the wrapper does not stand in for the one beside the weights.
+        // Metadata beside the wrapper does not stand in for the one beside the parameters.
         rename(
             &mut checkpoint,
             "audio_vae/weights/metadata.json",

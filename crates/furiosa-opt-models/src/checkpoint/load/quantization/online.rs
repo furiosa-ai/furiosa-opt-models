@@ -1,4 +1,4 @@
-//! The E4M3 codes and row scales a load computes from a BF16 weight.
+//! The E4M3 codes and row scales a load computes from a BF16 parameter.
 
 use std::slice::ChunksExact;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::checkpoint::{Checkpoint, Children, Loader, Reader};
 /// How a load quantizes the projections a checkpoint stores in BF16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Online {
-    /// By one scale a weight, which the projections that serving frameworks fuse share.
+    /// By one scale a parameter, which the projections that serving frameworks fuse share.
     Tensor,
     /// By one scale an output row.
     Channel,
@@ -67,8 +67,8 @@ impl Online {
         magnitudes.fold(0.0, f32::max)
     }
 
-    /// The FP32 scale of each of a weight's `rows`, as frameworks quantize online: the largest
-    /// magnitude over 448 of the row, or of the tensor and the weights fused with it, `fused`.
+    /// The FP32 scale of each of a parameter's `rows`, as frameworks quantize online: the largest
+    /// magnitude over 448 of the row, or of the tensor and the ones fused with it, `fused`.
     fn scales(self, rows: ChunksExact<'_, f32>, fused: f32) -> Vec<f32> {
         match self {
             Self::Tensor => {
@@ -100,25 +100,25 @@ impl Online {
 impl Loader<'_> {
     /// Readers of the E4M3 codes and of the FP32 row scales of the `[Out, In]` projection here, neither
     /// of which holds the other's values: those the checkpoint stores, or those the load computes from
-    /// the BF16 weight it stores.
+    /// the BF16 parameter it stores.
     pub(super) fn quantized<In: AxisName, Out: AxisName>(
         &mut self,
     ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
         let Some(quantization) = self.quantization() else {
             let mut children = Children::default();
-            let codes = self.field("weight", "weight", stored::codes::<m![In], m![Out]>);
+            let codes = self.field("weight", stored::codes::<m![In], m![Out]>);
             let codes = children.ask(codes)?;
-            let scales = self.field("weight_scale", "weight_scale", stored::scales::<m![Out]>);
+            let scales = self.field("weight_scale", stored::scales::<m![Out]>);
             let scales = children.ask(scales)?;
             return children.node(codes.zip(scales));
         };
-        let weight = self.field("weight", "weight", |l| l.unquantized::<In, Out>())?;
+        let weight = self.field("weight", |l| l.unquantized::<In, Out>())?;
         let fused: Arc<[Reader<f32>]> = match quantization {
             Online::Tensor => self.fused()?.into(),
             Online::Channel => Arc::default(),
         };
         let read = move || {
-            // One sibling's values at a time, and none while the weight's own are held.
+            // One sibling's values at a time, and none while the parameter's own are held.
             let mut largest = 0.0f32;
             for sibling in &*fused {
                 largest = largest.max(sibling.read()?);
@@ -185,7 +185,7 @@ impl Loader<'_> {
 mod tests {
     use super::*;
     use crate::checkpoint::load::quantization::fp8::load_joined;
-    use crate::checkpoint::tree::{HostLeaf, Source, download, load, stage};
+    use crate::checkpoint::transfer::{Source, download, load, stage};
     use crate::checkpoint::{Checkpoint, Loader};
     use crate::tensor::{Dtype, host};
     use furiosa_opt_kernels::tensor::Chip;
@@ -249,9 +249,9 @@ mod tests {
         );
     }
 
-    /// A tensor scale covers the weights fused with it; a part of zeros keeps zero codes.
+    /// A tensor scale covers the parameters fused with it; a part of zeros keeps zero codes.
     #[test]
-    fn shares_a_tensor_scale_with_fused_weights() {
+    fn shares_a_tensor_scale_with_fused_parameters() {
         let (codes, scales) = quantize(Online::Tensor, &WEIGHT[..1], 448.0);
         assert_eq!(scales, [1.0]);
         let expected: Vec<f8e4m3> = WEIGHT[0]
@@ -267,7 +267,7 @@ mod tests {
         }
     }
 
-    /// A weight holding a value that is not finite has no scale.
+    /// A parameter holding a value that is not finite has no scale.
     #[test]
     fn refuses_values_that_are_not_finite() {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -312,7 +312,7 @@ mod tests {
         { Quantization::Fp8Channel },
     >;
 
-    /// A weight's codes and the FP32 bytes of its row scales.
+    /// A parameter's codes and the FP32 bytes of its row scales.
     type Held = (Vec<u8>, Vec<u8>);
 
     /// Qwen3-0.6B's checkpoint, fetched into the hub cache once.
@@ -336,9 +336,12 @@ mod tests {
         })
     }
 
-    fn bytes<D: MaterializableScalar, S: M + 'static>(tensor: &HostLeaf<D, Chip, S>) -> Vec<u8> {
+    fn bytes<D: MaterializableScalar, S: M + 'static>(tensor: &Source<D, Chip, S>) -> Vec<u8> {
         (0..tensor.layers().len())
-            .flat_map(|at| tensor.with_chips(at, |image| image.to_vec()))
+            .flat_map(|at| {
+                let image = tensor.layers()[at].with_chips::<m![1], _>(|image| image.to_vec());
+                image.unwrap().expect("host memory holds every layer")
+            })
             .collect()
     }
 
@@ -460,18 +463,13 @@ mod tests {
             assert_eq!(digests, expected, "{quantization}");
 
             let fused = Loader::new(&checkpoint).quantizing(Some(quantization));
-            let fused = fused.unwrap().field("", "model.layers.0.mlp", |l| {
+            let fused = fused.unwrap().field("model.layers.0.mlp", |l| {
                 l.strict(|l| {
                     l.ignore("down_proj");
                     let names = ["gate_proj", "up_proj"];
-                    load_joined::<
-                        Hidden,
-                        GateUp,
-                        Chip,
-                        Source<f8e4m3, Chip, m![GateUp, Hidden]>,
-                        Source<f32, Chip, m![GateUp, 1 # 8]>,
-                        2,
-                    >(l, names)
+                    load_joined::<Hidden, GateUp, Chip, m![GateUp, Hidden], m![GateUp, 1 # 8], 2>(
+                        l, names,
+                    )
                 })
             });
             let (codes, scales) = held(&fused.unwrap(), device);

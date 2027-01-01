@@ -12,7 +12,7 @@
 
 use super::Metadata;
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, tree};
+use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, transfer};
 use crate::models::packed::ArrayPack;
 use crate::models::{Parameters, parameters};
 use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
@@ -203,7 +203,7 @@ impl LoraConfig {
     fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
         const LAYERS: &str = "base_model.model.model.layers";
         let source = Self::scale(checkpoint)?;
-        Loader::new(&source).strict(|l| l.field("layers", LAYERS, Load::load))
+        Loader::new(&source).strict(|l| l.field(LAYERS, Load::load))
     }
 }
 
@@ -246,9 +246,13 @@ impl parameters::Ops {
         T::In<host::Dram>: Send + Sync + 'static,
     {
         Self {
-            stage: |checkpoint, _| Ok(Box::new(tree::stage::<T>(&LoraConfig::load(checkpoint)?)?)),
+            stage: |checkpoint, _| {
+                Ok(Box::new(transfer::stage::<T>(&LoraConfig::load(
+                    checkpoint,
+                )?)?))
+            },
             load: |checkpoint, _, device| {
-                let loaded = tree::load::<T>(&LoraConfig::load(checkpoint)?, device)?;
+                let loaded = transfer::load::<T>(&LoraConfig::load(checkpoint)?, device)?;
                 Ok(Box::new((loaded, Arc::new(()))))
             },
             update: None,

@@ -1,20 +1,19 @@
 //! [`Load`] implementations for kernel trees.
 //!
 //! - A tree whose children load themselves is [`Build`]. One marked `#[transfer(manual)]` is
-//!   implemented here, as [`Loader::rename`] of its derived `build` when only names differ.
-//! - A leaf the checkpoint stores in another form is [`Loader::leaf`] of a parser of one layer.
-//!   [`Target`] says how the leaf, or a tree that wraps it, takes what the parser reads.
-//! - `modules` loads the modules any model may use, `quantization` the quantized weights they hold,
-//!   and `models` the trees and leaves of one model.
+//!   implemented here, as [`Loader::tree`] of its derived `build` when only names differ.
+//! - A leaf the checkpoint stores in another form is [`Loader::leaf`] of a parser of one layer, which
+//!   returns its [`Image`]; leaves that share one parse are [`Loader::pair`] or [`Loader::several`].
+//! - `modules` loads the modules any model may use, `quantization` the quantized parameters they
+//!   hold, and `models` the trees and leaves of one model.
 
-use super::{Load, Loader, Reader};
+use super::transfer::{Layer, Source};
+use super::{Load, Loader, Reader, TensorView};
 use crate::Error;
-use crate::checkpoint::codec::TensorView;
-use crate::checkpoint::tree::Source;
 use crate::tensor::Dtype;
 use furiosa_opt_kernels::tensor::memory::Build;
-use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{HostBuffer, HostTensor, M, Mapping, MaterializableScalar};
+use std::marker::PhantomData;
 
 mod models;
 mod modules;
@@ -22,70 +21,124 @@ pub(crate) mod quantization;
 
 impl<T: for<'a> Build<Loader<'a>>> Load for T {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(T::build)
+        loader.tree(&[], T::build)
     }
 }
 
-impl<D: MaterializableScalar> Reader<Vec<D>> {
-    fn host<E: M + 'static>(self) -> Reader<HostTensor<D, E>> {
-        self.map(HostTensor::from_vec)
-    }
-
-    fn replicated<C: M, E: M + 'static>(self) -> Reader<HostTensor<D, E>> {
-        self.map(|values| HostTensor::from_vec(values.repeat(C::SIZE)))
-    }
-
-    /// The bytes of a layer whose order these values are already in.
-    fn bytes(self) -> Reader<HostBuffer> {
-        self.map(|values| D::to_buf(&values).into())
+/// The checkpoint stores the axes of a layer as `Element` orders them.
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
+    for Source<D, Chip, Element>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.leaf(|l| {
+            let element = Self::layer();
+            let layout = Chip::to_value().pair(element.clone());
+            l.image::<D>(element, layout)
+        })
     }
 }
 
-impl<D: MaterializableScalar, E: M + 'static> Reader<HostTensor<D, E>> {
-    /// The bytes of one layer of a leaf of `Element` cells on each chip of `Chip`, in turn.
-    fn image<Chip: M + 'static, Element: M + 'static>(self) -> Reader<HostBuffer> {
-        let layout = Chip::to_value().pair(Source::<D, Chip, Element>::layer());
-        self.map(move |host| TensorView::lay_out(host, &layout))
-    }
+/// A read of one layer of the leaf `Source<D, Chip, Element>`: the bytes of each chip of `Chip` in
+/// turn, as the kernel lays them out.
+struct Image<D, Chip, Element> {
+    read: Reader<HostBuffer>,
+    leaf: PhantomData<fn() -> (D, Chip, Element)>,
 }
 
-/// What the parse of a leaf returned for each of its layers, `None` for one an update lacks.
-pub(super) struct Layers<V> {
-    parsed: Vec<Option<V>>,
-    /// The tie of the leaf, if fields tied to it share its weight.
-    tie: Option<u64>,
-}
-
-impl<V> Layers<V> {
-    /// These layers with `change` applied to what each parse returned.
-    fn map<U>(self, change: impl Fn(V) -> U) -> Layers<U> {
-        let parsed = self.parsed.into_iter();
-        Layers {
-            parsed: parsed.map(|layer| layer.map(&change)).collect(),
-            tie: self.tie,
+impl<D, Chip, Element> From<Reader<HostBuffer>> for Image<D, Chip, Element> {
+    fn from(read: Reader<HostBuffer>) -> Self {
+        Self {
+            read,
+            leaf: PhantomData,
         }
     }
 }
 
-/// A leaf of any memory, or a tree that wraps leaves, that takes layers parsed as `V`.
-pub(super) trait Target<V>: Sized {
-    /// The layers each leaf holds, if it is a stack's.
-    fn depth() -> Option<usize>;
+/// Values already in the order of the layer.
+impl<D: MaterializableScalar, Chip, Element> From<Reader<Vec<D>>> for Image<D, Chip, Element> {
+    fn from(values: Reader<Vec<D>>) -> Self {
+        values
+            .map(|values| HostBuffer::from(D::to_buf(&values)))
+            .into()
+    }
+}
 
-    fn fill(layers: Layers<V>) -> Self;
+/// Values in the order of `Given`, which names the axes of the layer.
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static, Given: M + 'static>
+    From<Reader<HostTensor<D, Given>>> for Image<D, Chip, Element>
+{
+    fn from(host: Reader<HostTensor<D, Given>>) -> Self {
+        let layout = Chip::to_value().pair(Source::<D, Chip, Element>::layer());
+        host.map(move |host| TensorView::lay_out(host, &layout))
+            .into()
+    }
 }
 
 impl Loader<'_> {
     /// The leaf at the current name, each of whose layers `parse` reads.
-    fn leaf<V, T: Target<V>>(
+    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static, V: Into<Image<D, C, S>>>(
         &mut self,
         parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<T, Error> {
+    ) -> Result<Source<D, C, S>, Error> {
         self.strict(|l| {
             l.compare()?;
-            let parsed = l.layers(T::depth(), parse)?;
+            let layers = l.layers(Source::<D, C, S>::depth(), parse)?;
             let tie = l.tie();
-            Ok(T::fill(Layers { parsed, tie }))
+            Ok(Source::parsed(layers, tie))
+        })
+    }
+
+    /// Two leaves that each take a part of one parse, so neither is tied by its name.
+    fn pair<D, C, S, V, E, B, T, W>(
+        &mut self,
+        parse: impl FnMut(&mut Loader<'_>) -> Result<(V, W), Error>,
+    ) -> Result<(Source<D, C, S>, Source<E, B, T>), Error>
+    where
+        D: MaterializableScalar,
+        C: M + 'static,
+        S: M + 'static,
+        V: Into<Image<D, C, S>>,
+        E: MaterializableScalar,
+        B: M + 'static,
+        T: M + 'static,
+        W: Into<Image<E, B, T>>,
+    {
+        let layers = self.joint(Source::<D, C, S>::depth(), parse)?;
+        let (first, second): (Vec<_>, Vec<_>) = layers.into_iter().map(Option::unzip).unzip();
+        Ok((Source::parsed(first, None), Source::parsed(second, None)))
+    }
+
+    /// [`Self::pair`] of `N` leaves of one type.
+    fn several<D, C, S, V, const N: usize>(
+        &mut self,
+        parse: impl FnMut(&mut Loader<'_>) -> Result<[V; N], Error>,
+    ) -> Result<[Source<D, C, S>; N], Error>
+    where
+        D: MaterializableScalar,
+        C: M + 'static,
+        S: M + 'static,
+        V: Into<Image<D, C, S>>,
+    {
+        let layers = self.joint(Source::<D, C, S>::depth(), parse)?;
+        let mut parts = [const { Vec::new() }; N];
+        for layer in layers {
+            let layer = layer.map_or([const { None }; N], |layer| layer.map(Some));
+            for (part, layer) in parts.iter_mut().zip(layer) {
+                part.push(layer);
+            }
+        }
+        Ok(parts.map(|part| Source::parsed(part, None)))
+    }
+
+    /// What `parse` reads for each of the `depth` layers that several leaves take a part of.
+    fn joint<V>(
+        &mut self,
+        depth: Option<usize>,
+        parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+    ) -> Result<Vec<Option<V>>, Error> {
+        self.strict(|l| {
+            l.compare()?;
+            l.layers(depth, parse)
         })
     }
 
@@ -103,114 +156,26 @@ impl Loader<'_> {
     }
 
     /// A leaf the checkpoint does not store, which `build` derives; an update leaves it out.
-    fn constant<V: Clone, T: Target<V>>(
+    fn constant<
+        D: MaterializableScalar,
+        C: M + 'static,
+        S: M + 'static,
+        V: Into<Image<D, C, S>>,
+    >(
         &mut self,
         build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<T, Error> {
+    ) -> Result<Source<D, C, S>, Error> {
         self.strict(|l| {
-            let value = match l.is_optional() {
-                true => None,
-                false => Some(build(l)?),
+            let layer = match l.is_optional() {
+                true => Layer::Absent,
+                false => Layer::Stored(build(l)?.into().read),
             };
-            let parsed = vec![value; T::depth().unwrap_or(1)];
-            Ok(T::fill(Layers { parsed, tie: None }))
+            let depth = Source::<D, C, S>::depth().unwrap_or(1);
+            Ok(Source::new(vec![layer; depth], None))
         })
     }
-}
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<Reader<HostBuffer>>
-    for Source<D, C, S>
-{
-    fn depth() -> Option<usize> {
-        Self::depth()
-    }
-
-    fn fill(layers: Layers<Reader<HostBuffer>>) -> Self {
-        Self::new(layers.parsed).tied(layers.tie)
-    }
-}
-
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<Reader<Vec<D>>>
-    for Source<D, C, S>
-{
-    fn depth() -> Option<usize> {
-        Self::depth()
-    }
-
-    fn fill(layers: Layers<Reader<Vec<D>>>) -> Self {
-        Self::fill(layers.map(|values| values.bytes()))
-    }
-}
-
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
-    Target<Reader<HostTensor<D, E>>> for Source<D, C, S>
-{
-    fn depth() -> Option<usize> {
-        Self::depth()
-    }
-
-    fn fill(layers: Layers<Reader<HostTensor<D, E>>>) -> Self {
-        Self::fill(layers.map(|host| host.image::<C, S>()))
-    }
-}
-
-/// Leaves that each take a part of one parse, so none of them is tied by its name.
-impl<V, W, A: Target<V>, B: Target<W>> Target<(V, W)> for (A, B) {
-    fn depth() -> Option<usize> {
-        A::depth()
-    }
-
-    fn fill(layers: Layers<(V, W)>) -> Self {
-        let parts = layers.parsed.into_iter().map(Option::unzip);
-        let (first, second) = parts.unzip();
-        let first = Layers {
-            parsed: first,
-            tie: None,
-        };
-        let second = Layers {
-            parsed: second,
-            tie: None,
-        };
-        (A::fill(first), B::fill(second))
-    }
-}
-
-impl<U, V, W, A: Target<U>, B: Target<V>, C: Target<W>> Target<(U, V, W)> for (A, B, C) {
-    fn depth() -> Option<usize> {
-        A::depth()
-    }
-
-    fn fill(layers: Layers<(U, V, W)>) -> Self {
-        let nested = layers.map(|(first, second, third)| ((first, second), third));
-        let ((first, second), third) = <((A, B), C)>::fill(nested);
-        (first, second, third)
-    }
-}
-
-impl<const BITS: usize, E: M + 'static> Target<Reader<HostTensor<f32, E>>> for F32<BITS> {
-    fn depth() -> Option<usize> {
-        None
-    }
-
-    fn fill(_: Layers<Reader<HostTensor<f32, E>>>) -> Self {
-        Self
-    }
-}
-
-/// The checkpoint stores the axes of a layer as `Element` orders them.
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
-    for Source<D, Chip, Element>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.leaf(|l| {
-            let element = Self::layer();
-            let layout = Chip::to_value().pair(element.clone());
-            l.image::<D>(element, layout)
-        })
-    }
-}
-
-impl Loader<'_> {
+    /// A reader of the tensor at the current name, whose axes `S` names whole, in the order of `E`.
     pub(crate) fn host<D: MaterializableScalar, S: M, E: M + 'static>(
         &mut self,
     ) -> Result<Reader<HostTensor<D, E>>, Error> {
@@ -219,13 +184,14 @@ impl Loader<'_> {
         Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
     }
 
-    pub(super) fn image<D: MaterializableScalar>(
+    /// A reader of the values at the current name, a tensor's or the one the config gives, as
+    /// `layout` orders the axes of `element`.
+    fn image<D: MaterializableScalar>(
         &mut self,
         element: Mapping,
         layout: Mapping,
     ) -> Result<Reader<HostBuffer>, Error> {
-        if let Some(key) = self.config_key().map(str::to_owned) {
-            let (name, value) = self.config_number(&key)?;
+        if let Some((name, value)) = self.config_number()? {
             let shape: Vec<usize> = TensorView::stored_axes(&element)
                 .iter()
                 .map(|axis| axis.size)
@@ -245,6 +211,27 @@ impl Loader<'_> {
     }
 }
 
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Source<D, Chip, Element> {
+    /// The leaf of the layers a parse returned, `None` for one an update lacks.
+    fn parsed(layers: Vec<Option<impl Into<Image<D, Chip, Element>>>>, tie: Option<u64>) -> Self {
+        let layers = layers.into_iter().map(|layer| match layer {
+            Some(image) => Layer::Stored(image.into().read),
+            None => Layer::Absent,
+        });
+        Self::new(layers.collect(), tie)
+    }
+}
+
+impl<D: MaterializableScalar> Reader<Vec<D>> {
+    fn host<E: M + 'static>(self) -> Reader<HostTensor<D, E>> {
+        self.map(HostTensor::from_vec)
+    }
+
+    fn replicated<C: M, E: M + 'static>(self) -> Reader<HostTensor<D, E>> {
+        self.map(|values| HostTensor::from_vec(values.repeat(C::SIZE)))
+    }
+}
+
 /// Each of `values` in the first of `LANES` elements, zeros in the others.
 fn padded<const LANES: usize>(values: impl IntoIterator<Item = f32>) -> Vec<f32> {
     let lanes = |value| {
@@ -257,14 +244,14 @@ fn padded<const LANES: usize>(values: impl IntoIterator<Item = f32>) -> Vec<f32>
 
 #[cfg(test)]
 mod test {
-    use super::Source;
+    use super::{Layer, Source};
     use furiosa_opt_std::prelude::*;
 
     /// What a leaf of one layer reads from its checkpoint, every chip's values in turn.
     pub(super) fn values<D: MaterializableScalar, C: M + 'static, E: M + 'static>(
         leaf: &Source<D, C, E>,
     ) -> Vec<D> {
-        let [Some(read)] = leaf.layers() else {
+        let [Layer::Stored(read)] = leaf.layers() else {
             panic!("a full load of one layer reads one image");
         };
         let host: HostTensor<D, m![{ C }, { E }]> = read.read().unwrap().try_into().unwrap();
@@ -274,7 +261,7 @@ mod test {
 
 #[cfg(test)]
 mod tests {
-    use crate::checkpoint::tree::{HostLeaf, stage};
+    use crate::checkpoint::transfer::{Source, stage};
     use crate::checkpoint::{Checkpoint, Load, Loader, Transfer};
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::diffusion::minimax_h3::text_encoder::Sharded;
@@ -361,14 +348,15 @@ mod tests {
 
         fn leaf<D: MaterializableScalar, C: M + 'static, E: M + 'static>(
             &mut self,
-            from: &'a HostLeaf<D, C, E>,
-        ) -> Result<HostLeaf<D, C, E>, Infallible> {
-            for at in 0..from.layers().len() {
-                from.with_chips(at, |bytes| {
+            from: &'a Source<D, C, E>,
+        ) -> Result<Source<D, C, E>, Infallible> {
+            for layer in from.layers() {
+                let folded = layer.with_chips::<C, _>(|bytes| {
                     self.0 = bytes.iter().fold(self.0, |hash, &byte| {
                         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
                     });
                 });
+                folded.unwrap().expect("host memory holds every layer");
             }
             Ok(from.clone())
         }

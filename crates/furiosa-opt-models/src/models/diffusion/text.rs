@@ -2,9 +2,7 @@
 
 use super::{occupied, replicate};
 use crate::checkpoint::config::diffusion::minimax_h3::TextEncoder;
-use crate::checkpoint::tree::{
-    borrow, download, overwrite, replace, replace_host, share_host, upload,
-};
+use crate::checkpoint::transfer::{borrow, download, overwrite, replace, restage, share, upload};
 use crate::models::forward;
 use crate::tensor::block_on;
 use crate::{Error, host};
@@ -131,10 +129,7 @@ impl Encoder {
             .iter()
             .enumerate()
             .map(|(offset, layer)| {
-                replace_host::<text_encoder::Layer>(
-                    layer,
-                    &delta.layers[self.resident.len() + offset],
-                )
+                restage::<text_encoder::Layer>(layer, &delta.layers[self.resident.len() + offset])
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
@@ -157,7 +152,7 @@ impl Encoder {
         }
         let resident = self.resident.len();
         for (offset, layer) in self.streamed.iter_mut().enumerate() {
-            *layer = replace_host::<text_encoder::Layer>(layer, &delta.layers[resident + offset])?;
+            *layer = restage::<text_encoder::Layer>(layer, &delta.layers[resident + offset])?;
         }
         Ok(())
     }
@@ -172,7 +167,7 @@ impl Encoder {
         for layer in &self.resident {
             layers.push(download::<text_encoder::Layer>(layer, device)?);
         }
-        layers.extend(self.streamed.iter().map(share_host::<text_encoder::Layer>));
+        layers.extend(self.streamed.iter().map(share::<text_encoder::Layer>));
         Ok(Backbone {
             embed_tokens: embedding,
             layers: layers

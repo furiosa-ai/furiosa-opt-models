@@ -2,44 +2,44 @@
 //! JSON documents, [`configs`], with its mapped tensors, [`tensors`].
 //!
 //! - [`configs`] reads documents under the names a Hugging Face repository gives their files, as
-//!   they are, and opens no weight file; [`tensors`] maps weights and reads no config.
+//!   they are, and opens no file of tensors; [`tensors`] maps those and reads no config.
 //! - A model's folder holds `config.json` or `adapter_config.json`, `tokenizer.json`, and the files
 //!   its `model.safetensors.index.json` names, else its `.safetensors` files.
 //! - A pipeline's folder holds `model_index.json` and a folder per component, nested or not, each
-//!   with its `config.json`, `metadata.json` and weights: a tensor's name is its folder's path,
+//!   with its `config.json`, `metadata.json` and tensors: a tensor's name is its folder's path,
 //!   dotted, then its own (`video_vae.source.decoder..`).
 //!
-//! Inside the crate, this module also loads weight trees from a checkpoint:
+//! Inside the crate, this module also loads trees of parameters from a checkpoint:
 //!
 //! - [`Load`] parses a [`Checkpoint`] into a tree in [`host::Storage`], or one of tensors alone into
 //!   an update, whose tree lacks the leaves they leave out, without a device. It checks names, dtypes
 //!   and shapes and copies no parameter bytes: a leaf holds a [`Reader`] of them.
 //! - Of the values, a parse reads the scales of one element and compares a stored copy of a tied
-//!   weight. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
-//! - [`tree`] moves trees between `host::Storage`, [`host::Dram`], `Dram` and `&Dram`. It converts,
+//!   parameter. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
+//! - [`transfer`] moves trees between `host::Storage`, [`host::Dram`] and a device. It converts,
 //!   quantizes, splits and packs a leaf when it moves it, so a load onto a device holds the host
 //!   copies of one layer of one leaf at a time.
 
 mod loader;
-mod tuple;
 
-pub(crate) mod codec;
 pub(crate) mod config;
 pub(crate) mod load;
 pub(crate) mod pipeline;
-pub(crate) mod tree;
+pub(crate) mod transfer;
 
 pub(crate) use furiosa_opt_kernels::tensor::memory::Transfer;
 pub(crate) use furiosa_opt_kernels::tensor::quantization::Quantization;
-pub(crate) use loader::{Loader, Reader};
+pub(crate) use loader::{Children, Loader, Reader, TensorView, positive, split};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
+use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use furiosa_opt_kernels::tensor::memory::Child;
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 use serde_json::Value;
@@ -79,7 +79,7 @@ impl Checkpoint {
 }
 
 /// The JSON documents of a model's or a pipeline's directory `dir` by their paths in it, those it
-/// lacks left out; opens no weight file.
+/// lacks left out; opens no file of tensors.
 ///
 /// - A model's are `config.json`, `adapter_config.json` and `tokenizer.json`.
 /// - A pipeline's are `model_index.json` and each folder's `config.json` and `metadata.json`.
@@ -130,7 +130,7 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
     };
     let mut tensors = BTreeMap::new();
     for (place, prefix) in places {
-        // A hub snapshot may also hold the indexed weights under another layout, which Transformers
+        // A hub snapshot may also hold the indexed tensors under another layout, which Transformers
         // does not read (`consolidated.safetensors`).
         let index = place.join("model.safetensors.index.json");
         // The files the index names, each inside the checkpoint, else all the folder holds.
@@ -209,53 +209,6 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
         }
     }
     Ok(tensors)
-}
-
-/// The JSON document at `path`, if there is a file.
-fn parse(path: &Path) -> Result<Option<Value>, Error> {
-    match fs::read(path) {
-        Ok(bytes) => parse_json(&bytes)
-            .map(Some)
-            .map_err(|error| Error::InvalidData {
-                name: path.display().to_string(),
-                reason: error.to_string(),
-            }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// The folders below a pipeline's directory `dir`, hidden ones left out, by their paths in it with
-/// `/` between names; none for a model's directory.
-fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
-    fn below(place: &Path, prefix: &str) -> Result<Vec<String>, Error> {
-        let mut entries = fs::read_dir(place)?
-            .map(|entry| Ok(entry?.path()))
-            .collect::<io::Result<Vec<PathBuf>>>()?;
-        entries.sort();
-        let hidden = |path: &PathBuf| {
-            path.file_name()
-                .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."))
-        };
-        entries.retain(|path| path.is_dir() && !hidden(path));
-        let nested = entries.iter().map(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| Error::InvalidData {
-                    name: path.display().to_string(),
-                    reason: "a name not in UTF-8".into(),
-                })?;
-            let folder = format!("{prefix}{name}");
-            let below = below(path, &format!("{folder}/"))?;
-            Ok([vec![folder], below].concat())
-        });
-        Ok(nested.collect::<Result<Vec<_>, Error>>()?.concat())
-    }
-    match dir.join(pipeline::INDEX).try_exists()? {
-        true => below(dir, "").map(Some),
-        false => Ok(None),
-    }
 }
 
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare
@@ -390,34 +343,86 @@ pub(crate) trait Load: Sized {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error>;
 }
 
-/// The reads of one node's children, in visit order. A non-`Missing` error ends traversal;
-/// otherwise every missing checkpoint name across all children is reported together.
-#[derive(Default)]
-pub(crate) struct Children {
-    missing: Vec<String>,
-    /// The error that ended the traversal of a tree its [`Loader`] builds.
-    failed: Option<Error>,
+impl<T: Load, const N: usize> Load for [T; N] {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let mut children = Children::default();
+            let built = (0..N)
+                .map(|index| children.ask(l.field(&index.to_string(), T::load)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let built = children.node(built.into_iter().collect::<Option<Vec<T>>>())?;
+            Ok(built.try_into().ok().expect("one element per index"))
+        })
+    }
 }
 
-impl Children {
-    /// Records missing names from `read` and returns `Ok(None)`, or propagates any other error.
-    pub(crate) fn ask<T>(&mut self, read: Result<T, Error>) -> Result<Option<T>, Error> {
-        match read {
-            Ok(value) => Ok(Some(value)),
-            Err(Error::Missing(names)) => {
-                self.missing.extend(names);
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+/// Both load under the pair's own name.
+impl<A: Load, B: Load> Load for (A, B) {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(&[], |l| {
+            let first = Child::<A>::child(l, "");
+            let second = Child::<B>::child(l, "");
+            first.zip(second)
+        })
     }
+}
 
-    /// Returns the assembled node or `Missing` containing every absent name recorded.
-    pub(crate) fn node<T>(self, node: Option<T>) -> Result<T, Error> {
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
-        node.ok_or_else(|| Error::missing(self.missing))
+impl Load for () {
+    fn load(_: &mut Loader<'_>) -> Result<Self, Error> {
+        Ok(())
+    }
+}
+
+impl<T: ?Sized> Load for PhantomData<T> {
+    fn load(_: &mut Loader<'_>) -> Result<Self, Error> {
+        Ok(PhantomData)
+    }
+}
+
+/// The JSON document at `path`, if there is a file.
+fn parse(path: &Path) -> Result<Option<Value>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => parse_json(&bytes)
+            .map(Some)
+            .map_err(|error| Error::InvalidData {
+                name: path.display().to_string(),
+                reason: error.to_string(),
+            }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The folders below a pipeline's directory `dir`, hidden ones left out, by their paths in it with
+/// `/` between names; none for a model's directory.
+fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
+    fn below(place: &Path, prefix: &str) -> Result<Vec<String>, Error> {
+        let mut entries = fs::read_dir(place)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<io::Result<Vec<PathBuf>>>()?;
+        entries.sort();
+        let hidden = |path: &PathBuf| {
+            path.file_name()
+                .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."))
+        };
+        entries.retain(|path| path.is_dir() && !hidden(path));
+        let nested = entries.iter().map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::InvalidData {
+                    name: path.display().to_string(),
+                    reason: "a name not in UTF-8".into(),
+                })?;
+            let folder = format!("{prefix}{name}");
+            let below = below(path, &format!("{folder}/"))?;
+            Ok([vec![folder], below].concat())
+        });
+        Ok(nested.collect::<Result<Vec<_>, Error>>()?.concat())
+    }
+    match dir.join(pipeline::INDEX).try_exists()? {
+        true => below(dir, "").map(Some),
+        false => Ok(None),
     }
 }
 
@@ -440,7 +445,7 @@ mod tests {
     }
 
     /// A model's directory gives the documents it holds under their file names, infinite floats
-    /// included, without its weights' index or any file no load reads.
+    /// included, without its tensors' index or any file no load reads.
     #[test]
     fn reads_the_documents_of_a_model() -> Result<(), Error> {
         let folder = tempfile::tempdir()?;

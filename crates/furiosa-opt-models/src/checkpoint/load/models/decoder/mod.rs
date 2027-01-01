@@ -21,7 +21,7 @@ fn interleaved<A: Load, B: Load, const M: usize, const N: usize>(
         let layers = (positions.iter())
             .map(|position| {
                 let segment = position.to_string();
-                children.ask(loader.field(&segment, &segment, T::load))
+                children.ask(loader.field(&segment, T::load))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let layers = children.node(layers.into_iter().collect::<Option<Vec<T>>>())?;

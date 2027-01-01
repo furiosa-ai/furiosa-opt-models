@@ -1,7 +1,7 @@
 //! The parameters of a root in the memory they lie in, their type erased, and when they take an
 //! update.
 
-use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Transfer, tree};
+use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Transfer, transfer};
 use crate::{Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
@@ -73,22 +73,22 @@ impl Ops {
         }
         Self {
             stage: |checkpoint, opening| {
-                let staged = tree::stage::<M>(&stored(checkpoint, opening)?)?;
+                let staged = transfer::stage::<M>(&stored(checkpoint, opening)?)?;
                 Ok(Box::new(staged))
             },
             load: |checkpoint, opening, device| {
                 let constants = C::place(device)?;
-                let loaded = tree::load::<M>(&stored(checkpoint, opening)?, device)?;
+                let loaded = transfer::load::<M>(&stored(checkpoint, opening)?, device)?;
                 Ok(Box::new((loaded, Arc::new(constants))))
             },
             upload: |staged, _, device| {
                 let constants = C::place(device)?;
-                let loaded = tree::upload::<M>(typed(staged), device)?;
+                let loaded = transfer::upload::<M>(typed(staged), device)?;
                 Ok(Box::new((loaded, Arc::new(constants))))
             },
             download: |parameters, device| {
                 let (loaded, _) = typed::<(M, Arc<C>)>(parameters);
-                Ok(Box::new(tree::download::<M>(loaded, device)?))
+                Ok(Box::new(transfer::download::<M>(loaded, device)?))
             },
             update: Some((
                 |updates, opening| {
@@ -98,19 +98,19 @@ impl Ops {
                     Ok(Box::new(delta))
                 },
                 |staged, delta| {
-                    let staged = tree::replace_host::<M>(typed(staged), typed(delta))?;
+                    let staged = transfer::restage::<M>(typed(staged), typed(delta))?;
                     Ok(Box::new(staged))
                 },
                 |parameters, delta, device| {
                     let (loaded, constants) = typed::<(M, Arc<C>)>(parameters);
-                    let loaded = tree::replace::<M>(loaded, typed(delta), device)?;
+                    let loaded = transfer::replace::<M>(loaded, typed(delta), device)?;
                     Ok(Box::new((loaded, Arc::clone(constants))))
                 },
                 |parameters, delta, device| {
                     let Some((loaded, _)) = parameters.downcast_mut::<(M, Arc<C>)>() else {
                         unreachable!("a model's parameters keep their type")
                     };
-                    tree::overwrite::<M>(loaded, typed(delta), device)
+                    transfer::overwrite::<M>(loaded, typed(delta), device)
                 },
             )),
         }
