@@ -118,7 +118,6 @@ def test_remote_prefill_matches_local_decode(
     assert actual["output_ids"] == expected[0]
 
 
-@pytest.mark.feature("Disaggregation retraction and resume")
 def test_retracted_decode_resumes_from_remote_prefill(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
@@ -202,7 +201,6 @@ def test_retracted_decode_resumes_from_remote_prefill(
     assert answer.get("output_ids") == expected
 
 
-@pytest.mark.feature("Disaggregated prefill (Mooncake TCP)")
 def test_mooncake_role_switch_releases_and_rebinds_staging(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
@@ -280,7 +278,6 @@ def test_mooncake_role_switch_releases_and_rebinds_staging(
     assert actual == expected
 
 
-@pytest.mark.feature("SGLang hierarchical cache")
 def test_remote_prefill_can_reload_from_the_decode_host_tier(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
@@ -370,7 +367,7 @@ def test_remote_prefill_can_reload_from_the_decode_host_tier(
     assert restored["output_ids"] == expected
 
 
-@pytest.mark.feature("Speculative decoding (draft model)")
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 @pytest.mark.parametrize("backend", ["nixl", "mooncake"])
 def test_standalone_draft_decodes_remote_prefill(
     backend: str, tmp_path_factory: pytest.TempPathFactory
