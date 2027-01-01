@@ -1,4 +1,2 @@
-src/modules/attention/dot_product/mod.rs: const FLASH: Flash x4
-src/modules/attention/dot_product/mod.rs: const STRATEGY: Strategy x2
 src/modules/attention/dot_product/paged.rs: FnMut
 src/modules/attention/dot_product/paged.rs: boundary x2

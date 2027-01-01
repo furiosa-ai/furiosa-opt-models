@@ -16,67 +16,8 @@ mod rows;
 
 axes![Group = 6, Timestep = 2, Modality = 3];
 
-/// A modality's span: `LIVE` rows of tokens, then pad rows up to `ROWS`, a whole number of 16-row
-/// tiles.
-#[derive(Clone, Copy, Debug, DeviceSend)]
-pub struct Span<const LIVE: usize, const ROWS: usize>;
-
-impl<const LIVE: usize, const ROWS: usize> AxisName for Span<LIVE, ROWS> {
-    const NAME: Ident = Ident::new("Span");
-
-    const SIZE: usize = {
-        assert!(LIVE <= ROWS && ROWS.is_multiple_of(16));
-        ROWS
-    };
-}
-
 /// BF16 rows in HBM, a copy or a part on each chip of `Chips`.
 pub type Rows<R, W, Chips = m![1]> = HbmTensor<bf16, Chips, m![R, W]>;
-
-type SpanRows<const LIVE: usize, const ROWS: usize> = Symbol<Span<LIVE, ROWS>>;
-
-impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
-    /// Writes the rows of `span` as rows `at..` of `packed`.
-    #[inline(always)]
-    pub(crate) fn write<R: AxisName, W: AxisName, Chips: M>(
-        device: &mut Device,
-        span: &Rows<Span<LIVE, ROWS>, W, Chips>,
-        packed: &mut Rows<R, W, Chips>,
-        at: usize,
-    ) {
-        let rows = view::tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) #{!} R, W], _>(
-            packed.view_mut(),
-            at,
-        );
-        // The tile's rows are the span's in order; only the row axis is renamed.
-        let rows = view::relabel::<
-            HbmTensorViewMut<_, Chips, m![{ SpanRows<LIVE, ROWS> } #{!} R, W]>,
-            _,
-        >(rows);
-        contramap::<_, { Transport::Tdma }, (), _>(device, (span.view(), rows));
-    }
-}
-
-impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
-    /// The span's rows from row `at` of `packed`.
-    #[inline(always)]
-    pub(crate) fn read<R: AxisName, W: AxisName, Chips: M>(
-        device: &mut Device,
-        packed: &Rows<R, W, Chips>,
-        at: usize,
-    ) -> Rows<Span<LIVE, ROWS>, W, Chips> {
-        let rows = view::tile::<m![R], ROWS, m![R = ({ SpanRows<LIVE, ROWS> }) # R, W], _>(
-            packed.view(),
-            at,
-        );
-        // The tile's rows are the span's in order; only the row axis is renamed.
-        let rows =
-            view::relabel::<HbmTensorView<_, Chips, m![{ SpanRows<LIVE, ROWS> } # R, W]>, _>(rows);
-        let mut span = hbm();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (rows, span.view_mut()));
-        span
-    }
-}
 
 /// The live rows alone: the timesteps of a step out of a time embedding over a whole strip of rows.
 impl<R: AxisName, W: AxisName, Chips: M> Reshape<HbmTensor<f32, Chips, m![Timestep, W]>>

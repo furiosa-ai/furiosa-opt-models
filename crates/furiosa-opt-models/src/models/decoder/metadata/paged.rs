@@ -921,19 +921,18 @@ mod tests {
     use crate::models::Constants;
     use crate::models::arrays::{Array, Place};
     use furiosa_opt_kernels::Module;
-    use furiosa_opt_kernels::models::decoder::gqa::{Cache, Pages};
     use furiosa_opt_kernels::models::decoder::mistral::{self, nemo};
     use furiosa_opt_kernels::models::decoder::paged::{
         Heads, ItemsShape, ReachRows, Retained, SINKS, Waves, WideTime64, WideTime128, Work,
     };
     use furiosa_opt_kernels::models::decoder::qwen3::{QWEN3_0_6B, QWEN3_4B, QWEN3_8B};
-    use furiosa_opt_kernels::models::decoder::{self, BlockIndex, Config, PADDING_BIAS, Strategy};
+    use furiosa_opt_kernels::models::decoder::{self, Config};
     pub(super) use furiosa_opt_kernels::models::decoder::{Reach, Sequences};
     use furiosa_opt_kernels::modules::attention::dot_product::DotProduct;
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_kernels::tensor::cache::{Block, Blocks, KeyValue, Layer};
-    use furiosa_opt_kernels::tensor::live::{Live, Rows};
-    use furiosa_opt_kernels::tensor::scalar::{F32, Index};
+    use furiosa_opt_kernels::tensor::live::Rows;
+    use furiosa_opt_kernels::tensor::scalar::F32;
     use furiosa_opt_std::runtime::{HostBufferSlice, launch};
     use std::f32::consts::FRAC_1_SQRT_2;
     use std::vec::IntoIter;
@@ -1275,26 +1274,6 @@ mod tests {
     {
         DotProduct::<PhantomData<(H, G, Head)>, F32<BITS>>::default()
             .forward(device, (query, cache, items))
-    }
-
-    #[device(chip = 1)]
-    fn attend_windows<R: AxisName, G: AxisName>(
-        device: &mut Device,
-        query: &Queries<R, G>,
-        pages: &Pages<R, Windows>,
-        live: &Index,
-        pool: &mut Pool,
-        attended: &mut Queries<R, G>,
-    ) {
-        let attention = DotProduct::<
-            PhantomData<(KvHeads, G, Head)>,
-            F32<BITS>,
-            { Strategy::Windows },
-        >::default();
-        let heads: Heads<R, KvHeads, G, Head> = query.to_dm(&mut device.tdma);
-        let query = Live::<(), R>::read(live).with(heads);
-        let output = Module::forward(&attention, &mut *device, (&query, &*pool, pages));
-        (output.value().view()).to_hbm_view(&mut device.tdma, attended.view_mut());
     }
 
     /// Row `row`'s query of KV head `head` and group `group` on every channel, exact in BF16; each
@@ -1821,109 +1800,6 @@ mod tests {
                 .check::<Rows<64>, Groups, HISTORY_WAVES>(device, &lengths)
                 .await;
         }
-    }
-
-    /// Rows of `lengths` keys of `firsts`' pool as the windowed leaf reads them, in `R`'s rows:
-    /// each window's block offsets, block counts and mask, and the windows past the first.
-    async fn pages<R: AxisName>(
-        device: &mut Device,
-        lengths: &[usize],
-        firsts: &[usize],
-    ) -> Pages<R, Windows> {
-        let (rows, windows, slots) = (R::SIZE, Windows::SIZE, BlockIndex::SIZE);
-        let window = Cache::SIZE;
-        let length = |row: usize| lengths.get(row).copied().unwrap_or(0);
-        // Every entry names a readable block: past a row's blocks, its last one.
-        let block = |at: usize| {
-            let (row, at) = (at / (windows * slots), at % (windows * slots));
-            let history = history(row, length(row).max(1));
-            let last = firsts[history] + keys(history).div_ceil(Block::SIZE) - 1;
-            let used = length(row).div_ceil(Block::SIZE).max(1);
-            (last - at.min(used - 1)) as i32 * Pool::<KvHeads>::BLOCK_BYTES as i32
-        };
-        let count = |at: usize| {
-            let seen = length(at % rows).saturating_sub(at / rows * window);
-            seen.min(window).div_ceil(Block::SIZE) as i32
-        };
-        let bias = |at: usize| match at % (windows * window) < length(at / (windows * window)) {
-            true => 0.0,
-            false => PADDING_BIAS,
-        };
-        let rest = lengths.iter().map(|keys| (keys - 1) / window).max();
-        let table = (0..rows * windows * slots).map(block);
-        let table = HostTensor::<i32, m![R, Windows, BlockIndex]>::from_vec(table);
-        let counts = HostTensor::<i32, m![Windows, R]>::from_vec((0..windows * rows).map(count));
-        let bias = (0..rows * windows * window).map(bias);
-        let bias = HostTensor::<f32, m![R, Windows, Cache]>::from_vec(bias);
-        let rest = HostTensor::<i32, m![1]>::from_vec([rest.unwrap_or(0) as i32]);
-        Pages {
-            table: table.to_hbm(&mut device.pdma).await.unwrap(),
-            lengths: counts.to_hbm(&mut device.pdma).await.unwrap(),
-            bias: bias.to_hbm(&mut device.pdma).await.unwrap(),
-            rest: rest.to_hbm(&mut device.pdma).await.unwrap(),
-        }
-    }
-
-    /// Attended as work items, the rows of the catalog's calls lie at most twice as far from the
-    /// f64 softmax as the windowed leaf's do, at 25, 1,024, 4,096, 16,384 and 40,960 keys and
-    /// mixed lengths: 64-row calls of four query groups a KV head within [`HISTORY_WAVES`], 16-row
-    /// calls of two within [`WAVES`].
-    #[tokio::test(flavor = "current_thread")]
-    async fn errs_at_most_twice_the_windowed_leaf() {
-        async fn bounds<R: AxisName, G: AxisName, const WAVES: usize>(
-            device: &mut Device,
-            histories: &mut Histories,
-        ) {
-            let queries = fixture::<R, G>(device).await;
-            for lengths in [
-                vec![25; 1],
-                vec![25; R::SIZE],
-                vec![1024; 8],
-                vec![4096; R::SIZE / 2],
-                vec![16384; 1],
-                vec![LONG; R::SIZE],
-                (0..R::SIZE).map(|row| MIXED[row % 16]).collect(),
-            ] {
-                let adaptive = (&lengths[..], Tiling::Adaptive);
-                let items = histories.attend::<R, G, WAVES>(device, adaptive, &queries);
-                let items = items.await;
-                let pages = pages::<R>(device, &lengths, &histories.firsts).await;
-                let live = HostTensor::<i32, m![1]>::from_vec([lengths.len() as i32]);
-                let live: Index = live.to_hbm(&mut device.pdma).await.unwrap();
-                let mut attended: Queries<R, G> = HostTensor::<bf16, Layout<R, G>>::zero()
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                let arguments = (
-                    &mut *device,
-                    &queries,
-                    &pages,
-                    &live,
-                    &mut histories.pool,
-                    &mut attended,
-                );
-                launch(attend_windows, arguments).await.unwrap();
-                let windows = attended.to_host::<Layout<R, G>>(&mut device.pdma);
-                let windows = windows.await.unwrap().into_vec();
-                let [items, windows] = [items, windows].map(|output| {
-                    let rows = output.chunks_exact(stride::<KvHeads, G>());
-                    (lengths.iter().enumerate().zip(rows))
-                        .map(|((row, &length), got)| error::<KvHeads, G>(row, length, got))
-                        .fold(0.0, f64::max)
-                });
-                assert!(
-                    items <= 2.0 * windows,
-                    "{} groups, {} rows of {} keys: items {items} > 2 x windows {windows}",
-                    G::SIZE,
-                    lengths.len(),
-                    lengths[0]
-                );
-            }
-        }
-        let device = &mut device();
-        let mut histories = Histories::new(device).await;
-        bounds::<Rows<64>, Groups, HISTORY_WAVES>(device, &mut histories).await;
-        bounds::<Rows<16>, Pairs, WAVES>(device, &mut histories).await;
     }
 
     fn part_of(requests: &[(usize, usize, &[u32])]) -> (Vec<Sequence>, Vec<usize>, Vec<usize>) {

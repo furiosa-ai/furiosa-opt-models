@@ -50,12 +50,7 @@ impl<Q: AxisName> Module<&mut Input<Q>> for Body {
         // Indexed borrows, since `each_ref` builds raw pointers that device code cannot lower.
         let mut cross = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| {
             let (offsets, count) = &memory.read[index];
-            let read = Read {
-                count,
-                offsets,
-                bias: &memory.bias,
-            };
-            (read, &memory.caches[index])
+            ((count, offsets, &memory.bias), &memory.caches[index])
         });
         let mut histories = states
             .each_mut()
@@ -231,11 +226,7 @@ pub struct Step<Q: AxisName> {
 impl<Q: AxisName> Step<Q> {
     /// A layer's read of its history rows at `offsets`.
     fn read<'a>(&'a self, offsets: &'a Selection) -> Read<'a> {
-        Read {
-            count: &self.length,
-            offsets,
-            bias: &self.bias,
-        }
+        (&self.length, offsets, &self.bias)
     }
 }
 

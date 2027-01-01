@@ -1,10 +1,14 @@
-//! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
+//! Elementwise products: of two tensors, of a tensor and a scalar, of rows and per-row scalars, and
+//! of row indices and the bytes from one row to the next.
 
 use super::{Batch, BatchMut, Extent, Mul, Rows, Slices, Width, Window};
+use crate::functional::linear::Groups;
 use crate::functional::normalization::{Chunk, Spread};
+use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::scalar::{Float, Repeated};
+use crate::tensor::layout::{self, BroadcastClusters, BroadcastSlices};
+use crate::tensor::scalar::{Float, Packet, Repeated};
 use crate::tensor::{hbm, live::Live, prelude::*, view};
 
 /// Elementwise product of two tensors of one shape.
@@ -87,5 +91,43 @@ impl<W: AxisName, R: AxisName, Chips: M + 'static> Mul
         (left.value().view(), right.value().view()),
     );
         left.with(value)
+    }
+}
+
+/// A row index times a stride, in every element of a packet.
+impl<Chips: M> Mul for (&HbmTensor<i32, Chips, m![1]>, i32) {
+    type Output = Packet<i32, Chips>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (index, stride) = self;
+        let packed = contramap::<HbmTensor<i32, Chips, m![1 # 8]>, { Transport::Tdma }, (), _>(
+            device, index,
+        );
+        let index = contramap::<Packet<i32, Chips>, { Transport::Tdma }, (), _>(device, &packed);
+        map(
+            device,
+            Map::<Packet<i32, Chips>, Packets<m![1], m![1 # 8]>>::words(|index| index.mul(stride)),
+            index.view(),
+        )
+    }
+}
+
+/// Each row's index times a stride, a packet of eight per row group.
+impl<R: AxisName, Chips: M> Mul for (&HbmTensor<i32, Chips, layout::Packets<R>>, i32) {
+    type Output = DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, layout::Packets<R>>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        let (indices, stride) = self;
+        let indices = contramap::<Self::Output, { Transport::Tdma }, (), _>(device, indices);
+        map(
+            device,
+            Map::<
+                Self::Output,
+                Packets<m![{ Groups<R> }], m![{ layout::RowGroups<R>::Lanes } # 8]>,
+            >::words(|index| index.mul(stride)),
+            indices.view(),
+        )
     }
 }

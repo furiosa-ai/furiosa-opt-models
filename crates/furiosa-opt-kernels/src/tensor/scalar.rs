@@ -109,3 +109,36 @@ impl Finite for f8e4m3 {
 impl Finite for f4e2m1 {
     const LARGEST: f32 = 6.0;
 }
+
+/// The score multiplier `1 / sqrt(width)` of `width`-wide heads, as the bits of the FP32
+/// nearest to it.
+pub const fn scale(width: usize) -> usize {
+    assert!(width > 0, "a head has channels");
+    // The integer part of 2^60 / sqrt(width), 29 bits or more; its bits below the FP32
+    // fraction are never exactly half, as only a power-of-four width makes it exact.
+    let root = ((1u128 << 120) / width as u128).isqrt();
+    let bits = u128::BITS - root.leading_zeros();
+    let rounded = (root >> (bits - 24)) + ((root >> (bits - 25)) & 1);
+    // A carry out of the 24 bits leaves 2^24: one more exponent step, a zero fraction.
+    let exponent = bits + (rounded >> 24) as u32 + 127 - 61;
+    ((exponent << 23) | (rounded as u32 & 0x7f_ffff)) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale;
+
+    /// The score multiplier of a head width is the FP32 nearest to its inverse square root.
+    #[test]
+    fn scales_by_the_nearest_inverse_root() {
+        for width in 1..=1024 {
+            let root = f32::from_bits(scale(width) as u32);
+            let exact = 1.0 / (width as f64).sqrt();
+            let error = |x: f32| (f64::from(x) - exact).abs();
+            assert!(
+                error(root) <= error(root.next_down()) && error(root) <= error(root.next_up()),
+                "width {width}: {root}"
+            );
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
-use crate::functional::attention::table;
 use crate::functional::attention::table::Offset;
+use crate::functional::elementwise::mul;
 use crate::functional::linear::Groups;
 use crate::functional::normalization;
 use crate::functional::normalization::{Blocked, Chunk, FeatureSlices, Part, Spread};
@@ -93,8 +93,13 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
         let (ids, weight) = self;
-        let offsets =
-            table::Pitch::<bf16, m![Hidden]>::each::<m![Rows], Rows, _>(&mut *device, ids);
+        let offsets = mul(
+            &mut *device,
+            (ids, const { (Hidden::SIZE * size_of::<bf16>()) as i32 }),
+        );
+        let offsets = contramap::<HbmTensor<i32, Chips, m![Rows]>, { Transport::Tdma }, (), _>(
+            device, &offsets,
+        );
         Table(weight).gather(device, &offsets)
     }
 }
@@ -125,10 +130,14 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             }
             SPAN / 2 / slices
         };
-        let offsets = table::Pitch::<bf16, m![Hidden]>::each::<Packets<Capacity>, Capacity, _>(
+        let offsets = mul(
             &mut *device,
-            ids,
+            (ids, const { (Hidden::SIZE * size_of::<bf16>()) as i32 }),
         );
+        let offsets =
+            contramap::<HbmTensor<i32, Chips, Packets<Capacity>>, { Transport::Tdma }, (), _>(
+                device, &offsets,
+            );
         let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
         let live = count.rows();
         for span in 0..live / SPAN {

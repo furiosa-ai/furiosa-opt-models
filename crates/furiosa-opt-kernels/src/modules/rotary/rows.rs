@@ -2,7 +2,6 @@
 
 use super::Rotary;
 use crate::Module;
-use crate::functional::attention::full::heads::tiles;
 use crate::functional::rotary::{Rotate, Rotation, rotate};
 use crate::tensor::{hbm, live::Live, prelude::*, scalar::Float};
 
@@ -27,38 +26,6 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             (
                 &'q HbmTensor<bf16, Chips, m![R, Width]>,
                 &'k HbmTensor<bf16, Chips, m![R, Width]>,
-            ),
-            &Rotation<Head, Chips, R>,
-        ),
-    ) -> Self::Output {
-        (
-            rotate(device, (query, rotation)),
-            rotate(device, (key, rotation)),
-        )
-    }
-}
-
-impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    Module<(
-        (
-            &'q tiles::Major<R, Width, Head, Chips>,
-            &'k tiles::Major<R, Width, Head, Chips>,
-        ),
-        &Rotation<Head, Chips, R>,
-    )> for Rotary<Head, Head, bf16, Chips>
-{
-    type Output = (
-        tiles::Major<R, Width, Head, Chips>,
-        tiles::Major<R, Width, Head, Chips>,
-    );
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, key), rotation): (
-            (
-                &'q tiles::Major<R, Width, Head, Chips>,
-                &'k tiles::Major<R, Width, Head, Chips>,
             ),
             &Rotation<Head, Chips, R>,
         ),
@@ -138,35 +105,6 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             &(
                 &HbmTensor<bf16, Chips, m![R, Width]>,
                 &HbmTensor<bf16, Chips, m![R, Width]>,
-            ),
-            &Rotation<Head, Chips, R>,
-        ),
-    ) -> Self::Output {
-        rotate(device, (*rows, rotation))
-    }
-}
-
-impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    Module<(
-        &(
-            &tiles::Major<R, Width, Head, Chips>,
-            &tiles::Major<R, Width, Head, Chips>,
-        ),
-        &Rotation<Head, Chips, R>,
-    )> for Rotary<Head, Head, bf16, Chips>
-{
-    type Output = (
-        tiles::Major<R, Width, Head, Chips>,
-        tiles::Major<R, Width, Head, Chips>,
-    );
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (rows, rotation): (
-            &(
-                &tiles::Major<R, Width, Head, Chips>,
-                &tiles::Major<R, Width, Head, Chips>,
             ),
             &Rotation<Head, Chips, R>,
         ),

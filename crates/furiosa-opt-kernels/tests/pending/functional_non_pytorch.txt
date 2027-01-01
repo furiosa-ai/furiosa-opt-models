@@ -1,7 +1,3 @@
-src/functional/attention/flash.rs
-src/functional/attention/flash/one.rs
-src/functional/attention/flash/single_pass.rs
-src/functional/attention/flash/single_pass/half.rs
 src/functional/attention/full/paged/append/causal.rs
 src/functional/attention/full/paged/append/fresh.rs
 src/functional/attention/full/paged/append/history.rs
@@ -21,15 +17,6 @@ src/functional/attention/full/paged/gqa/items/wide/attend.rs
 src/functional/attention/full/paged/gqa/items/wide/merge.rs
 src/functional/attention/full/paged/gqa/items/wide/mod.rs
 src/functional/attention/full/paged/mod.rs
-src/functional/attention/gqa/causal.rs
-src/functional/attention/gqa/mod.rs
-src/functional/attention/gqa/paged.rs
-src/functional/attention/gqa/partition.rs
-src/functional/attention/gqa/shard.rs
-src/functional/attention/gqa/tile.rs
-src/functional/attention/latent/mod.rs
-src/functional/attention/mod.rs: fn scale
-src/functional/attention/single.rs
 src/functional/linear/restore.rs
 src/functional/rotary/ahead.rs
 src/functional/rotary/group.rs

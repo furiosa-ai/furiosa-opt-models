@@ -33,6 +33,24 @@ where
     }
 }
 
+/// The `weight` of a joint projection, [`Joint`] rows of coefficients held as `P`; a load orders the
+/// head-major rows by part, pairing query and key features by `Rotated`, each chip its heads.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct JointWeight<P, Head, Rotated = Head> {
+    pub parts: P,
+    order: PhantomData<fn() -> (Head, Rotated)>,
+}
+
+impl<P, Head, Rotated> JointWeight<P, Head, Rotated> {
+    pub const fn new(parts: P) -> Self {
+        Self {
+            parts,
+            order: PhantomData,
+        }
+    }
+}
+
 /// Rows by coefficients that no function projects yet, with zero or one bias tensor.
 impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
     Module<&HbmTensor<D, m![1], m![Rows, In]>>

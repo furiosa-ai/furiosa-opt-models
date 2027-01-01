@@ -21,7 +21,7 @@ use crate::modules::attention::dot_product::DotProduct;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::{First, Identity};
 use crate::modules::indexing::Gather;
-use crate::modules::linear::Linear;
+use crate::modules::linear::{JointWeight, Linear};
 use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::primitives::{Transport, contramap};
@@ -246,7 +246,7 @@ pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Attent
     attention::Positioned<
         attention::NormalizedQkv<
             Linear<
-                full::JointWeight<
+                JointWeight<
                     Weight<
                         W,
                         full::Joint<A>,

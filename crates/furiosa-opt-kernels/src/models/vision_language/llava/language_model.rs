@@ -44,7 +44,6 @@ type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, 
 
 type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-// The kernel shares sixteen lanes among key/value heads and refuses this decoder's thirty-two.
 type Attend = decoder::Attend<Heads, Single, Head, { geometry::scale(Head::SIZE) }>;
 
 /// RMS normalization with the compiled checkpoint epsilon.
@@ -81,7 +80,7 @@ axes![Head = 128];
 /// Key/value head count, equal to the query head count for this decoder.
 pub type Heads = Queries;
 
-axes![Queries = 32, Vocabulary = 32064, Windows = 8];
+axes![Queries = 32, Vocabulary = 32064];
 
 /// The `rms_norm_eps` the decoder is compiled with.
 pub(super) const EPSILON: f32 = 1e-5;

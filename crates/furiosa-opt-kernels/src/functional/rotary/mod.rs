@@ -9,8 +9,8 @@ use crate::primitives::order::{Interleaved, Packets};
 use crate::primitives::zip_with::{Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::{
-    Chip, dm, layout, layout::BroadcastClusters as Cluster, layout::Flat, live::Live, prelude::*,
-    scalar::Float, view,
+    Chip, dm, hbm, layout, layout::BroadcastClusters as Cluster, layout::Flat, live::Live,
+    prelude::*, scalar::Float, view,
 };
 use core::fmt;
 use core::marker::PhantomData;
@@ -264,7 +264,14 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M>
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<bf16, Chips, m![R, Width]> {
-        self.1.heads::<Width, _, _>(device, self.0)
+        let (input, rotation) = self;
+        let mut output = hbm();
+        rotation.heads::<Width, _>(
+            device,
+            |device, at, tile| tiles::Strip::stage(device, input, at, tile),
+            |device, tile, at| tiles::Strip::store(device, tile, &mut output, at),
+        );
+        output
     }
 }
 
@@ -278,7 +285,14 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M>
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> tiles::Major<R, Width, Head, Chips> {
-        self.1.heads::<Width, _, _>(device, self.0)
+        let (input, rotation) = self;
+        let mut output = hbm();
+        rotation.heads::<Width, _>(
+            device,
+            |device, at, tile| tiles::Strip::stage_columns(device, input, at, tile),
+            |device, tile, at| tiles::Strip::store_columns(device, tile, &mut output, at),
+        );
+        output
     }
 }
 
@@ -304,33 +318,7 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M>
         HbmTensor<bf16, Chips, m![R, Width]>,
         HbmTensor<bf16, Chips, m![R, Width]>,
     ) {
-        self.1.pair::<Width, _, _>(device, self.0)
-    }
-}
-
-/// The heads of queries and keys in head-major rows, rotated.
-impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M>
-    Rotate<(
-        tiles::Major<R, Width, Head, Chips>,
-        tiles::Major<R, Width, Head, Chips>,
-    )>
-    for (
-        (
-            &tiles::Major<R, Width, Head, Chips>,
-            &tiles::Major<R, Width, Head, Chips>,
-        ),
-        &Rotation<Head, Chips, R>,
-    )
-{
-    #[inline(always)]
-    fn execute(
-        self,
-        device: &mut Device,
-    ) -> (
-        tiles::Major<R, Width, Head, Chips>,
-        tiles::Major<R, Width, Head, Chips>,
-    ) {
-        self.1.pair::<Width, _, _>(device, self.0)
+        self.1.pair(device, self.0)
     }
 }
 
@@ -942,37 +930,41 @@ impl<Head: AxisName, Chips: M, C: M, S: Cells, RowElem: RowAxis, Cap: AxisName>
 }
 
 impl<Head: AxisName, Chips: M, R: AxisName> Rotation<Head, Chips, R> {
-    /// The heads of `input`'s rows, rotated.
+    /// The heads of every tile from `stage`, rotated, to `store`.
     #[inline(always)]
-    fn heads<Width: AxisName, Q: Cells, L>(&self, device: &mut Device, input: &L) -> L
-    where
-        L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
-    {
-        let mut output = L::new();
-        L::sweep(
+    fn heads<Width: AxisName, Q: Cells>(
+        &self,
+        device: &mut Device,
+        stage: impl Fn(&mut Device, usize, &mut tiles::Tile<bf16, Width, Head, Chips, Q>),
+        store: impl FnMut(&mut Device, &tiles::Tile<bf16, Width, Head, Chips, Q>, usize),
+    ) {
+        tiles::Strip::<Width, Head>::sweep(
             device,
+            stage,
             |device, rows, at, output| {
                 let coefficients = self.operands::<Width>(device, at);
                 Self::apply(device, rows, &coefficients, output);
             },
-            Live::<(), R>::all().with(input),
-            &mut output,
+            store,
+            Live::<(), R>::all(),
         );
-        output
     }
 
-    /// [`Self::heads`] of queries and keys, a tile of each in turn.
+    /// The heads of queries and keys, rotated, a tile of each in turn.
     #[inline(always)]
-    fn pair<Width: AxisName, Q: Cells, L>(
+    fn pair<Width: AxisName>(
         &self,
         device: &mut Device,
-        (query, key): (&L, &L),
-    ) -> (L, L)
-    where
-        L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
-    {
-        let (mut rotated_query, mut rotated_key) = (L::new(), L::new());
-        L::sweep_pair(
+        (query, key): (
+            &HbmTensor<bf16, Chips, m![R, Width]>,
+            &HbmTensor<bf16, Chips, m![R, Width]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![R, Width]>,
+        HbmTensor<bf16, Chips, m![R, Width]>,
+    ) {
+        let (mut rotated_query, mut rotated_key) = (hbm(), hbm());
+        tiles::Strip::<Width, Head>::sweep_pair(
             device,
             |device, (first, second), at, (first_out, second_out)| {
                 let coefficients = self.operands::<Width>(device, at);

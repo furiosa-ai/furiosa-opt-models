@@ -1,30 +1,20 @@
 //! Scaled dot-product attention as one layer; a submodule for each kind of history it attends.
 
 use crate::Module;
-use crate::functional::attention::full::Text;
 use crate::functional::attention::table::{KeyValue, Read};
-use crate::functional::attention::{Flash, Rows, Scale, Strategy, flash};
+use crate::functional::attention::{Rows, Scale};
 use crate::functional::embedding::gather::RowStorage;
-use crate::functional::shape::packed;
-use crate::tensor::{hbm, memory::Transfer, prelude::*, scalar::F32, view};
+use crate::tensor::cache::{Block, Blocks};
+use crate::tensor::{memory::Transfer, prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 mod items;
 mod paged;
-mod single;
-mod single_pass;
-mod windowed;
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
-/// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.
-/// Bidirectional flash calls select their mass channels and maximum update with `FLASH`.
+/// heads grouped over key/value heads.
 #[derive(DeviceSend, Transfer)]
-pub struct DotProduct<
-    Heads = usize,
-    Scale = f64,
-    const STRATEGY: Strategy = { Strategy::Items },
-    const FLASH: Flash = { Flash::Standard },
-> {
+pub struct DotProduct<Heads = usize, Scale = f64> {
     /// Query-head geometry.
     pub heads: Heads,
     /// Multiplier applied to query/key scores before additive bias.
@@ -32,9 +22,7 @@ pub struct DotProduct<
 }
 
 /// The attention a kernel compiles whole: its heads a type and its scale a compile-time FP32.
-impl<Heads, const BITS: usize, const STRATEGY: Strategy, const FLASH: Flash> Default
-    for DotProduct<PhantomData<Heads>, F32<BITS>, STRATEGY, FLASH>
-{
+impl<Heads, const BITS: usize> Default for DotProduct<PhantomData<Heads>, F32<BITS>> {
     fn default() -> Self {
         Self {
             heads: PhantomData,
@@ -109,131 +97,6 @@ impl<
     }
 }
 
-/// Bidirectional attention of one span's rows over any visible keys: copies of the rows fill a
-/// query tile and `K` key spans, so every row read is finite; the tile's first rows are the output.
-/// `live` bounds the keys read, independently of how many keys the visibility marks present.
-impl<
-    const LIVE: usize,
-    const ROWS: usize,
-    W: AxisName,
-    Heads: AxisName,
-    K: AxisName,
-    Chips: M,
-    const BITS: usize,
-    const FLASH: Flash,
->
-    Module<(
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
-    )> for DotProduct<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
-where
-    Self: for<'a> Module<
-            (
-                &'a flash::Queries<flash::Rows, flash::HeadPairs<W>, Chips>,
-                &'a flash::Tokens<K, flash::HeadPairs<W>, Chips>,
-                &'a flash::Tokens<K, flash::HeadPairs<W>, Chips>,
-                (
-                    &'a flash::Scattered<'a, K, Chips>,
-                    &'a flash::KeyCount<K, Chips>,
-                ),
-            ),
-            Output = flash::Queries<flash::Rows, flash::HeadPairs<W>, Chips>,
-        >,
-{
-    type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (visible, live)): (
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
-        ),
-    ) -> Self::Output {
-        use crate::functional::attention::flash::{HeadPairs, Rows as TileRows};
-        const {
-            assert!(
-                Heads::SIZE == 2 * HeadPairs::<W>::SIZE,
-                "a chip attends its heads in pairs"
-            );
-            assert!(TileRows::SIZE.is_multiple_of(ROWS));
-            assert!((K::SIZE * flash::Span::SIZE).is_multiple_of(ROWS));
-        };
-        let mut tile: Rows<bf16, TileRows, W, Chips> = hbm();
-        for copy in 0..TileRows::SIZE / ROWS {
-            packed::Span::write(device, query, &mut tile, copy * ROWS);
-        }
-        // A row is its heads in order, two a pair.
-        let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = view::relabel(tile);
-        let tokens = |device: &mut Device, rows: &Rows<bf16, Text<LIVE, ROWS>, W, Chips>| {
-            let mut tokens = hbm();
-            for copy in 0..K::SIZE * flash::Span::SIZE / ROWS {
-                Text::<LIVE, ROWS>::spread::<K, _, _>(device, rows, &mut tokens, copy * ROWS);
-            }
-            tokens
-        };
-        let (keys, values) = (tokens(device, key), tokens(device, value));
-        let output = self.forward(
-            &mut *device,
-            (&tile, &keys, &values, (&flash::Scattered(visible), live)),
-        );
-        // A row is its heads in order, two a pair.
-        let output: Rows<bf16, TileRows, W, Chips> = view::relabel(output);
-        packed::Span::read(device, &output, 0)
-    }
-}
-
-/// The same attention with the context a layer of a collection lends it.
-impl<
-    'c,
-    'v,
-    'n,
-    const LIVE: usize,
-    const ROWS: usize,
-    W: AxisName,
-    Heads: AxisName,
-    K: AxisName,
-    Chips: M,
-    const BITS: usize,
-    const FLASH: Flash,
->
-    Module<(
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &'c mut (&'v flash::Visible<K, Chips>, &'n flash::KeyCount<K, Chips>),
-    )> for DotProduct<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
-where
-    Self: for<'a> Module<
-            (
-                &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-                &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-                &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-                (&'a flash::Visible<K, Chips>, &'a flash::KeyCount<K, Chips>),
-            ),
-            Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        >,
-{
-    type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, context): (
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &'c mut (&'v flash::Visible<K, Chips>, &'n flash::KeyCount<K, Chips>),
-        ),
-    ) -> Self::Output {
-        self.forward(device, (query, key, value, *context))
-    }
-}
-
 impl<D: Scalar, W: AxisName, R: AxisName, H: AxisName>
     Module<&(Rows<D, R, W>, Rows<D, R, W>, Rows<D, R, W>)> for DotProduct<PhantomData<H>, Scale>
 {
@@ -296,5 +159,39 @@ impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
         (query, cache, read): (&Rows<D, Q, W>, &KeyValue<RowStorage<K, D>>, &Read<'_>),
     ) -> Self::Output {
         self.forward(device, (query, &&cache.0, &&cache.1, read))
+    }
+}
+
+/// One row's query heads over the history its cache blocks hold.
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Queries: AxisName,
+    D: Scalar,
+    Chips: M,
+    const SCALE: usize,
+>
+    Module<(
+        &HbmTensor<bf16, Chips, m![Queries, Head]>,
+        &Blocks<KvHeads, Head, Block, D, Chips>,
+        &Read<'_, Chips>,
+    )> for DotProduct<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>
+{
+    type Output = HbmTensor<bf16, Chips, m![Queries, Head]>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            &HbmTensor<bf16, Chips, m![Queries, Head]>,
+            &Blocks<KvHeads, Head, Block, D, Chips>,
+            &Read<'_, Chips>,
+        ),
+    ) -> Self::Output {
+        const { assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE) }
+        todo!(
+            "NPU grouped-query attention of one row over the cache rows at the given byte offsets"
+        )
     }
 }

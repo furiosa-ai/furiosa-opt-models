@@ -72,8 +72,8 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Rotate<Live<(), R>>
             );
         };
         let land = |device: &mut Device, at: usize, landing: &mut Landing<Width, Head, Chips>| {
-            tiles::Layout::<R, Width, Head, Chips>::stage(query, device, at, &mut landing.0.0);
-            tiles::Layout::<R, Width, Head, Chips>::stage(key, device, at, &mut landing.0.1);
+            tiles::Strip::<Width, Head>::stage(device, query, at, &mut landing.0.0);
+            tiles::Strip::<Width, Head>::stage(device, key, at, &mut landing.0.1);
             table(device, &rotation.low, at, &mut landing.1.0);
             table(device, &rotation.high, at, &mut landing.1.1);
         };
@@ -116,8 +116,8 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Rotate<Live<(), R>>
         let mut store = |device: &mut Device,
                          rotated: &(Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
                          at: usize| {
-            tiles::Layout::<R, Width, Head, Chips>::store(rotated_query, device, &rotated.0, at);
-            tiles::Layout::<R, Width, Head, Chips>::store(rotated_key, device, &rotated.1, at);
+            tiles::Strip::<Width, Head>::store(device, &rotated.0, rotated_query, at);
+            tiles::Strip::<Width, Head>::store(device, &rotated.1, rotated_key, at);
         };
         let mut first: Landing<Width, Head, Chips> = ((dm(), dm()), (dm(), dm()));
         let mut second: Landing<Width, Head, Chips> = ((dm(), dm()), (dm(), dm()));

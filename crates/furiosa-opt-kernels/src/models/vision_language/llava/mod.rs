@@ -6,8 +6,7 @@
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
 use crate::Module;
-use crate::functional::attention::gqa::Read;
-use crate::functional::attention::table::Offset;
+use crate::functional::attention::table::{Offset, Read};
 use crate::modules::indexing::Gather;
 use crate::modules::rotary::Rotation;
 use crate::modules::shape::Reshape;
@@ -15,7 +14,7 @@ use crate::modules::{attention, language};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::Index;
-pub use language_model::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
+pub use language_model::{Head, Heads, Hidden, LAYERS, Vocabulary};
 
 pub mod language_model;
 pub mod vision_tower;
@@ -75,7 +74,7 @@ pub type Projection = language_model::HeadProjection;
 /// Each layer's writable KV cache, and the rotary, write and paged-read inputs every layer reads.
 pub type States<'a> = (
     &'a mut [Blocks<Heads, Head, Block, bf16, m![1]>; LAYERS],
-    attention::Context<Rotation<Head>, HbmTensor<i32, m![1], m![1]>, Read<Windows>>,
+    attention::Context<Rotation<Head>, HbmTensor<i32, m![1], m![1]>, Read<'a>>,
 );
 
 /// One decoder row and the image feature replacements selected for that row.

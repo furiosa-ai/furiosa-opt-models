@@ -3,7 +3,6 @@
 use crate::Module;
 use crate::functional::attention::Rows;
 pub use crate::functional::attention::full::head::Replicated;
-use crate::functional::attention::full::heads::tiles::Major;
 use crate::functional::normalization::{self, rms_norm};
 use crate::tensor::{hbm, live::Live, memory::Transfer, prelude::*};
 use core::borrow::Borrow;
@@ -96,31 +95,5 @@ where
             ),
         );
         input.with(output)
-    }
-}
-
-impl<
-    Head: AxisName,
-    Width: AxisName,
-    Count: AxisName,
-    Chips: M,
-    Parameter,
-    Epsilon,
-    const EPSILON: usize,
-    Rotated,
-> crate::Module<&Major<Count, Width, Head, Chips>>
-    for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-where
-    Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
-    Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
-{
-    type Output = Major<Count, Width, Head, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &Major<Count, Width, Head, Chips>,
-    ) -> Self::Output {
-        rms_norm(device, (input, self.weight.borrow(), self.epsilon.borrow()))
     }
 }

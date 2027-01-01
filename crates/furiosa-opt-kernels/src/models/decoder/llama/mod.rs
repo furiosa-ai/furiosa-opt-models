@@ -19,7 +19,6 @@ use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry;
-use crate::functional::attention::gqa::Cache;
 use crate::functional::linear::affine::Columns;
 use crate::functional::linear::fp8;
 use crate::functional::normalization::{Blocked, Offset, Part, rms_norm};
@@ -47,7 +46,11 @@ use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
 use crate::tensor::scalar::{F32, Index};
 use crate::tensor::{
-    Chip, Parameter, Weight, alloc, cache::Blocks, hbm, live, live::Live, prelude::*,
+    Chip, Parameter, Weight, alloc,
+    cache::{Block, Blocks},
+    hbm, live,
+    live::Live,
+    prelude::*,
 };
 use core::marker::PhantomData;
 pub use schedule::{BlockScaled, ChannelScaled};
@@ -184,7 +187,7 @@ pub struct Positions<const C: Config>;
 
 impl<const C: Config> AxisName for Positions<C> {
     const NAME: Ident = Ident::new("Positions");
-    const SIZE: usize = Windows::<C>::SIZE * Cache::SIZE;
+    const SIZE: usize = Windows::<C>::SIZE * (32 * Block::SIZE);
 }
 
 /// The rows of a rotation table over dimensions `C`: every position's, then where the queries are
