@@ -23,21 +23,18 @@ pub use crate::modules::lora::{RANK, Rank};
 use crate::modules::shape::Reshape;
 use crate::tensor::{Chip, memory::Transfer, prelude::*, scalar::F32};
 #[doc(hidden)]
-pub use launch::{
+pub use llama::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Rotations, Selection,
     Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows, unadapted,
 };
-pub use launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
+pub use llama::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 use std::fmt;
 use std::fmt::Debug;
 use std::marker::{ConstParamTy, PhantomData};
 
 pub mod bamba;
-mod channel_scaled;
 pub mod deepseek_v2;
-mod dense;
 pub mod gemma4;
-pub(crate) mod launch;
 pub mod llama;
 pub mod mamba;
 pub mod mamba2;

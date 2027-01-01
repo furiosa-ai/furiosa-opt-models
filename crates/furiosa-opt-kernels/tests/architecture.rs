@@ -45,14 +45,11 @@ const MODEL_PASSES: &[&str] = &[
     "src/models/diffusion/minimax_h3/transformer/mod.rs",
 ];
 
-/// The programs that several decoders run, beside the model that calls each.
-const PROGRAMS: &[&str] = &[
-    "src/models/decoder/channel_scaled.rs",
-    "src/models/decoder/dense.rs",
-];
-
 /// What a folder of models holds beside a model.
-const SHARED: &[&str] = &["channel_scaled", "dense", "launch", "mod"];
+const SHARED: &[&str] = &["mod"];
+
+/// The tree and the launch that several decoders are aliases of.
+const BINDING: &str = "src/models/decoder/llama/mod.rs";
 
 /// What the crate and its operations hold, and nothing beside them.
 const TREE: &[(&str, &[&str])] = &[
@@ -112,27 +109,23 @@ const TREE: &[(&str, &[&str])] = &[
             "vision_language",
         ],
     ),
-    // One entry a `model_type`, beside the geometry, the launch operands and the programs that decoders
-    // share.
+    // One entry a `model_type`, beside the geometry that decoders share.
     (
         "src/models/decoder",
         &[
             "bamba.rs",
-            "channel_scaled.rs",
             "deepseek_v2.rs",
-            "dense.rs",
             "gemma4",
-            "launch.rs",
             "llama",
             "mamba.rs",
             "mamba2.rs",
             "mistral",
-            "mistral3",
+            "mistral3.rs",
             "mixtral.rs",
             "mod.rs",
             "muse_glimmer",
             "olmoe.rs",
-            "qwen3",
+            "qwen3.rs",
             "qwen3_moe.rs",
         ],
     ),
@@ -632,12 +625,10 @@ fn implementations(text: &str) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-/// Whether `path` is a model's schedule, a part of one, or a program that schedules share.
+/// Whether `path` is a model's schedule, or a part of one.
 fn schedules(path: &str) -> bool {
     path.starts_with("src/models/")
-        && (path.ends_with("/schedule.rs")
-            || path.contains("/schedule/")
-            || PROGRAMS.contains(&path))
+        && (path.ends_with("/schedule.rs") || path.contains("/schedule/"))
 }
 
 /// The model that `path` is a part of: `src/models/<kind>/<model>`, a folder or a file.
@@ -1029,7 +1020,7 @@ fn a_module_serves_several_models() {
             while let Some(path) = open.pop() {
                 for caller in callers.get(path).into_iter().flatten() {
                     if caller.starts_with("src/models/") {
-                        models.insert(model(caller));
+                        models.insert(model(caller).filter(|_| *caller != BINDING));
                     } else if seen.insert(caller) {
                         open.push(caller);
                     }
