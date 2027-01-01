@@ -251,19 +251,19 @@ pub(super) async fn execute_step(
         .saturating_sub(work.iter().filter(|item| matches!(item.kind(), WorkKind::Prefill { token_count } if token_count > 1)).count());
     for item in &work {
         let sequence_id = item.sequence();
-        let Some(sequence) = state.sequences.get(&sequence_id) else {
+        if !state.sequences.contains_key(&sequence_id) {
             state.scheduler.abort_step(plan)?;
             return Err(EngineError::Internal(format!(
                 "missing sequence {}",
                 sequence_id.get()
             )));
-        };
-        if let Err(error) = check_lifecycle(&sequence.cancel, sequence.deadline) {
+        }
+        if finish_if_lifecycle_expired(state, sequence_id) {
             restore_decoder_calls(state, calls)?;
             state.scheduler.abort_step(plan)?;
-            finish_sequence(state, sequence_id, Some(Err(error.into())));
             return Ok(());
         }
+        let sequence = &state.sequences[&sequence_id];
         let input_start = sequence
             .lease
             .as_ref()
@@ -399,14 +399,7 @@ pub(super) async fn execute_step(
     if calls.is_empty() {
         state.scheduler.abort_step(plan)?;
         for item in &work {
-            let sequence_id = item.sequence();
-            let lifecycle_error = state
-                .sequences
-                .get(&sequence_id)
-                .and_then(|sequence| check_lifecycle(&sequence.cancel, sequence.deadline).err());
-            if let Some(error) = lifecycle_error {
-                finish_sequence(state, sequence_id, Some(Err(error.into())));
-            }
+            finish_if_lifecycle_expired(state, item.sequence());
         }
         return Ok(());
     }
@@ -430,13 +423,7 @@ pub(super) async fn execute_step(
             let cause: EngineError = cause.into();
             if matches!(&cause, EngineError::Cancelled | EngineError::Timeout) {
                 for item in &executed_work {
-                    let id = item.sequence();
-                    let lifecycle_error = state.sequences.get(&id).and_then(|sequence| {
-                        check_lifecycle(&sequence.cancel, sequence.deadline).err()
-                    });
-                    if let Some(error) = lifecycle_error {
-                        finish_sequence(state, id, Some(Err(error.into())));
-                    }
+                    finish_if_lifecycle_expired(state, item.sequence());
                 }
                 return Ok(());
             }
@@ -622,20 +609,19 @@ fn publish_step_outputs(
         let output_tokens = tokens
             .get(output_at..output_at + retained_rows)
             .ok_or_else(|| EngineError::Device("decoder token rows are missing".into()))?;
+        output_at += retained_rows;
         if prefill_finishes != (retained_rows != 0) {
             return Err(EngineError::Device(
                 "decoder output selection disagrees with prompt completion".into(),
             ));
         }
 
-        if retained_rows == 1 {
+        if retained_rows == 0 {
+            finish_if_lifecycle_expired(state, sequence_id);
+            continue;
+        } else if retained_rows == 1 {
             let token = checked_output_token(output_tokens[0])?;
-            output_at += 1;
-            let Some(sequence) = state.sequences.get(&sequence_id) else {
-                continue;
-            };
-            if let Err(error) = check_lifecycle(&sequence.cancel, sequence.deadline) {
-                finish_sequence(state, sequence_id, Some(Err(error.into())));
+            if finish_if_lifecycle_expired(state, sequence_id) {
                 continue;
             }
             emit_token(state, sequence_id, token)?;
@@ -646,13 +632,8 @@ fn publish_step_outputs(
             .iter()
             .map(|&token| checked_output_token(token))
             .collect::<Result<Vec<_>, _>>()?;
-        output_at += retained_rows;
         for token in output_tokens {
-            let Some(sequence) = state.sequences.get(&sequence_id) else {
-                break;
-            };
-            if let Err(error) = check_lifecycle(&sequence.cancel, sequence.deadline) {
-                finish_sequence(state, sequence_id, Some(Err(error.into())));
+            if finish_if_lifecycle_expired(state, sequence_id) {
                 break;
             }
             emit_token(state, sequence_id, token)?;
@@ -798,6 +779,40 @@ fn finish_sequence(
     );
 }
 
+fn finish_if_lifecycle_expired(state: &mut WorkerState, id: SequenceId) -> bool {
+    finish_expired_sequence(
+        &mut state.scheduler,
+        &mut state.sequences,
+        &mut state.pressure_sequence,
+        &mut state.speculation,
+        id,
+    )
+}
+
+fn finish_expired_sequence(
+    scheduler: &mut Scheduler,
+    sequences: &mut BTreeMap<SequenceId, RuntimeSequence>,
+    pressure_sequence: &mut Option<SequenceId>,
+    speculation: &mut super::super::speculative::Speculation,
+    id: SequenceId,
+) -> bool {
+    let Some(error) = sequences
+        .get(&id)
+        .and_then(|sequence| check_lifecycle(&sequence.cancel, sequence.deadline).err())
+    else {
+        return false;
+    };
+    scheduler.finish(id);
+    finish_sequence_fields(
+        sequences,
+        pressure_sequence,
+        speculation,
+        id,
+        Some(Err(error)),
+    );
+    true
+}
+
 pub(super) fn finish_sequence_fields(
     sequences: &mut BTreeMap<SequenceId, RuntimeSequence>,
     pressure_sequence: &mut Option<SequenceId>,
@@ -928,6 +943,42 @@ mod cancellation_tests {
             capacity_pressure_survivor(&sequences, [second_id, first_id]).unwrap(),
             first_id
         );
+    }
+
+    #[test]
+    fn expired_prefill_without_output_releases_only_its_sequence() {
+        let mut scheduler = Scheduler::new(SchedulerConfig::default()).unwrap();
+        let expired_id = scheduler.enqueue(1).unwrap();
+        let sibling_id = scheduler.enqueue(1).unwrap();
+        let mut sequences = BTreeMap::new();
+        let (expired_events, mut expired_receiver) = mpsc::channel(2);
+        let (sibling_events, mut sibling_receiver) = mpsc::channel(2);
+        let mut expired = runtime_sequence(CancellationToken::new(), expired_events);
+        expired.deadline = Some(Instant::now() - std::time::Duration::from_millis(1));
+        sequences.insert(expired_id, expired);
+        sequences.insert(
+            sibling_id,
+            runtime_sequence(CancellationToken::new(), sibling_events),
+        );
+        let mut pressure_sequence = None;
+        let mut speculation = super::super::super::speculative::Speculation::new(None);
+
+        assert!(finish_expired_sequence(
+            &mut scheduler,
+            &mut sequences,
+            &mut pressure_sequence,
+            &mut speculation,
+            expired_id,
+        ));
+
+        assert_eq!(scheduler.queued_len(), 1);
+        assert!(!sequences.contains_key(&expired_id));
+        assert!(sequences.contains_key(&sibling_id));
+        assert!(matches!(
+            expired_receiver.try_recv(),
+            Ok(Err(EngineError::Timeout))
+        ));
+        assert!(sibling_receiver.try_recv().is_err());
     }
 
     #[tokio::test]
