@@ -1,60 +1,95 @@
-//! Rust serving engine over opt-models APIs for Furiosa NPUs.
-//!
-//! [`ServingEngine`] owns typed serving tasks, admission, scheduling, routing, and lifecycle.
-//! [`serve`] runs the bundled HTTP routes and listener; applications can also call the
-//! engine's typed methods directly or write HTTP/gRPC handlers that call them.
-// hf-hub 1.0.0's snapshot future exceeds rustc's default Send solver depth.
-#![recursion_limit = "256"]
+//! HTTP server for OpenAI-compatible and native task routes over Furiosa model executors.
 
-mod api;
-mod checkpoint;
-mod config;
-mod devices;
-mod engine;
-mod error;
-mod execution;
-mod lifecycle;
-mod media;
-mod metrics;
-mod placement;
-mod ports;
-mod preprocessing;
-mod profiles;
-mod request;
-mod scheduling;
-mod tasks;
-mod topology;
-
-pub use api::http::{HttpServerConfig, serve};
-pub use config::{
-    ChatToolParser, DecoderOutputMode, DpRoutingProfile, InputLimits, ModelConfig, ModelExecution,
-    RequestLimits, ServingEngineConfig,
+pub(crate) use furiosa_opt_engine::{
+    EngineConfig, EngineError, FinishReason, GenerationStream, InspectionModel, ModelConfig,
+    ModelControl, ModelControlResponse, RequestContext, RequestId, RequestLimits, RequestMetadata,
+    ServiceRequest, ServiceResponse, ServingEngine, TopologyInfo, checkpoint, config, engine,
+    lifecycle, ports, profiles, request, tasks,
 };
-pub use engine::{
+
+pub mod benchmark;
+pub mod codec;
+pub mod http;
+mod metrics;
+pub mod processor;
+pub mod protocol;
+pub mod serve_config;
+pub mod text;
+
+pub use benchmark::{
     BenchmarkCacheTier, BenchmarkEngineTimings, BenchmarkMetricSummary, BenchmarkMetricsScope,
     BenchmarkModel, BenchmarkPlan, BenchmarkPromptReport, BenchmarkReport, BenchmarkSampling,
     BenchmarkTimingReport, BenchmarkTokenTotals, BenchmarkWorkload, BenchmarkWorkloadReport,
-    GenerationStream, InspectionModel, InspectionReport, LatencySummary, ServingEngine,
-    TopologyInfo,
 };
-pub use error::{Result, ServeError};
-pub use execution::ModelInfo;
-pub use profiles::{
-    AdapterConfig, EmbeddingPooling, LoadQuantization, ReasoningParser, SpeculationConfig,
-    TeaCacheConfig,
-};
-pub use request::RequestId;
-pub use request::{
-    AdapterInfo, AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition,
-    ChatMessage, ChatToolCall, ChatToolDefinition, ClassificationActivation, ClassificationInput,
-    ClassificationResponse, ClassificationResult, ContentPart, EmbeddingInput, EmbeddingResponse,
-    EncodeInput, EncodeItem, EncodeResponse, EncodedMedia, FinishReason, GenerateInput,
-    GenerationEvent, LabelScore, MediaInput, Modality, ModelAlias, ModelControl,
-    ModelControlResponse, ModelGroupStatus, Prompt, RequestContext, RequestMetadata, RerankInput,
-    RerankPairTemplate, RerankResponse, RerankResult, ResidencyTag, SamplingConfig,
-    SamplingOptions, ScoringTaskProfile, ServiceRequest, ServiceResponse, SigmaShifts, SleepLevel,
-    VideoFrame, VideoGenerationInput, VideoGenerationResponse,
-};
-pub use scheduling::{DecodeProfile, SchedulerConfig};
-pub use tasks::TaskKind;
-pub use topology::{ModelTopology, TopologyError};
+pub use codec::{EncodeItem, MediaInput, VideoFrame};
+pub use http::{HttpServerConfig, serve};
+pub use serve_config::{ServeConfig, ServeInputLimits, ServeModelConfig};
+pub use text::TextProcessors;
+
+pub(crate) struct ServeState {
+    pub(crate) engine: std::sync::Arc<furiosa_opt_engine::ServingEngine>,
+    pub(crate) text_processors: text::TextProcessors,
+    pub(crate) media_processors: processor::MediaProcessors,
+    pub(crate) input_limits: ServeInputLimits,
+}
+
+impl ServeState {
+    pub(crate) async fn new(
+        engine: std::sync::Arc<furiosa_opt_engine::ServingEngine>,
+        config: &ServeConfig,
+    ) -> Result<Self, EngineError> {
+        let text_processors = text::TextProcessors::load(&engine, config).await?;
+        let media_processors = processor::MediaProcessors::load(&engine).await?;
+        Ok(Self {
+            engine,
+            text_processors,
+            media_processors,
+            input_limits: config.input_limits().clone(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_text(engine: std::sync::Arc<furiosa_opt_engine::ServingEngine>) -> Self {
+        Self {
+            engine,
+            text_processors: text::TextProcessors::default(),
+            media_processors: processor::MediaProcessors::default(),
+            input_limits: ServeInputLimits::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_text(
+        engine: std::sync::Arc<furiosa_opt_engine::ServingEngine>,
+        alias: &str,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            engine,
+            text_processors: text::TextProcessors::with_test_model(alias),
+            media_processors: processor::MediaProcessors::default(),
+            input_limits: ServeInputLimits::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_serve_model(
+        engine: std::sync::Arc<furiosa_opt_engine::ServingEngine>,
+        alias: &str,
+        model_config: ServeModelConfig,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            engine,
+            text_processors: text::TextProcessors::with_test_model_config(alias, model_config),
+            media_processors: processor::MediaProcessors::default(),
+            input_limits: ServeInputLimits::default(),
+        })
+    }
+}
+
+impl std::ops::Deref for ServeState {
+    type Target = furiosa_opt_engine::ServingEngine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}

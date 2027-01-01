@@ -2,11 +2,11 @@
 {%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-`furiosa-opt-serve`, vLLM, and SGLang are serving engines over the same model APIs on RNGD. `furiosa-opt-serve` calls the Rust APIs directly; the plugins connect vLLM and SGLang to the Python APIs. Serving engines own admission, scheduling, routing, cancellation, and serving-request lifecycle; their HTTP servers own listeners and routes.
-This page compares the three serving engines and shows the plugin serving tasks; the tabs switch together.
+The Rust serving path combines `furiosa-opt-engine`'s typed task execution with `furiosa-opt-serve`'s HTTP server and CLI. vLLM and SGLang use the repository's Python plugins. Each serving engine owns admission, scheduling, routing, cancellation, and request lifecycle; its HTTP server owns the listener and routes.
+This page compares the Rust serving path with vLLM and SGLang and shows the plugin serving tasks; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 
-For the Rust service and CLI, see the [furiosa-opt-serve API](../reference/serve.md) and [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md). It serves the union of capabilities provided by the repository's active vLLM and SGLang integrations: greedy generation, hidden pooling, score profiles, prefix/host caching, LoRA and lifecycle control, speculative decoding, checkpoint options, standalone media production, and MiniMax H3 FL2VA with schedule/TeaCache controls. `ServingEngine` owns scheduling and request lifecycle; the bundled `serve` function owns HTTP transport; decoder TP/PP, non-greedy sampling, logprobs, grammar, and decoder media overrides remain unsupported by these integration paths.
+For the Rust service and CLI, see the [furiosa-opt-serve API](../reference/serve.md) and [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md). It exposes capabilities provided by the repository's active vLLM and SGLang integrations: greedy generation, hidden pooling, score profiles, prefix/host caching, LoRA and lifecycle control, speculative decoding, checkpoint options, standalone media production, and MiniMax H3 FL2VA with schedule/TeaCache controls. The typed `ServingEngine` owns scheduling and request lifecycle; `serve` owns HTTP transport. Decoder TP/PP, non-greedy sampling, logprobs, grammar, and decoder media overrides remain unsupported by these integration paths.
 
 ## Feature support
 

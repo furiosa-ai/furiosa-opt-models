@@ -1209,6 +1209,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "furiosa-opt-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "furiosa-opt-kernels",
+ "furiosa-opt-models",
+ "furiosa-opt-std",
+ "futures-util",
+ "hf-hub",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "toml 0.8.23",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "furiosa-opt-ipc"
 version = "0.9.0+g0554d292"
 source = "git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=00f8a95b8cf561d0829a2baa53926e453543c859#00f8a95b8cf561d0829a2baa53926e453543c859"
@@ -1338,13 +1365,11 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "cfg-if",
  "clap",
+ "furiosa-opt-engine",
  "furiosa-opt-kernels",
- "furiosa-opt-models",
  "furiosa-opt-std",
  "futures-util",
- "hf-hub",
  "image",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1355,7 +1380,6 @@ dependencies = [
  "rand_chacha 0.9.0",
  "reqwest",
  "rusty_aac",
- "safetensors",
  "sentencepiece-rust",
  "serde",
  "serde_json",
@@ -1363,16 +1387,13 @@ dependencies = [
  "subtle",
  "symphonia",
  "tempfile",
- "thiserror 2.0.20",
  "tokenizers",
  "tokio",
- "tokio-stream",
  "tokio-util",
  "toml 0.8.23",
  "tower-http 0.6.11",
  "tracing",
  "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

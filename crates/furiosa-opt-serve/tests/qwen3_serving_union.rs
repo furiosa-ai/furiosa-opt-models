@@ -1,9 +1,9 @@
 //! Native coverage of the serving capabilities also exposed by the repository's plugins.
 
-use furiosa_opt_serve::{
-    DecoderOutputMode, EmbeddingInput, EmbeddingPooling, GenerateInput, GenerationEvent,
-    ModelControl, Prompt, ResidencyTag, SamplingConfig, SchedulerConfig, ServiceRequest,
-    SpeculationConfig,
+use furiosa_opt_engine::{
+    DecoderOutputMode, EmbeddingInput, EmbeddingPooling, EngineError, GenerateInput,
+    GenerationEvent, ModelControl, ResidencyTag, SamplingOptions, SchedulerConfig, ServiceRequest,
+    ServingEngine, SleepLevel, SpeculationConfig, TaskKind,
 };
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -15,13 +15,8 @@ const PROMPT: [u32; 25] = [
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
 
-async fn generate(
-    engine: &furiosa_opt_serve::ServingEngine,
-    prompt: Vec<u32>,
-) -> (Vec<u32>, usize) {
-    let mut sampling = SamplingConfig::default();
-    sampling.ignore_eos = true;
-    let input = GenerateInput::new(Prompt::TokenIds(prompt), 4, sampling).unwrap();
+async fn generate(engine: &ServingEngine, prompt: Vec<u32>) -> (Vec<u32>, usize) {
+    let input = GenerateInput::new(prompt, 4, SamplingOptions::default(), Vec::new()).unwrap();
     let mut stream = engine
         .generate(
             ServiceRequest::new("qwen3", input).unwrap(),
@@ -51,7 +46,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
     let inspection = baseline.inspect(Some("qwen3")).unwrap();
     assert_eq!(
         inspection.models[0].supported_tasks,
-        vec![furiosa_opt_serve::TaskKind::Generate]
+        vec![TaskKind::Generate]
     );
     assert_eq!(inspection.models[0].model.output, "Tokens");
     assert!(inspection.models[0].model.context_window.unwrap() > PROMPT.len());
@@ -72,7 +67,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
             models[0].chips = inspection.models[0].configured_topology.chips.clone();
         })
         .unwrap();
-    let offline = furiosa_opt_serve::ServingEngine::inspect_config(&config, Some("qwen3"))
+    let offline = ServingEngine::inspect_config(&config, Some("qwen3"))
         .await
         .unwrap();
     assert!(!offline.models[0].loaded);
@@ -86,11 +81,11 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
     );
     assert!(matches!(
         baseline.inspect(Some("missing")),
-        Err(furiosa_opt_serve::ServeError::NotFound(_))
+        Err(EngineError::NotFound(_))
     ));
     assert!(matches!(
-        furiosa_opt_serve::ServingEngine::inspect_config(&config, Some("missing")).await,
-        Err(furiosa_opt_serve::ServeError::NotFound(_))
+        ServingEngine::inspect_config(&config, Some("missing")).await,
+        Err(EngineError::NotFound(_))
     ));
     let expected = generate(&baseline, PROMPT.to_vec()).await.0;
     assert_eq!(
@@ -141,7 +136,7 @@ async fn hidden_token_rows_pool_and_normalize_after_dimension_truncation() {
     let engine = common::device::build(config).await.unwrap();
     assert_eq!(
         engine.inspect(Some("qwen3")).unwrap().models[0].supported_tasks,
-        vec![furiosa_opt_serve::TaskKind::Embed]
+        vec![TaskKind::Embed]
     );
     let input = EmbeddingInput::from_token_ids(vec![PROMPT.to_vec()], Some(8))
         .unwrap()
@@ -192,7 +187,7 @@ async fn weight_sleep_wake_and_reload_preserve_output() {
             ServiceRequest::new(
                 "qwen3",
                 ModelControl::Sleep {
-                    level: furiosa_opt_serve::SleepLevel::KeepHostWeights,
+                    level: SleepLevel::KeepHostWeights,
                     tags: vec![ResidencyTag::Weights],
                 },
             )

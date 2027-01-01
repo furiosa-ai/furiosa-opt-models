@@ -5,12 +5,13 @@ use std::time::Duration;
 mod common;
 
 use common::gemma4::{GEMMA4_REPOSITORY, GEMMA4_REVISION, short_wav};
-use furiosa_opt_serve::{
-    EncodeInput, EncodeItem, MediaInput, Modality, ServiceRequest, ServingEngineConfig, VideoFrame,
+use furiosa_opt_engine::{
+    EncodeInput, EncodeItem, EncodedFeatures, EngineConfig, Modality, ServiceRequest,
 };
+use furiosa_opt_serve::{MediaInput, VideoFrame};
 use tokio_util::sync::CancellationToken;
 
-fn config() -> ServingEngineConfig {
+fn config() -> EngineConfig {
     serde_json::from_value(serde_json::json!({
         "models": [{
             "alias": "gemma4-encoder",
@@ -72,7 +73,7 @@ fn input(first: MediaInput, second: MediaInput) -> EncodeInput {
     .unwrap()
 }
 
-fn assert_encoded_item(item: &furiosa_opt_serve::EncodedMedia) {
+fn assert_encoded_item(item: &EncodedFeatures) {
     assert_eq!(item.shape().len(), 2, "encoded features are a matrix");
     assert!(item.shape().iter().all(|dimension| *dimension > 0));
     assert_eq!(item.values().len(), item.shape()[0] * item.shape()[1]);

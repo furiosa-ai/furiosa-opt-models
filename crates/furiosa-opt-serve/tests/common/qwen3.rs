@@ -1,9 +1,9 @@
 //! Pinned Qwen3 serving setup from the shared processor fixture.
 
-use furiosa_opt_serve::ServingEngineConfig;
+use furiosa_opt_engine::EngineConfig;
 use serde_json::{Value, json};
 
-pub(crate) fn config(data_parallel: u8) -> ServingEngineConfig {
+pub(crate) fn config(data_parallel: u8) -> EngineConfig {
     let fixtures: Value =
         serde_json::from_str(include_str!("../serving_processor_fixtures.json")).unwrap();
     let row = fixtures["models"]

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use furiosa_opt_serve::{ServiceRequest, ServingEngineConfig, VideoGenerationInput};
+use furiosa_opt_engine::{EngineConfig, ServiceRequest, VideoGenerationInput};
 use tokio_util::sync::CancellationToken;
 
 mod common;
@@ -67,7 +67,7 @@ fn checkpoint_guard_requires_the_pinned_hf_snapshot_ancestor() {
     .is_err());
 }
 
-fn config() -> ServingEngineConfig {
+fn config() -> EngineConfig {
     let checkpoint = checkpoint_path().to_string_lossy().into_owned();
     serde_json::from_value(serde_json::json!({
         "models": [{
@@ -96,12 +96,17 @@ async fn minimax_h3_serves_fixed_mp4_video_audio() {
     )
     .expect("the fixed-profile H3 prompt is valid");
     let request = ServiceRequest::new("h3", input).expect("the H3 alias is valid");
+    let cancel = CancellationToken::new();
     let response = engine
-        .generate_video(request, CancellationToken::new())
+        .generate_video(request, cancel.clone())
         .await
-        .expect("the H3 request produces an MP4 artifact");
+        .expect("the H3 request produces codec-independent latents");
 
-    let mp4 = &response.output().mp4;
+    let (_, latents) = response.into_parts();
+    let mp4 =
+        furiosa_opt_serve::codec::encode_h3_video(latents.video, latents.audio, &cancel, None)
+            .expect("the server codec packages the H3 latents as MP4");
+    let mp4 = mp4.as_slice();
     assert!(mp4.len() > 8, "the H3 MP4 artifact is nonempty");
     assert_eq!(&mp4[4..8], b"ftyp", "the artifact has an MP4 file-type box");
     let container = mp4::Mp4Reader::read_header(Cursor::new(mp4.as_slice()), mp4.len() as u64)

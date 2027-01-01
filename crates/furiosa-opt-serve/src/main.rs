@@ -4,9 +4,10 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use furiosa_opt_engine::{EngineConfig, EngineError, ServingEngine};
 use furiosa_opt_serve::{
-    BenchmarkPlan, BenchmarkWorkload, HttpServerConfig, ServeError, ServingEngine,
-    ServingEngineConfig, serve,
+    BenchmarkPlan, BenchmarkWorkload, HttpServerConfig, ServeConfig, TextProcessors,
+    benchmark::benchmark, serve,
 };
 
 #[derive(Debug, Parser)]
@@ -58,23 +59,39 @@ enum Command {
 async fn main() {
     if let Err(error) = run(Cli::parse()).await {
         eprintln!("{error}");
-        std::process::exit(error.exit_code());
+        std::process::exit(exit_code(&error));
     }
 }
 
-async fn run(cli: Cli) -> Result<(), ServeError> {
+fn exit_code(error: &EngineError) -> i32 {
+    match error {
+        EngineError::InvalidRequest(_) | EngineError::Unsupported(_) | EngineError::Config(_) => 2,
+        EngineError::Capacity(_) | EngineError::RequestTooLarge(_) => 3,
+        EngineError::Timeout => 4,
+        EngineError::Cancelled => 5,
+        EngineError::ModelUnavailable(_) | EngineError::NotFound(_) => 6,
+        EngineError::Device(_)
+        | EngineError::Transport(_)
+        | EngineError::Io(_)
+        | EngineError::Json(_)
+        | EngineError::Toml(_)
+        | EngineError::Internal(_) => 1,
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), EngineError> {
     let config = cli.config;
     match cli.command {
         None => {
-            let (config, http) = load_config(&config)?;
+            let (config, http, serve_config) = load_config(&config)?;
             let engine = Arc::new(ServingEngine::new(config).await?);
-            let serving = serve(Arc::clone(&engine), http).await;
+            let serving = serve(Arc::clone(&engine), http, serve_config).await;
             let shutdown = engine.shutdown().await;
             match (serving, shutdown) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(error), Ok(())) => Err(error),
                 (Ok(()), Err(error)) => Err(error),
-                (Err(server_error), Err(shutdown_error)) => Err(ServeError::Internal(format!(
+                (Err(server_error), Err(shutdown_error)) => Err(EngineError::Internal(format!(
                     "HTTP server failed: {server_error}; engine shutdown failed: {shutdown_error}"
                 ))),
             }
@@ -105,23 +122,38 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
                     workload,
                 )?,
                 _ => {
-                    return Err(ServeError::InvalidRequest(
+                    return Err(EngineError::InvalidRequest(
                         "provide either --prompt or both --input-tokens and --vocab-size".into(),
                     ));
                 }
             }
             .with_ignore_eos(ignore_eos);
-            let (config, _) = load_config(&config)?;
+            let (config, _, serve_config) = load_config(&config)?;
             let engine = ServingEngine::new(config).await?;
-            let report = engine.benchmark(plan).await;
+            let report = async {
+                let text_processors = if plan.requires_text_processing() {
+                    Some(TextProcessors::load(&engine, &serve_config).await?)
+                } else {
+                    None
+                };
+                benchmark(&engine, text_processors.as_ref(), plan).await
+            }
+            .await;
             let shutdown = engine.shutdown().await;
-            let report = report?;
-            shutdown?;
+            let report = match (report, shutdown) {
+                (Ok(report), Ok(())) => report,
+                (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+                (Err(report_error), Err(shutdown_error)) => {
+                    return Err(EngineError::Internal(format!(
+                        "benchmark failed: {report_error}; engine shutdown failed: {shutdown_error}"
+                    )));
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Some(Command::Inspect { model }) => {
-            let (config, _) = load_config(&config)?;
+            let (config, _, _) = load_config(&config)?;
             let report = ServingEngine::inspect_config(&config, model.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
@@ -129,16 +161,17 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
     }
 }
 
-fn load_config(path: &Path) -> Result<(ServingEngineConfig, HttpServerConfig), ServeError> {
+fn load_config(path: &Path) -> Result<(EngineConfig, HttpServerConfig, ServeConfig), EngineError> {
     parse_config(&std::fs::read_to_string(path)?)
 }
 
 // Keep the CLI's existing flat TOML layout while the library separates engine and HTTP settings.
-fn parse_config(text: &str) -> Result<(ServingEngineConfig, HttpServerConfig), ServeError> {
+fn parse_config(text: &str) -> Result<(EngineConfig, HttpServerConfig, ServeConfig), EngineError> {
     let mut value: toml::Value = toml::from_str(text)?;
+    let serve = ServeConfig::take_from_engine_toml(&mut value)?;
     let table = value
         .as_table_mut()
-        .ok_or_else(|| ServeError::Config("configuration must be a TOML table".into()))?;
+        .ok_or_else(|| EngineError::Config("configuration must be a TOML table".into()))?;
     let defaults = HttpServerConfig::default();
     let mut bind = defaults.bind();
     let mut api_key_env = defaults.api_key_env().map(str::to_owned);
@@ -154,9 +187,9 @@ fn parse_config(text: &str) -> Result<(ServingEngineConfig, HttpServerConfig), S
     {
         max_request_bytes = value.try_into()?;
     }
-    let config: ServingEngineConfig = value.try_into()?;
+    let config: EngineConfig = value.try_into()?;
     let http = HttpServerConfig::new(bind, api_key_env, max_request_bytes)?;
-    Ok((config, http))
+    Ok((config, http, serve))
 }
 
 #[cfg(test)]
@@ -214,7 +247,7 @@ mod tests {
 
     #[test]
     fn cli_toml_separates_http_settings_from_typed_task_limits() {
-        let (engine, http) = parse_config(
+        let (engine, http, serve) = parse_config(
             r#"
     bind = "127.0.0.1:9000"
     api_key_env = "OPT_SERVE_API_KEY"
@@ -223,31 +256,35 @@ mod tests {
     max_batch_items = 8
     [limits.input]
     max_text_bytes = 4096
+    max_media_bytes = 8192
     "#,
         )
         .unwrap();
         assert_eq!(http.bind(), "127.0.0.1:9000".parse().unwrap());
         assert_eq!(http.api_key_env(), Some("OPT_SERVE_API_KEY"));
         assert_eq!(http.max_request_bytes(), 1024);
-        assert_eq!(engine.limits().input.max_text_bytes, 4096);
+        assert_eq!(serve.input_limits().max_text_bytes, 4096);
+        assert_eq!(serve.input_limits().max_media_bytes, 8192);
         assert_eq!(engine.limits().max_batch_items, 8);
+        assert!(serve.models().is_empty());
     }
 
     #[test]
     fn cli_http_defaults_and_input_defaults_are_independent() {
-        let (engine, http) = parse_config("").unwrap();
+        let (engine, http, serve) = parse_config("").unwrap();
         assert_eq!(http.bind(), HttpServerConfig::default().bind());
         assert_eq!(
             http.max_request_bytes(),
             HttpServerConfig::default().max_request_bytes()
         );
         assert_eq!(
-            engine.limits().input.max_text_bytes,
-            ServingEngineConfig::default().limits().input.max_text_bytes
+            serve.input_limits().max_text_bytes,
+            ServeConfig::default().input_limits().max_text_bytes
         );
-        assert!(toml::from_str::<ServingEngineConfig>("bind = '127.0.0.1:9000'").is_err());
+        assert!(serve.models().is_empty());
+        assert!(toml::from_str::<EngineConfig>("bind = '127.0.0.1:9000'").is_err());
         assert!(
-            toml::from_str::<ServingEngineConfig>(
+            toml::from_str::<EngineConfig>(
                 "[limits]\nmax_request_bytes = 1024\nmax_batch_items = 8"
             )
             .is_err()

@@ -1,6 +1,6 @@
 //! The two required Qwen3 score profiles through the actual Reference task API.
 
-use furiosa_opt_serve::{ClassificationInput, RerankInput, ServiceRequest, ServingEngineConfig};
+use furiosa_opt_engine::{ClassificationInput, EngineConfig, RerankInput, ServiceRequest};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,7 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
             "task_profile": profile,
         })
     };
-    let config: ServingEngineConfig = serde_json::from_value(serde_json::json!({
+    let config: EngineConfig = serde_json::from_value(serde_json::json!({
         "models": [
             model("reranker", serde_json::json!({"task": "rerank", "pair_template": "qwen3"})),
             model("classifier", serde_json::json!({

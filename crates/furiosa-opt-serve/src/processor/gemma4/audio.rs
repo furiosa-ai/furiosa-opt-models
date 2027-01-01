@@ -1,0 +1,160 @@
+//! Gemma4-specific downmixing, resampling, and audio-frame padding.
+
+use super::Gemma4MediaProfile;
+use furiosa_opt_engine::EngineError;
+
+use crate::{MediaInput, ServeInputLimits};
+
+const RESAMPLE_CHECK_INTERVAL: usize = 16_384;
+
+pub(super) fn process_audio(
+    input: MediaInput,
+    profile: Gemma4MediaProfile,
+    limits: &ServeInputLimits,
+    check: &mut impl FnMut() -> Result<(), EngineError>,
+) -> Result<Vec<f32>, EngineError> {
+    let decoded = crate::codec::audio::decode_audio(&input, limits.max_audio_seconds, check)?;
+    if decoded.channels == 0 || decoded.sample_rate == 0 || profile.audio_sampling_rate == 0 {
+        return Err(EngineError::InvalidRequest(
+            "audio source and target formats must have positive channel and sample rates".into(),
+        ));
+    }
+    let mut mono = Vec::with_capacity(decoded.interleaved_samples.len() / decoded.channels);
+    for (index, frame) in decoded
+        .interleaved_samples
+        .chunks_exact(decoded.channels)
+        .enumerate()
+    {
+        if index % RESAMPLE_CHECK_INTERVAL == 0 {
+            check()?;
+        }
+        mono.push(frame.iter().copied().sum::<f32>() / decoded.channels as f32);
+    }
+    if mono.is_empty() {
+        return Err(EngineError::InvalidRequest(
+            "audio contains no decoded samples".into(),
+        ));
+    }
+    let mut resampled = resample_audio_sinc(
+        mono,
+        decoded.sample_rate,
+        profile.audio_sampling_rate,
+        check,
+    )?;
+    let frame = profile.audio_samples_per_token;
+    let padded = resampled
+        .len()
+        .div_ceil(frame)
+        .checked_mul(frame)
+        .ok_or_else(|| EngineError::InvalidRequest("audio frame padding overflows".into()))?;
+    resampled.resize(padded, 0.0);
+    check()?;
+    Ok(resampled)
+}
+
+fn resample_audio_sinc(
+    input: Vec<f32>,
+    source_rate: u32,
+    target_rate: u32,
+    check: &mut impl FnMut() -> Result<(), EngineError>,
+) -> Result<Vec<f32>, EngineError> {
+    if source_rate == 0 || target_rate == 0 {
+        return Err(EngineError::InvalidRequest(
+            "audio source and target sample rates must be positive".into(),
+        ));
+    }
+    if input.is_empty() || source_rate == target_rate {
+        return Ok(input);
+    }
+
+    // Match Torchaudio's default `sinc_interp_hann` bandlimited resampler.
+    const LOWPASS_FILTER_WIDTH: usize = 6;
+    const MAX_FILTER_WIDTH: usize = 2_048;
+    const MAX_KERNEL_COEFFICIENTS: usize = 1_000_000;
+    const ROLLOFF: f64 = 0.99;
+
+    let divisor = greatest_common_divisor(source_rate, target_rate);
+    let source_reduced = source_rate / divisor;
+    let target_reduced = target_rate / divisor;
+    let cutoff = f64::from(source_reduced.min(target_reduced)) * ROLLOFF;
+    let width = (LOWPASS_FILTER_WIDTH as f64 * f64::from(source_reduced) / cutoff).ceil();
+    if width > MAX_FILTER_WIDTH as f64 {
+        return Err(EngineError::Unsupported(
+            "audio sample-rate ratio requires an excessively wide resampling filter".into(),
+        ));
+    }
+    let width = width as i64;
+    let cutoff = cutoff as f32;
+    let output_len = (input.len() as u128)
+        .checked_mul(u128::from(target_reduced))
+        .and_then(|samples| samples.checked_add(u128::from(source_reduced) - 1))
+        .map(|samples| samples / u128::from(source_reduced))
+        .and_then(|samples| usize::try_from(samples).ok())
+        .ok_or_else(|| EngineError::InvalidRequest("resampled audio length overflows".into()))?;
+    let source_reduced_usize = source_reduced as usize;
+    let target_reduced_usize = target_reduced as usize;
+    let taps_per_phase = usize::try_from(width)
+        .ok()
+        .and_then(|width| width.checked_mul(2))
+        .and_then(|taps| taps.checked_add(2))
+        .ok_or_else(|| EngineError::Unsupported("audio resampling filter is too wide".into()))?;
+    let _kernel_coefficient_count = target_reduced_usize
+        .checked_mul(taps_per_phase)
+        .filter(|count| *count <= MAX_KERNEL_COEFFICIENTS)
+        .ok_or_else(|| {
+            EngineError::Unsupported(
+                "audio sample-rate ratio exceeds the resampling kernel budget".into(),
+            )
+        })?;
+    let filter_scale = cutoff / source_reduced as f32;
+    let pi = std::f32::consts::PI;
+    let mut phase_kernels = Vec::with_capacity(target_reduced_usize);
+
+    for phase in 0..target_reduced_usize {
+        check()?;
+        let center_offset =
+            (phase as u64 * u64::from(source_reduced) / u64::from(target_reduced)) as i64;
+        let phase_offset = phase as f32 / target_reduced as f32;
+        let mut kernel = Vec::with_capacity(taps_per_phase);
+        for offset in (center_offset - width)..=(center_offset + width + 1) {
+            let mut t = (offset as f32 / source_reduced as f32 - phase_offset) * cutoff;
+            t = t.clamp(-(LOWPASS_FILTER_WIDTH as f32), LOWPASS_FILTER_WIDTH as f32);
+            let window_phase = t * pi / LOWPASS_FILTER_WIDTH as f32 / 2.0;
+            let window = window_phase.cos();
+            let window = window * window;
+            t *= pi;
+            let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
+            kernel.push((offset, sinc * (window * filter_scale)));
+        }
+        phase_kernels.push(kernel);
+    }
+
+    let mut output = Vec::with_capacity(output_len);
+    for output_at in 0..output_len {
+        if output_at % 16_384 == 0 {
+            check()?;
+        }
+        let block = output_at / target_reduced_usize;
+        let phase = output_at % target_reduced_usize;
+        let source_block_start = block * source_reduced_usize;
+        let mut sample = 0.0_f32;
+
+        for &(offset, weight) in &phase_kernels[phase] {
+            let source_at = source_block_start as i128 + i128::from(offset);
+            if !(0..input.len() as i128).contains(&source_at) {
+                continue;
+            }
+            sample = input[source_at as usize].mul_add(weight, sample);
+        }
+        output.push(sample);
+    }
+
+    Ok(output)
+}
+
+fn greatest_common_divisor(mut left: u32, mut right: u32) -> u32 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left
+}

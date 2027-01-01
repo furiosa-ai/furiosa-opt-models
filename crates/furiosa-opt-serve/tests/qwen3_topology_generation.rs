@@ -1,7 +1,7 @@
 //! Pinned Qwen3 generation through one-host opt-serve data-parallel replicas.
 
-use furiosa_opt_serve::{
-    GenerateInput, GenerationEvent, GenerationStream, Prompt, SamplingConfig, ServiceRequest,
+use furiosa_opt_engine::{
+    GenerateInput, GenerationEvent, GenerationStream, SamplingOptions, ServiceRequest,
 };
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -14,12 +14,8 @@ const PROMPT: [u32; 25] = [
 ];
 
 fn request() -> ServiceRequest<GenerateInput> {
-    let input = GenerateInput::new(
-        Prompt::TokenIds(PROMPT.to_vec()),
-        4,
-        SamplingConfig::default(),
-    )
-    .expect("the bounded greedy request is valid");
+    let input = GenerateInput::new(PROMPT.to_vec(), 4, SamplingOptions::default(), Vec::new())
+        .expect("the bounded greedy request is valid");
     ServiceRequest::new("qwen3", input).expect("the Qwen3 alias is valid")
 }
 

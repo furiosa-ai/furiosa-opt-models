@@ -1,12 +1,8 @@
 # furiosa-opt-serve
 
-`furiosa-opt-serve` is a reference serving engine for furiosa-opt-models's Rust APIs, supplied as a Rust library and a CLI binary. Call `ServingEngine` typed methods directly, build HTTP/gRPC handlers that call them, or run the bundled `serve` function. vLLM, SGLang, and `furiosa-opt-serve` are serving engines over the same model APIs; vLLM and SGLang use the repository's Python plugins.
-
-Its public `ServingEngine` API owns model discovery, task dispatch, admission, scheduling, local data-parallel routing, and lifecycle. HTTP and CLI adapters call that API directly.
+`furiosa-opt-serve` provides the HTTP server, OpenAI-compatible request and response handling, media codecs, and CLI for [`furiosa-opt-engine`](../furiosa-opt-engine). Applications can use the typed `ServingEngine` API directly or run the bundled `serve` function. The repository's vLLM and SGLang plugins connect those engines to their Python APIs.
 
 ## Current support
-
-The service runs on one host, with all required chips and model processes there and one process by default. Multi-host execution remains future work.
 
 Decoder serving covers the capabilities provided by the repository's vLLM and SGLang adapters: greedy generation, hidden-row pooling, score profiles, speculative proposals, completed-prefix reuse and host KV copies, LoRA, checkpoint reload, sleep/wake, online FP8 per-tensor conversion, HF configuration overrides, and batch invariance. Automatic Qwen tool calls and reasoning are parsed on the host. Registered quantized checkpoints use the native loader. Non-greedy sampling, logprobs, grammar, decoder media overrides, and decoder TP/PP are refused by the current integration execution paths and remain unsupported here. The standalone Gemma4 media producer and MiniMax H3 FL2VA pipeline have separate task APIs; H3 uses its fixed four-chip geometry with configurable denoising steps, modality sigma shifts, and optional TeaCache.
 
@@ -54,36 +50,42 @@ Without a subcommand, the binary runs HTTP. `inspect` validates native model roo
 
 ## Use the Rust library
 
-Add the crate to your application's dependencies and use `ServingEngine` in its Tokio runtime:
+Add both crates to your application's dependencies. Construct the typed engine and pass a shared handle to the HTTP server:
 
 ```toml
 [dependencies]
 furiosa-opt-serve = { git = "https://github.com/furiosa-ai/furiosa-opt-models" }
+furiosa-opt-engine = { git = "https://github.com/furiosa-ai/furiosa-opt-models" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
-use furiosa_opt_serve::{HttpServerConfig, ServeError, ServingEngine, ServingEngineConfig, serve};
+use furiosa_opt_engine::{ServingEngine, EngineConfig, EngineError};
+use furiosa_opt_serve::{HttpServerConfig, ServeConfig, serve};
 use std::sync::Arc;
 
 #[tokio::main]
-async fn main() -> Result<(), ServeError> {
-    let config = ServingEngineConfig::load("models.toml")?;
+async fn main() -> Result<(), EngineError> {
+    let config = EngineConfig::load("models.toml")?;
     let engine = Arc::new(ServingEngine::new(config).await?);
-    let serving = serve(Arc::clone(&engine), HttpServerConfig::default()).await;
+    let serving = serve(
+        Arc::clone(&engine),
+        HttpServerConfig::default(),
+        ServeConfig::default(),
+    ).await;
     let shutdown = engine.shutdown().await;
     serving?;
     shutdown
 }
 ```
 
-`models.toml` contains only the model, scheduler, routing, and typed input-limit fields of the CLI example; omit `bind`, `api_key_env`, and `[limits].max_request_bytes`. Library callers configure those separately with `HttpServerConfig`. The CLI continues accepting its existing flat TOML layout and separates the two configurations before startup.
+`models.toml` contains only the model, scheduler, routing, and typed input-limit fields of the CLI example; omit `bind`, `api_key_env`, and `[limits].max_request_bytes`. Library callers provide HTTP settings through `HttpServerConfig` and per-model text/protocol settings through `ServeConfig`. The CLI continues accepting its existing flat TOML layout and separates the configurations before startup.
 
 Build the application with `cargo furiosa-opt build --release`. Applications can call `generate`, `embed`, `rerank`, `classify`, `encode`, and `generate_video` directly, and use `control`, `inspect`, and `benchmark` without the bundled transport. The caller owns the engine lifetime and calls `shutdown` to drain accepted work after `serve` returns, including when serving returns an error. `serve` runs only the HTTP listener until a process shutdown signal or server exit. The CLI explicitly shuts down its engine and combines serving and shutdown errors. The public exports are in [`lib.rs`](src/lib.rs), with signatures in the [Rust service reference](../../docs/reference/serve.md).
 
 ## Request path
 
-An HTTP handler or Rust caller submits a typed serving request to `ServingEngine`. The engine validates the model, task and limits, admits and schedules work, routes it to an execution group, and returns typed results. `serve` owns the listener lifecycle, authentication, body limit, routes, transport metrics, and graceful HTTP shutdown; the caller owns engine shutdown after `serve` returns. OpenAI handlers translate HTTP requests and results at that boundary.
+An HTTP handler or Rust caller submits a typed request to `ServingEngine`. It validates the model, task and limits, admits and schedules work, routes it to an executor group, and returns typed results. `serve` owns the listener lifecycle, authentication, body limit, routes, transport metrics, and graceful HTTP shutdown; the caller owns engine shutdown after `serve` returns. The OpenAI-compatible protocol layer translates HTTP requests and responses to the typed task API.
 
 opt-models owns the model-call contract: decoder `Input`, `Sequence`, cache tables and `Metadata` describe token operands, computed history, and rows to return for one call. `Model::metadata` validates and packs host descriptions; `Model::forward` submits the call against caller-owned caches. One serving request can span many calls, and one call can batch multiple serving requests. The serving engine retains pending input/metadata, cache leases, loaded models and devices until accepted work completes, even after cancellation, before cache pages or model resources can be reused. It then commits serving-request progress and releases those resources. See the [model API reference](../../docs/reference/models.md) for native lifetime and completion contracts.
 
@@ -91,19 +93,17 @@ The source boundaries follow the request's transformation and resource ownership
 
 | Responsibility | Owning files | Central contracts |
 | --- | --- | --- |
-| Configuration and model profiles | `config.rs`, `profiles.rs` | `ServingEngineConfig`, `ModelConfig`, `SchedulerConfig`, `ScoringTaskProfile` |
-| Typed service inputs and outputs | `request/` | `ServiceRequest`, `GenerateInput`, `GenerationEvent`, task results |
-| Executor contracts | `ports.rs` | Worker lifecycle plus typed generation, embedding, scoring, encoding, and video tasks |
-| Engine orchestration | `engine/` | `ServingEngine`, registered executors, dispatch, model inspection, benchmark |
-| HTTP server and routes | `api/http/`, `api/openai/` | `serve`, `HttpServerConfig`, native handlers, Completions/Responses DTOs and streams, shared typed normalization |
-| Input preparation | `preprocessing/` | Text tokenizer/chat templates and standalone Gemma4 image/audio/frame transforms |
-| Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |
-| Accepted decoder requests | `execution/`, `execution/group/` | `DecoderExecutor`, scheduler worker state, generation/score execution, stop matching |
-| Cache leases and reuse | `execution/cache/` | `PagedCache`, sequence leases, prefix index, page pools |
-| Native model execution | `execution/model/` | `decoder` load/steps/group cache, `encoder` load/operands, `diffusion/minimax_h3` pipeline/layout; inspection and shared readback |
-| Media orchestration and packaging | `media/` | Encoding/video workers, H3 denoising schedule and MP4 packaging |
+| Engine configuration and typed tasks | `../furiosa-opt-engine/src/config.rs`, `request/`, `ports.rs` | `EngineConfig`, model/task inputs, and executor contracts |
+| Engine orchestration and scheduling | `../furiosa-opt-engine/src/engine/`, `scheduling/` | `ServingEngine`, dispatch, inspection, `Scheduler`, `DpRouter`, route leases |
+| Benchmark CLI and reports | `src/benchmark.rs`, `src/main.rs` | `bench`, `BenchmarkPlan`, `BenchmarkReport` |
+| Native model execution and logical KV | `../furiosa-opt-engine/src/execution/` | Decoder, native encoder, diffusion pipeline, scheduler workers, cache leases and prefix index |
+| Text input processing and detokenization | `src/text/` | Checkpoint-selected templates/tokenization and generated token-ID detokenization |
+| HTTP transport | `src/http/` | `serve`, `HttpServerConfig`, native routes, authentication, body limits and transport metrics |
+| OpenAI-compatible protocol | `src/protocol/` | Completions, Chat Completions, Responses, task DTOs, request mapping and SSE |
+| Media bitstream codecs | `src/codec/` | Compressed image/audio decoding and MP4/AAC output packaging |
+| Model-specific media processing | `src/processor/` | Gemma4 resize, patch packing, audio resampling, and `ProcessedMedia` production |
 
-`checkpoint.rs` owns resolved model identity, `topology.rs` and `placement.rs` own logical and physical placement, and `devices.rs` owns the preopened-device handoff. `lifecycle.rs`, `metrics.rs`, and `error.rs` provide shared cancellation, observation, and error contracts; transports and implementations consume them.
+The engine owns resolved model identity, logical topology and placement, device handoff, task lifecycle and engine metrics. The server consumes its public task API. This crate owns media bitstream conversion and model-specific media input processing; those are separate operations and stay outside model execution.
 
 ## Scheduling and cache
 
@@ -123,11 +123,11 @@ Host KV copies retain completed prefixes within `host_kv_cache_bytes`. Restores 
 
 ## Tasks and media
 
-The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-models's existing media APIs. Gemma4 preprocessing is owned by `preprocessing::gemma4`. Native execution follows opt-models's model kinds: `execution::model::{decoder, encoder, diffusion}`, with MiniMax H3 under `diffusion::minimax_h3`. Its layout and TeaCache hook translate the fixed FL2VA request through native components; weights and model functions remain in opt-models. `media::minimax_h3` owns the serving engine's worker, denoising schedule, and artifact conversion, while `media::video` packages model-independent video and stereo audio as MP4.
+The text request path renders checkpoint templates and tokenizes prompts; the incremental detokenizer converts generated token IDs back to text. For encoder task inputs, `codec` first decodes compressed image/audio representations into raw pixels or samples. `processor::gemma4` then applies checkpoint-specific resize, resampling, and packing rules to produce `ProcessedMedia`, which the native opt-models encoder consumes to return model features. This model `encode` task is distinct from media codec `encode`/MP4 muxing. The H3 model pipeline and logical latent layout live under `../furiosa-opt-engine/src/execution/model/diffusion/minimax_h3`; its raw `VideoLatents` are packaged by `src/codec/minimax_h3` and `src/codec/video`.
 
 Decoder prompts requiring image, audio, or video feature overrides are rejected. Native media encoders split large calls at their own compiled limits; cancellation is checked before upload, before submission, and after completion, so an accepted call finishes its internal chunks before cancellation is observed.
 
-Text tokenization for generation, embeddings, reranking, classification, and H3 stays inline when the estimated input is at most 4 KiB; larger estimates and prompt variants with model-specific media or tool processing use Tokio's blocking pool. Tensor conversion, model loading, and large readback conversions also use that pool rather than occupying async executor workers. The caller that creates the Tokio runtime is responsible for sizing `max_blocking_threads`; the blocking pool has no priority scheduling, so under saturation latency is not guaranteed. `furiosa-opt-serve` does not add a second per-engine CPU semaphore or own the runtime.
+Text input processing covers template rendering and tokenization for generation, embeddings, reranking, classification, and H3. Work with an estimated input of at most 4 KiB stays inline; larger estimates and prompt variants with tools use Tokio's blocking pool. Media decoding and processor transforms run on that pool as well. Tensor conversion, model loading, and large readback conversions also use it rather than occupying async executor workers. The caller that creates the Tokio runtime is responsible for sizing `max_blocking_threads`; the blocking pool has no priority scheduling, so under saturation latency is not guaranteed. `furiosa-opt-serve` does not add another per-engine CPU semaphore or own the runtime.
 
 Token-embedding output has an existing per-request raw-value limit of 256 MiB. JSON serialization runs on Tokio's blocking pool without waiting for a separate application semaphore. This per-request limit does not bound aggregate memory across concurrent requests.
 
@@ -213,9 +213,9 @@ The capability union is traced to the active repository integration paths below.
 | Online FP8 tensor conversion, stored quantization, HF overrides, batch invariance | vLLM `decoder/config.py`, `checkpoint.py`; SGLang `decoder/config.py`, `checkpoint.py` | `config.rs`, `checkpoint.rs`, `execution/model/decoder/load.rs` |
 | LoRA load/remove/pin/reload | vLLM `decoder/lora.py` | `execution/model/decoder/residency.rs`, `execution/control.rs` |
 | Weight/KV sleep, wake and checkpoint reload | Both `decoder/runner.py` control paths | `execution/group/control.rs`, `execution/model/decoder/group/instance.rs` |
-| Automatic tools, reasoning, template options | SGLang stock server path reached by `decoder/runner.py`; repository `tests/npu/test_server.py` | `engine/tool_call.rs`, `api/openai/`, `preprocessing/` |
-| Gemma4 image/audio/video tensor producer | Both `encoder/runner.py`, `encoder/inputs.py` paths | `media/executor.rs`, `execution/model/encoder/` |
-| H3 FL2VA schedule and TeaCache | vLLM `diffusion/inputs.py`, `diffusion/runner.py`, `diffusion/teacache.py`; SGLang `diffusion/` | `media/minimax_h3/`, `execution/model/diffusion/minimax_h3/` |
+| Automatic tools, reasoning, template options | SGLang stock server path reached by `decoder/runner.py`; repository `tests/npu/test_server.py` | `src/protocol/tool_call.rs`, `src/protocol/`, `src/text/` |
+| Gemma4 image/audio/video tensor producer | Both `encoder/runner.py`, `encoder/inputs.py` paths | `../furiosa-opt-engine/src/execution/model/encoder/executor.rs`, `../furiosa-opt-engine/src/execution/model/encoder/` |
+| H3 FL2VA schedule and TeaCache | vLLM `diffusion/inputs.py`, `diffusion/runner.py`, `diffusion/teacache.py`; SGLang `diffusion/` | `src/codec/minimax_h3/`, `../furiosa-opt-engine/src/execution/model/diffusion/minimax_h3/` |
 
 Decoder media consumption, prompt embeddings, non-greedy sampling/logprobs/logit changes, forced grammar, watermarking, FP8 KV, decoder TP/PP, EAGLE/MTP/Medusa/MLP, and non-FL2VA diffusion components are refused by both current integration paths. These remain explicit rejections. The standalone encoder emits cacheable tensor payloads through its HTTP API; vLLM and SGLang each keep their own producer connector protocol and encoder-cache scheduling. Native encoders finish their internal chunks before cancellation is observed, and model management runs only on idle groups.
 
@@ -225,12 +225,12 @@ NPU integration tests lease available chips through opt-kernels' shared reservat
 
 - [Model inventory](../../docs/models/inventory.json)
 - [Processor fixtures](tests/serving_processor_fixtures.json)
-- [NPU HTTP generation contract](src/api/http/server.rs)
+- [NPU HTTP generation contract](src/http/server.rs)
 - [Score task integration](tests/qwen3_score_profiles.rs)
 - [H3 integration](tests/minimax_h3_video_generation.rs)
 - [vLLM and SGLang integration boundary](../../docs/develop/frameworks.md)
-- [Request scheduler](src/scheduling/scheduler.rs)
-- [Data-parallel router](src/scheduling/router.rs)
-- [Task execution boundary](src/execution/mod.rs)
-- [HTTP routes](src/api/http/mod.rs)
-- [OpenAI request and response mapping](src/api/openai/mod.rs)
+- [Request scheduler](../furiosa-opt-engine/src/scheduling/scheduler.rs)
+- [Data-parallel router](../furiosa-opt-engine/src/scheduling/router.rs)
+- [Task execution boundary](../furiosa-opt-engine/src/execution/mod.rs)
+- [HTTP routes](src/http/mod.rs)
+- [OpenAI request and response mapping](src/protocol/mod.rs)
