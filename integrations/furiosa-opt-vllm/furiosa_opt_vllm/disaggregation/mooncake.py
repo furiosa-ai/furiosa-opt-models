@@ -668,7 +668,9 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
 
                 if ordinary:
                     capture = _ResponseCapture()
-                    await native_send(identity, capture, self._transfer_metadata(metadata, ordinary))
+                    await native_send(
+                        identity, capture, self._transfer_metadata(metadata, ordinary)
+                    )
                     for raw in capture.messages:
                         response = worker._xfer_resp_decoder.decode(raw)
                         if response.status == MooncakeXferResponseStatus.ERROR:
@@ -698,7 +700,9 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                         remote_tp_ranks = worker.transfer_topo.handshake_target_ranks(
                             metadata.remote_tp_size
                         )
-                        worker.resolve_need_send(send_meta, remote_tp_ranks, metadata.remote_pp_size)
+                        worker.resolve_need_send(
+                            send_meta, remote_tp_ranks, metadata.remote_pp_size
+                        )
                     try:
                         error = await self._send_request_chunks(
                             worker,
