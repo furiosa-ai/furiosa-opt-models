@@ -9,10 +9,9 @@ use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::live::{Live, Rows};
 use crate::tensor::{hbm, prelude::*, view};
 
-/// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
-pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
-    Live<Hidden<R, W, N>, R, B>,
-);
+/// Chip-local rows and the chips still to sum over: the pairwise all-reduce fuses into the following
+/// residual add.
+pub(crate) type Partial<R, W, B, const N: usize> = (Live<Hidden<R, W, N>, R, B>, Shard<N>);
 
 type Tile = Rows<32>;
 type Passes<R> = Symbol<Count<R, Tile>>;
@@ -33,7 +32,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> AllReduce
 
     #[inline(always)]
     fn execute(self, _: &mut Device) -> Self::Output {
-        Partial(self)
+        (self, Shard)
     }
 }
 
@@ -46,7 +45,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        let (live, Partial(partial)) = self;
+        let (live, (partial, _)) = self;
         let (residual, partial) = (live.value(), partial.value());
         const {
             assert!(B::SIZE.is_multiple_of(Tile::SIZE));
@@ -131,7 +130,7 @@ mod tests {
         count: &Index<m![4]>,
     ) -> Operand {
         let work = Live::<(), Capacity, Tile>::read_blocks(count);
-        add(device, (&work.with(residual), &Partial(work.with(partial)))).into_value()
+        add(device, (&work.with(residual), &(work.with(partial), Shard))).into_value()
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -60,9 +60,10 @@ where
         let mut rotated_q = hbm::<bf16, Chips, m![R, QueryHeads, Head]>();
         let mut rotated_k = hbm::<bf16, Chips, m![R, KvHeads, Head]>();
         for panel in 0..work.blocks() {
-            let q = query.value().normalize(
+            let q = NormalizedHeads::blocked(
                 device,
                 |device, rows| query_norm.forward(device, rows),
+                query.value(),
                 panel,
             );
             let k = NormalizedHeads::normalize(

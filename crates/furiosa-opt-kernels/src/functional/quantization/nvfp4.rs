@@ -1,23 +1,25 @@
 //! Quantize: rounds values into NVFP4, E2M1 codes with one E4M3 scale per 16 consecutive
 //! values, bit for bit as the reference quantizer does.
 
-use core::marker::PhantomData;
-
 use crate::primitives::hardware::ve::{Dense, Packets, Sink};
 use crate::primitives::order::Lanes as _;
 use crate::primitives::reduce::Along;
 use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
+use crate::tensor::quantization::{Activations, Quantization, ScalePoint, Scaled};
 use crate::tensor::{prelude::*, scalar::Finite};
 
 // The 16 values one E4M3 scale covers, apart from the block they belong to.
 axes![Group = 16];
 
-/// An NVFP4 quantization's passes over BF16 values in DM: `Units` 16-input blocks of `Blocks`,
-/// values `Grouped` in `Eighths` split into `Fourths`, scales in `Octets` and `Quads` packets.
-pub(crate) struct Layout<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>(
-    PhantomData<(Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks)>,
-);
+/// The axes of an NVFP4 quantization of BF16 values in DM: codes `Grouped` and a scale for each of
+/// `Units`, 16-input blocks of `Blocks`, then the packets that the passes take them in.
+pub(crate) type Layout<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks> = Scaled<
+    Grouped,
+    Units,
+    { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+    (Eighths, Fourths, Octets, Quads, Blocks),
+>;
 
 impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: M>
     Layout<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>

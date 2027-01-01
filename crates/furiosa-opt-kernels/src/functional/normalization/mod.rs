@@ -5,7 +5,7 @@ use crate::primitives::hardware::engine::VRF;
 use crate::tensor::{Ones, prelude::*, scalar::F32};
 pub use adaptive::Shift;
 use core::marker::PhantomData;
-pub use gain::{Centered, Epsilon};
+pub use gain::Epsilon;
 pub use rms_norm::EPSILON;
 
 pub(crate) mod adaptive;

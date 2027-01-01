@@ -10,7 +10,7 @@
 use crate::functional::shape::Reshape;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::{hbm, live::Live, prelude::*, view};
-pub use rows::{RowInputs, RowLayout};
+pub use rows::Copies;
 
 mod rows;
 
@@ -98,16 +98,17 @@ impl<R: AxisName, W: AxisName, Chips: M> Reshape<HbmTensor<f32, Chips, m![Timest
 
 #[cfg(test)]
 mod row_tests {
-    //! Checked row transfers against host addresses, independently for Join and Split.
+    //! Checked row transfers against host addresses.
     //!
     //! No checkpoint data is used. Sources outside the declared initialized intervals are NaN;
     //! copies preserve all BF16 bits, gaps become positive zero, and retained allocation tails keep
-    //! their previous values. Head outputs initialize their aligned extensions.
+    //! their previous values.
 
     use crate::functional::collective::Shard;
     use crate::functional::shape::cat;
-    use crate::functional::shape::packed::{RowInputs, Rows};
-    use crate::tensor::live;
+    use crate::functional::shape::packed::{Copies, Rows};
+    use crate::tensor::live::{self, Live};
+    use crate::tensor::scalar::Index;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::marker::PhantomData;
@@ -116,7 +117,8 @@ mod row_tests {
     type Chips = m![{ Symbol<Shard<4>> }];
     axes![Width = 128];
     type Media<A, V> = (Rows<V, Width, Chips>, Rows<A, Width, Chips>);
-    type Header<R, T, A, V> = RowInputs<R, T, A, V, Chips>;
+    /// The copies' counts, then the rows of the work.
+    type Header<R> = ([Index<Chips>; 10], PhantomData<R>);
 
     #[derive(Clone, Debug)]
     struct Case {
@@ -127,7 +129,7 @@ mod row_tests {
 
     impl Case {
         /// The case's copies and work as a launch reads them.
-        async fn upload<R, T, A, V>(&self, device: &mut Device) -> Header<R, T, A, V> {
+        async fn upload<R>(&self, device: &mut Device) -> Header<R> {
             let copies = self.copies.iter();
             let words = (copies.clone().map(|(from, _)| from.start))
                 .chain(copies.clone().map(|(from, _)| from.len()))
@@ -138,11 +140,31 @@ mod row_tests {
                 let count = HostTensor::<i32, m![1]>::from_vec([word as i32]);
                 counts.push(count.to_hbm(&mut device.pdma).await.unwrap());
             }
-            RowInputs {
-                counts: counts.try_into().unwrap(),
-                shape: PhantomData,
-            }
+            (counts.try_into().unwrap(), PhantomData)
         }
+    }
+
+    fn read<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
+        (counts, _): &Header<R>,
+    ) -> (Copies, Live<(), R>) {
+        let copies = [
+            [
+                counts[0].extent::<m![T]>(),
+                counts[1].extent::<m![A]>(),
+                counts[2].extent::<m![V]>(),
+            ],
+            [
+                counts[3].extent::<m![T]>(),
+                counts[4].extent::<m![A]>(),
+                counts[5].extent::<m![V]>(),
+            ],
+            [
+                counts[6].extent::<m![R]>(),
+                counts[7].extent::<m![R]>(),
+                counts[8].extent::<m![R]>(),
+            ],
+        ];
+        (copies, Live::read(&counts[9]))
     }
 
     #[device(chip = 4)]
@@ -150,11 +172,11 @@ mod row_tests {
         device: &mut Device,
         media: &Media<A, V>,
         text: &Rows<T, Width, Chips>,
-        header: &Header<R, T, A, V>,
+        header: &Header<R>,
         output: &mut Rows<R, Width, Chips>,
     ) {
-        let layout = header.read();
-        cat(device, ((text, &media.1, &media.0), output, &layout));
+        let (copies, work) = read::<R, T, A, V>(header);
+        cat(device, ((text, &media.1, &media.0), output, copies, work));
     }
 
     #[device(chip = 4)]
@@ -162,23 +184,10 @@ mod row_tests {
         device: &mut Device,
         media: &Media<A, V>,
         text: &Rows<T, Width, Chips>,
-        header: &Header<R, T, A, V>,
+        header: &Header<R>,
     ) -> Rows<R, Width, Chips> {
-        let layout = header.read();
-        cat(device, ((text, &media.1, &media.0), &layout)).into_value()
-    }
-
-    #[device(chip = 4)]
-    fn split<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
-        device: &mut Device,
-        input: &Rows<R, Width, Chips>,
-        header: &Header<R, T, A, V>,
-    ) -> Media<A, V> {
-        let layout = header.read();
-        let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
-        layout.extract_into::<2, V, _, _>(device, input, &mut video);
-        layout.extract_into::<1, A, _, _>(device, input, &mut audio);
-        (video, audio)
+        let (copies, work) = read::<R, T, A, V>(header);
+        cat(device, ((text, &media.1, &media.0), copies, work)).into_value()
     }
 
     fn source(chip: usize, modality: usize, row: usize, column: usize) -> bf16 {
@@ -190,10 +199,6 @@ mod row_tests {
                 ((chip * 73 + modality * 53 + row * 11 + column * 7) % 251) as f32 / 16. - 8.,
             ),
         }
-    }
-
-    fn independent_packed(chip: usize, row: usize, column: usize) -> bf16 {
-        bf16::from_f32(((chip * 101 + row * 23 + column * 13) % 509) as f32 / 32. - 7.)
     }
 
     fn untouched(chip: usize, row: usize, column: usize) -> bf16 {
@@ -250,7 +255,7 @@ mod row_tests {
         // Reuse the same allocation while work grows and shrinks, without resetting its tail.
         let mut output = upload::<R, Width>(device, expected.clone()).await;
         for (case_index, case) in cases.iter().enumerate() {
-            let header = case.upload::<R, T, A, V>(device).await;
+            let header = case.upload(device).await;
             let values = |modality: usize, capacity: usize| {
                 (0..4).flat_map(move |chip| {
                     (0..capacity).flat_map(move |row| {
@@ -273,7 +278,7 @@ mod row_tests {
                 .await
                 .unwrap();
             // Host address oracle: initialize the work prefix, then place each source cell at its
-            // destination. This does not use Join, Split, layout accessors or production strip logic.
+            // destination. This does not use Join or production strip logic.
             for chip in 0..4 {
                 let start = chip * R::SIZE * Width::SIZE;
                 expected[start..start + case.work * Width::SIZE].fill(bf16::from_bits(0));
@@ -317,55 +322,12 @@ mod row_tests {
                     );
                 }
             }
-            // Split receives an independent host tensor, so an inverse Join bug cannot cancel a
-            // Split bug. Gaps and the uncomputed tail are NaN and must never appear in its outputs.
-            let packed = upload::<R, Width>(
-                device,
-                (0..4).flat_map(|chip| {
-                    (0..R::SIZE).flat_map(move |row| {
-                        (0..Width::SIZE).map(move |column| {
-                            if case
-                                .copies
-                                .iter()
-                                .any(|(range, at)| (*at..at + range.len()).contains(&row))
-                            {
-                                independent_packed(chip, row, column)
-                            } else {
-                                bf16::from_bits(0x7fc7)
-                            }
-                        })
-                    })
-                }),
-            )
-            .await;
-            let extracted = launch(split, (&mut *device, &packed, &header))
-                .await
-                .unwrap();
-            for (modality, capacity, actual) in [
-                (2, V::SIZE, download(device, &extracted.0).await),
-                (1, A::SIZE, download(device, &extracted.1).await),
-            ] {
-                let (range, at) = &case.copies[modality];
-                let mut expected = Vec::with_capacity(4 * capacity * Width::SIZE);
-                for chip in 0..4 {
-                    for row in 0..capacity {
-                        for column in 0..Width::SIZE {
-                            expected.push(if range.contains(&row) {
-                                independent_packed(chip, at + row - range.start, column)
-                            } else {
-                                bf16::from_bits(0)
-                            });
-                        }
-                    }
-                }
-                assert_bits(&actual, &expected, "independent Split", case_index);
-            }
         }
     }
 
-    /// Joins and splits over work that grows and shrinks touch only the rows they name.
+    /// Joins over work that grows and shrinks touch only the rows they name.
     #[tokio::test(flavor = "current_thread")]
-    async fn checked_join_split_preserve_addresses_and_work_guards() {
+    async fn checked_joins_preserve_addresses_and_work_guards() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let requests =

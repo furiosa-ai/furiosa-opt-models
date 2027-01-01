@@ -10,13 +10,15 @@
 //! - The next tile arrives while the current one computes, and a tile's product is stored while the
 //!   next tile computes.
 
-use super::{Eights, GateUp, Term};
+use super::{GateUp, Term};
 use crate::functional::activation::Swiglu;
 use crate::functional::linear::rows::RowBlock;
 use crate::functional::linear::tiling::BAND;
 use crate::functional::shape::Tiles;
+use crate::primitives::order::Packets;
+use crate::primitives::stage::Stash;
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Transport, ZipWith, contramap, zip_with};
+use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::{Live, Rows};
 use crate::tensor::{Chip, dm, prelude::*, view};
 use core::marker::PhantomData;
@@ -275,7 +277,13 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
         (gate, up): (&Part<I, R, U, Chips>, &Part<I, R, U, Chips>),
         product: &mut Part<I, R, U, Chips>,
     ) {
-        let activated = Eights::<I, m![I % ({ F<I, R, U> }) / 8]>::silu(&mut *device, gate);
+        let activated = map(
+            &mut *device,
+            Map::<Part<I, R, U, Chips>, Packets<m![I % ({ F<I, R, U> }) / 8], m![I % 8]>>::fours(
+                |x| x.stash().sigmoid().mul(Stash),
+            ),
+            gate.view(),
+        );
         zip_with(
             device,
             ZipWith::<

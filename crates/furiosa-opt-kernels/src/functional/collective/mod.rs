@@ -7,7 +7,7 @@ use crate::functional::linear::panels::Count;
 use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::{dm, hbm, prelude::*, scalar::Readable, view};
-pub use gather::{InTiles, Pieces, TileRows, Tiled, Whole};
+pub use gather::Pieces;
 use std::marker::PhantomData;
 
 pub(crate) mod gather;
@@ -15,9 +15,6 @@ pub mod packed;
 
 /// A slice's four columns of every 1024, of every row of `Lead`.
 type RowColumns<Lead, W> = Packets<m![{ Lead }, W / 1024], m![W % 4 # 8], m![W % 4]>;
-
-/// The sum of rows `Lead` over `N` chips.
-struct Sum<Lead, W, const N: usize>(PhantomData<(Lead, W)>);
 
 // The chips whose parts make up the rows, as an axis of the rows.
 axes![Two = 2];
@@ -86,9 +83,9 @@ pub trait AllGather<Out> {
 /// The passes of a sum of rows.
 type Passes<R, W> = Symbol<Count<R, Tile<R, W>>>;
 
-impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
+impl<const N: usize> Shard<N> {
     /// The chips' `input` summed in FP32, a pair of chips a round.
-    fn of<D: Readable>(
+    fn sum<D: Readable, Lead: M + 'static, W: AxisName>(
         device: &mut Device,
         input: RowsLocal<D, ChipMap<N>, Lead, W>,
     ) -> RowsLocal<f32, ChipMap<N>, Lead, W> {
@@ -127,7 +124,7 @@ impl<Lead: M + 'static, W: AxisName, const N: usize> Sum<Lead, W, N> {
     }
 
     /// `sum` rounded once to BF16.
-    fn round(
+    fn rounded<Lead: M + 'static, W: AxisName>(
         device: &mut Device,
         sum: RowsLocal<f32, ChipMap<N>, Lead, W>,
     ) -> RowsLocal<bf16, ChipMap<N>, Lead, W> {
@@ -150,7 +147,7 @@ macro_rules! sums {
                 let input = contramap::<
                     RowsLocal<$D, ChipMap<N>, m![1], W>, { Transport::Tdma }, (), _,
                 >($device, self);
-                let $sum = Sum::<m![1], W, N>::of($device, input);
+                let $sum = Shard::<N>::sum::<_, m![1], W>($device, input);
                 let $sum = $round;
                 contramap::<Self::Output, { Transport::Tdma }, (), _>($device, &$sum)
             }
@@ -181,7 +178,7 @@ macro_rules! sums {
                             W
                         ], _>(rows.clone(), pass),
                     );
-                    let $sum = Sum::<m![{ Symbol<Tile<R, W>> }], W, N>::of($device, tile);
+                    let $sum = Shard::<N>::sum::<_, m![{ Symbol<Tile<R, W>> }], W>($device, tile);
                     let target = view::relabel::<
                         HbmTensorViewMut<_, ChipMap<N>, Tiles<R, W>>, _,
                     >(output.view_mut());
@@ -204,7 +201,7 @@ macro_rules! sums {
     )*};
 }
 
-sums!(f32 => |device, sum| sum, bf16 => |device, sum| Sum::round(device, sum));
+sums!(f32 => |device, sum| sum, bf16 => |device, sum| Shard::rounded(device, sum));
 
 impl<const N: usize> Shard<N> {
     /// Rounds of an all-reduce over the chips, a power of two.

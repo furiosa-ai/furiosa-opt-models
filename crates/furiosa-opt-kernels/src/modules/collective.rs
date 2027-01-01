@@ -2,31 +2,15 @@
 
 use crate::Module;
 use crate::functional::collective;
-use crate::functional::collective::gather::{Fresh, InTiles, Pieces, Tile, Tiled, Whole};
 use crate::functional::collective::packed::{Hidden, Partial};
-use crate::functional::collective::{ChipMap, Part, Rows};
+use crate::functional::collective::{ChipMap, Part, Pieces, Rows};
 use crate::functional::elementwise::add;
 use crate::modules::elementwise::Add;
 use crate::tensor::{live::Live, memory::Transfer, prelude::*};
-use std::marker::PhantomData;
 
 /// Every chip's part on each of `N` chips, the parts in chip order.
-#[derive(DeviceSend, Transfer)]
-pub struct AllGather<const N: usize, Strategy = Whole>(PhantomData<Strategy>);
-
-impl<const N: usize, Strategy> Clone for AllGather<N, Strategy> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<const N: usize, Strategy> Copy for AllGather<N, Strategy> {}
-
-impl<const N: usize, Strategy> Default for AllGather<N, Strategy> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct AllGather<const N: usize>;
 
 impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllGather<1> {
     type Output = HbmTensor<D, m![1], m![W]>;
@@ -66,46 +50,6 @@ impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
 
     fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
         collective::all_gather(device, input)
-    }
-}
-
-impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Rows<D, N, S, W>> for AllGather<N, InTiles<T, K, HEAD>>
-where
-    D: MaterializableScalar,
-    S: AxisName,
-    W: AxisName,
-    [Fresh<Tile<D, N, W, T>>; K]: Default,
-{
-    type Output = Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>;
-
-    fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        collective::all_gather(device, (input, Live::all()))
-    }
-}
-
-/// Gathers only the tiles that hold live rows. The gathered parts keep their capacity stride, so
-/// each part holds these live rows inside its own `S` rows; a partial tile may also carry padding.
-impl<'x, D, S, W, B, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Live<&Rows<D, N, S, W>, S, B>> for AllGather<N, InTiles<T, K, HEAD>>
-where
-    D: MaterializableScalar,
-    S: AxisName,
-    W: AxisName,
-    B: AxisName,
-    [Fresh<Tile<D, N, W, T>>; K]: Default,
-{
-    type Output = Live<Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>, S, B>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<&Rows<D, N, S, W>, S, B>,
-    ) -> Self::Output {
-        input.with(collective::all_gather(
-            device,
-            (*input.value(), input.interval()),
-        ))
     }
 }
 

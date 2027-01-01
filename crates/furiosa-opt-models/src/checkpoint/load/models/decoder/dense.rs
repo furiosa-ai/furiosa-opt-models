@@ -132,7 +132,7 @@ impl<const C: Config> Load
                 let pairs = frequencies.pairs();
                 let positions = 0..Positions::<C>::SIZE;
                 let queries = temperature.into_iter().flat_map(|temperature| {
-                    (positions.clone()).map(move |at| (at, f64::from(temperature.at(at).to_f32())))
+                    (positions.clone()).map(move |at| (at, f64::from(temperature(at).to_f32())))
                 });
                 let rows = positions.clone().map(|at| (at, 1.0)).chain(queries);
                 let table = rows.flat_map(|(position, scale)| {

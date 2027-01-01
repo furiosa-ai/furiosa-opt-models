@@ -24,8 +24,7 @@ pub struct RmsNorm<
     P = Parameter<m![Width], Chips>,
 > {
     /// Per-feature gain: a learned scale, [`Ones`](crate::tensor::parameter::Ones) that no
-    /// checkpoint stores, a [`Centered`](crate::functional::normalization::Centered) offset from
-    /// one, or `()` for unit gain.
+    /// checkpoint stores, or `()` for unit gain.
     pub weight: P,
     /// Added to the mean square: an [`F32`] fixed when the kernel compiles, or a scalar on device.
     pub epsilon: E,

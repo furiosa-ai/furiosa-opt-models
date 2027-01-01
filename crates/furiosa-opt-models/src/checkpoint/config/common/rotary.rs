@@ -6,8 +6,7 @@
 
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
 use crate::rotary::PairFrequencies;
-use furiosa_opt_kernels::modules::rotary::Temperature;
-use furiosa_opt_std::prelude::AxisName;
+use furiosa_opt_std::prelude::{AxisName, bf16};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{f64::consts::TAU, fmt::Debug, num::NonZeroUsize};
@@ -17,7 +16,8 @@ use std::{f64::consts::TAU, fmt::Debug, num::NonZeroUsize};
 pub(crate) struct Rotary {
     theta: f64,
     scaling: Scaling,
-    temperature: Option<Temperature>,
+    /// The coefficient of each query's scale and the positions of one of its steps.
+    temperature: Option<(f32, NonZeroUsize)>,
 }
 
 /// The rescaling of a spectrum's frequencies, as `rope_type` names it.
@@ -110,9 +110,15 @@ impl Rotary {
         self.theta
     }
 
-    /// The factor of each query by its position, where the model scales queries.
-    pub(crate) fn temperature(self) -> Option<Temperature> {
-        self.temperature
+    /// The factor of each query by its position, `1 + beta * ln(1 + floor(position / original))` in
+    /// FP32 rounded to BF16, where the model scales queries.
+    pub(crate) fn temperature(self) -> Option<impl Fn(usize) -> bf16 + Copy> {
+        self.temperature.map(|(beta, original)| {
+            move |position| {
+                let steps = (position as f32 / original.get() as f32).floor();
+                bf16::from_f32(1.0 + beta * (1.0 + steps).ln())
+            }
+        })
     }
 
     /// The frequency of each pair of a `Head`-wide head and the amplitude of its rotations.
@@ -224,12 +230,12 @@ impl Document {
         };
         let temperature = match read.llama_4_scaling_beta {
             None => None,
-            Some(beta) if (beta as f32).is_finite() => Some(Temperature {
-                beta: beta as f32,
-                original: original.ok_or_else(|| {
+            Some(beta) if (beta as f32).is_finite() => Some((
+                beta as f32,
+                original.ok_or_else(|| {
                     Refusal::Invalid("missing field `original_max_position_embeddings`".into())
                 })?,
-            }),
+            )),
             Some(beta) => {
                 return Err(Refusal::Invalid(format!(
                     "llama_4_scaling_beta: found {beta}, expected a finite FP32"

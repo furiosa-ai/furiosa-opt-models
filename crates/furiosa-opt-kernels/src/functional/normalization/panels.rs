@@ -7,9 +7,8 @@ use crate::primitives::{Transport, contramap};
 use crate::tensor::{dm, live::Live, prelude::*, view};
 
 /// Projected heads in the feature-block layout read directly by normalization.
-pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
-    pub(crate) HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
-);
+pub(crate) type ProjectedHeads<R, Heads, H, T, C> =
+    HbmTensor<bf16, C, m![R / T, Heads, { Blocked<H, T> }]>;
 
 pub(crate) type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type N<R, T> = Symbol<Count<R, T>>;
@@ -46,38 +45,32 @@ impl<R: AxisName, T: AxisName, C: M, W: AxisName> FeaturePanels<W, Chunk<W>, R, 
     }
 }
 
-impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
-    ProjectedHeads<R, Heads, H, T, C>
-{
+impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, H, C> {
     /// Normalize a panel whose feature blocks already hold all rows for one head.
     #[inline(always)]
-    pub(crate) fn normalize(
-        &self,
+    pub(crate) fn blocked<R: AxisName>(
         device: &mut Device,
         norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
+        input: &ProjectedHeads<R, Heads, H, T, C>,
         panel: usize,
-    ) -> NormalizedHeads<Heads, T, H, C> {
-        let input = view::tile::<
-            m![{ N<R, T> }],
-            1,
-            m![{ N<R, T> } = 1 # ({ N<R, T> }), Heads, { Blocked<H, T> }],
-            _,
-        >(self.0.view(), panel);
-        NormalizedHeads::each(device, norm, |device, head| {
+    ) -> Self {
+        let input = view::tile::<m![R / T], 1, m![R / T = 1 # (R / T), Heads, { Blocked<H, T> }], _>(
+            input.view(),
+            panel,
+        );
+        Self::each(device, norm, |device, head| {
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
                 view::tile::<
                     m![Heads],
                     1,
-                    m![ { N<R, T> } = 1 # ({ N<R, T> }), Heads = 1 # Heads, { Blocked<H, T> }, ],
+                    m![ R / T = 1 # (R / T), Heads = 1 # Heads, { Blocked<H, T> }, ],
                     _,
                 >(input.clone(), head),
             )
         })
     }
-}
 
-impl<Heads: AxisName, H: AxisName, T: AxisName, C: M> NormalizedHeads<Heads, T, H, C> {
     /// Normalize a panel whose rows hold consecutive heads in head order.
     #[inline(always)]
     pub(crate) fn normalize<R: AxisName>(
@@ -167,7 +160,12 @@ mod tests {
             work.with(panels),
         )
         .into_value();
-        let normalized = heads.normalize(device, |device, rows| norm.forward(device, rows), 1);
+        let normalized = NormalizedHeads::blocked::<Capacity>(
+            device,
+            |device, rows| norm.forward(device, rows),
+            &heads,
+            1,
+        );
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &normalized.0)
     }
 

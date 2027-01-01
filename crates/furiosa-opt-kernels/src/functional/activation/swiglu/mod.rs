@@ -65,36 +65,29 @@ impl<E: M + 'static> AxisName for Run<E> {
     const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
 }
 
-/// How a tile of `O` outputs goes eight at a time, over `Time`.
-pub(crate) struct Eights<O, Time>(PhantomData<(O, Time)>);
+/// `bf16(bf16(silu(gate)) * up)` into `output`, a tile of `O` outputs eight at a time over `Time`.
+impl<O: AxisName, Time: M, Chips: M, Cluster: M, Slice: M, E: M> Swiglu
+    for (
+        (
+            &DmTensor<bf16, Chips, Cluster, Slice, E>,
+            &DmTensor<bf16, Chips, Cluster, Slice, E>,
+        ),
+        &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
+        PhantomData<(O, Time)>,
+    )
+{
+    type Output = ();
 
-impl<O: AxisName, Time: M> Eights<O, Time> {
-    /// `silu(gate)`, rounded to BF16.
     #[inline(always)]
-    fn silu<Chips: M, Cluster: M, Slice: M, E: M>(
-        device: &mut Device,
-        gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
-    ) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
-        map(
-            device,
+    fn execute(self, device: &mut Device) {
+        let ((gate, up), output, _) = self;
+        let active = map(
+            &mut *device,
             Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::fours(|x| {
                 x.stash().sigmoid().mul(Stash)
             }),
             gate.view(),
-        )
-    }
-
-    /// `bf16(bf16(silu(gate)) * up)` into `output`.
-    #[inline(always)]
-    pub(crate) fn swiglu<Chips: M, Cluster: M, Slice: M, E: M>(
-        device: &mut Device,
-        (gate, up): (
-            &DmTensor<bf16, Chips, Cluster, Slice, E>,
-            &DmTensor<bf16, Chips, Cluster, Slice, E>,
-        ),
-        output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
-    ) {
-        let active = Self::silu(device, gate);
+        );
         let up = contramap::<
             VrfTensor<f32, Chips, Cluster, Slice, E>,
             { Transport::Direct(Tu::Sub) },

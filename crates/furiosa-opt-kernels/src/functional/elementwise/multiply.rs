@@ -6,26 +6,6 @@ use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::scalar::{Float, Repeated};
 use crate::tensor::{hbm, live::Live, prelude::*, view};
-use std::num::NonZeroUsize;
-
-/// The query scale `1 + beta * ln(1 + floor(position / original))` of a token, which grows
-/// once per `original` positions past the context the model was trained on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Temperature {
-    /// Coefficient of the logarithm.
-    pub beta: f32,
-    /// Positions per step: the context length before extension.
-    pub original: NonZeroUsize,
-}
-
-impl Temperature {
-    /// The scale at a token's sequence position (not its cache slot), computed in FP32 and
-    /// rounded to the BF16 the queries are multiplied by.
-    pub fn at(&self, position: usize) -> bf16 {
-        let steps = (position as f32 / self.original.get() as f32).floor();
-        bf16::from_f32(1.0 + self.beta * (1.0 + steps).ln())
-    }
-}
 
 /// Elementwise product of two tensors of one shape.
 impl<D: Float, S: Cells, Chips: M> Mul for (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>) {

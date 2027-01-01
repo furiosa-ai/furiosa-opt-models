@@ -155,8 +155,6 @@ where
             assert!(Head::SIZE.is_multiple_of(Chunk::<Head>::SIZE));
         }
         let work = input.with(());
-        work.with(ProjectedHeads(view::relabel(
-            input.into_value().into_tensor(),
-        )))
+        work.with(view::relabel(input.into_value().into_tensor()))
     }
 }

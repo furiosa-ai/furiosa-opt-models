@@ -2,8 +2,9 @@
 
 use super::live::{Projection, Slab};
 use super::{B, Load, Nr, Offset, Result, Rows, Store};
-use crate::functional::activation::swiglu::Eights;
+use crate::functional::activation::swiglu;
 use crate::tensor::{dm, live::Live, prelude::*};
+use core::marker::PhantomData;
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Chips, ()> {
     /// Project a SwiGLU pair from a shared input register and store only its rounded product.
@@ -44,7 +45,10 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
                     gate,
                 );
                 <() as Offset<I, O, R, Chips>>::contract(device, (up_weights, &()), register, up);
-                Eights::<O, Time<I, O, R>>::swiglu(device, (gate, up), product);
+                swiglu(
+                    device,
+                    ((&*gate, &*up), product, PhantomData::<(O, Time<I, O, R>)>),
+                );
             },
         );
     }

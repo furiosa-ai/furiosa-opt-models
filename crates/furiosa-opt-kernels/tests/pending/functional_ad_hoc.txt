@@ -1,4 +1,3 @@
-src/functional/activation/swiglu/mod.rs: struct Eights
 src/functional/attention/flash.rs: struct InDm
 src/functional/attention/flash.rs: struct KeyCount
 src/functional/attention/flash.rs: struct Keyed
@@ -82,14 +81,7 @@ src/functional/attention/strategy.rs: enum Flash
 src/functional/attention/strategy.rs: enum Strategy
 src/functional/attention/table/mod.rs: struct Pitch
 src/functional/attention/table/mod.rs: struct Read
-src/functional/collective/gather.rs: struct Fresh
-src/functional/collective/gather.rs: struct InTiles
-src/functional/collective/gather.rs: struct Tiled
-src/functional/collective/gather.rs: struct Whole
-src/functional/collective/mod.rs: struct Sum
-src/functional/collective/packed.rs: struct Partial
 src/functional/elementwise/cast.rs: trait CastTo
-src/functional/elementwise/multiply.rs: struct Temperature
 src/functional/embedding/gather.rs: struct Prefix
 src/functional/embedding/gather.rs: struct Read
 src/functional/embedding/gather.rs: struct Rows
@@ -139,16 +131,9 @@ src/functional/linear/tiling.rs: struct RowConfig
 src/functional/linear/tiling.rs: struct RowTile
 src/functional/linear/tiling.rs: struct Shape
 src/functional/mod.rs: struct On
-src/functional/normalization/gain.rs: struct Centered
-src/functional/normalization/gain.rs: struct Input
-src/functional/normalization/panels.rs: struct ProjectedHeads
-src/functional/normalization/rms_norm/kernel.rs: struct Held
-src/functional/quantization/nvfp4.rs: struct Layout
 src/functional/rotary/group.rs: struct Gather
 src/functional/rotary/group.rs: struct Tempered
 src/functional/rotary/mod.rs: struct Rotation
 src/functional/rotary/mod.rs: trait HeadSlice
 src/functional/rotary/mod.rs: trait RowAxis
 src/functional/rotary/normalized_heads.rs: struct NormalizedHeads
-src/functional/shape/packed/rows.rs: struct RowInputs
-src/functional/shape/packed/rows.rs: struct RowLayout
