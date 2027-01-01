@@ -10,7 +10,8 @@ use crate::models::{self, HostTensors, Parameters};
 use crate::registry;
 use crate::tensor::{Dtype, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::{Device, HbmBuffer};
+use std::any::Any;
 use std::borrow::{Borrow, BorrowMut};
 
 /// A decoder root in memory `X` whose calls return `K` of each kept row.
@@ -138,7 +139,8 @@ impl<const K: Kind> Model<K, device::Dram> {
     /// on the caches it was packed on. It returns what the root's [`Kind`] names of the kept rows
     /// once the device accepted the launches. It waits for no transfer, but for the last launch when
     /// that returns no row, as nothing else tells the caller when its cache writes end, and for
-    /// token IDs whose range only their values tell (see [`Input`]).
+    /// token IDs whose range only their values tell (see [`Input`]). A decoder that waits for the
+    /// launches of the call before it does so here, unless [`Self::settle`] did.
     pub fn forward(
         &self,
         device: &mut Device,
@@ -146,7 +148,64 @@ impl<const K: Kind> Model<K, device::Dram> {
         metadata: &Metadata,
         caches: &mut [impl BorrowMut<Cache>],
     ) -> Result<Tensor, Error> {
-        let Decoding { spec, listed, .. } = &self.kind;
+        let forward = self.kind.listed.ops.forward;
+        let output = self.call(
+            device,
+            input,
+            metadata,
+            caches,
+            |device, parameters, ids, caches| forward(parameters, device, ids, metadata, caches),
+        )?;
+        if K == Kind::Tokens {
+            output.set_end(Some(self.kind.spec.vocabulary));
+        }
+        Ok(output)
+    }
+
+    /// Start what the call that [`Self::forward`] would run on these arguments reads and no earlier
+    /// launch writes, while the device runs those launches; refuses what `forward` would refuse. It
+    /// does nothing for a decoder whose `forward` waits for no launch.
+    pub fn prepare(
+        &self,
+        device: &mut Device,
+        input: &Input,
+        metadata: &Metadata,
+        caches: &mut [impl BorrowMut<Cache>],
+    ) -> Result<(), Error> {
+        let ahead = self.kind.listed.ops.ahead;
+        self.call(
+            device,
+            input,
+            metadata,
+            caches,
+            |device, parameters, ids, caches| {
+                ahead.map_or(Ok(()), |ahead| {
+                    (ahead.prepare)(parameters, device, ids, metadata, caches)
+                })
+            },
+        )
+    }
+
+    /// Wait for the launches of earlier calls that the next [`Self::forward`] would wait for. It
+    /// takes no device, so other threads use the device meanwhile.
+    pub async fn settle(&self) -> Result<(), Error> {
+        match self.kind.listed.ops.ahead {
+            Some(ahead) => (ahead.settle)(self.parameters.loaded()?).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Takes one `step` of the call `metadata` describes on its loaded parameters, its token IDs and
+    /// its caches; refuses arguments that do not fit one another or this root.
+    fn call<T>(
+        &self,
+        device: &mut Device,
+        input: &Input,
+        metadata: &Metadata,
+        caches: &mut [impl BorrowMut<Cache>],
+        step: impl FnOnce(&mut Device, &dyn Any, &HbmBuffer, &mut [&mut Cache]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let spec = &self.kind.spec;
         let held: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
         Cache::check_all(&spec.cache, &held)?;
         if !held
@@ -169,22 +228,21 @@ impl<const K: Kind> Model<K, device::Dram> {
         if let Some(id) = ids.outside(device, spec.vocabulary)? {
             return Err(spec.refuse_token(id.into()));
         }
-        let mut run = |caches: &mut [&mut Cache]| {
-            (listed.ops.forward)(parameters, device, ids.buffer(), metadata, caches)
-        };
-        let output = match caches {
-            [only] => run(&mut [only.borrow_mut()]),
-            [first, second] => run(&mut [first.borrow_mut(), second.borrow_mut()]),
+        let ids = ids.buffer();
+        match caches {
+            [only] => step(device, parameters, ids, &mut [only.borrow_mut()]),
+            [first, second] => step(
+                device,
+                parameters,
+                ids,
+                &mut [first.borrow_mut(), second.borrow_mut()],
+            ),
             more => {
                 let mut more: Vec<&mut Cache> =
                     more.iter_mut().map(BorrowMut::borrow_mut).collect();
-                run(&mut more)
+                step(device, parameters, ids, &mut more)
             }
-        }?;
-        if K == Kind::Tokens {
-            output.set_end(Some(spec.vocabulary));
         }
-        Ok(output)
     }
 }
 
@@ -283,13 +341,15 @@ mod tests {
     use super::*;
     use crate::checkpoint::Quantization;
     use crate::models::decoder::adapters::SLOTS;
-    use crate::models::decoder::{AdapterLimits, Keep, Mask, Position, cache};
+    use crate::models::decoder::{AdapterLimits, Ahead, Keep, Mask, Ops, Position, cache};
+    use crate::models::parameters::typed;
     use crate::tensor::copy;
     use furiosa_opt_kernels::models::decoder::RANK;
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
+    use std::sync::Mutex;
 
     /// The adapters a call of a dense BF16 decoder may run.
     const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
@@ -546,6 +606,7 @@ mod tests {
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
+            sampling: None,
         };
         let metadata = decoder.metadata(&[sequence], &[&cache])?;
         let metadata = metadata.to_device(&mut device).await?;
@@ -559,14 +620,88 @@ mod tests {
             copy(&mut device, [(&untyped, &mut unknown)])?.await?;
             for ids in [known, unknown] {
                 let input = Input::Ids(ids);
-                let refused = decoder.forward(&mut device, &input, &metadata, &mut [&mut cache]);
-                assert!(
-                    matches!(&refused, Err(Error::InvalidInput(reason))
-                        if reason.contains(&format!("token ID {id} "))),
-                    "{refused:?}"
-                );
+                let prepared = decoder.prepare(&mut device, &input, &metadata, &mut [&mut cache]);
+                let ran = decoder.forward(&mut device, &input, &metadata, &mut [&mut cache]);
+                for refused in [prepared, ran.map(drop)] {
+                    assert!(
+                        matches!(&refused, Err(Error::InvalidInput(reason))
+                            if reason.contains(&format!("token ID {id} "))),
+                        "{refused:?}"
+                    );
+                }
             }
         }
+        Ok(())
+    }
+
+    /// A root hands its decoder the call to prepare, waits for earlier launches without a device, and
+    /// then runs the call; caches the call was not packed on reach none of them.
+    #[tokio::test]
+    async fn prepares_a_call_before_running_it() -> Result<(), Error> {
+        /// Parameters that record the steps of a call.
+        type Steps = Mutex<Vec<&'static str>>;
+
+        fn take(parameters: &dyn Any, step: &'static str) {
+            typed::<Steps>(parameters).lock().unwrap().push(step);
+        }
+
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
+            ..Default::default()
+        };
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let decoding = CausalLM::<host::Storage>::new(&checkpoint, Options::new())?.kind;
+        let listed = Entry {
+            ops: Ops {
+                ahead: Some(Ahead {
+                    prepare: |parameters, _, _, _, caches| {
+                        assert_eq!(caches.len(), 1);
+                        take(parameters, "prepare");
+                        Ok(())
+                    },
+                    settle: |parameters| {
+                        take(parameters, "settle");
+                        Box::pin(async { Ok(()) })
+                    },
+                }),
+                forward: |parameters, device, _, _, _| {
+                    take(parameters, "forward");
+                    Tensor::<device::Dram>::empty(device, vec![1], Dtype::I32)
+                },
+                ..decoding.listed.ops
+            },
+            ..*decoding.listed
+        };
+        let decoding = Decoding {
+            listed: Box::leak(Box::new(listed)),
+            ..decoding
+        };
+        let parameters = Parameters::hold(Steps::default(), decoding.listed.ops.parameters);
+        let model = CausalLM::<device::Dram>::from_kind(decoding, parameters, None);
+        let cache = |count| Cache::new(&device, &model.spec().cache[0], count);
+        let (cache, other) = (cache(1)?, cache(2)?);
+        let sequence = Sequence {
+            len: NonZeroUsize::MIN,
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![0])],
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+            sampling: None,
+        };
+        let ids = Tensor::<host::Storage>::from_bytes(vec![0; 4], vec![1], Dtype::I32)?;
+        let input = Input::Ids(ids.to_device(&mut device).await?);
+        let packed = model.metadata(&[sequence], &[&cache])?;
+        let metadata = packed.to_device(&mut device).await?;
+        let refused = model.prepare(&mut device, &input, &metadata, &mut [other]);
+        assert!(matches!(refused, Err(Error::InvalidInput(_))));
+        let mut caches = [cache];
+        model.prepare(&mut device, &input, &metadata, &mut caches)?;
+        model.settle().await?;
+        model.forward(&mut device, &input, &metadata, &mut caches)?;
+        let steps = typed::<Steps>(model.parameters.loaded()?).lock().unwrap();
+        assert_eq!(*steps, ["prepare", "settle", "forward"]);
         Ok(())
     }
 

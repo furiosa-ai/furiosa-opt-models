@@ -8,13 +8,20 @@
 //!   consecutive memory, in spec order; a paged cache on the caller's storage requires the same.
 //! - A `Table` names the entries of one cache that a sequence reads and writes.
 //! - A decoder's first call builds its views of a cache's layers; every later call borrows them.
+//! - `Pages` places each block of a table in device memory, for a framework that copies blocks to
+//!   and from the host. A decoder that lists a partitioned cache lays out its records there.
+//! - A `Layout` is those places alone: the bytes a block takes of a page of each layer, and the
+//!   chips that hold it.
 
 use crate::Error;
-use crate::tensor::{Dtype, Tensor, device};
+use crate::tensor::{Bounds, Dtype, Running, Tensor, accepted, device, share};
 use furiosa_opt_kernels::tensor::cache::Block;
-use furiosa_opt_std::prelude::{AxisName, Device, HbmBuffer};
+use furiosa_opt_std::prelude::{AxisName, Chips, Device, HbmBuffer, HostBufferSlice};
+use furiosa_opt_std::runtime::{HbmBufferSlice, Submitted};
 use std::any::Any;
 use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// The bytes of a layer that a device table's I32 byte offsets reach.
 const REACH: usize = 1 << 31;
@@ -47,6 +54,33 @@ pub enum Spec {
         layers: Vec<usize>,
         state_bytes: usize,
     },
+    /// Records of several roles in one pool of pages: an entry is a page, `page_bytes` in one
+    /// layer. Each chip holds the blocks of its own sequences.
+    ///
+    /// Block IDs start at one, for zero names no block, and block `id` lies on chip `id / blocks`.
+    /// Of a chip's `blocks` IDs, the last `halves` name half a page each.
+    Partitioned {
+        layers: Vec<usize>,
+        page_bytes: usize,
+        /// Pages of a layer on each chip, those the decoder keeps for itself included.
+        pages: usize,
+        /// Block IDs of a chip.
+        blocks: usize,
+        /// Those of them that name half a page.
+        halves: usize,
+        chips: usize,
+        roles: Vec<Role>,
+    },
+}
+
+/// What one kind of block of a partitioned cache holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Role {
+    /// Positions a block covers.
+    pub block_size: usize,
+    pub window: Window,
+    /// Whether its blocks may be half a page.
+    pub halves: bool,
 }
 
 /// The entries of one [`Cache`] that a sequence reads and writes.
@@ -58,6 +92,9 @@ pub enum Table {
     /// The state the appended tokens start from, a zero state without one, and the states they
     /// write: one after the last token, or one after each token.
     Recurrent { read: Option<u32>, write: Vec<u32> },
+    /// The blocks of each role of a partitioned cache, in the spec's order, each in position order;
+    /// zero where the sequence holds none.
+    Partitioned(Arc<[Vec<u32>]>),
 }
 
 impl Spec {
@@ -74,7 +111,9 @@ impl Spec {
     /// The model layers the cache holds, in storage order.
     pub fn layers(&self) -> &[usize] {
         match self {
-            Self::Paged { layers, .. } | Self::Recurrent { layers, .. } => layers,
+            Self::Paged { layers, .. }
+            | Self::Recurrent { layers, .. }
+            | Self::Partitioned { layers, .. } => layers,
         }
     }
 
@@ -83,6 +122,7 @@ impl Spec {
         match *self {
             Self::Paged { block_bytes, .. } => block_bytes,
             Self::Recurrent { state_bytes, .. } => state_bytes,
+            Self::Partitioned { page_bytes, .. } => page_bytes,
         }
     }
 
@@ -125,6 +165,11 @@ impl Spec {
         if count > self.capacity() {
             return Err(Error::invalid("cache entries pass I32 byte offsets"));
         }
+        if matches!(self, Self::Partitioned { pages, .. } if *pages != count) {
+            return Err(Error::invalid(
+                "a partitioned cache holds the pages its spec lists",
+            ));
+        }
         Ok(())
     }
 }
@@ -166,15 +211,25 @@ impl Cache {
             .step_by(count)
             .map(|start| backing.slice(start..start + count))
             .collect::<Result<Vec<_>, _>>()?;
-        Self::from_layers(spec, layers)
+        Self::build(spec, layers)
     }
 
     /// A cache on the caller's storage: `layers` holds a U8 `[count, entry_bytes]` tensor for each
     /// layer of `spec`, in its order, all of one `count`.
     ///
     /// A device addresses every layer of a paged cache from the first one, so they must follow one
-    /// another in memory, as slices of one tensor do.
+    /// another in memory, as slices of one tensor do. A partitioned cache is one allocation, which
+    /// only [`Self::new`] makes.
     pub fn from_layers(spec: &Spec, layers: Vec<Tensor>) -> Result<Self, Error> {
+        if matches!(spec, Spec::Partitioned { .. }) {
+            return Err(Error::invalid(
+                "a partitioned cache allocates its own storage",
+            ));
+        }
+        Self::build(spec, layers)
+    }
+
+    fn build(spec: &Spec, layers: Vec<Tensor>) -> Result<Self, Error> {
         spec.check()?;
         if layers.len() != spec.layers().len() {
             return Err(Error::invalid(
@@ -236,6 +291,57 @@ impl Cache {
         self.layers.get(at)
     }
 
+    /// Block IDs each chip holds of its own in a partitioned cache; every chip holds all `count`
+    /// entries of another one.
+    pub fn run(&self) -> usize {
+        match self.spec {
+            Spec::Partitioned { blocks, .. } => blocks,
+            Spec::Paged { .. } | Spec::Recurrent { .. } => self.count,
+        }
+    }
+
+    /// Where the entries of table `group` lie: the one table of a paged or recurrent cache, or that
+    /// of a role of a partitioned one. Roles of one block size and window share a table, so each of
+    /// them names a layout that holds the records of all.
+    pub fn page_layout(&self, group: usize) -> Result<Layout, Error> {
+        match &self.spec {
+            Spec::Partitioned { .. } => Err(unsupported(
+                "no model lays out a partitioned cache of this spec",
+            )),
+            Spec::Paged { .. } | Spec::Recurrent { .. } if group == 0 => {
+                let lanes = self.layers.iter().map(|_| self.spec.entry_bytes());
+                Ok(Layout::plain(lanes, self.count, Copies::All))
+            }
+            Spec::Paged { .. } | Spec::Recurrent { .. } => {
+                Err(Error::invalid("the cache has one table"))
+            }
+        }
+    }
+
+    /// The entries of table `group` in device memory, placed as [`Self::page_layout`] says.
+    pub fn pages(&self, group: usize) -> Result<Pages, Error> {
+        Pages::laid(self.layers.iter(), self.page_layout(group)?)
+    }
+
+    /// Which of its two records each of `blocks` holds its latest sums in, for a partitioned cache
+    /// that sums into open blocks: the one the last submitted call wrote or [`Self::commit`] named,
+    /// none for a block neither did.
+    pub fn committed(&self, _blocks: &[u32]) -> Result<Vec<Option<u8>>, Error> {
+        Err(unsupported("the cache sums into no open block"))
+    }
+
+    /// Makes record `versions[i]`, 0 or 1, the one that holds the latest sums of `blocks[i]`, as
+    /// after a copy of the block from another cache.
+    pub fn commit(&self, blocks: &[u32], versions: &[u8]) -> Result<(), Error> {
+        if blocks.len() != versions.len() {
+            return Err(Error::invalid("blocks and versions differ in length"));
+        }
+        if versions.iter().any(|&version| version > 1) {
+            return Err(Error::invalid("a block's version is 0 or 1"));
+        }
+        Err(unsupported("the cache sums into no open block"))
+    }
+
     /// The blocks that `bind` splits every layer's storage into: the first call that asks for blocks of
     /// type `V` binds them, and they stay until a call asks for another type.
     pub(super) fn blocks_mut<V: Send + Sync + 'static, E>(
@@ -266,11 +372,264 @@ impl Cache {
     }
 }
 
+/// The chips that hold a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copies {
+    /// Every chip, each its own bytes at the same place.
+    All,
+    /// One chip: each holds `run` block IDs, one chip after another.
+    One { run: usize },
+}
+
+/// Bytes of a block in its page of one lane, at byte `row` of all the block's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub lane: usize,
+    /// Bytes of a page of the lane.
+    pub page: usize,
+    pub offset: usize,
+    pub bytes: usize,
+    pub row: usize,
+}
+
+/// Blocks that share pages, one a slot, from page `first` of every lane on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packed {
+    pub first: usize,
+    /// What a block at each slot of a page holds.
+    pub slots: Vec<Vec<Part>>,
+}
+
+/// Where the blocks of one table lie in the lanes of a cache, a lane for each of its layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub copies: Copies,
+    /// Pages before the first block's, which hold no block.
+    pub first: usize,
+    /// Leading block IDs of a chip that take a page each; those after them are `packed`.
+    pub pages: usize,
+    /// What a block with a page of its own holds.
+    pub parts: Vec<Part>,
+    /// None for a table whose blocks all take a page.
+    pub packed: Option<Packed>,
+}
+
+impl Layout {
+    /// Blocks of `pages` pages from the start of each lane, a page of `lanes[i]` bytes in lane `i`.
+    fn plain(lanes: impl IntoIterator<Item = usize>, pages: usize, copies: Copies) -> Self {
+        let mut row = 0;
+        let parts = (lanes.into_iter().enumerate())
+            .map(|(lane, page)| {
+                let part = Part {
+                    lane,
+                    page,
+                    offset: 0,
+                    bytes: page,
+                    row,
+                };
+                row += page;
+                part
+            })
+            .collect();
+        Self {
+            copies,
+            first: 0,
+            pages,
+            parts,
+            packed: None,
+        }
+    }
+
+    /// Bytes of a block on each chip that holds it, wherever the block lies.
+    pub fn block_bytes(&self) -> usize {
+        self.parts.iter().map(|part| part.bytes).sum()
+    }
+
+    /// The chip that holds `block`; none when every chip does.
+    pub fn chip(&self, block: usize) -> Option<usize> {
+        match self.copies {
+            Copies::All => None,
+            Copies::One { run } => Some(block / run),
+        }
+    }
+
+    /// The parts of `block`, each with the byte of its lane it starts at; none for a block the
+    /// table cannot hold.
+    pub fn locate(&self, block: usize) -> Option<impl Iterator<Item = (Part, usize)>> {
+        let local = match self.copies {
+            Copies::All => block,
+            Copies::One { run } => block % run,
+        };
+        let (page, parts) = match local.checked_sub(self.pages) {
+            None => (self.first + local, &self.parts),
+            Some(at) => {
+                let Packed { first, slots } = self.packed.as_ref()?;
+                (first + at / slots.len(), &slots[at % slots.len()])
+            }
+        };
+        Some((parts.iter()).map(move |&part| (part, page * part.page + part.offset)))
+    }
+}
+
+/// The blocks of one table in device memory, each a set of copies to or from one span of host
+/// bytes. A block's host bytes are its parts in turn, each part's bytes chip after chip.
+pub struct Pages {
+    lanes: Vec<(HbmBuffer, Bounds)>,
+    layout: Layout,
+    /// Chips of the device.
+    chips: usize,
+}
+
+impl Pages {
+    /// Blocks that take one page of each of `layers`, given with the bytes of its page: block `j`
+    /// at page `j`, on every chip, or with `run` at page `j % run` of chip `j / run`.
+    pub fn new(layers: &[(&Tensor, usize)], run: Option<usize>) -> Result<Self, Error> {
+        if (layers.iter()).any(|&(_, page)| page == 0 || !page.is_multiple_of(8)) {
+            return Err(Error::invalid("a page is a positive multiple of 8 bytes"));
+        }
+        let held = (layers.iter())
+            .map(|(layer, page)| layer.buffer().size() / page)
+            .min()
+            .ok_or_else(|| Error::invalid("pages span at least one layer"))?;
+        let (pages, copies) = match run {
+            None => (held, Copies::All),
+            Some(run) if (1..=held).contains(&run) => (run, Copies::One { run }),
+            Some(_) => {
+                return Err(Error::invalid(
+                    "a chip's run of blocks is empty or passes a layer",
+                ));
+            }
+        };
+        let layout = Layout::plain(layers.iter().map(|&(_, page)| page), pages, copies);
+        Self::laid(layers.iter().map(|&(layer, _)| layer), layout)
+    }
+
+    /// The blocks `layout` places in `lanes`.
+    fn laid<'a>(lanes: impl Iterator<Item = &'a Tensor>, layout: Layout) -> Result<Self, Error> {
+        let (lanes, chips): (Vec<_>, Vec<_>) = lanes
+            .map(|lane| {
+                let chips = lane.mapping().0.size();
+                ((share(lane.buffer()), lane.bounds()), chips)
+            })
+            .unzip();
+        match chips[..] {
+            [chips, ref rest @ ..] if rest.iter().all(|&other| other == chips) => Ok(Self {
+                lanes,
+                layout,
+                chips,
+            }),
+            _ => Err(Error::invalid("the layers lie on devices of unequal chips")),
+        }
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Host bytes a block takes: its bytes on each chip that holds it.
+    pub fn size(&self) -> usize {
+        self.layout.block_bytes() * self.copies()
+    }
+
+    /// The copies of `block`, on the chips that hold it alone; refuses a block the table lacks.
+    pub fn pieces(&self, block: usize) -> Result<Vec<Piece>, Error> {
+        let chip = self.layout.chip(block);
+        let parts = (self.layout.locate(block)).filter(|_| chip.is_none_or(|at| at < self.chips));
+        let parts =
+            parts.ok_or_else(|| Error::invalid(format!("the table holds no block {block}")))?;
+        let copies = self.copies();
+        parts
+            .map(|(part, start)| {
+                let (lane, bounds) = &self.lanes[part.lane];
+                Ok(Piece {
+                    buffer: lane.alias(start..start + part.bytes)?,
+                    chips: chip.map_or_else(|| (..).into(), Chips::from),
+                    row: part.row * copies..(part.row + part.bytes) * copies,
+                    bounds: bounds.clone(),
+                    integers: false,
+                })
+            })
+            .collect()
+    }
+
+    /// Chips that hold a block.
+    fn copies(&self) -> usize {
+        match self.layout.copies {
+            Copies::All => self.chips,
+            Copies::One { .. } => 1,
+        }
+    }
+}
+
+/// One copy between device bytes and `row` of a block's host bytes.
+pub struct Piece {
+    /// The bytes on each of `chips`.
+    buffer: HbmBuffer,
+    chips: Chips,
+    row: Range<usize>,
+    /// Where a copy into the bytes notes the range of the values it wrote.
+    bounds: Bounds,
+    /// Whether the bytes are I32 values, on every chip.
+    integers: bool,
+}
+
+impl Piece {
+    /// All of `tensor`, on every chip.
+    pub fn whole(tensor: &Tensor) -> Self {
+        let buffer = share(tensor.buffer());
+        Self {
+            chips: (..).into(),
+            row: 0..buffer.size() * tensor.mapping().0.size(),
+            buffer,
+            bounds: tensor.bounds(),
+            integers: tensor.dtype() == Dtype::I32,
+        }
+    }
+
+    /// The place of its copy in the block's host bytes.
+    pub fn row(&self) -> Range<usize> {
+        self.row.clone()
+    }
+
+    /// The device bytes on its chips, to copy to the host.
+    pub fn slice(&self) -> Result<HbmBufferSlice<'_>, Error> {
+        Ok(self.buffer.slice(self.chips, ..)?)
+    }
+}
+
+/// Fill each piece with the host bytes beside it, in one batch; return once the device accepted it.
+pub fn fill<'a>(
+    device: &mut Device,
+    pairs: impl IntoIterator<Item = (HostBufferSlice<'a>, &'a mut Piece)>,
+) -> Result<Submitted<Running<()>>, Error> {
+    let (mut copies, mut written) = (Vec::new(), Vec::new());
+    for (host, piece) in pairs {
+        let end = match piece.integers {
+            true => Some(Bounds::of(&host.bytes()?)),
+            false => None,
+        };
+        let start = piece.buffer.addr();
+        written.push((&piece.bounds, start..start + piece.buffer.size(), end));
+        copies.push((host, piece.buffer.slice_mut(piece.chips, ..)?));
+    }
+    let copy = accepted(Box::pin(device.pdma.to_hbm(copies).submit()))?;
+    for (bounds, span, end) in written {
+        bounds.write(span, end);
+    }
+    Ok(Submitted::new(copy))
+}
+
+fn unsupported(reason: &str) -> Error {
+    Error::Unsupported {
+        name: "cache".into(),
+        reason: reason.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_std::prelude::Topology;
-    use std::ops::Range;
+    use furiosa_opt_std::prelude::{HostBuffer, Topology};
 
     /// Pages of 16 positions and `block_bytes` bytes, over `layers`.
     fn paged(block_bytes: usize, layers: Range<usize>) -> Spec {
@@ -384,6 +743,53 @@ mod tests {
         Ok(())
     }
 
+    /// A partitioned cache allocates exactly the pages its spec lists, on storage of its own.
+    #[test]
+    fn allocates_the_pages_of_a_partitioned_cache() -> Result<(), Error> {
+        let device = device();
+        let spec = Spec::Partitioned {
+            layers: vec![0, 1],
+            page_bytes: 64,
+            pages: 4,
+            blocks: 5,
+            halves: 2,
+            chips: 1,
+            roles: vec![Role {
+                block_size: 16,
+                window: Window::Full,
+                halves: true,
+            }],
+        };
+        let cache = Cache::new(&device, &spec, 4)?;
+        assert_eq!((cache.run(), cache.bytes()), (5, 2 * 4 * 64));
+        assert!(matches!(cache.pages(0), Err(Error::Unsupported { .. })));
+        for refused in [
+            Cache::new(&device, &spec, 3),
+            Cache::from_layers(&spec, cache.layers().to_vec()),
+        ] {
+            assert!(matches!(refused, Err(Error::InvalidInput(_))));
+        }
+        Ok(())
+    }
+
+    /// A paged cache's one table holds a page of every layer on every chip, and no versions.
+    #[test]
+    fn lays_out_a_paged_cache() -> Result<(), Error> {
+        let cache = Cache::new(&device(), &paged(64, 2..5), 3)?;
+        assert_eq!(cache.run(), 3);
+        let layout = cache.page_layout(0)?;
+        assert_eq!((layout.copies, layout.block_bytes()), (Copies::All, 3 * 64));
+        assert!(cache.pages(0)?.pieces(2).is_ok() && cache.pages(0)?.pieces(3).is_err());
+        assert!(cache.page_layout(1).is_err() && cache.committed(&[1]).is_err());
+        for (blocks, versions) in [(&[1, 2][..], &[0][..]), (&[1], &[2])] {
+            assert!(matches!(
+                cache.commit(blocks, versions),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+        Ok(())
+    }
+
     /// A budget fits as many entries as it pays for, up to the I32 offset cap.
     #[test]
     fn fits_entries_into_a_budget() {
@@ -400,5 +806,118 @@ mod tests {
         for empty in [paged(64, 0..0), paged(0, 0..1), recurrent(0, 0..1)] {
             assert_eq!((empty.capacity(), empty.fit(4096)), (0, 0));
         }
+    }
+
+    /// A chip's first blocks take a page each past the head pages and its last ones a slot of a
+    /// shared page; each chip repeats the places of the one before it, and a table without shared
+    /// pages holds no block past its own.
+    #[test]
+    fn places_blocks_past_the_head_pages() {
+        let part = |lane, offset| Part {
+            lane,
+            page: 64,
+            offset,
+            bytes: 16,
+            row: 16 * lane,
+        };
+        let mut layout = Layout {
+            copies: Copies::One { run: 7 },
+            first: 4,
+            pages: 3,
+            parts: vec![part(0, 8), part(1, 0)],
+            packed: Some(Packed {
+                first: 5,
+                slots: vec![vec![part(0, 0), part(1, 0)], vec![part(0, 32), part(1, 32)]],
+            }),
+        };
+        let starts = |layout: &Layout, block| -> Option<Vec<usize>> {
+            Some(layout.locate(block)?.map(|(_, start)| start).collect())
+        };
+        assert_eq!(layout.block_bytes(), 32);
+        for chip in 0..4 {
+            for (local, places) in [
+                (0, [4 * 64 + 8, 4 * 64]),
+                (2, [6 * 64 + 8, 6 * 64]),
+                (3, [5 * 64, 5 * 64]),
+                (4, [5 * 64 + 32, 5 * 64 + 32]),
+                (6, [6 * 64 + 32, 6 * 64 + 32]),
+            ] {
+                let block = chip * 7 + local;
+                assert_eq!(layout.chip(block), Some(chip));
+                assert_eq!(starts(&layout, block), Some(places.into()));
+            }
+        }
+        layout.packed = None;
+        assert_eq!(starts(&layout, 2), Some(vec![6 * 64 + 8, 6 * 64]));
+        assert_eq!(starts(&layout, 3), None);
+    }
+
+    /// A block of a chip's run is copied on that chip alone, with its own bytes; a block every chip
+    /// holds takes host bytes for each. Blocks past the last chip or page are refused.
+    #[test]
+    fn copies_a_block_on_the_chips_that_hold_it() -> Result<(), Error> {
+        let device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
+        let layers = [8, 16]
+            .map(|page| Tensor::<device::Dram>::empty(&device, vec![3, page], Dtype::U8).unwrap());
+        let layers = [(&layers[0], 8), (&layers[1], 16)];
+        let copied = |pages: &Pages, block| -> Result<Vec<_>, Error> {
+            Ok((pages.pieces(block)?.into_iter().zip(layers))
+                .map(|(piece, (layer, _))| {
+                    let start = piece.buffer.addr() - layer.buffer().addr();
+                    (piece.chips, start, piece.buffer.size(), piece.row)
+                })
+                .collect())
+        };
+        let own = Pages::new(&layers, Some(3))?;
+        assert_eq!(own.size(), 24);
+        for (block, chip, page) in [(0, 0, 0), (5, 1, 2), (10, 3, 1)] {
+            let chip = Chips::from(chip);
+            let expected = vec![(chip, 8 * page, 8, 0..8), (chip, 16 * page, 16, 8..24)];
+            assert_eq!(copied(&own, block)?, expected);
+        }
+        let shared = Pages::new(&layers, None)?;
+        assert_eq!(shared.size(), 4 * 24);
+        let every = Chips::from(..);
+        let expected = vec![(every, 16, 8, 0..32), (every, 32, 16, 32..96)];
+        assert_eq!(copied(&shared, 2)?, expected);
+        assert!(own.pieces(12).is_err() && shared.pieces(3).is_err());
+        for (layers, run) in [
+            (&layers[..0], None),
+            (&layers, Some(0)),
+            (&layers, Some(4)),
+            (&[(layers[0].0, 0)], None),
+            (&[(layers[0].0, 12)], None),
+        ] {
+            assert!(Pages::new(layers, run).is_err());
+        }
+        Ok(())
+    }
+
+    /// A batch into I32 tensors notes the range of their new values, and one into blocks of their
+    /// memory forgets it, so no later call trusts the range of values it replaced.
+    #[tokio::test]
+    async fn notes_the_range_of_the_values_it_fills() -> Result<(), Error> {
+        let mut device = device();
+        let ids = Tensor::<device::Dram>::empty(&device, vec![2], Dtype::I32)?;
+        let bytes = |values: [i32; 2]| -> HostBuffer {
+            HostBuffer::from_vec(values.map(i32::to_le_bytes).concat())
+        };
+        let (small, large) = (bytes([1, 2]), bytes([3, 99]));
+        let pages = Pages::new(&[(&ids, 8)], None)?;
+        for (host, whole, outside) in [
+            (&small, true, None),
+            (&large, true, Some(99)),
+            (&small, true, None),
+            (&large, false, Some(99)),
+            (&small, false, None),
+        ] {
+            let mut pieces = match whole {
+                true => vec![Piece::whole(&ids)],
+                false => pages.pieces(0)?,
+            };
+            fill(&mut device, [(host.into(), &mut pieces[0])])?.await?;
+            assert_eq!(ids.outside(&mut device, 10)?, outside);
+        }
+        Ok(())
     }
 }

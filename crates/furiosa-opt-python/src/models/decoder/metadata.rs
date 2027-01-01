@@ -103,11 +103,20 @@ impl Metadata {
     ) -> Result<Tensor, Error> {
         let metadata = self.0.placed("metadata")?;
         let mut caches: Vec<_> = caches.iter_mut().map(|cache| &mut cache.0).collect();
-        let rows = device.with(py, |device| {
-            model
-                .read()
-                .forward(device, &input.0, &metadata.read(), &mut caches)
-        })?;
+        // Each step takes the model and the metadata again, since they are taken after the device.
+        let rows = device.detach(py, || {
+            device.hold(|device| {
+                model
+                    .read()
+                    .prepare(device, &input.0, &metadata.read(), &mut caches)
+            })?;
+            device.settle(model.read().settle())?;
+            device.hold(|device| {
+                model
+                    .read()
+                    .forward(device, &input.0, &metadata.read(), &mut caches)
+            })
+        })??;
         Ok(Tensor::from_device(rows))
     }
 }

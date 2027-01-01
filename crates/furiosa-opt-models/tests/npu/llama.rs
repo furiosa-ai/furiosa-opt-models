@@ -305,6 +305,7 @@ fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
         mask: Mask::Causal,
         keep,
         adapter: None,
+        sampling: None,
     }
 }
 
@@ -356,6 +357,7 @@ async fn call_inputs(device: &mut Device, token: i32, position: usize) -> (Input
         mask: Mask::Causal,
         keep: Keep::Last,
         adapter: None,
+        sampling: None,
     };
     (Input::Ids(ids), sequence)
 }

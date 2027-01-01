@@ -57,6 +57,21 @@ impl HostView {
         })
     }
 
+    /// Runs `write` on the bytes without the GIL, once no copy reads or writes them; refused while
+    /// Python holds an export of any of them.
+    pub(super) fn write<T: Send>(
+        &self,
+        py: Python<'_>,
+        write: impl FnOnce(&mut [u8]) -> T + Send,
+    ) -> Result<T, Error> {
+        py.detach(|| {
+            let mut memory = self.memory.lock();
+            self.check_exports("write")?;
+            let mut bytes = memory.slice_mut(self.bytes.clone())?.into_bytes()?;
+            Ok(write(&mut bytes))
+        })
+    }
+
     /// Wait for every copy submitted before this call that reads or writes these bytes.
     pub(super) fn wait(&self, py: Python<'_>) -> PyResult<()> {
         // Every copy ends before the first failure raises.

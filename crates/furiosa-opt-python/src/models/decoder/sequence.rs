@@ -37,14 +37,17 @@ pub(crate) struct Sequence {
     /// Optional LoRA adapter this sequence runs with.
     #[pyo3(get)]
     adapter: Option<Py<Adapter>>,
+    /// How the tokens of this sequence's kept rows are drawn, or `None` to pick them greedily.
+    #[pyo3(get)]
+    sampling: Option<Py<Sampling>>,
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Sequence {
     /// Append `len` tokens after `past` cached ones, on the entries `cache` names, a `Table` for
-    /// each cache of the call. `position` follows the cached ones, `mask` is causal and `keep` the
-    /// last row unless given.
+    /// each cache of the call. `position` follows the cached ones, `mask` is causal, `keep` the last
+    /// row and its token the greedy one unless given.
     ///
     /// Raises:
     ///     TypeError: `adapter` is not in `device.Dram`.
@@ -59,6 +62,7 @@ impl Sequence {
         mask=None,
         keep=Keep::Last {},
         adapter=None,
+        sampling=None,
     ))]
     fn new(
         py: Python<'_>,
@@ -70,6 +74,7 @@ impl Sequence {
         keep: Keep,
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
         adapter: Option<Py<Adapter>>,
+        sampling: Option<Py<Sampling>>,
     ) -> PyResult<Self> {
         if let Some(adapter) = &adapter {
             adapter.get().as_device()?;
@@ -90,6 +95,7 @@ impl Sequence {
             mask,
             keep,
             adapter,
+            sampling,
         })
     }
 
@@ -98,14 +104,16 @@ impl Sequence {
             .map(|table| table.get().__repr__())
             .collect();
         format!(
-            "Sequence(len={}, past={}, cache=[{}], position={}, mask={}, keep={}, adapter={})",
+            "Sequence(len={}, past={}, cache=[{}], position={}, mask={}, keep={}, adapter={}, \
+             sampling={})",
             self.len,
             self.past,
             tables.join(", "),
             self.position.get().__repr__(),
             self.mask.get().__repr__(),
             self.keep.__repr__(),
-            optional(self.adapter.as_ref().map(|_| "<Adapter>"))
+            optional(self.adapter.as_ref().map(|_| "<Adapter>")),
+            optional((self.sampling.as_ref()).map(|sampling| sampling.get().__repr__()))
         )
     }
 }
@@ -126,6 +134,7 @@ impl Sequence {
             adapter: (self.adapter.as_ref())
                 .map(|adapter| adapter.get().as_device())
                 .transpose()?,
+            sampling: self.sampling.as_ref().map(|sampling| sampling.get().0),
         })
     }
 }
@@ -277,6 +286,62 @@ impl From<&Keep> for decoder::Keep {
     }
 }
 
+/// How the tokens of a sequence's kept rows are drawn on the device.
+#[gen_stub_pyclass]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
+#[derive(PartialEq)]
+pub(crate) struct Sampling(decoder::Sampling);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Sampling {
+    /// Draw at `temperature` from the `top_k` highest scores, all of them for 0, that hold `top_p`
+    /// of the probability, by `uniform`, the draw's variate in `[0, 1)`.
+    #[new]
+    #[pyo3(signature = (temperature, top_k=0, top_p=1.0, uniform=0.0))]
+    fn new(temperature: f32, top_k: usize, top_p: f32, uniform: f32) -> Self {
+        Self(decoder::Sampling {
+            temperature,
+            top_k,
+            top_p,
+            uniform,
+        })
+    }
+
+    #[getter]
+    fn temperature(&self) -> f32 {
+        self.0.temperature
+    }
+
+    #[getter]
+    fn top_k(&self) -> usize {
+        self.0.top_k
+    }
+
+    #[getter]
+    fn top_p(&self) -> f32 {
+        self.0.top_p
+    }
+
+    #[getter]
+    fn uniform(&self) -> f32 {
+        self.0.uniform
+    }
+
+    fn __repr__(&self) -> String {
+        let decoder::Sampling {
+            temperature,
+            top_k,
+            top_p,
+            uniform,
+        } = self.0;
+        format!(
+            "Sampling(temperature={temperature:?}, top_k={top_k}, top_p={top_p:?}, \
+             uniform={uniform:?})"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,8 +386,13 @@ for one, other in (
     assert one == one and one != other, one
 assert repr(sequence) == (
     'Sequence(len=2, past=3, cache=[Table.Paged([0, 1])], position=Position.sequential(), '
-    'mask=Mask.causal(), keep=Keep.Last(), adapter=None)'
+    'mask=Mask.causal(), keep=Keep.Last(), adapter=None, sampling=None)'
 ), sequence
+drawn = decoder.Sequence(2, 3, [table], sampling=decoder.Sampling(0.5, top_k=40, uniform=0.25))
+assert drawn.sampling == decoder.Sampling(0.5, 40, 1.0, 0.25) != decoder.Sampling(0.5)
+assert repr(drawn).endswith(
+    'sampling=Sampling(temperature=0.5, top_k=40, top_p=1.0, uniform=0.25))'
+), drawn
 for part in (decoder.Position.explicit, decoder.Mask.custom):
     try:
         part(engine.Tensor([1, 2]))

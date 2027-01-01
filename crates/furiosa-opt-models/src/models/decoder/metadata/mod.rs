@@ -268,7 +268,9 @@ pub(crate) fn split(
             Spec::Paged {
                 block_size, window, ..
             } => Ok((*block_size, *window)),
-            Spec::Recurrent { .. } => Err(unsupported("a call takes paged caches")),
+            Spec::Recurrent { .. } | Spec::Partitioned { .. } => {
+                Err(unsupported("a call takes paged caches"))
+            }
         })
         .collect::<Result<_, Error>>()?;
     if blocks.is_empty() {
@@ -283,6 +285,9 @@ pub(crate) fn split(
     }
     let mut tables: Vec<Vec<&[u32]>> = Vec::with_capacity(sequences.len());
     for sequence in sequences {
+        if sequence.sampling.is_some() {
+            return Err(unsupported("sampled tokens are not served"));
+        }
         match &sequence.mask {
             Mask::Causal => {}
             Mask::Full => return Err(unsupported("full visibility masks are not served")),
@@ -298,7 +303,9 @@ pub(crate) fn split(
         let own = (sequence.cache.iter())
             .map(|table| match table {
                 Table::Paged(ids) => Ok(ids.as_slice()),
-                Table::Recurrent { .. } => Err(unsupported("only paged cache tables are served")),
+                Table::Recurrent { .. } | Table::Partitioned(_) => {
+                    Err(unsupported("only paged cache tables are served"))
+                }
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let end = sequence
@@ -463,6 +470,7 @@ pub(crate) fn split(
                 mask: Mask::Causal,
                 keep,
                 adapter: sequence.adapter.clone(),
+                sampling: sequence.sampling,
             });
             count += len;
             prompts += usize::from(len > 1);
@@ -504,7 +512,7 @@ fn check(sequences: &[Sequence]) -> Result<(), Error> {
             return Err(Error::invalid("kept rows lie outside the appended rows"));
         }
         let unfit = |table: &Table| match table {
-            Table::Paged(_) => false,
+            Table::Paged(_) | Table::Partitioned(_) => false,
             Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
         };
         if sequence.cache.iter().any(unfit) {
@@ -567,7 +575,9 @@ pub(super) fn kept_range(keep: &Keep, len: usize) -> Range<usize> {
 pub(super) fn paged_table(sequence: &Sequence, cache: usize) -> &[u32] {
     match &sequence.cache[cache] {
         Table::Paged(ids) => ids,
-        Table::Recurrent { .. } => unreachable!("split validates paged cache tables"),
+        Table::Recurrent { .. } | Table::Partitioned(_) => {
+            unreachable!("split validates paged cache tables")
+        }
     }
 }
 
@@ -651,8 +661,8 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::super::AdapterLimits;
     use super::super::adapters::tests::MockTree;
+    use super::super::{AdapterLimits, Sampling};
     use super::*;
     use furiosa_opt_kernels::models::decoder::llama;
     use furiosa_opt_kernels::models::decoder::qwen3::{QWEN3_0_6B, QWEN3_4B, QWEN3_8B};
@@ -694,6 +704,7 @@ mod tests {
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
+            sampling: None,
         }
     }
 
@@ -967,6 +978,18 @@ mod tests {
                     ..plain()
                 },
                 "only paged cache tables are served",
+            ),
+            (
+                Sequence {
+                    sampling: Some(Sampling {
+                        temperature: 1.0,
+                        top_k: 0,
+                        top_p: 1.0,
+                        uniform: 0.5,
+                    }),
+                    ..plain()
+                },
+                "sampled tokens are not served",
             ),
             (masked(Mask::Full), "full visibility masks are not served"),
             (

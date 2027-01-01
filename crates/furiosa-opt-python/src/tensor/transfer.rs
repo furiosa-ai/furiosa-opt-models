@@ -5,7 +5,7 @@ use crate::Error;
 use furiosa_opt_models::{self as models, Dtype};
 use furiosa_opt_std::prelude;
 use pyo3::prelude::*;
-use std::sync::Arc;
+use std::slice;
 
 impl Tensor {
     pub(super) fn submit_to_device(
@@ -19,11 +19,10 @@ impl Tensor {
         if source.len() == 0 {
             return Ok(Submitted::ended());
         }
-        let (memory, mut target) = (Arc::clone(&source.memory), target.clone());
-        let bytes = source.bytes.clone();
-        let copy = device.block_on(py, async move |device| {
-            let memory = memory.lend()?;
-            let host = memory.slice(bytes)?;
+        let (mut target, bytes) = (target.clone(), source.bytes.clone());
+        let owners = slice::from_ref(&source.memory);
+        let copy = device.transfer(py, owners, false, move |device, hosts| {
+            let host = hosts[0].slice(bytes)?;
             let copy = models::ToDevice::from_slice(host, shape, dtype, device);
             Ok::<_, Error>(copy.output(&mut target).submit())
         })?;
@@ -41,11 +40,10 @@ impl Tensor {
         if host.len() == 0 {
             return Ok(Submitted::ended());
         }
-        let memory = Arc::clone(&host.memory);
         let bytes = host.bytes.clone();
-        let copy = device.block_on(py, async move |device| {
-            let mut memory = memory.lend()?;
-            let host = memory.slice_mut(bytes)?;
+        let owners = slice::from_ref(&host.memory);
+        let copy = device.transfer(py, owners, false, move |device, hosts| {
+            let host = hosts[0].slice_mut(bytes)?;
             Ok::<_, Error>(source.to_host(device).output(host).submit())
         })?;
         Submitted::on(py, copy, [host])

@@ -122,7 +122,7 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 ## Decoder calls and caches
 
 A call takes one flat `Input` of its sequences' rows, the `Metadata` its `Sequence`s were packed into, and a `Cache` for each `cache.Spec` of the model's `spec.cache`, in order; each `Sequence` names the entries it reads and writes of each cache in a `cache.Table`.
-An entry of a `cache.Spec.Paged` cache is a block of positions, and one of a `cache.Spec.Recurrent` cache a state.
+An entry of a `cache.Spec.Paged` cache is a block of positions, one of a `cache.Spec.Recurrent` cache a state, and one of a `cache.Spec.Partitioned` cache a page, which holds blocks of its `Role`s.
 `Cache(spec, device, count)` allocates `count` entries of every layer on `device`, and `Cache.from_layers(spec, layers)` shares tensors the caller holds.
 Size a cache before loading weights: `cache.Spec.fit(bytes_per_chip)` is the entry count that fits a memory budget, `total_entry_bytes` what one entry takes across all layers, and `capacity` the most entries a `Cache` can address.
 `Cache.bytes` is what a cache holds on each chip.
@@ -139,11 +139,17 @@ Size a cache before loading weights: `cache.Spec.fit(bytes_per_chip)` is the ent
 
 ::: furiosa_opt_models.decoder.Keep
 
+::: furiosa_opt_models.decoder.Sampling
+
 ::: furiosa_opt_models.decoder.cache.Spec
+
+::: furiosa_opt_models.decoder.cache.Role
 
 ::: furiosa_opt_models.decoder.cache.Window
 
 ::: furiosa_opt_models.decoder.cache.Table
+
+::: furiosa_opt_models.decoder.cache.Pages
 
 ::: furiosa_opt_models.decoder.cache.Cache
 

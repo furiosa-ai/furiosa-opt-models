@@ -10,6 +10,8 @@
 //!   framework packs and places a call while the device runs the one before it.
 //! - `metadata` refuses sequences that break a rule or that the decoder does not serve, and
 //!   `forward` an input that does not fit them.
+//! - A decoder whose calls wait for the launches of the call before may start a call in `prepare`
+//!   and wait in `settle`, which takes no device; both do nothing for the others.
 //! - A call takes one `Cache` for each `cache::Spec` its spec lists, and each request a
 //!   `cache::Table` for each; it borrows the views its decoder keeps of them.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
@@ -47,6 +49,7 @@ use std::any::Any;
 use std::marker::ConstParamTy;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::pin::Pin;
 
 /// The appended rows a call returns.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +85,8 @@ pub(crate) struct Ops {
     pub(crate) pack: fn(&[Sequence], usize, usize, bool) -> Result<Vec<(Vec<Array>, Batch)>, Error>,
     /// How its parameters move, read by a prefix and a quantization.
     pub(crate) parameters: &'static parameters::Ops,
+    /// How a call starts before `forward`; none when `forward` waits for no earlier launch.
+    pub(crate) ahead: Option<Ahead>,
     /// Runs a call on its loaded parameters, its token IDs, its metadata and the caches its limits
     /// list, and returns the kept rows once the device accepted its launches.
     pub(crate) forward: fn(
@@ -91,6 +96,18 @@ pub(crate) struct Ops {
         &Metadata,
         &mut [&mut Cache],
     ) -> Result<Tensor, Error>,
+}
+
+/// What a decoder whose calls wait for the launches of the call before runs ahead of `forward`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ahead {
+    /// Starts what the call reads and no earlier launch writes, so it overlaps those launches; its
+    /// `forward` may follow at any time or never.
+    pub(crate) prepare:
+        fn(&dyn Any, &mut Device, &HbmBuffer, &Metadata, &mut [&mut Cache]) -> Result<(), Error>,
+    /// Waits for the launches that the next `forward` would wait for, without a device.
+    pub(crate) settle:
+        for<'a> fn(&'a dyn Any) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>,
 }
 
 /// What one call of a decoder may hold; a [`Spec`] states it flat.
@@ -219,6 +236,17 @@ pub enum Mask {
     Custom(Tensor),
 }
 
+/// How a decoder draws the token of a row that it does not pick greedily.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    /// The highest scores a draw picks from; zero for all the decoder keeps.
+    pub top_k: usize,
+    pub top_p: f32,
+    /// The uniform variate of the draw, in `[0, 1)`.
+    pub uniform: f32,
+}
+
 /// One sequence's part of a call.
 #[derive(Clone, Debug)]
 pub struct Sequence {
@@ -232,6 +260,8 @@ pub struct Sequence {
     pub mask: Mask,
     pub keep: Keep,
     pub adapter: Option<Adapter>,
+    /// How the kept rows' tokens are drawn; greedily without one.
+    pub sampling: Option<Sampling>,
 }
 
 /// Choices for building a decoder root; a choice the registry refuses is reported before any
@@ -243,6 +273,7 @@ pub struct Options {
     pub(crate) batch_invariant: bool,
     quantization: Option<Quantization>,
     adapters: bool,
+    rows: Option<usize>,
 }
 
 impl Options {
@@ -301,6 +332,14 @@ impl Options {
         }
     }
 
+    /// Select an implementation whose calls hold at least `rows` rows.
+    pub fn rows(self, rows: usize) -> Self {
+        Self {
+            rows: Some(rows),
+            ..self
+        }
+    }
+
     /// Whether the decoder `spec` describes is one these options ask for.
     pub fn matches(&self, spec: &Spec) -> bool {
         self.refusal(spec).is_none()
@@ -330,6 +369,12 @@ impl Options {
         } else if self.adapters && spec.adapters.is_none() {
             let reason = format!("the {architecture} {size} implementation takes no adapter");
             ("adapters", reason)
+        } else if self.rows.is_some_and(|rows| rows > spec.rows) {
+            let reason = format!(
+                "the {architecture} {size} implementation holds {} rows a call",
+                spec.rows
+            );
+            ("rows", reason)
         } else if self.batch_invariant && spec.prompt_slots.is_some() {
             let reason = "a row's bits change with the rows beside it".to_owned();
             ("batch_invariant", reason)
@@ -379,7 +424,10 @@ mod tests {
             adapters: None,
             ..spec.clone()
         };
-        let asked = || Options::new().chips(1).architecture("Qwen3ForCausalLM");
+        let asked = || {
+            let options = Options::new().chips(1).rows(16);
+            options.architecture("Qwen3ForCausalLM")
+        };
         let served = asked().kv_cache(Dtype::Bf16);
         assert!(Options::new().matches(&spec) && Options::new().matches(&quantized));
         assert!(served.matches(&spec) && served.matches(&quantized));
@@ -398,6 +446,7 @@ mod tests {
             asked().chips(2),
             asked().architecture("Qwen3Model"),
             asked().kv_cache(Dtype::F8E4M3),
+            asked().rows(17),
         ] {
             assert!(!options.matches(&spec), "{options:?}");
         }
