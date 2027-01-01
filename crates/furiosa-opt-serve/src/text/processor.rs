@@ -98,7 +98,7 @@ impl TextModelProcessor {
             .stop
             .iter()
             .map(|stop| {
-                let token_ids = self.processor.encode_text(stop, false)?;
+                let token_ids = self.processor.tokenize_text(stop, false)?;
                 if token_ids.is_empty() {
                     return Err(EngineError::InvalidRequest(
                         "stop string tokenized to an empty sequence".into(),
@@ -475,7 +475,9 @@ impl Processor {
                 processor,
                 special_token_ids,
                 ..
-            } => decode_sentencepiece(processor, special_token_ids, tokens, skip_special_tokens),
+            } => {
+                detokenize_sentencepiece(processor, special_token_ids, tokens, skip_special_tokens)
+            }
         }
     }
 
@@ -574,8 +576,7 @@ impl Processor {
                         | ContentPart::Video { .. }
                         | ContentPart::VideoContainer(_) => {
                             return Err(EngineError::Unsupported(
-                                "this checkpoint has no native media-conditioned decoder processor"
-                                    .into(),
+                                "this checkpoint's text model does not accept media prompts".into(),
                             ));
                         }
                     }
@@ -583,7 +584,7 @@ impl Processor {
                 (text, true)
             }
         };
-        self.encode_text(&text, add_special_tokens)
+        self.tokenize_text(&text, add_special_tokens)
     }
 
     /// Validate and prepare a full request before the serving engine admits it to device work.
@@ -609,7 +610,7 @@ impl Processor {
         max_prompt_tokens: usize,
     ) -> Result<Vec<u32>, EngineError> {
         preflight_texts([text], limits)?;
-        let tokens = self.encode_text(text, false)?;
+        let tokens = self.tokenize_text(text, false)?;
         if tokens.is_empty() {
             return Err(EngineError::InvalidRequest(
                 "tokenizer produced an empty text input".into(),
@@ -664,7 +665,7 @@ impl Processor {
                 self.render_chat_template("rerank", &messages, Some(false), None, None)?
             }
         };
-        let tokens = self.encode_text(&rendered, false)?;
+        let tokens = self.tokenize_text(&rendered, false)?;
         check_prompt_length(tokens, max_prompt_tokens)
     }
 
@@ -681,7 +682,7 @@ impl Processor {
             ));
         }
         preflight_texts([text], limits)?;
-        let tokens = self.encode_text(text, true)?;
+        let tokens = self.tokenize_text(text, true)?;
         if tokens.is_empty() {
             return Err(EngineError::InvalidRequest(
                 "tokenizer produced an empty text input".into(),
@@ -815,7 +816,7 @@ impl Processor {
             })
     }
 
-    fn encode_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, EngineError> {
+    fn tokenize_text(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, EngineError> {
         match &self.tokenizer {
             TokenizerBackend::HuggingFace(tokenizer) => tokenizer
                 .encode(text, add_special_tokens)
@@ -962,7 +963,7 @@ fn load_tokenizer(checkpoint: &Path, config: &Value) -> Result<TokenizerBackend,
     })
 }
 
-fn decode_sentencepiece(
+fn detokenize_sentencepiece(
     processor: &SentencePieceProcessor,
     special_token_ids: &HashSet<u32>,
     tokens: &[u32],

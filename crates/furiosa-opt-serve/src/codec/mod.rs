@@ -1,4 +1,4 @@
-//! Media codecs owned by the HTTP server: compressed input decoding and output packaging.
+//! Media codecs for decoding compressed inputs and encoding generated outputs.
 
 mod audio;
 mod image;
@@ -18,7 +18,7 @@ pub(crate) const H3_VIDEO_PROFILE: VideoProfile = VideoProfile {
     seconds: 5,
 };
 
-/// Package the H3 pipeline's raw FL2VA latents as the fixed-profile MP4 output.
+/// Encode the H3 pipeline's raw FL2VA latents as fixed-profile MP4 output.
 pub fn encode_h3_video(
     video: Vec<f32>,
     audio: Vec<f32>,

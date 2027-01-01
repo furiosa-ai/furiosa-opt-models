@@ -444,7 +444,7 @@ pub(super) async fn execute_step(
                 && state.pressure_sequence.is_none()
                 && state.sequences.len() > 1
             {
-                let chosen = capacity_pressure_sequence(
+                let chosen = capacity_pressure_survivor(
                     &state.sequences,
                     executed_work.iter().map(|item| item.sequence()),
                 )?;
@@ -536,9 +536,9 @@ pub(super) async fn execute_step(
     publish_step_outputs(state, &executed_work, &rows)
 }
 
-/// Preserve the active request closest to completion when KV pressure serializes the group.
-/// Ties favor the earliest admitted sequence rather than scheduler iteration order.
-fn capacity_pressure_sequence(
+/// Preserve the request with the most generated work when KV pressure serializes the group.
+/// Ties favor the shorter prompt, then the earliest admitted sequence.
+fn capacity_pressure_survivor(
     sequences: &BTreeMap<SequenceId, RuntimeSequence>,
     candidates: impl IntoIterator<Item = SequenceId>,
 ) -> Result<SequenceId, EngineError> {
@@ -546,27 +546,31 @@ fn capacity_pressure_sequence(
     for id in candidates {
         let sequence = sequences.get(&id).ok_or_else(|| {
             EngineError::Internal(format!(
-                "capacity victim selection lost sequence {}",
+                "capacity survivor selection lost sequence {}",
                 id.get()
             ))
         })?;
-        let priority = (
-            sequence
-                .max_output_tokens
-                .saturating_sub(sequence.generated_tokens.len()),
-            sequence.started_at,
-            id.get(),
-        );
-        if selected
-            .as_ref()
-            .is_none_or(|(_, selected_priority)| priority < *selected_priority)
-        {
-            selected = Some((id, priority));
+        let generated = sequence.generated_tokens.len();
+        let prompt = sequence.initial_prompt_tokens.len();
+        if selected.as_ref().is_none_or(
+            |(selected_id, selected_generated, selected_prompt, selected_started)| {
+                generated > *selected_generated
+                    || (generated == *selected_generated && prompt < *selected_prompt)
+                    || (generated == *selected_generated
+                        && prompt == *selected_prompt
+                        && sequence.started_at < *selected_started)
+                    || (generated == *selected_generated
+                        && prompt == *selected_prompt
+                        && sequence.started_at == *selected_started
+                        && id < *selected_id)
+            },
+        ) {
+            selected = Some((id, generated, prompt, sequence.started_at));
         }
     }
-    selected
-        .map(|(id, _)| id)
-        .ok_or_else(|| EngineError::Internal("capacity victim selection has no candidates".into()))
+    selected.map(|(id, ..)| id).ok_or_else(|| {
+        EngineError::Internal("capacity survivor selection has no candidates".into())
+    })
 }
 
 /// Validate and publish the completed rows only after cache ownership and scheduler commit settle.
@@ -886,7 +890,7 @@ mod cancellation_tests {
     }
 
     #[test]
-    fn capacity_pressure_preserves_near_completion_then_fifo() {
+    fn capacity_pressure_preserves_generated_work_then_short_prompt_then_fifo() {
         let mut scheduler = Scheduler::new(SchedulerConfig::default()).unwrap();
         let first_id = scheduler.enqueue(1).unwrap();
         let second_id = scheduler.enqueue(1).unwrap();
@@ -895,21 +899,33 @@ mod cancellation_tests {
         let (second_events, _) = mpsc::channel(1);
         let mut first = runtime_sequence(CancellationToken::new(), first_events);
         let mut second = runtime_sequence(CancellationToken::new(), second_events);
-        first.max_output_tokens = 10;
-        first.generated_tokens = vec![1];
-        second.max_output_tokens = 10;
-        second.generated_tokens = vec![1; 8];
+        first.max_output_tokens = 20;
+        first.initial_prompt_tokens = vec![7].into();
+        first.prompt_tokens = Arc::clone(&first.initial_prompt_tokens);
+        first.generated_tokens = vec![1; 8];
+        second.max_output_tokens = 20;
+        second.initial_prompt_tokens = vec![7; 4].into();
+        second.prompt_tokens = Arc::clone(&second.initial_prompt_tokens);
+        second.generated_tokens = vec![1; 9];
         sequences.insert(first_id, first);
         sequences.insert(second_id, second);
 
         assert_eq!(
-            capacity_pressure_sequence(&sequences, [first_id, second_id]).unwrap(),
+            capacity_pressure_survivor(&sequences, [first_id, second_id]).unwrap(),
             second_id
         );
 
-        sequences.get_mut(&first_id).unwrap().generated_tokens = vec![1; 8];
+        sequences.get_mut(&second_id).unwrap().generated_tokens = vec![1; 8];
         assert_eq!(
-            capacity_pressure_sequence(&sequences, [second_id, first_id]).unwrap(),
+            capacity_pressure_survivor(&sequences, [second_id, first_id]).unwrap(),
+            first_id
+        );
+
+        let second = sequences.get_mut(&second_id).unwrap();
+        second.initial_prompt_tokens = vec![7].into();
+        second.prompt_tokens = Arc::clone(&second.initial_prompt_tokens);
+        assert_eq!(
+            capacity_pressure_survivor(&sequences, [second_id, first_id]).unwrap(),
             first_id
         );
     }

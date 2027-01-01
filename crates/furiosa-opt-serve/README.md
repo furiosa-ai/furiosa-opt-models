@@ -100,7 +100,7 @@ The source boundaries follow the request's transformation and resource ownership
 | Text input processing and detokenization | `src/text/` | Checkpoint-selected templates/tokenization and generated token-ID detokenization |
 | HTTP transport | `src/http/` | `serve`, `HttpServerConfig`, native routes, authentication, body limits and transport metrics |
 | OpenAI-compatible protocol | `src/protocol/` | Completions, Chat Completions, Responses, task DTOs, request mapping and SSE |
-| Media bitstream codecs | `src/codec/` | Compressed image/audio decoding and MP4/AAC output packaging |
+| Media bitstream codecs | `src/codec/` | Compressed image/audio decoding and MP4/AAC output encoding |
 | Model-specific media processing | `src/processor/` | Gemma4 resize, patch packing, audio resampling, and `ProcessedMedia` production |
 
 The engine owns resolved model identity, logical topology and placement, device handoff, task lifecycle and engine metrics. The server consumes its public task API. This crate owns media bitstream conversion and model-specific media input processing; those are separate operations and stay outside model execution.

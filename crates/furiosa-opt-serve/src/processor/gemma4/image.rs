@@ -1,4 +1,4 @@
-//! Normalize decoded RGB images into Gemma4 patch order and position values.
+//! Process decoded RGB images into Gemma4 patch order and position values.
 
 use std::time::Duration;
 

@@ -1,4 +1,4 @@
-//! Pinned tokenizer and incremental text-decoder fixtures against Transformers.
+//! Pinned tokenizer and incremental detokenizer fixtures against Transformers.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -251,13 +251,13 @@ async fn pinned_checkpoint_processors_match_transformers() {
             generate(&processor, Prompt::Text(fixtures.text_input.clone()))
         };
         for skip_special in [false, true] {
-            let mut decoder = IncrementalDetokenizer::default();
+            let mut detokenizer = IncrementalDetokenizer::default();
             let mut text = String::new();
             for &token in &input_tokens {
-                text.push_str(&decoder.push(&processor, token, skip_special).unwrap());
+                text.push_str(&detokenizer.push(&processor, token, skip_special).unwrap());
             }
             text.push_str(
-                &decoder
+                &detokenizer
                     .finish(&processor, &input_tokens, skip_special)
                     .unwrap(),
             );
@@ -266,7 +266,7 @@ async fn pinned_checkpoint_processors_match_transformers() {
                 processor
                     .detokenize_tokens(&input_tokens, skip_special)
                     .unwrap(),
-                "incremental decode must preserve each pinned checkpoint's full text"
+                "incremental detokenization must preserve each pinned checkpoint's full text"
             );
         }
         assert_eq!(input_tokens, fixture.expected_text_token_ids);

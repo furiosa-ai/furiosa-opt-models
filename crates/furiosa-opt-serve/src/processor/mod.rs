@@ -1,4 +1,4 @@
-//! Model-specific normalization from decoded media into model-ready task inputs.
+//! Model-specific processing of decoded media into model-ready task inputs.
 
 mod gemma4;
 

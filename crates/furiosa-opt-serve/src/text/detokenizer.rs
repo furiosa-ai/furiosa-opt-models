@@ -112,7 +112,7 @@ mod tests {
         for skip in [false, true] {
             let mut detokenizer = IncrementalDetokenizer::default();
             let mut text = String::new();
-            let decode = |ids: &[u32]| {
+            let detokenize = |ids: &[u32]| {
                 tokenizer
                     .decode(ids, skip)
                     .map_err(|error| EngineError::Device(error.to_string()))
@@ -124,35 +124,39 @@ mod tests {
                 (3, "!"),
                 (4, if skip { "" } else { "<eos>" }),
             ] {
-                let delta = detokenizer.push_with(token, &decode).unwrap();
+                let delta = detokenizer.push_with(token, &detokenize).unwrap();
                 assert_eq!(delta, expected);
                 text.push_str(&delta);
             }
-            text.push_str(&detokenizer.finish_with(&[0, 1, 2, 3, 4], &decode).unwrap());
+            text.push_str(
+                &detokenizer
+                    .finish_with(&[0, 1, 2, 3, 4], &detokenize)
+                    .unwrap(),
+            );
             assert_eq!(text, if skip { "Hello é!" } else { "Hello é!<eos>" });
             assert_eq!(text, tokenizer.decode(&[0, 1, 2, 3, 4], skip).unwrap());
         }
         let mut detokenizer = IncrementalDetokenizer::default();
-        let decode = |ids: &[u32]| {
+        let detokenize = |ids: &[u32]| {
             tokenizer
                 .decode(ids, true)
                 .map_err(|error| EngineError::Device(error.to_string()))
         };
-        assert_eq!(detokenizer.push_with(0, &decode).unwrap(), "Hello ");
-        assert_eq!(detokenizer.push_with(1, &decode).unwrap(), "");
-        assert_eq!(detokenizer.finish_with(&[0, 1], &decode).unwrap(), "�");
-        assert_eq!(detokenizer.finish_with(&[0, 1], &decode).unwrap(), "");
+        assert_eq!(detokenizer.push_with(0, &detokenize).unwrap(), "Hello ");
+        assert_eq!(detokenizer.push_with(1, &detokenize).unwrap(), "");
+        assert_eq!(detokenizer.finish_with(&[0, 1], &detokenize).unwrap(), "�");
+        assert_eq!(detokenizer.finish_with(&[0, 1], &detokenize).unwrap(), "");
     }
     #[test]
     fn a_detokenizer_that_rewrites_emitted_text_fails_instead_of_succeeding_with_wrong_text() {
-        let decode = |tokens: &[u32]| {
+        let detokenize = |tokens: &[u32]| {
             Ok::<_, EngineError>(if tokens.len() == 1 { "Hello" } else { "Hi" }.to_owned())
         };
         let mut detokenizer = IncrementalDetokenizer::default();
-        assert_eq!(detokenizer.push_with(0, &decode).unwrap(), "Hello");
-        assert_eq!(detokenizer.push_with(1, &decode).unwrap(), "");
+        assert_eq!(detokenizer.push_with(0, &detokenize).unwrap(), "Hello");
+        assert_eq!(detokenizer.push_with(1, &detokenize).unwrap(), "");
         assert!(matches!(
-            detokenizer.finish_with(&[0, 1], &decode),
+            detokenizer.finish_with(&[0, 1], &detokenize),
             Err(EngineError::Device(_))
         ));
     }

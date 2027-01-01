@@ -35,7 +35,8 @@ pub struct VideoFrame {
     pub image: MediaInput,
 }
 
-/// Raw codec inputs before model-specific processing.
+/// Raw media items for the native model-encoder task; the codec decodes their payloads before
+/// model-specific processing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EncodeItem {
