@@ -33,7 +33,7 @@ where
     }
 }
 
-/// The `weight` of a joint projection, [`Joint`] rows of coefficients held as `P`; a load orders the
+/// The `weight` of a joint projection, [`Joint`](super::Joint) rows of coefficients held as `P`; a load orders the
 /// head-major rows by part, pairing query and key features by `Rotated`, each chip its heads.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
