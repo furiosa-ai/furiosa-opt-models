@@ -10,10 +10,9 @@
 //! - A decoder backend loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
-use super::Metadata;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, transfer};
-use crate::models::packed::ArrayPack;
+use crate::models::arrays::Arrays;
 use crate::models::{Parameters, parameters};
 use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
@@ -263,7 +262,7 @@ impl parameters::Ops {
 
 impl Adapter<host::Storage> {
     /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
-    pub(super) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
+    pub(crate) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
         T::In<host::Storage>: Load + 'static,
@@ -311,7 +310,7 @@ impl Adapter<device::Dram> {
     }
 
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
-    pub(super) fn of<A: 'static>(&self) -> Result<&A, Error> {
+    pub(crate) fn of<A: 'static>(&self) -> Result<&A, Error> {
         let placed = self.parameters.loaded()?.downcast_ref::<(A, Arc<()>)>();
         placed
             .map(|(tree, _)| tree)
@@ -343,7 +342,7 @@ impl Adapter<device::Dram> {
                     std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
                 })
                 .collect();
-            let words = Metadata::bf16_words(&values);
+            let words: Vec<i32> = bytemuck::pod_collect_to_vec(&bf16::to_buf(&values));
             let capacity = words.len();
             (words, capacity)
         })
@@ -355,7 +354,7 @@ impl Adapter<device::Dram> {
         views: &mut impl Iterator<Item = HbmBuffer>,
     ) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
         let views = (0..SLOTS)
-            .map(|_| Ok(alias(&ArrayPack::next_view(views)?, ..)?))
+            .map(|_| Ok(alias(&Arrays::next(views)?, ..)?))
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(views
             .try_into()

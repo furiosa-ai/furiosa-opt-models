@@ -14,5 +14,5 @@ pub(crate) static DIFFUSIONS: &[Entry<Ops>] = &[Entry {
     scope: "",
     check: |source| minimax_h3::check(source).map(drop),
     quantizes: false,
-    program: Placed::OPS,
+    ops: Placed::OPS,
 }];

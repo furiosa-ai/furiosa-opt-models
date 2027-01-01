@@ -1,7 +1,7 @@
 //! The arrays a call reads beside its input and parameters, packed on the host and placed on a device
 //! in one transfer.
 //!
-//! - A model's metadata owns the [`ArrayPack`] its launches read, beside what the host keeps of the
+//! - A model's metadata owns the [`Arrays`] its launches read, beside what the host keeps of the
 //!   call.
 //! - Both [`Place`] on a device: [`ToDevice`] is the copy, into new memory or into metadata placed
 //!   before.
@@ -22,13 +22,13 @@ pub(crate) type Array = (Vec<i32>, usize);
 
 /// The I32 arrays of one call in memory `X`, one after another.
 #[derive(Clone, Debug)]
-pub(crate) struct ArrayPack<X: Memory = device::Dram> {
+pub(crate) struct Arrays<X: Memory = device::Dram> {
     values: Tensor<X>,
     /// Where each array lies, with room for as many values as its launch may read.
     ranges: Arc<[Range<usize>]>,
 }
 
-impl ArrayPack<host::Dram> {
+impl Arrays<host::Dram> {
     /// Packs `arrays` in order.
     pub(crate) fn pack(arrays: &[Array]) -> Result<Self, Error> {
         // Each array starts past the values of the one before it: a launch reads an array only
@@ -54,12 +54,12 @@ impl ArrayPack<host::Dram> {
     }
 }
 
-impl<X: Memory> ArrayPack<X> {
+impl<X: Memory> Arrays<X> {
     /// Lays the arrays out as `packed`, whose values `copy` writes here, once the device accepted
     /// the copy.
     fn adopt(
         &mut self,
-        packed: &ArrayPack<host::Dram>,
+        packed: &Arrays<host::Dram>,
         copy: Running<()>,
     ) -> Result<Running<()>, prelude::Error> {
         let copy = accepted(copy)?;
@@ -68,7 +68,7 @@ impl<X: Memory> ArrayPack<X> {
     }
 }
 
-impl ArrayPack {
+impl Arrays {
     /// A view of each array, in the order they were packed.
     pub(crate) fn unpack(&self) -> Result<Vec<HbmBuffer>, Error> {
         (self.ranges.iter())
@@ -77,9 +77,7 @@ impl ArrayPack {
     }
 
     /// The next of `views`, which hold one for each array of a call.
-    pub(crate) fn next_view(
-        views: &mut impl Iterator<Item = HbmBuffer>,
-    ) -> Result<HbmBuffer, Error> {
+    pub(crate) fn next(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<HbmBuffer, Error> {
         (views.next()).ok_or_else(|| Error::InvalidInput("metadata of another model".into()))
     }
 }
@@ -109,11 +107,11 @@ pub trait Place: Sized {
     }
 }
 
-impl Place for ArrayPack<host::Dram> {
-    type Placed = ArrayPack;
+impl Place for Arrays<host::Dram> {
+    type Placed = Arrays;
 
-    fn empty(device: &Device, host: &Self) -> Result<ArrayPack, Error> {
-        Ok(ArrayPack {
+    fn empty(device: &Device, host: &Self) -> Result<Arrays, Error> {
+        Ok(Arrays {
             values: Tensor::<device::Dram>::empty(device, vec![host.span()], Dtype::U8)?,
             ranges: Arc::clone(&host.ranges),
         })
@@ -122,7 +120,7 @@ impl Place for ArrayPack<host::Dram> {
     fn fill(
         &self,
         device: &mut Device,
-        placed: &mut ArrayPack,
+        placed: &mut Arrays,
     ) -> Result<Running<()>, prelude::Error> {
         if placed.values.buffer().size() < self.span() {
             return Err(prelude::Error::Invalid(
@@ -218,8 +216,8 @@ mod tests {
     /// A copy the device refuses leaves the arrays where they lay; one it accepts lays them out anew.
     #[test]
     fn keeps_its_layout_when_a_copy_is_refused() -> Result<(), Error> {
-        let mut placed = ArrayPack::pack(&[(vec![7], 1), (vec![1, 2, 3], 70)])?;
-        let packed = ArrayPack::pack(&[(vec![5], 1)])?;
+        let mut placed = Arrays::pack(&[(vec![7], 1), (vec![1, 2, 3], 70)])?;
+        let packed = Arrays::pack(&[(vec![5], 1)])?;
         let held = Arc::clone(&placed.ranges);
         let foreign = future::ready(Err(DeviceError::ForeignBuffer.into()));
         let refused = placed.adopt(&packed, Box::pin(foreign));
@@ -238,14 +236,14 @@ mod tests {
     async fn places_every_array_in_one_copy() -> Result<(), Error> {
         for chips in [1, 2] {
             let mut device = furiosa_opt_kernels::tests::open(Topology { chips, pes: 8 });
-            let packed = ArrayPack::pack(&[(vec![7], 1), (vec![1, 2, 3], 70), (vec![9; 4], 4)])?;
+            let packed = Arrays::pack(&[(vec![7], 1), (vec![1, 2, 3], 70), (vec![9; 4], 4)])?;
             let awaited = packed.to_device(&mut device).await?;
             let submitted = packed.to_device(&mut device).submit().await?;
             let mut reused = Place::empty(&device, &packed)?;
             let copy = packed.to_device(&mut device).output(&mut reused).submit();
             copy.await?;
             // A smaller call leaves the memory's room to the larger one after it.
-            let small = ArrayPack::pack(&[(vec![5], 1)])?;
+            let small = Arrays::pack(&[(vec![5], 1)])?;
             for call in [&small, &packed] {
                 call.to_device(&mut device).output(&mut reused).await?;
             }
@@ -258,11 +256,11 @@ mod tests {
                     assert!(held.iter().all(|chip| chip.starts_with(values)), "{held:?}");
                 }
             }
-            let long = ArrayPack::pack(&[(vec![0; 256], 256)])?;
+            let long = Arrays::pack(&[(vec![0; 256], 256)])?;
             let mut short = Place::empty(&device, &packed)?;
             let refused = long.to_device(&mut device).output(&mut short).await;
             assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
-            let none = ArrayPack::pack(&[])?.to_device(&mut device).await?;
+            let none = Arrays::pack(&[])?.to_device(&mut device).await?;
             assert!(none.unpack()?.is_empty());
         }
         Ok(())

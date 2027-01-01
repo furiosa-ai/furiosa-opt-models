@@ -226,11 +226,16 @@ impl Packing {
 
     /// The waves packed rows `segments` fill.
     pub(super) fn waves(segments: &[&[i32; FIELDS]]) -> usize {
-        let blocks: Vec<usize> = Self::keys(segments)
-            .iter()
-            .map(|keys| keys.div_ceil(Block::SIZE))
-            .collect();
-        Placement::of(&blocks, Tiling::Adaptive).waves
+        Self::waves_of(&Self::keys(segments), Tiling::Adaptive)
+    }
+
+    pub(super) fn waves_of(keys: &[usize], tiling: Tiling) -> usize {
+        let blocks: Vec<usize> = keys.iter().map(|keys| keys.div_ceil(Block::SIZE)).collect();
+        Placement::of(&blocks, tiling).waves
+    }
+
+    pub(super) const fn capacity() -> usize {
+        Waves::SIZE
     }
 
     /// Each array in [`Packed`] order: the leading words the launch uses, and all its words.

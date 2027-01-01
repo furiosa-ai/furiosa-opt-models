@@ -15,12 +15,12 @@
 //! - The `Metadata` of a kind is what its call reads beside the input: a root packs it on the host
 //!   without the device, so a framework prepares a call while the one before it runs.
 
+mod arrays;
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
 mod model;
-mod packed;
-mod parameters;
+pub(crate) mod parameters;
 
 pub use model::Model;
 pub use parameters::HostTensors;

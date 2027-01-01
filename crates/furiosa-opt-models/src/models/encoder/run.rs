@@ -4,7 +4,7 @@ use super::metadata::{Batch, ENVELOPES, ItemRows, Metadata};
 use super::{Clip, Image};
 use crate::Error;
 use crate::checkpoint::{Load, Transfer, transfer};
-use crate::models::packed::ArrayPack;
+use crate::models::arrays::Arrays;
 use crate::models::{parameters, submit, typed};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
@@ -121,10 +121,7 @@ where
     }
     let mut views = metadata.arrays.unpack()?.into_iter();
     let run = |device: &mut Device, envelope, buffers: [&HbmBuffer; 2]| {
-        let offsets = [
-            ArrayPack::next_view(&mut views)?,
-            ArrayPack::next_view(&mut views)?,
-        ];
+        let offsets = [Arrays::next(&mut views)?, Arrays::next(&mut views)?];
         match envelope {
             SmallRows::SIZE => launch_patches::<E, SmallRows>(encoder, device, buffers, &offsets),
             _ => launch_patches::<E, LargeRows>(encoder, device, buffers, &offsets),

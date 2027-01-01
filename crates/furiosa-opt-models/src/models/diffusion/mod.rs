@@ -57,7 +57,7 @@ impl Diffusion<host::Storage> {
                 boundary: None,
             },
         };
-        let parameters = Parameters::new(checkpoint.clone(), inputs, &listed.program);
+        let parameters = Parameters::new(checkpoint.clone(), inputs, &listed.ops);
         Ok(Self::from_kind(pipeline, parameters, None))
     }
 }

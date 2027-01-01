@@ -1,6 +1,6 @@
 //! The decoder root: a model of one [`Kind`] in one memory.
 
-use super::metadata::{Metadata, Packed};
+use super::metadata::Metadata;
 use super::{Adapter, Cache, Entry, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
@@ -34,7 +34,7 @@ impl<const K: Kind, X: Memory> Model<K, X> {
     /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run with; a
     /// model whose spec holds no adapter refuses it as unsupported.
     pub fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        match self.kind.listed.program.adapter {
+        match self.kind.listed.ops.adapter {
             Some(stored) => stored(checkpoint),
             None => Err(Error::Unsupported {
                 name: "adapters".into(),
@@ -51,7 +51,7 @@ impl<const K: Kind> Model<K, host::Storage> {
         let quantization = options.quantization;
         let quantized = Online::of(checkpoint, quantization)?;
         let listed = registry::select(registry::DECODERS, checkpoint, &options, quantization)?;
-        if listed.program.kind != K {
+        if listed.ops.kind != K {
             let served = match K {
                 Kind::Hidden => "hidden states",
                 Kind::Tokens => "a causal language model",
@@ -66,9 +66,10 @@ impl<const K: Kind> Model<K, host::Storage> {
             window,
             rows,
             prompt_slots,
+            waves: _,
             cache,
             adapters,
-        } = (listed.program.limits)(options.batch_invariant);
+        } = (listed.ops.limits)(options.batch_invariant);
         let spec = Spec {
             architecture: listed.architecture,
             size: listed.size,
@@ -76,7 +77,7 @@ impl<const K: Kind> Model<K, host::Storage> {
                 Some(_) => Dtype::F8E4M3,
                 None => QuantConfig::precision(checkpoint)?,
             },
-            kv_cache: listed.program.kv_cache,
+            kv_cache: listed.ops.kv_cache,
             chips: listed.chips,
             window,
             rows,
@@ -99,7 +100,7 @@ impl<const K: Kind> Model<K, host::Storage> {
         let parameters = Parameters::new(
             checkpoint.clone().unnest_language()?,
             (listed.scope, quantization),
-            listed.program.ops,
+            listed.ops.parameters,
         );
         let updated = (K == Kind::Scores).then_some(Decoding::updated as _);
         Ok(Self::from_kind(decoding, parameters, updated))
@@ -122,9 +123,9 @@ impl<const K: Kind> Model<K, device::Dram> {
             batch_invariant,
             ..
         } = self.kind;
-        let limits = (listed.program.limits)(batch_invariant);
-        Packed::metadata(sequences, &limits, &caches, |part| {
-            (listed.program.pack)(part, batch_invariant)
+        let limits = (listed.ops.limits)(batch_invariant);
+        Metadata::pack(sequences, &limits, &caches, |part, input, returned| {
+            (listed.ops.pack)(part, input, returned, batch_invariant)
         })
     }
 
@@ -151,7 +152,7 @@ impl<const K: Kind> Model<K, device::Dram> {
                 "the metadata was packed on caches of other sizes".into(),
             ));
         }
-        if spec.adapters.is_none() && metadata.launches.iter().any(|own| !own.adapters.is_empty()) {
+        if spec.adapters.is_none() && metadata.batches.iter().any(|own| !own.adapters.is_empty()) {
             return Err(Error::Unsupported {
                 name: "metadata".into(),
                 reason: "adapters are not served".into(),
@@ -160,7 +161,7 @@ impl<const K: Kind> Model<K, device::Dram> {
         let ids = input.ids(&metadata.sequences)?.buffer();
         let parameters = self.parameters.loaded()?;
         let mut run = |caches: &mut [&mut Cache]| {
-            (listed.program.forward)(parameters, device, ids, metadata, caches)
+            (listed.ops.forward)(parameters, device, ids, metadata, caches)
         };
         match caches {
             [only] => run(&mut [only.borrow_mut()]),
@@ -484,7 +485,7 @@ mod tests {
     fn refuses_a_bad_label_count_before_overwriting() {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let listed = (registry::DECODERS.iter())
-            .find(|listed| listed.program.kind == Kind::Scores)
+            .find(|listed| listed.ops.kind == Kind::Scores)
             .unwrap();
         let decoding = Decoding {
             listed,
@@ -504,7 +505,7 @@ mod tests {
             },
         };
         // Parameters of no decoder's type, which a delta that reached them would fail to write.
-        let parameters = Parameters::hold((), listed.program.ops);
+        let parameters = Parameters::hold((), listed.ops.parameters);
         let mut decoder =
             Classifier::<device::Dram>::from_kind(decoding, parameters, Some(Decoding::updated));
         let labels = COLUMNS + 1;

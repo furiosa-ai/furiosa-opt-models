@@ -1,25 +1,38 @@
-//! What a launch's paged attention reads, as the arrays its host packs, and the carriers that bind
-//! the arrays once a device holds them.
+//! Paged-attention decoders (1-chip dense/adapted and 2-chip tensor-parallel): limits, host array
+//! packing, device buffer binding, and batch submission.
 //!
-//! - [`Packing`] lays the rows that each attend alone out as work items, and [`Plan`] the prompt
+//! - [`Packing`] lays rows that each attend alone out as work items, and [`Plan`] the prompt
 //!   chunks after them; [`Bind`] and [`Masks::bind`] take the arrays in the same order.
 //! - A row of more than four query groups a KV head is its group tiles, each an item row over the
 //!   row's history: tile `t` of row `r` is item row `r T + t` of `T` tiles a row.
-//! - An item row of at most [`SHORT`] keys may be packed: an adaptive launch packs them all when
+//! - An item row of at most [`SHORT`] keys may be packed: an adaptive batch packs them all when
 //!   that takes fewer waves in all than the wide domain alone would, and none otherwise; a fixed
 //!   one packs them all. Each domain keeps its rows in row order and lays them out alone.
-//! - The arrays are the launch's row count, then the packed domain's, the wide domain's and the
+//! - The arrays are the batch's row count, then the packed domain's, the wide domain's and the
 //!   slots' of records that take them.
 
+use super::{Batch, Metadata, kept_range, merge_runs, paged_table};
 use crate::Error;
-use crate::models::packed::ArrayPack;
-use crate::tensor::alias;
-pub(super) use chunks::{Masks, Plan};
-use furiosa_opt_kernels::models::decoder::FIELDS;
+use crate::models::arrays::{Array, Arrays};
+use crate::models::decoder::adapters::{Adapter, SLOTS};
+use crate::models::decoder::{AdapterLimits, Cache, Limits, Sequence, cache};
+use crate::models::submit;
+use crate::rotary::{PairFrequencies, turns};
+use crate::tensor::{Tensor, alias};
+pub(crate) use chunks::Masks;
+use chunks::Plan;
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::paged::slots::{Run, Slot};
 use furiosa_opt_kernels::models::decoder::paged::wide::Decodes;
-use furiosa_opt_kernels::models::decoder::paged::{GroupTile, Items, Records, Tiled};
+use furiosa_opt_kernels::models::decoder::paged::{GroupTile, Items, Records, Tiled, WideTime64};
+use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, RANK, Rank};
+use furiosa_opt_kernels::modules::attention::key_value;
+use furiosa_opt_kernels::modules::language::Selected;
+use furiosa_opt_kernels::tensor::Chip;
+use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::DeviceOutput;
 use std::marker::PhantomData;
 use std::{iter, slice};
 
@@ -27,6 +40,705 @@ mod chunks;
 mod packed;
 mod slots;
 mod wide;
+
+/// Bytes between two rows of the blocked hidden state, which interleaves 16 features of each row.
+const ROW_BYTES: usize = 16 * size_of::<bf16>();
+
+/// Block IDs a work item reads in one run: an item row's table is padded to whole runs.
+const RUN: usize = 16;
+
+/// One 1-chip paged batch's arguments: its input, and its state of layers' slots `L` and outputs `O`.
+type Args<'i, 'a, 's, 'b, const C: Config, L, O> = (
+    &'i mut decoder::Input<&'a decoder::Operands<C>>,
+    decoder::State<'s, C, decoder::Stack<'b, L>, O>,
+);
+
+/// What each layer's projections of dimensions `C` run with in a batch of adapters.
+type Held<'t, const C: Config> = decoder::Adapted<'t, C, SLOTS>;
+
+/// Limits of a 1-chip paged decoder over dimensions `C`, `LAYERS` layers, and `ADAPTERS` adapter
+/// slots.
+pub(crate) fn limits<const C: Config, const LAYERS: usize, const ADAPTERS: usize>(
+    batch_invariant: bool,
+) -> Limits {
+    const { assert!(GroupTile::<decoder::Groups<C>>::TILES == 1) };
+    Limits {
+        window: decoder::Positions::<C>::SIZE,
+        rows: match batch_invariant {
+            true => decoder::rows::<decoder::Windows<C>>(),
+            false => decoder::Capacity::SIZE,
+        },
+        prompt_slots: (!batch_invariant).then_some(decoder::Sequences::SIZE),
+        waves: Some(decoder::Waves::<C>::SIZE),
+        cache: vec![cache::Spec::paged(
+            (0..LAYERS).collect(),
+            Blocks::<KvHeads, Head>::BLOCK_BYTES,
+            cache::Window::Full,
+        )],
+        adapters: (ADAPTERS > 0).then_some(AdapterLimits {
+            slots: ADAPTERS,
+            rank: RANK,
+        }),
+    }
+}
+
+/// Packs one validated, conflict-free part into one 1-chip paged batch over dimensions `C`.
+pub(crate) fn pack<const C: Config>(
+    part: &[Sequence],
+    input: usize,
+    returned: usize,
+    batch_invariant: bool,
+) -> Result<Vec<(Vec<Array>, Batch)>, Error> {
+    let mut in_cursor = input;
+    let mut in_start = Vec::with_capacity(part.len());
+    let mut adapters = Vec::new();
+    for seq in part {
+        in_start.push(in_cursor);
+        in_cursor += seq.len.get();
+        if let Some(adapter) = &seq.adapter
+            && !adapters.contains(adapter)
+        {
+            adapters.push(adapter.clone());
+        }
+    }
+    // One-row sequences take the batch's rows from row 0, then the others, each in request order.
+    let mut order: Vec<usize> = (0..part.len()).collect();
+    order.sort_by_key(|&i| part[i].len.get() != 1);
+
+    let mut batch_start = vec![0; part.len()];
+    let mut live = 0usize;
+    let mut raw_runs = Vec::with_capacity(part.len());
+    let mut row_slots = Vec::new();
+    for &i in &order {
+        let len = part[i].len.get();
+        batch_start[i] = live;
+        raw_runs.push((in_start[i]..in_start[i] + len, live..live + len));
+        let slot =
+            (part[i].adapter.as_ref()).and_then(|own| adapters.iter().position(|held| held == own));
+        row_slots.extend(iter::repeat_n(slot, len));
+        live += len;
+    }
+
+    let selected: Vec<i32> = (0..part.len())
+        .flat_map(|i| {
+            let base = batch_start[i];
+            kept_range(&part[i].keep, part[i].len.get())
+                .map(move |r| ((base + r) * ROW_BYTES) as i32)
+        })
+        .collect();
+    let kept_count = selected.len();
+
+    let capacity = decoder::Capacity::SIZE;
+    let mut arrays = vec![(vec![0; capacity], capacity), (vec![live as i32], 1)];
+    arrays.extend(pack_operands::<
+        decoder::Capacity,
+        decoder::Reach,
+        decoder::Sequences,
+        KvHeads,
+        decoder::Groups<C>,
+        Head,
+        decoder::Waves<C>,
+        decoder::Windows<C>,
+    >(
+        (part, &order, &batch_start), selected, batch_invariant
+    )?);
+    if !adapters.is_empty() {
+        arrays.extend(Adapter::selections::<decoder::Capacity, Rank<1>>(
+            &row_slots,
+        ));
+        arrays.extend(Adapter::selections::<decoder::Capacity, Rank<2>>(
+            &row_slots,
+        ));
+    }
+
+    let kept = (0..kept_count).map(|at| (at, returned + at)).collect();
+    let batch = Batch {
+        arrays: arrays.len(),
+        rows: merge_runs(raw_runs),
+        kept,
+        adapters,
+    };
+    Ok(vec![(arrays, batch)])
+}
+
+/// Runs a 1-chip paged decoder without adapters over every batch of `metadata`.
+pub(crate) fn forward<D, T, Row, Out, const C: Config, const N: usize>(
+    decoder: &D,
+    masks: &Masks<decoder::Windows<C>>,
+    device: &mut Device,
+    ids: &HbmBuffer,
+    metadata: &Metadata,
+    caches: &mut [&mut Cache],
+) -> Result<Tensor, Error>
+where
+    D: DeviceSend,
+    T: Scalar,
+    Row: M,
+    Out: M,
+    HbmTensor<T, Chip, Out>: DeviceOutput,
+    [decoder::Layer<()>; N]: DeviceSend,
+    for<'i, 'a, 's, 'b> D: Module<
+            Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
+            Output = (),
+        >,
+{
+    run::<T, Row, Out, C>(
+        masks,
+        device,
+        ids,
+        metadata,
+        caches,
+        |device, input, blocks, _, _| {
+            start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |_| Default::default())
+        },
+    )
+}
+
+/// Runs a 1-chip paged decoder that switches to `adapted` on batches carrying LoRA adapters.
+pub(crate) fn forward_adapted<D, A, T, Row, Out, const C: Config, const N: usize>(
+    (decoder, adapted): (&D, &A),
+    masks: &Masks<decoder::Windows<C>>,
+    device: &mut Device,
+    ids: &HbmBuffer,
+    metadata: &Metadata,
+    caches: &mut [&mut Cache],
+) -> Result<Tensor, Error>
+where
+    D: DeviceSend,
+    A: DeviceSend,
+    T: Scalar,
+    Row: M,
+    Out: M,
+    HbmTensor<T, Chip, Out>: DeviceOutput,
+    [decoder::Layer<()>; N]: DeviceSend,
+    for<'i, 'a, 's, 'b> D: Module<
+            Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
+            Output = (),
+        >,
+    for<'t> [decoder::Layer<Held<'t, C>>; N]: DeviceSend,
+    for<'i, 'a, 's, 'b, 't> A: Module<
+            Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], HbmTensor<T, Chip, Out>>,
+            Output = (),
+        >,
+{
+    run::<T, Row, Out, C>(
+        masks,
+        device,
+        ids,
+        metadata,
+        caches,
+        |device, input, blocks, adapters, mut views| {
+            let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(adapters)? else {
+                return start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |_| {
+                    Default::default()
+                });
+            };
+            let selections = (
+                Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
+                Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
+            );
+            let slot = |at| -> decoder::Layer<Held<'_, C>> {
+                let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
+                (Default::default(), states)
+            };
+            start::<A, T, Out, _, C, N>(adapted, device, input, blocks, slot)
+        },
+    )
+}
+
+/// Whether itemized rows of `keys` keys fit `waves` wide waves (and packed waves) under `fixed` or
+/// adaptive tiling over `WideTime64`.
+pub(super) fn fits_items(keys: &[usize], waves: usize, fixed: bool) -> bool {
+    if keys.is_empty() {
+        return true;
+    }
+    if keys.len() > Decodes::SIZE {
+        return false;
+    }
+    let tiling = if fixed {
+        Tiling::Fixed
+    } else {
+        Tiling::Adaptive
+    };
+    let (packed_keys, wide_keys): (Vec<usize>, Vec<usize>) =
+        keys.iter().copied().partition(|&k| k <= SHORT);
+    let as_i32 = |ks: &[usize]| -> Vec<i32> { ks.iter().map(|&k| k as i32).collect() };
+    let pw = packed::Packing::waves_of(&packed_keys, tiling);
+    if fixed {
+        return pw <= packed::Packing::capacity()
+            && wide::Packing::waves_fit::<WideTime64>(&as_i32(&wide_keys), waves, tiling).1;
+    }
+    let (alone_w, alone_ok) = wide::Packing::waves_fit::<WideTime64>(&as_i32(keys), waves, tiling);
+    let (wide_w, wide_ok) =
+        wide::Packing::waves_fit::<WideTime64>(&as_i32(&wide_keys), waves, tiling);
+    match pw + wide_w < alone_w {
+        true => pw <= packed::Packing::capacity() && wide_ok,
+        false => alone_ok,
+    }
+}
+
+fn run<T: Scalar, Row: M, Out: M, const C: Config>(
+    masks: &Masks<decoder::Windows<C>>,
+    device: &mut Device,
+    ids: &HbmBuffer,
+    metadata: &Metadata,
+    caches: &mut [&mut Cache],
+    mut call: impl FnMut(
+        &mut Device,
+        &mut decoder::Input<&'_ decoder::Operands<C>>,
+        &mut Blocks<KvHeads, Head>,
+        &[Adapter],
+        &mut dyn Iterator<Item = HbmBuffer>,
+    ) -> Result<HbmTensor<T, Chip, Out>, Error>,
+) -> Result<Tensor, Error> {
+    let [cache] = caches else {
+        unreachable!("a packed call holds the caches its limits list")
+    };
+    // SAFETY: the metadata of a call holds no block ID outside its cache.
+    let blocks =
+        cache.blocks_mut(|layers| unsafe { Blocks::<KvHeads, Head>::from_buffers(layers) })?;
+    metadata.run::<T, Row>(device, ids, |device, tokens, adapters, mut views| {
+        let live = Bind::bind(&mut views)?;
+        let operands = bind_operands::<C>(&mut views, masks)?;
+        let mut input = decoder::Input {
+            tokens: alias(tokens, ..)?,
+            live,
+            attention: &operands,
+        };
+        Ok(call(device, &mut input, blocks, adapters, views)?.into_buffer())
+    })
+}
+
+fn start<D, T, Out, L, const C: Config, const N: usize>(
+    decoder: &D,
+    device: &mut Device,
+    input: &mut decoder::Input<&'_ decoder::Operands<C>>,
+    blocks: &mut Blocks<KvHeads, Head>,
+    slot: impl FnMut(usize) -> L,
+) -> Result<HbmTensor<T, Chip, Out>, Error>
+where
+    D: DeviceSend,
+    T: Scalar,
+    Out: M,
+    HbmTensor<T, Chip, Out>: DeviceOutput,
+    [L; N]: DeviceSend,
+    for<'i, 'a, 's, 'b> D:
+        Module<Args<'i, 'a, 's, 'b, C, [L; N], HbmTensor<T, Chip, Out>>, Output = ()>,
+{
+    let slots: [L; N] = std::array::from_fn(slot);
+    let (hidden, kept) = (DeviceOutput::alloc(device)?, DeviceOutput::alloc(device)?);
+    let mut places = (((hidden, (blocks, slots)), ()), kept);
+    let state: decoder::State<'_, C, _, HbmTensor<T, Chip, Out>> = &mut places;
+    submit(device, decoder, (input, state), &mut ())?;
+    Ok(places.1)
+}
+
+fn bind_operands<const C: Config>(
+    views: &mut impl Iterator<Item = HbmBuffer>,
+    masks: &Masks<decoder::Windows<C>>,
+) -> Result<decoder::Operands<C>, Error> {
+    Ok(key_value::Operands {
+        batch: key_value::Batch {
+            positions: Bind::bind(views)?,
+            slot: Bind::bind(views)?,
+        },
+        work: masks.bind(views)?,
+        selected: Selected {
+            live: Bind::bind(views)?,
+            rows: Bind::bind(views)?,
+        },
+        slots: PhantomData,
+    })
+}
+
+fn pack_operands<
+    Capacity: AxisName,
+    Reach: AxisName,
+    Sequences: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    W: AxisName,
+>(
+    (part, order, batch_start): (&[Sequence], &[usize], &[usize]),
+    mut selected: Vec<i32>,
+    batch_invariant: bool,
+) -> Result<Vec<Array>, Error> {
+    let [positions, slots] =
+        pack_writes::<Capacity, Reach, KvHeads, Head>(part, order, batch_start)?;
+    let (segments, history) = pack_items(part, order, batch_start, batch_invariant);
+    let chunks =
+        pack_chunks::<Sequences, KvHeads, Head, W>(part, order, batch_start, batch_invariant)?;
+    let tiling = match batch_invariant {
+        true => Tiling::Fixed,
+        false => Tiling::Adaptive,
+    };
+    let items = Packing::new::<KvHeads, G, Head, Waves, Reach, WideTime64, bf16>(
+        &segments, &history, tiling,
+    );
+    let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
+    let count = selected.len() as i32;
+    selected.resize(Capacity::SIZE, 0);
+    Ok([(positions, Capacity::SIZE), (slots, Reach::SIZE)]
+        .into_iter()
+        .chain(items)
+        .chain(chunks.reads()?)
+        .chain([(vec![count], 1), (selected, Capacity::SIZE)])
+        .collect())
+}
+
+fn pack_writes<Capacity: AxisName, Reach: AxisName, KvHeads: AxisName, Head: AxisName>(
+    part: &[Sequence],
+    order: &[usize],
+    batch_start: &[usize],
+) -> Result<[Vec<i32>; 2], Error> {
+    let live: usize = part.iter().map(|s| s.len.get()).sum();
+    if live > Capacity::SIZE {
+        return Err(Error::invalid("live rows exceed the compiled envelope"));
+    }
+    let stride = Blocks::<KvHeads, Head>::ROW_BYTES;
+    let mut positions: Vec<i32> = (0..Capacity::SIZE as i32).collect();
+    let mut slots = vec![0; Reach::SIZE];
+    for &i in order {
+        let blocks = paged_table(&part[i], 0);
+        for (row, position) in
+            (batch_start[i]..batch_start[i] + part[i].len.get()).zip(part[i].past..)
+        {
+            let block = blocks[position / Block::SIZE] as usize;
+            positions[row] = position as i32;
+            slots[row] = ((block * Block::SIZE + position % Block::SIZE) * stride) as i32;
+        }
+    }
+    Ok([positions, slots])
+}
+
+fn pack_items(
+    part: &[Sequence],
+    order: &[usize],
+    batch_start: &[usize],
+    batch_invariant: bool,
+) -> (Vec<[i32; FIELDS]>, Vec<i32>) {
+    let (mut segments, mut history) = (Vec::new(), Vec::new());
+    for &i in order {
+        let len = part[i].len.get();
+        if !(len == 1 || batch_invariant) {
+            continue;
+        }
+        let blocks = paged_table(&part[i], 0);
+        let start = history.len();
+        for (row, position) in (batch_start[i]..batch_start[i] + len).zip(part[i].past..) {
+            segments.push([
+                row as i32,
+                1,
+                position as i32,
+                start as i32,
+                (position + 1).div_ceil(Block::SIZE) as i32,
+            ]);
+        }
+        history.extend(blocks.iter().map(|&id| id as i32));
+        let last = history[history.len() - 1];
+        history.resize(start + blocks.len().next_multiple_of(RUN), last);
+    }
+    (segments, history)
+}
+
+fn pack_chunks<Sequences: AxisName, KvHeads: AxisName, Head: AxisName, W: AxisName>(
+    part: &[Sequence],
+    order: &[usize],
+    batch_start: &[usize],
+    batch_invariant: bool,
+) -> Result<Plan<W>, Error> {
+    let stride = Blocks::<KvHeads, Head>::BLOCK_BYTES;
+    let mut plan = Plan::new::<Sequences>();
+    let (tile, entries) = (
+        plan.lanes.len() / Sequences::SIZE,
+        plan.tables.len() / Sequences::SIZE,
+    );
+    for &i in order {
+        let len = part[i].len.get();
+        if len == 1 || batch_invariant {
+            continue;
+        }
+        let blocks = paged_table(&part[i], 0);
+        let at = plan.count;
+        if at == Sequences::SIZE {
+            return Err(Error::Unsupported {
+                name: "sequences".into(),
+                reason: "call has more prompt requests than compiled".into(),
+            });
+        }
+        if blocks.len() > entries {
+            return Err(Error::invalid(
+                "a prompt request's blocks exceed a chunk's table",
+            ));
+        }
+        plan.q[at] = len as i32;
+        plan.h[at] = part[i].past as i32;
+        plan.start[at] = batch_start[i] as i32;
+        plan.lanes[at * tile..(at + 1) * tile].fill(part[i].past as i32);
+        for (entry, &id) in (plan.tables[at * entries..].iter_mut()).zip(blocks) {
+            *entry = (id as usize * stride) as i32;
+        }
+        plan.count += 1;
+    }
+    Ok(plan)
+}
+
+/// Two-chip tensor-parallel paged decoder (Mistral-NeMo): each batch runs either one causal prompt
+/// chunk or rows attending alone over their history.
+pub(crate) mod tp2 {
+    use super::*;
+    use furiosa_opt_kernels::models::decoder::Input;
+    use furiosa_opt_kernels::models::decoder::mistral::nemo::{
+        AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, LocalKvHeads, MaxRows, Operands, THETA,
+        Tokens, Wide,
+    };
+    use furiosa_opt_kernels::models::decoder::mistral::{Groups, Head};
+    use furiosa_opt_kernels::models::decoder::paged::{ReachRows, Waves, WideTime128};
+    use std::ops::Range;
+
+    /// Positions a prompt chunk reaches at most.
+    pub(super) const REACH: usize = AttnWindows::SIZE * 512;
+
+    /// Positions a row that attends alone reaches at most: a wave holds one row of as many keys.
+    pub(super) const WINDOW: usize = 32768;
+
+    pub(crate) fn limits(_: bool) -> Limits {
+        Limits {
+            window: WINDOW,
+            rows: MaxRows::SIZE,
+            prompt_slots: None,
+            waves: None,
+            cache: vec![cache::Spec::paged(
+                (0..DEPTH).collect(),
+                AttnBlocks::BLOCK_BYTES,
+                cache::Window::Full,
+            )],
+            adapters: None,
+        }
+    }
+
+    pub(crate) fn pack(
+        part: &[Sequence],
+        input: usize,
+        returned: usize,
+        batch_invariant: bool,
+    ) -> Result<Vec<(Vec<Array>, Batch)>, Error> {
+        let tiling = match batch_invariant {
+            true => Tiling::Fixed,
+            false => Tiling::Adaptive,
+        };
+        let mut in_cursor = input;
+        let mut kept_cursor = returned;
+        let mut seq_in = Vec::with_capacity(part.len());
+        let mut seq_kept = Vec::with_capacity(part.len());
+        for seq in part {
+            seq_in.push(in_cursor);
+            seq_kept.push(kept_cursor);
+            in_cursor += seq.len.get();
+            kept_cursor += kept_range(&seq.keep, seq.len.get()).len();
+        }
+        let (chunks, alone) = plan_runs(part.iter().map(|seq| (seq.len.get(), seq.past)), tiling);
+        let mut out = Vec::with_capacity(chunks.len() + alone.len());
+        for at in chunks {
+            let runs = [(at, 0..part[at].len.get())];
+            out.push(stage(part, &seq_in, &seq_kept, &runs, Some(at), tiling));
+        }
+        for runs in alone {
+            out.push(stage(part, &seq_in, &seq_kept, &runs, None, tiling));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn forward<K>(
+        kernel: &K,
+        device: &mut Device,
+        ids: &HbmBuffer,
+        metadata: &Metadata,
+        caches: &mut [&mut Cache],
+    ) -> Result<Tensor, Error>
+    where
+        K: DeviceSend,
+        for<'i, 'c> K:
+            Module<(&'i Input<Operands, MaxRows, Chips>, &'c mut AttnBlocks), Output = Tokens>,
+    {
+        let [cache] = caches else {
+            unreachable!("a packed call holds the caches its limits list")
+        };
+        // SAFETY: the metadata of a call holds no block ID outside its cache.
+        let blocks = cache.blocks_mut(|layers| unsafe { AttnBlocks::from_buffers(layers) })?;
+        metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
+            let views = &mut views;
+            let input = Input {
+                tokens: alias(tokens, ..)?,
+                live: Bind::bind(views)?,
+                attention: Operands {
+                    selected: (Bind::bind(views)?, Bind::bind(views)?),
+                    rotation: (Bind::bind(views)?, Bind::bind(views)?),
+                    slots: Bind::bind(views)?,
+                    pages: AttnPages {
+                        rows: Bind::bind(views)?,
+                        history: Bind::bind(views)?,
+                        blocks: Bind::bind(views)?,
+                        positions: Bind::bind(views)?,
+                    },
+                    items: Bind::bind(views)?,
+                },
+            };
+            let mut chosen: Tokens = DeviceOutput::alloc(device)?;
+            submit(device, kernel, (&input, &mut *blocks), &mut chosen)?;
+            Ok(chosen.into_buffer())
+        })
+    }
+
+    /// Rows of at most `keys` keys that a batch's 64 wide waves hold.
+    pub(super) fn most(keys: usize) -> usize {
+        Wide::SIZE * REACH / keys.next_power_of_two().max(REACH)
+    }
+
+    /// Splits requests `(len, cached)` into chunk indices and alone-row groups.
+    pub(super) fn plan_runs(
+        requests: impl IntoIterator<Item = (usize, usize)>,
+        tiling: Tiling,
+    ) -> (Vec<usize>, Vec<Vec<(usize, Range<usize>)>>) {
+        let (mut chunks, mut alone) = (Vec::new(), Vec::new());
+        let (mut group, mut rows, mut longest) = (Vec::new(), 0, 0);
+        for (at, (len, cached)) in requests.into_iter().enumerate() {
+            if len > 1 && cached + len <= REACH && tiling == Tiling::Adaptive {
+                chunks.push(at);
+                continue;
+            }
+            let mut start = 0;
+            while start < len {
+                longest = longest.max(cached + len);
+                let room = most(longest).saturating_sub(rows);
+                if room == 0 {
+                    alone.push(std::mem::take(&mut group));
+                    (rows, longest) = (0, 0);
+                    continue;
+                }
+                let end = len.min(start + room);
+                group.push((at, start..end));
+                rows += end - start;
+                start = end;
+            }
+        }
+        if !group.is_empty() {
+            alone.push(group);
+        }
+        (chunks, alone)
+    }
+
+    pub(super) fn items<'a>(
+        rows: impl IntoIterator<Item = (usize, &'a [u32])>,
+        tiling: Tiling,
+    ) -> Packing {
+        let (mut segments, mut ids) = (Vec::new(), Vec::<i32>::new());
+        for (row, (cached, blocks)) in rows.into_iter().enumerate() {
+            let blocks = &blocks[..(cached + 1).div_ceil(Block::SIZE)];
+            segments.push([row, 1, cached, ids.len(), blocks.len()].map(|field| field as i32));
+            ids.extend(blocks.iter().map(|&id| id as i32));
+            ids.resize(ids.len().next_multiple_of(RUN), 0);
+        }
+        Packing::new::<LocalKvHeads, Groups, Head, Waves<64>, ReachRows<Wide>, WideTime128, f8e4m3>(
+            &segments, &ids, tiling,
+        )
+    }
+
+    fn stage(
+        part: &[Sequence],
+        seq_in: &[usize],
+        seq_kept: &[usize],
+        runs: &[(usize, Range<usize>)],
+        chunk: Option<usize>,
+        tiling: Tiling,
+    ) -> (Vec<Array>, Batch) {
+        let each = || {
+            (runs.iter()).flat_map(|(at, range)| {
+                let seq = &part[*at];
+                let blocks = paged_table(seq, 0);
+                range.clone().map(move |row| (*at, seq, blocks, row))
+            })
+        };
+        let slots = each().map(|(_, seq, blocks, row)| {
+            let position = seq.past + row;
+            let block = blocks[position / Block::SIZE] as usize;
+            (block * AttnBlocks::BLOCK_BYTES + position % Block::SIZE * AttnBlocks::ROW_BYTES)
+                as i32
+        });
+        let pairs = PairFrequencies::<Head>::rounded(THETA);
+        let (low, high): (Vec<_>, Vec<_>) = each()
+            .map(|(_, seq, _, row)| <(_, _)>::from(turns(pairs.pairs(), seq.past + row)))
+            .unzip();
+        let kept_pairs: Vec<(usize, usize)> = (each().enumerate())
+            .filter_map(|(launch_row, (at, seq, _, row))| {
+                let kr = kept_range(&seq.keep, seq.len.get());
+                kr.contains(&row)
+                    .then_some((launch_row, seq_kept[at] + row - kr.start))
+            })
+            .collect();
+        // A batch reads one valid work item even when its rows are a chunk.
+        let packed_items = match chunk {
+            Some(_) => items([(0, &[0][..])], tiling),
+            None => items(
+                each().map(|(_, seq, blocks, row)| (seq.past + row, blocks)),
+                tiling,
+            ),
+        };
+        let blocks = (chunk.iter())
+            .flat_map(|&at| paged_table(&part[at], 0))
+            .map(|&id| (id as usize * AttnBlocks::BLOCK_BYTES) as i32);
+        let (causal, history) = chunk.map_or((0, 0), |at| (part[at].len.get(), part[at].past));
+        let turns_words = MaxRows::SIZE * Head::SIZE / 2;
+        let mut picked: Vec<_> = kept_pairs.iter().map(|&(at, _)| at as i32).collect();
+        picked.resize(MaxRows::SIZE, 0);
+        let arrays: Vec<Array> = [
+            (vec![0; MaxRows::SIZE], MaxRows::SIZE),
+            (vec![each().count() as i32], 1),
+            (vec![kept_pairs.len() as i32], 1),
+            (picked, MaxRows::SIZE),
+            (
+                bytemuck::pod_collect_to_vec(&bf16::to_buf(&low.concat())),
+                turns_words,
+            ),
+            (
+                bytemuck::pod_collect_to_vec(&bf16::to_buf(&high.concat())),
+                turns_words,
+            ),
+            (slots.collect(), MaxRows::SIZE),
+            (vec![causal as i32], 1),
+            (vec![history as i32], 1),
+            (blocks.collect(), REACH / Block::SIZE),
+            ((0..REACH as i32).collect(), REACH),
+        ]
+        .into_iter()
+        .chain((packed_items.reads()).map(|(values, capacity)| (values.to_vec(), capacity)))
+        .collect();
+
+        let mut cursor = 0usize;
+        let rows = merge_runs(runs.iter().map(|(at, range)| {
+            let start = cursor;
+            cursor += range.len();
+            (
+                seq_in[*at] + range.start..seq_in[*at] + range.end,
+                start..cursor,
+            )
+        }));
+        let kept = kept_pairs
+            .iter()
+            .enumerate()
+            .map(|(out, &(_, index))| (out, index))
+            .collect();
+        let batch = Batch {
+            arrays: arrays.len(),
+            rows,
+            kept,
+            adapters: Vec::new(),
+        };
+        (arrays, batch)
+    }
+}
 
 /// The words of a segment, a row that attends alone: its row, its own keys, its cached ones and
 /// where its block IDs start; the count of its blocks follows.
@@ -59,7 +771,7 @@ pub(super) trait Bind: Sized {
 
 impl<D: Scalar, Chips: M, E: M> Bind for HbmTensor<D, Chips, E> {
     fn bind(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self, Error> {
-        Ok(alias(&ArrayPack::next_view(views)?, ..)?)
+        Ok(alias(&Arrays::next(views)?, ..)?)
     }
 }
 
@@ -223,7 +935,7 @@ impl Packing {
 mod tests {
     use super::*;
     use crate::models::Constants;
-    use crate::models::packed::{Array, Place};
+    use crate::models::arrays::{Array, Place};
     use furiosa_opt_kernels::Module;
     use furiosa_opt_kernels::models::decoder::gqa::{Cache, Pages};
     use furiosa_opt_kernels::models::decoder::mistral::{self, nemo};
@@ -463,7 +1175,7 @@ mod tests {
     /// A step's own keys, or its values.
     pub(super) type Fresh = HbmTensor<bf16, Chip, m![Reach, KvHeads, Head]>;
     pub(super) type Pool<H = KvHeads> = Blocks<H, Head>;
-    type Launch<G, const WAVES: usize> = Work<Sequences, KvHeads, G, Head, Waves<WAVES>, Windows>;
+    type StepWork<G, const WAVES: usize> = Work<Sequences, KvHeads, G, Head, Waves<WAVES>, Windows>;
 
     /// The score multiplier of 128-wide heads, `1 / sqrt(128)`, and its FP32 bits.
     pub(super) const SCALE: f32 = FRAC_1_SQRT_2 / 8.0;
@@ -495,7 +1207,7 @@ mod tests {
         query: &Queries<Reach, G>,
         key: &Fresh,
         value: &Fresh,
-        work: &Launch<G, WAVES>,
+        work: &StepWork<G, WAVES>,
         pool: &mut Pool,
         attended: &mut Queries<Reach, G>,
     ) {
@@ -530,7 +1242,7 @@ mod tests {
     fn attend_rows<R: AxisName, G: AxisName, const WAVES: usize>(
         device: &mut Device,
         query: &Queries<R, G>,
-        work: &Launch<G, WAVES>,
+        work: &StepWork<G, WAVES>,
         pool: &mut Pool,
         attended: &mut Queries<R, G>,
     ) {
@@ -628,7 +1340,7 @@ mod tests {
 
     /// A view of each of `arrays` on `device`, as a call places them.
     pub(super) async fn place(device: &mut Device, arrays: &[Array]) -> IntoIter<HbmBuffer> {
-        let arrays = ArrayPack::pack(arrays).unwrap();
+        let arrays = Arrays::pack(arrays).unwrap();
         let placed = Place::to_device(&arrays, device).await.unwrap();
         placed.unpack().unwrap().into_iter()
     }
@@ -768,7 +1480,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let work: Launch<G, WAVES> = masks.bind(&mut place(device, arrays).await).unwrap();
+        let work: StepWork<G, WAVES> = masks.bind(&mut place(device, arrays).await).unwrap();
         let unwritten = vec![bf16::from_f32(UNWRITTEN); <Layout<Reach, G>>::SIZE];
         let mut attended: Queries<Reach, G> =
             HostTensor::<bf16, Layout<Reach, G>>::from_vec(unwritten)
@@ -1018,7 +1730,7 @@ mod tests {
             let rows: Vec<_> = lengths.iter().copied().enumerate().collect();
             let arrays = arrays::<KvHeads, G, WAVES, ReachRows<R>>(&rows, &self.firsts, tiling);
             let mut views = place(device, &arrays).await;
-            let work: Launch<G, WAVES> = self.masks.bind(&mut views).unwrap();
+            let work: StepWork<G, WAVES> = self.masks.bind(&mut views).unwrap();
             let mut attended: Queries<R, G> = HostTensor::<bf16, Layout<R, G>>::zero()
                 .to_hbm(&mut device.pdma)
                 .await
@@ -1228,5 +1940,158 @@ mod tests {
         let mut histories = Histories::new(device).await;
         bounds::<Rows<64>, Groups, HISTORY_WAVES>(device, &mut histories).await;
         bounds::<Rows<16>, Pairs, WAVES>(device, &mut histories).await;
+    }
+
+    fn part_of(requests: &[(usize, usize, &[u32])]) -> (Vec<Sequence>, Vec<usize>, Vec<usize>) {
+        let mut start = 0;
+        let mut batch_start = Vec::with_capacity(requests.len());
+        let part: Vec<Sequence> = requests
+            .iter()
+            .map(|&(len, past, blocks)| {
+                batch_start.push(start);
+                start += len;
+                Sequence {
+                    len: std::num::NonZeroUsize::new(len).unwrap(),
+                    past,
+                    cache: vec![cache::Table::Paged(blocks.to_vec())],
+                    position: crate::models::decoder::Position::Sequential,
+                    mask: crate::models::decoder::Mask::Causal,
+                    keep: crate::models::decoder::Keep::Last,
+                    adapter: None,
+                }
+            })
+            .collect();
+        let order: Vec<usize> = (0..part.len()).collect();
+        (part, order, batch_start)
+    }
+
+    /// The kernel reads one-row requests as items, and a longer one as a chunk after them.
+    #[test]
+    fn packs_items_then_chunks() -> Result<(), Error> {
+        axes![Cap = 64, Re = 128, Seqs = 2];
+        const SLOT: i32 = Blocks::<KvHeads, Head>::ROW_BYTES as i32;
+        const BYTES: i32 = Blocks::<KvHeads, Head>::BLOCK_BYTES as i32;
+
+        let (part, order, batch_start) =
+            part_of(&[(1, 30, &[4, 5]), (1, 5, &[9]), (20, 40, &[1, 2, 3, 4])]);
+        let [positions, slots] =
+            pack_writes::<Cap, Re, KvHeads, Head>(&part, &order, &batch_start)?;
+        assert_eq!(positions[..4], [30, 5, 40, 41]);
+        assert_eq!(positions[22], 22);
+        assert_eq!(slots[..2], [(5 * 16 + 14) * SLOT, (9 * 16 + 5) * SLOT]);
+        assert_eq!(slots[2], (3 * 16 + 8) * SLOT);
+        let (segments, history) = pack_items(&part, &order, &batch_start, false);
+        assert_eq!(segments, [[0, 1, 30, 0, 2], [1, 1, 5, 16, 1]]);
+        let padded = |ids: &[i32]| {
+            let mut table = ids.to_vec();
+            table.resize(RUN, ids[ids.len() - 1]);
+            table
+        };
+        assert_eq!(history, [padded(&[4, 5]), padded(&[9])].concat());
+        let chunks =
+            pack_chunks::<Seqs, KvHeads, Head, Windows>(&part, &order, &batch_start, false)?;
+        assert_eq!(chunks.count, 1);
+        assert_eq!((chunks.q[0], chunks.h[0], chunks.start[0]), (20, 40, 2));
+        assert_eq!(
+            chunks.tables[..5],
+            [BYTES, 2 * BYTES, 3 * BYTES, 4 * BYTES, 0]
+        );
+        assert!(
+            chunks.lanes[..chunks.lanes.len() / 2]
+                .iter()
+                .all(|&h| h == 40)
+        );
+        Ok(())
+    }
+
+    /// The kernel reads every row of a batch-invariant call as an item.
+    #[test]
+    fn packs_every_row_an_item_when_batch_invariant() -> Result<(), Error> {
+        axes![Cap = 64, Re = 128, Seqs = 2];
+        let (part, order, batch_start) = part_of(&[(1, 30, &[4, 5]), (3, 15, &[1, 2])]);
+        let rows = [
+            [0, 1, 30, 0, 2],
+            [1, 1, 15, 16, 1],
+            [2, 1, 16, 16, 2],
+            [3, 1, 17, 16, 2],
+        ];
+        assert_eq!(pack_items(&part, &order, &batch_start, true).0, rows);
+        let chunks =
+            pack_chunks::<Seqs, KvHeads, Head, Windows>(&part, &order, &batch_start, true)?;
+        assert_eq!(chunks.count, 0);
+        let [positions, _] = pack_writes::<Cap, Re, KvHeads, Head>(&part, &order, &batch_start)?;
+        assert_eq!(positions[..4], [30, 15, 16, 17]);
+        Ok(())
+    }
+
+    /// A call past the batch's rows or chunks is refused with the bound's own message.
+    #[test]
+    fn refuses_what_a_batch_cannot_hold() {
+        axes![Cap = 64, Re = 128, Seqs = 2];
+        let (long, order, batch_start) = part_of(&[(65, 0, &[1, 2, 3, 4, 5])]);
+        let rows = pack_writes::<Cap, Re, KvHeads, Head>(&long, &order, &batch_start).unwrap_err();
+        assert!(matches!(rows, Error::InvalidInput(_)));
+        assert_eq!(rows.to_string(), "live rows exceed the compiled envelope");
+        let (three, order, batch_start) = part_of(&[(2, 0, &[1]), (2, 0, &[2]), (2, 0, &[3])]);
+        let chunks =
+            pack_chunks::<Seqs, KvHeads, Head, Windows>(&three, &order, &batch_start, false)
+                .unwrap_err();
+        assert!(matches!(chunks, Error::Unsupported { .. }));
+        assert_eq!(
+            chunks.to_string(),
+            "sequences: unsupported, call has more prompt requests than compiled"
+        );
+    }
+
+    /// Every TP2 row runs once, a request's rows in order, within what a batch holds.
+    #[test]
+    fn splits_tp2_call_into_batches() {
+        let plan = |requests: &[(usize, usize)]| {
+            tp2::plan_runs(requests.iter().copied(), Tiling::Adaptive)
+        };
+        assert_eq!(
+            plan(&[(1, 9), (1, 0), (2, 0)]),
+            (vec![2], vec![vec![(0, 0..1), (1, 0..1)]])
+        );
+        assert_eq!(
+            plan(&[(300, tp2::REACH)]),
+            (
+                vec![],
+                vec![vec![(0, 0..128)], vec![(0, 128..256)], vec![(0, 256..300)]]
+            )
+        );
+        assert_eq!(
+            plan(&[(200, tp2::REACH - 200 + 1), (1, tp2::WINDOW - 1)]),
+            (
+                vec![],
+                vec![vec![(0, 0..128)], vec![(0, 128..200)], vec![(1, 0..1)]]
+            )
+        );
+    }
+
+    /// The TP2 work items of any batch fit the compiled envelope.
+    #[test]
+    fn holds_the_rows_of_every_tp2_batch() {
+        let blocks = vec![0; tp2::WINDOW / Block::SIZE];
+        for keys in [
+            1,
+            16,
+            256,
+            257,
+            1536,
+            tp2::REACH,
+            tp2::REACH + 1,
+            2 * tp2::REACH,
+            tp2::WINDOW,
+        ] {
+            for rows in [1, 7, 64, tp2::most(keys)] {
+                let rows = rows.min(tp2::most(keys));
+                for tiling in [Tiling::Adaptive, Tiling::Fixed] {
+                    let packing = tp2::items((0..rows).map(|_| (keys - 1, &blocks[..])), tiling);
+                    let held = packing.reads().all(|(values, words)| values.len() <= words);
+                    assert!(held, "{rows} rows of {keys} keys, {tiling:?}");
+                }
+            }
+        }
     }
 }

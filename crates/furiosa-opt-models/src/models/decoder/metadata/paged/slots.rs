@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 const ARRAYS: usize = 9;
 const FLIT: usize = 8;
 
-/// Launch-scoped slot tables, each carrying the used leading words and full compiled word count.
+/// Batch-scoped slot tables, each carrying the used leading words and full compiled word count.
 pub(crate) struct Packing {
     images: [Vec<i32>; ARRAYS],
     words: [usize; ARRAYS],

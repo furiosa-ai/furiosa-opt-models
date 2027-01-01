@@ -1,7 +1,7 @@
 //! The registry: the implementations of each kind of model, by the architecture a checkpoint names.
 //!
 //! - An [`Entry`] is one implementation of an architecture at one size: `check` refuses a
-//!   checkpoint it does not serve, from its config and tensor names alone, and `program` moves its
+//!   checkpoint it does not serve, from its config and tensor names alone, and `ops` moves its
 //!   parameters and runs it. Each kind of root has a table of its own.
 //! - [`select`] picks the one entry of a table that serves a checkpoint. An architecture the table
 //!   does not list is `Unsupported`.
@@ -32,7 +32,7 @@ pub(crate) struct Entry<Ops> {
     /// Whether its load quantizes the BF16 projections of a checkpoint it serves.
     pub(crate) quantizes: bool,
     /// How its parameters move and its calls run.
-    pub(crate) program: Ops,
+    pub(crate) ops: Ops,
 }
 
 impl<Ops> Entry<Ops> {
@@ -160,7 +160,7 @@ mod tests {
             scope: "",
             check: |source| sized(source, "small"),
             quantizes: false,
-            program: (),
+            ops: (),
         },
         Entry {
             architecture: "Causal",
@@ -169,7 +169,7 @@ mod tests {
             scope: "",
             check: |source| sized(source, "large"),
             quantizes: false,
-            program: (),
+            ops: (),
         },
         Entry {
             architecture: "Lone",
@@ -178,7 +178,7 @@ mod tests {
             scope: "",
             check: |source| sized(source, "small"),
             quantizes: false,
-            program: (),
+            ops: (),
         },
     ];
 
@@ -255,7 +255,7 @@ mod tests {
                 scope: "",
                 check: |_| Ok(()),
                 quantizes: false,
-                program: (),
+                ops: (),
             }
         }
         static BOTH: [Entry<()>; 2] = [entry("stored"), entry("quantized").quantizing()];

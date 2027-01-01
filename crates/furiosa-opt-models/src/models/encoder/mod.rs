@@ -36,11 +36,11 @@ impl Vision<host::Storage> {
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let listed = registry::select(registry::VISION_ENCODERS, checkpoint, &options, None)?;
         let kind = Visual {
-            spec: Spec::new(listed, listed.program.input, listed.program.output),
+            spec: Spec::new(listed, listed.ops.input, listed.ops.output),
             listed,
         };
         let opening = (listed.scope, None::<Quantization>);
-        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.program.parameters);
+        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.ops.parameters);
         Ok(Self::from_kind(kind, parameters, None))
     }
 }
@@ -55,7 +55,7 @@ impl Vision<device::Dram> {
         images: &[Image],
         metadata: &Metadata,
     ) -> Result<Vec<Tensor>, Error> {
-        (self.kind.listed.program.forward)(self.parameters.loaded()?, device, images, metadata)
+        (self.kind.listed.ops.forward)(self.parameters.loaded()?, device, images, metadata)
     }
 }
 
@@ -64,7 +64,7 @@ impl<X: Memory> Vision<X> {
     /// each patch's place in the position table. It refuses patches of another width, and a position
     /// past the table.
     pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
-        (self.kind.listed.program.pack)(images)
+        (self.kind.listed.ops.pack)(images)
     }
 
     /// Capabilities, topology and tensor widths of this model.
@@ -81,11 +81,11 @@ impl Audio<host::Storage> {
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let listed = registry::select(registry::AUDIO_ENCODERS, checkpoint, &options, None)?;
         let kind = Auditory {
-            spec: Spec::new(listed, listed.program.input, listed.program.output),
+            spec: Spec::new(listed, listed.ops.input, listed.ops.output),
             listed,
         };
         let opening = (listed.scope, None::<Quantization>);
-        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.program.parameters);
+        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.ops.parameters);
         Ok(Self::from_kind(kind, parameters, None))
     }
 }
@@ -95,7 +95,7 @@ impl Audio<device::Dram> {
     /// once the device accepted the launches; it waits for no transfer and refuses frames of another
     /// width.
     pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
-        (self.kind.listed.program.forward)(self.parameters.loaded()?, device, clips)
+        (self.kind.listed.ops.forward)(self.parameters.loaded()?, device, clips)
     }
 }
 

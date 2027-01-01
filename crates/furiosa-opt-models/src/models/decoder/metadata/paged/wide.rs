@@ -54,12 +54,16 @@ impl Layout {
     /// The layout of rows of `keys` keys over `Waves` waves of the wide domain, tiled as `tiling`
     /// says.
     fn new<Waves: AxisName, Time: AxisName>(keys: &[i32], tiling: Tiling) -> Self {
+        Self::for_capacity::<Time>(keys, Waves::SIZE, tiling)
+    }
+
+    fn for_capacity<Time: AxisName>(keys: &[i32], capacity: usize, tiling: Tiling) -> Self {
         let item_shift = Time::SIZE.ilog2() as i32;
         let blocks: Vec<i32> = keys.iter().map(|&keys| Shape::blocks(keys)).collect();
         let ceil_log2 = |x: i32| (0..16).filter(|bit| (1 << bit) < x).count() as i32;
         let longest = blocks.iter().copied().max().unwrap_or(0);
         let (reach, spread) = (ceil_log2(longest), ceil_log2(keys.len() as i32));
-        let half = Waves::SIZE * Column::SIZE / 2;
+        let half = capacity * Column::SIZE / 2;
         let widened = ((reach - item_shift).clamp(0, 4) + spread)
             .max(reach.min(4))
             .min(half.ilog2() as i32);
@@ -91,6 +95,19 @@ impl Packing {
     pub(super) fn waves<Waves: AxisName, Time: AxisName>(segments: &[&[i32; FIELDS]]) -> usize {
         let keys: Vec<i32> = segments.iter().map(|row| row[LEN] + row[CACHED]).collect();
         Layout::new::<Waves, Time>(&keys, Tiling::Adaptive).waves as usize
+    }
+
+    pub(super) fn waves_fit<Time: AxisName>(
+        keys: &[i32],
+        capacity: usize,
+        tiling: Tiling,
+    ) -> (usize, bool) {
+        let layout = Layout::for_capacity::<Time>(keys, capacity, tiling);
+        let items: i32 = layout.counts.iter().sum();
+        (
+            layout.waves as usize,
+            Shape::fits(layout.waves, items, capacity),
+        )
     }
 
     /// The items of wide rows `segments` with block IDs `ids`, each row padded to whole runs, tiled

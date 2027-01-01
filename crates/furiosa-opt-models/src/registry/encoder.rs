@@ -18,7 +18,7 @@ pub(crate) static VISION_ENCODERS: &[Entry<VisionOps>] = &[Entry {
     scope: PREFIX,
     check: config::check,
     quantizes: false,
-    program: VisionOps::gemma4::<Scheduled<Encoder<Dram>>>(),
+    ops: VisionOps::gemma4::<Scheduled<Encoder<Dram>>>(),
 }];
 
 /// Every encoder of audio.
@@ -29,7 +29,7 @@ pub(crate) static AUDIO_ENCODERS: &[Entry<AudioOps>] = &[Entry {
     scope: PREFIX,
     check: config::check,
     quantizes: false,
-    program: AudioOps::gemma4::<Encoder<Dram>>(),
+    ops: AudioOps::gemma4::<Encoder<Dram>>(),
 }];
 
 /// Gemma 4, whose one checkpoint stores the encoders of both modalities.

@@ -7,7 +7,7 @@
 use super::Bind;
 use crate::Error;
 use crate::models::Constants;
-use crate::models::packed::Array;
+use crate::models::arrays::Array;
 use crate::tensor::{alias, block_on};
 use furiosa_opt_kernels::models::decoder::paged::Work;
 use furiosa_opt_kernels::models::decoder::paged::chunks::{
