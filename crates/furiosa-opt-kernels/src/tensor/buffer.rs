@@ -7,16 +7,14 @@ pub trait Storage {
     fn alloc() -> Self;
 }
 
-impl<D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M> Storage
-    for DmTensor<D, Chip, Cluster, Slice, Elem>
-{
+impl<D: MaterializableScalar, P: M, C: M, S: M, E: M> Storage for DmTensor<D, P, C, S, E> {
     #[inline(always)]
     fn alloc() -> Self {
         Self::new()
     }
 }
 
-impl<D: MaterializableScalar, Chip: M, Elem: M> Storage for HbmTensor<D, Chip, Elem> {
+impl<D: MaterializableScalar, P: M, E: M> Storage for HbmTensor<D, P, E> {
     #[inline(always)]
     fn alloc() -> Self {
         Self::new()
@@ -31,13 +29,12 @@ pub fn alloc<T: Storage>() -> T {
 
 /// [`alloc`] in data memory.
 #[inline(always)]
-pub fn dm<D: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M>()
--> DmTensor<D, Chip, Cluster, Slice, Elem> {
+pub fn dm<D: MaterializableScalar, P: M, C: M, S: M, E: M>() -> DmTensor<D, P, C, S, E> {
     alloc()
 }
 
 /// [`alloc`] in HBM.
 #[inline(always)]
-pub fn hbm<D: MaterializableScalar, Chip: M, Elem: M>() -> HbmTensor<D, Chip, Elem> {
+pub fn hbm<D: MaterializableScalar, P: M, E: M>() -> HbmTensor<D, P, E> {
     alloc()
 }
