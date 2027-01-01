@@ -13,7 +13,7 @@
 //! BF16 parts `[w_hi | w_hi | w_lo | 0]` against the caller's `[z_hi | z_lo | z_hi | 0]` rows. The
 //! bias remains FP32, and no latent statistics transform is applied.
 
-use super::transformer::tile::{self, Tile};
+use super::transformer::tile;
 use super::transformer::{Chips, span};
 pub use super::transformer::{Key, Visible, span::Rows};
 use crate::Module;
@@ -290,7 +290,7 @@ where
     ) -> Self::Output {
         let weight: &HbmTensor<bf16, C, InputLayout> = self.weight.borrow();
         let bias: &HbmTensor<f32, C, InputBiasLayout> = self.bias.borrow();
-        Tile::<Parts, Hidden, R>::affine(device, input, weight, bias)
+        tile::affine::<Parts, Hidden, R, _, _>(device, input, weight, bias)
     }
 }
 
@@ -353,7 +353,7 @@ where
     fn forward(&self, device: &mut Device, input: &Normalized<C>) -> Self::Output {
         let project = |device: &mut Device, part: &linear::Linear<T, B>| -> Major<C> {
             let (weight, bias) = (part.weight.borrow(), part.bias.borrow());
-            Tile::<Hidden, AttentionWidth, Rows>::heads(device, input, weight, bias)
+            tile::heads::<Hidden, AttentionWidth, Rows, _, _>(device, input, weight, bias)
         };
         let attention::Projection {
             q_proj,
@@ -385,8 +385,8 @@ impl<C: M> Module<(&Major<C>, &Major<C>, &Major<C>, (&Rotation<C>, &Visible<C>))
     ) -> Self::Output {
         let query = rotate(device, (query, rotation));
         let key = rotate(device, (key, rotation));
-        let attend = span::Attend::<HeadWidth, { HeadWidth::SIZE }>::new(SCALE);
-        attend.major(device, [&query, &key, value], visible)
+        let heads = [&query, &key, value];
+        span::major::<HeadWidth, _, _, { HeadWidth::SIZE }>(device, SCALE, heads, visible)
     }
 }
 
@@ -420,7 +420,7 @@ where
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
         let bias: &HbmTensor<f32, C, m![Out]> = self.bias.borrow();
-        Tile::<In, Out, R>::affine(device, input, self.weight.borrow(), bias)
+        tile::affine::<In, Out, R, _, _>(device, input, self.weight.borrow(), bias)
     }
 }
 
@@ -435,7 +435,7 @@ where
 
     fn forward(&self, device: &mut Device, input: &Major<C>) -> Self::Output {
         let bias: &HbmTensor<f32, C, m![Hidden]> = self.bias.borrow();
-        Tile::<AttentionWidth, Hidden, Rows>::join(device, input, self.weight.borrow(), bias)
+        tile::join::<AttentionWidth, Hidden, Rows, _, _>(device, input, self.weight.borrow(), bias)
     }
 }
 
@@ -462,7 +462,7 @@ where
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
         let bias: &HbmTensor<f32, C, m![Out]> = self.0.bias.borrow();
-        Tile::<In, Out, R>::affine(device, input, self.0.weight.borrow(), bias)
+        tile::affine::<In, Out, R, _, _>(device, input, self.0.weight.borrow(), bias)
     }
 }
 

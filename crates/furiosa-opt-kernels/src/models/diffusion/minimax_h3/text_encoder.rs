@@ -9,7 +9,7 @@
 //!
 //! A launch reads a prompt's rows for the embedding or one layer, a panel of 128 rows at a time.
 
-use super::transformer::tile::{self, Columns, Heads, Keeps, Landed, Lines, Projected, Tile};
+use super::transformer::tile::{self, Columns, Heads, Keeps, Landed, Lines, Projected};
 use super::transformer::{Chips, DEFAULT_MAX_TEXT};
 use crate::Module;
 use crate::functional::activation::swiglu;
@@ -353,330 +353,7 @@ const DIVISOR: f32 = {
 
 /// The attention of a query tile over some keys: each shard's values averaged over its own keys,
 /// and the log-sum-exp of its logits.
-struct Share {
-    values: Shards<f32, m![Groups, Head]>,
-    mass: Statistic,
-}
-
-impl Share {
-    /// Each query over the keys of its shard, `bias` zero or negative infinity.
-    fn weigh(
-        device: &mut Device,
-        query: &Shards<bf16, m![1, Groups, Head]>,
-        tokens: &Shards<bf16, m![1, KeyValue, KeyPanel % 32, Head]>,
-        bias: &Logits<f32>,
-    ) -> Self {
-        type Half = m![1, KeyValue = 1 # 2, KeyPanel % 32, Head];
-        // Both reads of the tokens come first, so the next may land in their place under the rest.
-        let keys: TrfTensor<
-            bf16,
-            Chips,
-            Cluster,
-            Slices,
-            m![KeyPanel % 8],
-            m![1, KeyPanel % 32 / 8, Head],
-        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            view::tile::<m![KeyValue], 1, Half, _>(tokens.view(), 0),
-        );
-        // Four channel groups of the same keys in turn: the rows of consecutive keys start in one
-        // bank, and 64 reads of it in a row would hold the pass behind every transfer in flight.
-        type Turns = Packets<
-            m![1, Head / 32, KeyPanel % 32 / 4, Head % 32 / 8, KeyPanel % 4],
-            m![Head % 8 # 16],
-            Turned<m![1, Head / 32, KeyPanel % 32 / 4, Head % 32 / 8, Head % 8], m![KeyPanel % 4]>,
-        >;
-        let values = contramap::<
-            Shards<bf16, m![1, Head, KeyPanel % 32]>,
-            { Transport::Te(Tu::Main) },
-            Turns,
-            _,
-        >(
-            device,
-            view::tile::<m![KeyValue], 1, Half, _>(tokens.view(), 1),
-        );
-        let absent = map(
-            device,
-            Map::<Operand<m![Groups, KeyPanel % 32]>, Keys>::tagged([Cmp::Equal(0.0f32); 4], |x| {
-                x.and(0.0f32)
-                    .or(tag::imm(Guard::set(0), f32::from_bits(u32::MAX)))
-            }),
-            bias.view(),
-        );
-        let bias = map(
-            device,
-            Map::<Operand<m![Groups, KeyPanel % 32]>, Keys>::tagged([Cmp::Equal(0.0f32); 4], |x| {
-                x.and(0.0f32)
-                    .or(tag::imm(Guard::clear(0), f32::NEG_INFINITY))
-            }),
-            bias.view(),
-        );
-        let logits = contract(
-            device,
-            Contract::<
-                Logits<f32>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Packets<m![1, Groups, Head / 16], m![Head % 16]>,
-                    Packets<m![1, Groups, Head / 32, KeyPanel % 32 / 8], m![Head % 32]>,
-                    Packets<m![1, Groups, KeyPanel % 32 / 8], m![1]>,
-                    Packets<m![1, Groups, KeyPanel % 32 / 8], m![KeyPanel % 8]>,
-                >,
-            >::then(LaneMode::Interleaved, |x| {
-                x.plain().and(&absent).fp(|x| x.div(DIVISOR)).plus(&bias)
-            }),
-            (query.view(), &keys, ()),
-        );
-        let top: Scalars = reduce(
-            device,
-            Reduce::<{ ReduceOp::Max }, Scalars, Along<KeyPanel, Keys, m![Groups]>>::on(
-                |x| x.fours(),
-                |m| m.pad(),
-            ),
-            logits.view(),
-        );
-        let weights: Logits<f32> = zip_with(
-            device,
-            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, top| {
-                x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                    .fp(|x| x.sub(tag::reg(PRESENT, top)).exp())
-            }),
-            (logits.view(), &top),
-        );
-        // A shard without a visible key needs a finite divisor before its mass is marked absent.
-        let sum: Statistic = reduce(
-            device,
-            Reduce::<{ ReduceOp::Sum }, Statistic, Along<KeyPanel, Keys, m![Groups]>>::on(
-                |x| x.fours(),
-                |s| s.pad().plus(1e-6f32),
-            ),
-            weights.view(),
-        );
-        let total = operand(device, &sum);
-        let mass = zip_with(
-            device,
-            ZipWith::<Statistic>::eights(|x, top| x.plain().first().ln().add(top).pad()),
-            (sum.view(), &top),
-        );
-        // What the weights lose as they round enters through a second contraction.
-        let high: Logits<bf16> = map(
-            device,
-            Map::<DmTensor<bf16, _, _, _, _>>::cast(),
-            weights.view(),
-        );
-        let rounded = contramap::<
-            Operand<m![Groups, KeyPanel % 32]>,
-            { Transport::Direct(Tu::Sub) },
-            Packets<
-                m![Groups, KeyPanel % 32 / 8],
-                m![KeyPanel % 8],
-                m![KeyPanel % 8],
-                m![Groups, KeyPanel % 32 / 16],
-                m![KeyPanel % 16],
-            >,
-            _,
-        >(device, high.view());
-        let low: Logits<bf16> = zip_with(
-            device,
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, rounded| {
-                x.plain().fp(|x| x.sub(rounded))
-            }),
-            (weights.view(), &rounded),
-        );
-        let values: TrfTensor<
-            bf16,
-            Chips,
-            Cluster,
-            Slices,
-            m![Head % 8],
-            m![1, Head / 8, KeyPanel % 32],
-        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            values.view(),
-        );
-        let weighted = |device: &mut Device, weights: &Logits<bf16>| {
-            contract(
-                device,
-                Contract::<
-                    Shards<f32, m![Groups, Head]>,
-                    { Transport::Direct(Tu::Main) },
-                    Nest<
-                        Packets<m![1, Groups, KeyPanel % 32 / 16], m![KeyPanel % 16]>,
-                        Packets<m![1, Groups, KeyPanel % 32 / 16, Head / 8], m![KeyPanel % 16]>,
-                        Packets<m![1, Groups, Head / 8], m![1]>,
-                        Packets<m![1, Groups, Head / 8], m![Head % 8]>,
-                    >,
-                >::then(LaneMode::Interleaved, |x| x.plain().fp(|x| x.div(&total))),
-                (weights.view(), &values, ()),
-            )
-        };
-        let (high, low) = (weighted(device, &high), weighted(device, &low));
-        let values = zip_with(
-            device,
-            ZipWith::<Shards<f32, m![Groups, Head]>, Interleave<m![Groups, Head / 8]>>::on(
-                |pair| pair.zip_add(),
-            ),
-            (high.view(), low.view()),
-        );
-        Self { values, mass }
-    }
-
-    /// Both shares as one over all of their keys.
-    fn fold(self, device: &mut Device, other: &Self) -> Self {
-        type Terms = Shards<f32, m![Groups, Head / 8, Summand, Head % 8]>;
-        let held = operand(device, &self.mass);
-        let top = map(
-            device,
-            Map::<Scalars, Packets<m![Groups], m![1 # 8]>>::on(|x| x.first().pad().max(&held)),
-            other.mass.view(),
-        );
-        let shifted = |device: &mut Device, mass: &Statistic| -> Statistic {
-            zip_with(
-                device,
-                ZipWith::<Statistic>::eights(|x, top| {
-                    x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                        .first()
-                        .sub(tag::reg(PRESENT, top))
-                        .exp()
-                        .pad()
-                }),
-                (mass.view(), &top),
-            )
-        };
-        let (old, new) = (shifted(device, &self.mass), shifted(device, &other.mass));
-        let added = operand(device, &new);
-        let total: Statistic = zip_with(
-            device,
-            ZipWith::<Statistic>::eights(|x, added| {
-                x.plain().first().pad().plus(added).max(1e-6f32)
-            }),
-            (old.view(), &added),
-        );
-        let divisor = operand(device, &total);
-        let mut terms: Terms = dm();
-        #[unroll]
-        for at in 0..2 {
-            let part = map(
-                device,
-                Map::<Scalars, Packets<m![Groups], m![1 # 8]>>::on(|x| {
-                    x.first().div(&divisor).pad()
-                }),
-                [&old, &new][at].view(),
-            );
-            zip_with(
-                device,
-                ZipWith::<Shards<f32, m![Groups, Head]>>::eights(|x, part| {
-                    x.plain().fp(|x| x.mul(part))
-                }),
-                (
-                    [&self.values, &other.values][at].view(),
-                    &part,
-                    view::tile::<
-                        m![Summand],
-                        1,
-                        m![Groups, Head / 8, Summand = 1 #{!} 2, Head % 8],
-                        _,
-                    >(terms.view_mut(), at),
-                ),
-            );
-        }
-        let values = reduce(
-            device,
-            Reduce::<
-                { ReduceOp::Sum },
-                Shards<f32, m![Groups, Head]>,
-                Down<
-                    Summand,
-                    Packets<m![Groups, Head / 8, Summand], m![Head % 8]>,
-                    m![Groups, Head / 8],
-                    m![Head % 8],
-                >,
-            >::on(|x| x.fours(), |s| s.eights()),
-            terms.view(),
-        );
-        let mass = zip_with(
-            device,
-            ZipWith::<Statistic>::eights(|x, top| x.plain().first().ln().add(top).pad()),
-            (total.view(), &top),
-        );
-        Self { values, mass }
-    }
-
-    /// The share over the keys of every shard, each row rounded once to BF16.
-    fn merge(
-        self,
-        device: &mut Device,
-    ) -> DmTensor<bf16, Chips, Cluster, m![{ Kv }, ChunkRows % 32, 1 # 4], m![1, Groups, Head]>
-    {
-        type Summed =
-            Along<KeyPanel, Packets<m![Groups, 1], m![1 # 8]>, m![Groups], m![1 # 8], true>;
-        type Shared = VrfTensor<f32, Chips, Cluster, Agreed, m![Groups, 1 # 8]>;
-        /// A comparison with either infinity that failed.
-        const BOUNDS: [Guard; 2] = [Guard::clear(0), Guard::clear(1)];
-        let top = reduce(
-            device,
-            Reduce::<{ ReduceOp::Max }, Shared, Summed>::on(|x| x.first(), |largest| largest.pad()),
-            self.mass.view(),
-        );
-        // The slices of a query's shards hold the same values.
-        let top: Scalars = view::relabel(top);
-        // Each of the four shards adds its part of the epsilon.
-        let total = reduce(
-            device,
-            Reduce::<{ ReduceOp::Sum }, Shared, Summed>::on(
-                |x| x.first().sub(tag::reg(PRESENT, &top)).exp(),
-                |sum| sum.pad().plus(const { 1e-6f32 / 4.0 }),
-            )
-            .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
-            self.mass.view(),
-        );
-        let total: Scalars = view::relabel(total);
-        let parts = map(
-            device,
-            Map::<Scalars, Packets<m![1, Groups], m![1 # 8]>>::tagged(
-                [Cmp::Equal(f32::NEG_INFINITY); 4],
-                |x| {
-                    x.first()
-                        .sub(tag::reg(PRESENT, &top))
-                        .exp()
-                        .div(&total)
-                        .pad()
-                },
-            ),
-            self.mass.view(),
-        );
-        // A shard without a visible key has no finite values, and zero times those is no zero.
-        let weighted: Shards<f32, m![1, Groups, Head]> = zip_with(
-            device,
-            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, parts| {
-                x.compared([
-                    Cmp::Less(f32::INFINITY),
-                    Cmp::Greater(f32::NEG_INFINITY),
-                    Cmp::False,
-                    Cmp::False,
-                ])
-                .and(tag::two_imm((BOUNDS[0], 0.0f32), (BOUNDS[1], 0.0f32)))
-                .fp(|x| x.mul(parts))
-            }),
-            (self.values.view(), &parts),
-        );
-        reduce(
-            device,
-            Reduce::<
-                { ReduceOp::Sum },
-                DmTensor<bf16, _, _, _, _>,
-                Down<
-                    KeyPanel,
-                    Packets<m![Groups, Head / 8, 1], m![Head % 8]>,
-                    m![Groups, Head / 8],
-                    m![Head % 8],
-                    true,
-                >,
-            >::on(|x| x.fours(), |sum| sum.eights()),
-            weighted.view(),
-        )
-    }
-}
+type Share = (Shards<f32, m![Groups, Head]>, Statistic);
 
 impl Layer<&Dram> {
     /// The live rows' queries and keys, each head normalized alone and turned by its row's rotation.
@@ -863,17 +540,17 @@ impl Layer<&Dram> {
                             _,
                         >(mask.view(), tile % MaskTiles::SIZE),
                     );
-                    Share::weigh(device, &queries, &tokens, &bias)
+                    Self::weigh(device, &queries, &tokens, &bias)
                 } else {
-                    Share::weigh(device, &queries, &tokens, &visible)
+                    Self::weigh(device, &queries, &tokens, &visible)
                 }
             };
             let mut attended = share(device, 0);
             for panel in 0..diagonal {
                 let next = share(device, panel + 1);
-                attended = attended.fold(device, &next);
+                attended = Self::fold(device, attended, &next);
             }
-            let rows = attended.merge(device);
+            let rows = Self::merge(device, attended);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -888,6 +565,324 @@ impl Layer<&Dram> {
             );
         }
         output
+    }
+
+    /// Each query over the keys of its shard, `bias` zero or negative infinity.
+    fn weigh(
+        device: &mut Device,
+        query: &Shards<bf16, m![1, Groups, Head]>,
+        tokens: &Shards<bf16, m![1, KeyValue, KeyPanel % 32, Head]>,
+        bias: &Logits<f32>,
+    ) -> Share {
+        type Half = m![1, KeyValue = 1 # 2, KeyPanel % 32, Head];
+        // Both reads of the tokens come first, so the next may land in their place under the rest.
+        let keys: TrfTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![KeyPanel % 8],
+            m![1, KeyPanel % 32 / 8, Head],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            view::tile::<m![KeyValue], 1, Half, _>(tokens.view(), 0),
+        );
+        // Four channel groups of the same keys in turn: the rows of consecutive keys start in one
+        // bank, and 64 reads of it in a row would hold the pass behind every transfer in flight.
+        type Turns = Packets<
+            m![1, Head / 32, KeyPanel % 32 / 4, Head % 32 / 8, KeyPanel % 4],
+            m![Head % 8 # 16],
+            Turned<m![1, Head / 32, KeyPanel % 32 / 4, Head % 32 / 8, Head % 8], m![KeyPanel % 4]>,
+        >;
+        let values = contramap::<
+            Shards<bf16, m![1, Head, KeyPanel % 32]>,
+            { Transport::Te(Tu::Main) },
+            Turns,
+            _,
+        >(
+            device,
+            view::tile::<m![KeyValue], 1, Half, _>(tokens.view(), 1),
+        );
+        let absent = map(
+            device,
+            Map::<Operand<m![Groups, KeyPanel % 32]>, Keys>::tagged([Cmp::Equal(0.0f32); 4], |x| {
+                x.and(0.0f32)
+                    .or(tag::imm(Guard::set(0), f32::from_bits(u32::MAX)))
+            }),
+            bias.view(),
+        );
+        let bias = map(
+            device,
+            Map::<Operand<m![Groups, KeyPanel % 32]>, Keys>::tagged([Cmp::Equal(0.0f32); 4], |x| {
+                x.and(0.0f32)
+                    .or(tag::imm(Guard::clear(0), f32::NEG_INFINITY))
+            }),
+            bias.view(),
+        );
+        let logits = contract(
+            device,
+            Contract::<
+                Logits<f32>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<m![1, Groups, Head / 16], m![Head % 16]>,
+                    Packets<m![1, Groups, Head / 32, KeyPanel % 32 / 8], m![Head % 32]>,
+                    Packets<m![1, Groups, KeyPanel % 32 / 8], m![1]>,
+                    Packets<m![1, Groups, KeyPanel % 32 / 8], m![KeyPanel % 8]>,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.plain().and(&absent).fp(|x| x.div(DIVISOR)).plus(&bias)
+            }),
+            (query.view(), &keys, ()),
+        );
+        let top: Scalars = reduce(
+            device,
+            Reduce::<{ ReduceOp::Max }, Scalars, Along<KeyPanel, Keys, m![Groups]>>::on(
+                |x| x.fours(),
+                |m| m.pad(),
+            ),
+            logits.view(),
+        );
+        let weights: Logits<f32> = zip_with(
+            device,
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, top| {
+                x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                    .fp(|x| x.sub(tag::reg(PRESENT, top)).exp())
+            }),
+            (logits.view(), &top),
+        );
+        // A shard without a visible key needs a finite divisor before its mass is marked absent.
+        let sum: Statistic = reduce(
+            device,
+            Reduce::<{ ReduceOp::Sum }, Statistic, Along<KeyPanel, Keys, m![Groups]>>::on(
+                |x| x.fours(),
+                |s| s.pad().plus(1e-6f32),
+            ),
+            weights.view(),
+        );
+        let total = operand(device, &sum);
+        let mass = zip_with(
+            device,
+            ZipWith::<Statistic>::eights(|x, top| x.plain().first().ln().add(top).pad()),
+            (sum.view(), &top),
+        );
+        // What the weights lose as they round enters through a second contraction.
+        let high: Logits<bf16> = map(
+            device,
+            Map::<DmTensor<bf16, _, _, _, _>>::cast(),
+            weights.view(),
+        );
+        let rounded = contramap::<
+            Operand<m![Groups, KeyPanel % 32]>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![Groups, KeyPanel % 32 / 8],
+                m![KeyPanel % 8],
+                m![KeyPanel % 8],
+                m![Groups, KeyPanel % 32 / 16],
+                m![KeyPanel % 16],
+            >,
+            _,
+        >(device, high.view());
+        let low: Logits<bf16> = zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, rounded| {
+                x.plain().fp(|x| x.sub(rounded))
+            }),
+            (weights.view(), &rounded),
+        );
+        let values: TrfTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![Head % 8],
+            m![1, Head / 8, KeyPanel % 32],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            values.view(),
+        );
+        let weighted = |device: &mut Device, weights: &Logits<bf16>| {
+            contract(
+                device,
+                Contract::<
+                    Shards<f32, m![Groups, Head]>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Packets<m![1, Groups, KeyPanel % 32 / 16], m![KeyPanel % 16]>,
+                        Packets<m![1, Groups, KeyPanel % 32 / 16, Head / 8], m![KeyPanel % 16]>,
+                        Packets<m![1, Groups, Head / 8], m![1]>,
+                        Packets<m![1, Groups, Head / 8], m![Head % 8]>,
+                    >,
+                >::then(LaneMode::Interleaved, |x| x.plain().fp(|x| x.div(&total))),
+                (weights.view(), &values, ()),
+            )
+        };
+        let (high, low) = (weighted(device, &high), weighted(device, &low));
+        let values = zip_with(
+            device,
+            ZipWith::<Shards<f32, m![Groups, Head]>, Interleave<m![Groups, Head / 8]>>::on(
+                |pair| pair.zip_add(),
+            ),
+            (high.view(), low.view()),
+        );
+        (values, mass)
+    }
+
+    /// Both shares as one over all of their keys.
+    fn fold(device: &mut Device, share: Share, other: &Share) -> Share {
+        type Terms = Shards<f32, m![Groups, Head / 8, Summand, Head % 8]>;
+        let held = operand(device, &share.1);
+        let top = map(
+            device,
+            Map::<Scalars, Packets<m![Groups], m![1 # 8]>>::on(|x| x.first().pad().max(&held)),
+            other.1.view(),
+        );
+        let shifted = |device: &mut Device, mass: &Statistic| -> Statistic {
+            zip_with(
+                device,
+                ZipWith::<Statistic>::eights(|x, top| {
+                    x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                        .first()
+                        .sub(tag::reg(PRESENT, top))
+                        .exp()
+                        .pad()
+                }),
+                (mass.view(), &top),
+            )
+        };
+        let (old, new) = (shifted(device, &share.1), shifted(device, &other.1));
+        let added = operand(device, &new);
+        let total: Statistic = zip_with(
+            device,
+            ZipWith::<Statistic>::eights(|x, added| {
+                x.plain().first().pad().plus(added).max(1e-6f32)
+            }),
+            (old.view(), &added),
+        );
+        let divisor = operand(device, &total);
+        let mut terms: Terms = dm();
+        #[unroll]
+        for at in 0..2 {
+            let part = map(
+                device,
+                Map::<Scalars, Packets<m![Groups], m![1 # 8]>>::on(|x| {
+                    x.first().div(&divisor).pad()
+                }),
+                [&old, &new][at].view(),
+            );
+            zip_with(
+                device,
+                ZipWith::<Shards<f32, m![Groups, Head]>>::eights(|x, part| {
+                    x.plain().fp(|x| x.mul(part))
+                }),
+                (
+                    [&share.0, &other.0][at].view(),
+                    &part,
+                    view::tile::<
+                        m![Summand],
+                        1,
+                        m![Groups, Head / 8, Summand = 1 #{!} 2, Head % 8],
+                        _,
+                    >(terms.view_mut(), at),
+                ),
+            );
+        }
+        let values = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                Shards<f32, m![Groups, Head]>,
+                Down<
+                    Summand,
+                    Packets<m![Groups, Head / 8, Summand], m![Head % 8]>,
+                    m![Groups, Head / 8],
+                    m![Head % 8],
+                >,
+            >::on(|x| x.fours(), |s| s.eights()),
+            terms.view(),
+        );
+        let mass = zip_with(
+            device,
+            ZipWith::<Statistic>::eights(|x, top| x.plain().first().ln().add(top).pad()),
+            (total.view(), &top),
+        );
+        (values, mass)
+    }
+
+    /// The share over the keys of every shard, each row rounded once to BF16.
+    fn merge(
+        device: &mut Device,
+        (values, mass): Share,
+    ) -> DmTensor<bf16, Chips, Cluster, m![{ Kv }, ChunkRows % 32, 1 # 4], m![1, Groups, Head]>
+    {
+        type Summed =
+            Along<KeyPanel, Packets<m![Groups, 1], m![1 # 8]>, m![Groups], m![1 # 8], true>;
+        type Shared = VrfTensor<f32, Chips, Cluster, Agreed, m![Groups, 1 # 8]>;
+        /// A comparison with either infinity that failed.
+        const BOUNDS: [Guard; 2] = [Guard::clear(0), Guard::clear(1)];
+        let top = reduce(
+            device,
+            Reduce::<{ ReduceOp::Max }, Shared, Summed>::on(|x| x.first(), |largest| largest.pad()),
+            mass.view(),
+        );
+        // The slices of a query's shards hold the same values.
+        let top: Scalars = view::relabel(top);
+        // Each of the four shards adds its part of the epsilon.
+        let total = reduce(
+            device,
+            Reduce::<{ ReduceOp::Sum }, Shared, Summed>::on(
+                |x| x.first().sub(tag::reg(PRESENT, &top)).exp(),
+                |sum| sum.pad().plus(const { 1e-6f32 / 4.0 }),
+            )
+            .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
+            mass.view(),
+        );
+        let total: Scalars = view::relabel(total);
+        let parts = map(
+            device,
+            Map::<Scalars, Packets<m![1, Groups], m![1 # 8]>>::tagged(
+                [Cmp::Equal(f32::NEG_INFINITY); 4],
+                |x| {
+                    x.first()
+                        .sub(tag::reg(PRESENT, &top))
+                        .exp()
+                        .div(&total)
+                        .pad()
+                },
+            ),
+            mass.view(),
+        );
+        // A shard without a visible key has no finite values, and zero times those is no zero.
+        let weighted: Shards<f32, m![1, Groups, Head]> = zip_with(
+            device,
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, parts| {
+                x.compared([
+                    Cmp::Less(f32::INFINITY),
+                    Cmp::Greater(f32::NEG_INFINITY),
+                    Cmp::False,
+                    Cmp::False,
+                ])
+                .and(tag::two_imm((BOUNDS[0], 0.0f32), (BOUNDS[1], 0.0f32)))
+                .fp(|x| x.mul(parts))
+            }),
+            (values.view(), &parts),
+        );
+        reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<bf16, _, _, _, _>,
+                Down<
+                    KeyPanel,
+                    Packets<m![Groups, Head / 8, 1], m![Head % 8]>,
+                    m![Groups, Head / 8],
+                    m![Head % 8],
+                    true,
+                >,
+            >::on(|x| x.fours(), |sum| sum.eights()),
+            weighted.view(),
+        )
     }
 
     /// `silu(gate) * up` of the live panels' two projections, which share a panel's register: each
@@ -910,23 +905,23 @@ impl Layer<&Dram> {
         type Output = Projected<bf16, I, O, KeyPanel, Chips, tile::Rows<I, O, KeyPanel>>;
         let mut output = hbm();
         #[unroll]
-        for pass in 0..Tile::<I, O, KeyPanel>::PASSES {
-            Tile::<I, O, KeyPanel>::prefix(
+        for pass in 0..tile::Passes::<I, O, KeyPanel>::SIZE {
+            tile::prefix::<I, O, KeyPanel, _, _, _, _>(
                 device,
                 work.blocks(),
                 (
                     |device: &mut Device, panel, landed: &mut _| land(device, input, panel, landed),
                     |device: &mut Device| {
-                        let gate = Tile::<I, O, KeyPanel>::slab(device, gate, pass);
-                        let up = Tile::<I, O, KeyPanel>::slab(device, up, pass);
+                        let gate = tile::slab::<I, O, KeyPanel, _>(device, gate, pass);
+                        let up = tile::slab::<I, O, KeyPanel, _>(device, up, pass);
                         (gate, up, dm::<_, _, _, _, _>(), dm::<_, _, _, _, _>())
                     },
                     |device: &mut Device,
                      (gate, up, gates, ups): &mut (_, _, Output, Output),
                      register: &_,
                      output: &mut Output| {
-                        Tile::<I, O, KeyPanel>::contract(device, gate, register, gates);
-                        Tile::<I, O, KeyPanel>::contract(device, up, register, ups);
+                        tile::multiply::<I, O, KeyPanel, _, _, _>(device, gate, register, gates);
+                        tile::multiply::<I, O, KeyPanel, _, _, _>(device, up, register, ups);
                         let active = map(
                             device,
                             Map::<Output, Eights>::fours(|x| x.stash().sigmoid().mul(Stash)),
@@ -1011,15 +1006,15 @@ fn project<I: AxisName, O: AxisName, LE: M, RE: M>(
     ),
 ) {
     #[unroll]
-    for pass in 0..Tile::<I, O, KeyPanel>::PASSES {
-        Tile::<I, O, KeyPanel>::prefix(
+    for pass in 0..tile::Passes::<I, O, KeyPanel>::SIZE {
+        tile::prefix::<I, O, KeyPanel, _, _, _, _>(
             device,
             work.blocks(),
             (
                 &read,
-                |device: &mut Device| Tile::<I, O, KeyPanel>::slab(device, weight, pass),
+                |device: &mut Device| tile::slab::<I, O, KeyPanel, _>(device, weight, pass),
                 |device: &mut Device, slab: &mut _, register: &_, output: &mut _| {
-                    Tile::<I, O, KeyPanel>::contract(device, slab, register, output)
+                    tile::multiply::<I, O, KeyPanel, _, _, _>(device, slab, register, output)
                 },
                 |device: &mut Device, projected: &_, panel| write(device, projected, (panel, pass)),
             ),

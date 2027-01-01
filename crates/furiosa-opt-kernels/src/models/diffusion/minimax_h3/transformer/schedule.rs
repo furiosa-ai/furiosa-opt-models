@@ -3193,8 +3193,8 @@ mod refiner {
     use super::super::{
         Attended, Chips, Expanded, Head, Hidden, PromptRow, RefinerLayer, SCALE, Width,
     };
-    use super::span::{Attend, Visible};
-    use super::tile::Tile;
+    use super::span::{self, Visible};
+    use super::tile;
     use crate::Module;
     use crate::functional::activation::swiglu::GateUp;
     use crate::functional::attention::full::Joint;
@@ -3221,25 +3221,29 @@ mod refiner {
                 k_norm,
             } = &self.attn.qkv.projection;
             let rows = self.norm1.forward(device, &input);
-            let [query, key, value] = Tile::<Width, Joint<Attended>, PromptRow>::split(
+            let [query, key, value] = tile::split::<Width, Joint<Attended>, PromptRow, _, _>(
                 device,
                 &rows,
                 joint.weight.parts.tensor(),
             );
             let query = q_norm.forward(device, &query);
             let key = k_norm.forward(device, &key);
-            let attend =
-                Attend::<Head, { Head::SIZE }>::new(const { f32::from_bits(SCALE as u32) });
-            let attended = attend.rows(device, [&query, &key, &value], visible);
+            let attended = span::rows::<Head, _, _, _, { Head::SIZE }>(
+                device,
+                const { f32::from_bits(SCALE as u32) },
+                [&query, &key, &value],
+                visible,
+            );
             let weight = self.attn.o_proj.weight.tensor();
-            let branch = Tile::<Attended, Width, PromptRow>::project(device, &attended, weight);
+            let branch = tile::project::<Attended, Width, PromptRow, _>(device, &attended, weight);
             let hidden = self.attention_add.forward(device, (&input, &branch));
             let rows = self.norm2.forward(device, &hidden);
             let weight = self.mlp.fc1.weight.tensor();
-            let rows = Tile::<Width, GateUp<Expanded>, PromptRow>::project(device, &rows, weight);
+            let rows =
+                tile::project::<Width, GateUp<Expanded>, PromptRow, _>(device, &rows, weight);
             let rows = self.mlp.activation.forward(device, &rows);
             let weight = self.mlp.fc2.weight.tensor();
-            let branch = Tile::<Expanded, Width, PromptRow>::project(device, &rows, weight);
+            let branch = tile::project::<Expanded, Width, PromptRow, _>(device, &rows, weight);
             self.mlp_add.forward(device, (&hidden, &branch))
         }
     }
@@ -3503,23 +3507,17 @@ mod rows {
     use crate::primitives::contramap::Fill;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::{hbm, prelude::*, view};
-    use std::marker::PhantomData;
 
     type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 
-    /// The copies of `T`, `A` and `V` rows, in that order, into the leading `work` of `R` rows.
-    pub(in super::super) struct Layout<R, T, A, V> {
-        source: [usize; 3],
-        rows: [usize; 3],
-        target: [usize; 3],
-        work: usize,
-        shape: PhantomData<(R, T, A, V)>,
-    }
+    /// The copies of three sources, in order, into the leading rows of a fourth tensor: where each
+    /// starts in its source, how many rows it has, where it goes, and how many rows lead.
+    pub(in super::super) type Copies = ([usize; 3], [usize; 3], [usize; 3], usize);
 
     impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A, V, C> {
         /// Reads each count once and bounds every copy by its allocations; copies that lie within
         /// them, in order, stay as they are.
-        pub(in super::super) fn read(&self) -> Layout<R, T, A, V> {
+        pub(in super::super) fn read(&self) -> Copies {
             let counts = &self.counts;
             let work = counts[9].extent::<m![R]>().min(R::SIZE);
             let bound = |[source, rows, target]: [usize; 3], capacity: usize, before: usize| {
@@ -3558,26 +3556,23 @@ mod rows {
                 V::SIZE,
                 audio.1 + audio.2,
             );
-            Layout {
-                source: [text.0, audio.0, video.0],
-                target: [text.1, audio.1, video.1],
-                rows: [text.2, audio.2, video.2],
+            (
+                [text.0, audio.0, video.0],
+                [text.2, audio.2, video.2],
+                [text.1, audio.1, video.1],
                 work,
-                shape: PhantomData,
-            }
+            )
         }
-    }
 
-    impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> Layout<R, T, A, V> {
         /// The joined rows: the copies bit for bit, positive zero between them, and nothing past the
         /// work.
-        pub(in super::super) fn join<W: AxisName, C: M>(
+        pub(in super::super) fn join<W: AxisName>(
             &self,
             device: &mut Device,
             (text, audio, video): (&Rows<T, W, C>, &Rows<A, W, C>, &Rows<V, W, C>),
         ) -> Rows<R, W, C> {
             let mut output = hbm();
-            let [source, target, rows] = [self.source, self.target, self.rows];
+            let (source, rows, target, work) = self.read();
             copy(device, text, &mut output, (source[0], target[0], rows[0]));
             copy(device, audio, &mut output, (source[1], target[1], rows[1]));
             copy(device, video, &mut output, (source[2], target[2], rows[2]));
@@ -3589,20 +3584,21 @@ mod rows {
             clear(device, &mut output, 0, target[0]);
             clear(device, &mut output, ends[0], target[1] - ends[0]);
             clear(device, &mut output, ends[1], target[2] - ends[1]);
-            clear(device, &mut output, ends[2], self.work - ends[2]);
+            clear(device, &mut output, ends[2], work - ends[2]);
             output
         }
 
-        /// The rows of modality `SLOT` at the places its copy read, zero in every other.
-        pub(in super::super) fn extract<const SLOT: usize, O: AxisName, W: AxisName, C: M>(
+        /// The rows of modality `SLOT` at the places its copy of `copies` read, zero in every other.
+        pub(in super::super) fn extract<const SLOT: usize, O: AxisName, W: AxisName>(
             &self,
             device: &mut Device,
+            (source, rows, target, _): &Copies,
             joined: &Rows<R, W, C>,
         ) -> Rows<O, W, C> {
             const { assert!([T::SIZE, A::SIZE, V::SIZE][SLOT] == O::SIZE) }
-            let (at, rows) = (self.source[SLOT], self.rows[SLOT]);
+            let (at, rows) = (source[SLOT], rows[SLOT]);
             let mut output = hbm();
-            copy(device, joined, &mut output, (self.target[SLOT], at, rows));
+            copy(device, joined, &mut output, (target[SLOT], at, rows));
             clear(device, &mut output, 0, at);
             clear(device, &mut output, at + rows, O::SIZE - (at + rows));
             output
@@ -3709,7 +3705,7 @@ pub(crate) mod tile {
     use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
     use crate::tensor::scalar::Float;
     use crate::tensor::{dm, hbm, layout, prelude::*, view};
-    use std::marker::{ConstParamTy, PhantomData};
+    use std::marker::PhantomData;
 
     /// The parts of a tile's inputs, the outputs a slice keeps of a row once the parts meet, and the
     /// passes of its weight, by its features in and out and the rows a cluster holds of a block.
@@ -3730,28 +3726,13 @@ pub(crate) mod tile {
         ((6400, 5120, 64), (32, 80, 2)),
     ];
 
-    /// What a tile fixes of its projection.
-    #[derive(Clone, Copy, PartialEq, Eq, ConstParamTy)]
-    pub(crate) enum Extent {
-        /// Input features of a part.
-        Input,
-        /// Outputs a slice computes in a pass.
-        Output,
-        /// Outputs of a pass.
-        Pass,
-        /// Outputs a slice keeps of a row once the parts meet.
-        Kept,
-        /// Passes of the weight.
-        Passes,
-    }
-
-    /// The [`Extent`] of the tile from `I` to `O` over rows `R`.
+    /// An extent of the tile from `I` to `O` over rows `R`, by its place `AT`: the input features of a
+    /// part, the outputs a slice computes in a pass, those of a whole pass, those a slice keeps of a
+    /// row once the parts meet, and the passes of the weight.
     #[derive(Clone, Debug)]
-    pub(crate) struct Tiled<I, O, R, const EXTENT: Extent>(PhantomData<(I, O, R)>);
+    pub(crate) struct Tiled<I, O, R, const AT: usize>(PhantomData<(I, O, R)>);
 
-    impl<I: AxisName, O: AxisName, R: AxisName, const EXTENT: Extent> AxisName
-        for Tiled<I, O, R, EXTENT>
-    {
+    impl<I: AxisName, O: AxisName, R: AxisName, const AT: usize> AxisName for Tiled<I, O, R, AT> {
         const NAME: Ident = Ident::new("Tiled");
         const SIZE: usize = {
             let half = Block::<R>::SIZE / 2;
@@ -3765,13 +3746,7 @@ pub(crate) mod tile {
                 at += 1;
             };
             let output = parts / (half / 8) * kept;
-            match EXTENT {
-                Extent::Input => I::SIZE / parts,
-                Extent::Output => output,
-                Extent::Pass => 256 / parts * output,
-                Extent::Kept => kept,
-                Extent::Passes => passes,
-            }
+            [I::SIZE / parts, output, 256 / parts * output, kept, passes][AT]
         };
     }
 
@@ -3800,11 +3775,12 @@ pub(crate) mod tile {
         const SIZE: usize = R::SIZE / Block::<R>::SIZE;
     }
 
-    type Input<I, O, R> = Symbol<Tiled<I, O, R, { Extent::Input }>>;
-    type Output<I, O, R> = Symbol<Tiled<I, O, R, { Extent::Output }>>;
-    pub(crate) type Pass<I, O, R> = Symbol<Tiled<I, O, R, { Extent::Pass }>>;
-    pub(crate) type Keeps<I, O, R> = Tiled<I, O, R, { Extent::Kept }>;
+    type Input<I, O, R> = Symbol<Tiled<I, O, R, 0>>;
+    type Output<I, O, R> = Symbol<Tiled<I, O, R, 1>>;
+    pub(crate) type Pass<I, O, R> = Symbol<Tiled<I, O, R, 2>>;
+    pub(crate) type Keeps<I, O, R> = Tiled<I, O, R, 3>;
     type Kept<I, O, R> = Symbol<Keeps<I, O, R>>;
+    pub(crate) type Passes<I, O, R> = Tiled<I, O, R, 4>;
     type B<R> = Symbol<Block<R>>;
     type N<R> = Symbol<Blocks<R>>;
     /// A cluster's rows of a block.
@@ -3913,469 +3889,448 @@ pub(crate) mod tile {
         >,
     >;
 
-    /// The projection of rows `R` from features `I` to `O`.
-    pub(crate) struct Tile<I, O, R>(PhantomData<(I, O, R)>);
-
-    impl<I: AxisName, O: AxisName, R: AxisName> Tile<I, O, R> {
-        pub(crate) const PASSES: usize = Tiled::<I, O, R, { Extent::Passes }>::SIZE;
-
-        /// Rows through `weight`, each output rounded once.
-        pub(crate) fn project<C: M>(
-            device: &mut Device,
-            input: &HbmTensor<bf16, C, m![R, I]>,
-            weight: &HbmTensor<bf16, C, m![O, I]>,
-        ) -> HbmTensor<bf16, C, m![R, O]> {
-            let mut output = hbm();
-            for pass in 0..Self::PASSES {
-                Self::pass(
-                    device,
-                    (
-                        |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
-                            Self::land(device, input, block, landed)
-                        },
-                        |device: &mut Device| Self::slab(device, weight, pass),
-                        |device: &mut Device,
-                         slab: &_,
-                         register: &_,
-                         output: &mut Projected<_, _, _, _, _, _>| {
-                            Self::contract(device, slab, register, output)
-                        },
-                        |device: &mut Device, rows: &_, block| {
-                            Self::store(device, rows, &mut output, (block, pass))
-                        },
-                    ),
-                );
-            }
-            output
-        }
-
-        /// Rows through a `weight` whose outputs are three equal parts, a pass each.
-        pub(crate) fn split<C: M, W: AxisName>(
-            device: &mut Device,
-            input: &HbmTensor<bf16, C, m![R, I]>,
-            weight: &HbmTensor<bf16, C, m![O, I]>,
-        ) -> [HbmTensor<bf16, C, m![R, W]>; 3] {
-            const {
-                assert!(Self::PASSES == 3 && O::SIZE == 3 * W::SIZE);
-                assert!(<Pass<I, O, R> as M>::SIZE == W::SIZE);
-            }
-            let part = |device: &mut Device, pass| {
-                let mut output = hbm::<bf16, C, m![R, W]>();
-                Self::pass(
-                    device,
-                    (
-                        |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
-                            Self::land(device, input, block, landed)
-                        },
-                        |device: &mut Device| Self::slab(device, weight, pass),
-                        |device: &mut Device,
-                         slab: &_,
-                         register: &_,
-                         output: &mut Projected<_, _, _, _, _, _>| {
-                            Self::contract(device, slab, register, output)
-                        },
-                        |device: &mut Device,
-                         rows: &Projected<bf16, I, O, R, C, Rows<I, O, R>>,
-                         block| {
-                            let blocks = view::relabel::<
-                                HbmTensorViewMut<
-                                    _,
-                                    C,
-                                    m![{ N<R> }, { B<R> }, O % ({ Pass<I, O, R> })],
-                                >,
-                                _,
-                            >(output.view_mut());
-                            let target = view::tile::<
-                                m![{ N<R> }],
-                                1,
-                                m![{ N<R> } = 1 #{!} ({ N<R> }), { B<R> }, O % ({ Pass<I, O, R> })],
-                                _,
-                            >(blocks, block);
-                            contramap::<_, { Transport::Tdma }, (), _>(
-                                device,
-                                (rows.view(), target),
-                            );
-                        },
-                    ),
-                );
-                output
-            };
-            [part(device, 0), part(device, 1), part(device, 2)]
-        }
-
-        /// Rows through `weight` and `bias`, each sum rounded once to `D`.
-        pub(crate) fn affine<D: Float, C: M>(
-            device: &mut Device,
-            input: &HbmTensor<bf16, C, m![R, I]>,
-            weight: &HbmTensor<bf16, C, m![O, I]>,
-            bias: &HbmTensor<f32, C, m![O]>,
-        ) -> HbmTensor<D, C, m![R, O]> {
-            let mut output = hbm();
-            for pass in 0..Self::PASSES {
-                Self::pass(
-                    device,
-                    (
-                        |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
-                            Self::land(device, input, block, landed)
-                        },
-                        |device: &mut Device| {
-                            let slab = Self::slab(device, weight, pass);
-                            (slab, Self::shares(device, bias, pass))
-                        },
-                        |device: &mut Device,
-                         slab: &_,
-                         register: &_,
-                         output: &mut Projected<_, _, _, _, _, _>| {
-                            Self::offset(device, slab, register, output)
-                        },
-                        |device: &mut Device, rows: &_, block| {
-                            Self::store(device, rows, &mut output, (block, pass))
-                        },
-                    ),
-                );
-            }
-            output
-        }
-
-        /// The same from head-major rows.
-        pub(crate) fn join<H: AxisName, C: M>(
-            device: &mut Device,
-            input: &Major<bf16, I, R, H, C>,
-            weight: &HbmTensor<bf16, C, m![O, I]>,
-            bias: &HbmTensor<f32, C, m![O]>,
-        ) -> HbmTensor<bf16, C, m![R, O]> {
-            let mut output = hbm();
-            for pass in 0..Self::PASSES {
-                Self::pass(
-                    device,
-                    (
-                        |device: &mut Device,
-                         block,
-                         landed: &mut Landed<I, O, R, C, Columns<I, O, R, H>>| {
-                            type Blocked<I, R, H> = m![
-                                I / ({ Symbol<H> }),
-                                { N<R> } = 1 # ({ N<R> }),
-                                { B<R> },
-                                I % ({ Symbol<H> })
-                            ];
-                            let blocks = view::relabel::<
-                                HbmTensorView<
-                                    _,
-                                    C,
-                                    m![I / ({ Symbol<H> }), { N<R> }, { B<R> }, I % ({ Symbol<H> })],
-                                >,
-                                _,
-                            >(input.view());
-                            contramap::<_, { Transport::Tdma }, (), _>(
-                                device,
-                                (
-                                    view::tile::<m![{ N<R> }], 1, Blocked<I, R, H>, _>(blocks, block),
-                                    landed.view_mut(),
-                                ),
-                            );
-                        },
-                        |device: &mut Device| {
-                            let slab = Self::slab(device, weight, pass);
-                            (slab, Self::shares(device, bias, pass))
-                        },
-                        |device: &mut Device,
-                         slab: &_,
-                         register: &_,
-                         output: &mut Projected<_, _, _, _, _, _>| {
-                            Self::offset(device, slab, register, output)
-                        },
-                        |device: &mut Device, rows: &_, block| {
-                            Self::store(device, rows, &mut output, (block, pass))
-                        },
-                    ),
-                );
-            }
-            output
-        }
-
-        /// The same into head-major rows.
-        pub(crate) fn heads<H: AxisName, C: M>(
-            device: &mut Device,
-            input: &HbmTensor<bf16, C, m![R, I]>,
-            weight: &HbmTensor<bf16, C, m![O, I]>,
-            bias: &HbmTensor<f32, C, m![O]>,
-        ) -> Major<bf16, O, R, H, C> {
-            const { assert!(Self::PASSES == 1, "a pass writes whole heads") };
-            let mut output = hbm();
-            Self::pass(
+    /// Rows through `weight`, each output rounded once.
+    pub(crate) fn project<I: AxisName, O: AxisName, R: AxisName, C: M>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, I]>,
+        weight: &HbmTensor<bf16, C, m![O, I]>,
+    ) -> HbmTensor<bf16, C, m![R, O]> {
+        let mut output = hbm();
+        for pass in 0..Passes::<I, O, R>::SIZE {
+            run::<I, O, R, _, _, _, _, _>(
                 device,
                 (
                     |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
-                        Self::land(device, input, block, landed)
+                        land(device, input, block, landed)
+                    },
+                    |device: &mut Device| slab(device, weight, pass),
+                    |device: &mut Device,
+                     slab: &_,
+                     register: &_,
+                     output: &mut Projected<_, _, _, _, _, _>| {
+                        multiply(device, slab, register, output)
+                    },
+                    |device: &mut Device, rows: &_, block| {
+                        store(device, rows, &mut output, (block, pass))
+                    },
+                ),
+            );
+        }
+        output
+    }
+
+    /// Rows through a `weight` whose outputs are three equal parts, a pass each.
+    pub(crate) fn split<I: AxisName, O: AxisName, R: AxisName, C: M, W: AxisName>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, I]>,
+        weight: &HbmTensor<bf16, C, m![O, I]>,
+    ) -> [HbmTensor<bf16, C, m![R, W]>; 3] {
+        const {
+            assert!(Passes::<I, O, R>::SIZE == 3 && O::SIZE == 3 * W::SIZE);
+            assert!(<Pass<I, O, R> as M>::SIZE == W::SIZE);
+        }
+        let part = |device: &mut Device, pass| {
+            let mut output = hbm::<bf16, C, m![R, W]>();
+            run::<I, O, R, _, _, _, _, _>(
+                device,
+                (
+                    |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
+                        land(device, input, block, landed)
+                    },
+                    |device: &mut Device| slab(device, weight, pass),
+                    |device: &mut Device,
+                     slab: &_,
+                     register: &_,
+                     output: &mut Projected<_, _, _, _, _, _>| {
+                        multiply(device, slab, register, output)
+                    },
+                    |device: &mut Device,
+                     rows: &Projected<bf16, I, O, R, C, Rows<I, O, R>>,
+                     block| {
+                        let blocks = view::relabel::<
+                            HbmTensorViewMut<_, C, m![{ N<R> }, { B<R> }, O % ({ Pass<I, O, R> })]>,
+                            _,
+                        >(output.view_mut());
+                        let target = view::tile::<
+                            m![{ N<R> }],
+                            1,
+                            m![{ N<R> } = 1 #{!} ({ N<R> }), { B<R> }, O % ({ Pass<I, O, R> })],
+                            _,
+                        >(blocks, block);
+                        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
+                    },
+                ),
+            );
+            output
+        };
+        [part(device, 0), part(device, 1), part(device, 2)]
+    }
+
+    /// Rows through `weight` and `bias`, each sum rounded once to `D`.
+    pub(crate) fn affine<I: AxisName, O: AxisName, R: AxisName, D: Float, C: M>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, I]>,
+        weight: &HbmTensor<bf16, C, m![O, I]>,
+        bias: &HbmTensor<f32, C, m![O]>,
+    ) -> HbmTensor<D, C, m![R, O]> {
+        let mut output = hbm();
+        for pass in 0..Passes::<I, O, R>::SIZE {
+            run::<I, O, R, _, _, _, _, _>(
+                device,
+                (
+                    |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
+                        land(device, input, block, landed)
                     },
                     |device: &mut Device| {
-                        let slab = Self::slab(device, weight, 0);
-                        (slab, Self::shares(device, bias, 0))
+                        let slab = slab(device, weight, pass);
+                        (slab, shares(device, bias, pass))
                     },
                     |device: &mut Device,
                      slab: &_,
                      register: &_,
                      output: &mut Projected<_, _, _, _, _, _>| {
-                        Self::offset(device, slab, register, output)
+                        offset(device, slab, register, output)
                     },
+                    |device: &mut Device, rows: &_, block| {
+                        store(device, rows, &mut output, (block, pass))
+                    },
+                ),
+            );
+        }
+        output
+    }
+
+    /// The same from head-major rows.
+    pub(crate) fn join<I: AxisName, O: AxisName, R: AxisName, H: AxisName, C: M>(
+        device: &mut Device,
+        input: &Major<bf16, I, R, H, C>,
+        weight: &HbmTensor<bf16, C, m![O, I]>,
+        bias: &HbmTensor<f32, C, m![O]>,
+    ) -> HbmTensor<bf16, C, m![R, O]> {
+        let mut output = hbm();
+        for pass in 0..Passes::<I, O, R>::SIZE {
+            run::<I, O, R, _, _, _, _, _>(
+                device,
+                (
                     |device: &mut Device,
-                     rows: &Projected<bf16, I, O, R, C, Heads<I, O, R, H>>,
-                     block| {
-                        type Blocked<O, R, H> = m![
-                            O / ({ Symbol<H> }),
-                            { N<R> } = 1 #{!} ({ N<R> }),
+                     block,
+                     landed: &mut Landed<I, O, R, C, Columns<I, O, R, H>>| {
+                        type Blocked<I, R, H> = m![
+                            I / ({ Symbol<H> }),
+                            { N<R> } = 1 # ({ N<R> }),
                             { B<R> },
-                            O % ({ Symbol<H> })
+                            I % ({ Symbol<H> })
                         ];
                         let blocks = view::relabel::<
-                            HbmTensorViewMut<
+                            HbmTensorView<
                                 _,
                                 C,
-                                m![O / ({ Symbol<H> }), { N<R> }, { B<R> }, O % ({ Symbol<H> })],
+                                m![I / ({ Symbol<H> }), { N<R> }, { B<R> }, I % ({ Symbol<H> })],
                             >,
                             _,
-                        >(output.view_mut());
+                        >(input.view());
                         contramap::<_, { Transport::Tdma }, (), _>(
                             device,
                             (
-                                rows.view(),
-                                view::tile::<m![{ N<R> }], 1, Blocked<O, R, H>, _>(blocks, block),
+                                view::tile::<m![{ N<R> }], 1, Blocked<I, R, H>, _>(blocks, block),
+                                landed.view_mut(),
                             ),
                         );
                     },
+                    |device: &mut Device| {
+                        let slab = slab(device, weight, pass);
+                        (slab, shares(device, bias, pass))
+                    },
+                    |device: &mut Device,
+                     slab: &_,
+                     register: &_,
+                     output: &mut Projected<_, _, _, _, _, _>| {
+                        offset(device, slab, register, output)
+                    },
+                    |device: &mut Device, rows: &_, block| {
+                        store(device, rows, &mut output, (block, pass))
+                    },
                 ),
             );
-            output
         }
+        output
+    }
 
-        /// A pass of the weight over every block: `land` writes a block's rows, `weights` lands the
-        /// pass, and `store` takes what `contract` makes of a block.
-        fn pass<C: M, D: Float, LE: M, RE: M, W>(
-            device: &mut Device,
-            (land, weights, contract, mut store): (
-                impl Fn(&mut Device, usize, &mut Landed<I, O, R, C, LE>),
-                impl FnOnce(&mut Device) -> W,
-                impl Fn(&mut Device, &W, &Register<I, O, R, C>, &mut Projected<D, I, O, R, C, RE>),
-                impl FnMut(&mut Device, &Projected<D, I, O, R, C, RE>, usize),
+    /// The same into head-major rows.
+    pub(crate) fn heads<I: AxisName, O: AxisName, R: AxisName, H: AxisName, C: M>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, I]>,
+        weight: &HbmTensor<bf16, C, m![O, I]>,
+        bias: &HbmTensor<f32, C, m![O]>,
+    ) -> Major<bf16, O, R, H, C> {
+        const { assert!(Passes::<I, O, R>::SIZE == 1, "a pass writes whole heads") };
+        let mut output = hbm();
+        run::<I, O, R, _, _, _, _, _>(
+            device,
+            (
+                |device: &mut Device, block, landed: &mut Landed<_, _, _, _, _>| {
+                    land(device, input, block, landed)
+                },
+                |device: &mut Device| {
+                    let slab = slab(device, weight, 0);
+                    (slab, shares(device, bias, 0))
+                },
+                |device: &mut Device,
+                 slab: &_,
+                 register: &_,
+                 output: &mut Projected<_, _, _, _, _, _>| {
+                    offset(device, slab, register, output)
+                },
+                |device: &mut Device,
+                 rows: &Projected<bf16, I, O, R, C, Heads<I, O, R, H>>,
+                 block| {
+                    type Blocked<O, R, H> = m![
+                        O / ({ Symbol<H> }),
+                        { N<R> } = 1 #{!} ({ N<R> }),
+                        { B<R> },
+                        O % ({ Symbol<H> })
+                    ];
+                    let blocks = view::relabel::<
+                        HbmTensorViewMut<
+                            _,
+                            C,
+                            m![O / ({ Symbol<H> }), { N<R> }, { B<R> }, O % ({ Symbol<H> })],
+                        >,
+                        _,
+                    >(output.view_mut());
+                    contramap::<_, { Transport::Tdma }, (), _>(
+                        device,
+                        (
+                            rows.view(),
+                            view::tile::<m![{ N<R> }], 1, Blocked<O, R, H>, _>(blocks, block),
+                        ),
+                    );
+                },
             ),
-        ) {
-            let blocks = Blocks::<R>::SIZE;
-            const { assert!(Blocks::<R>::SIZE.is_multiple_of(2)) };
-            let (mut first, mut second) = (dm(), dm());
-            // Two results, so that a block contracts while the block before it is stored.
-            let (mut even, mut odd) = (dm(), dm());
-            // The first rows land ahead of the weight, which the first contraction waits for anyway.
-            land(device, 0, &mut first);
+        );
+        output
+    }
+
+    /// A pass of the weight over every block: `land` writes a block's rows, `weights` lands the
+    /// pass, and `store` takes what `contract` makes of a block.
+    fn run<I: AxisName, O: AxisName, R: AxisName, C: M, D: Float, LE: M, RE: M, W>(
+        device: &mut Device,
+        (land, weights, contract, mut store): (
+            impl Fn(&mut Device, usize, &mut Landed<I, O, R, C, LE>),
+            impl FnOnce(&mut Device) -> W,
+            impl Fn(&mut Device, &W, &Register<I, O, R, C>, &mut Projected<D, I, O, R, C, RE>),
+            impl FnMut(&mut Device, &Projected<D, I, O, R, C, RE>, usize),
+        ),
+    ) {
+        let blocks = Blocks::<R>::SIZE;
+        const { assert!(Blocks::<R>::SIZE.is_multiple_of(2)) };
+        let (mut first, mut second) = (dm(), dm());
+        // Two results, so that a block contracts while the block before it is stored.
+        let (mut even, mut odd) = (dm(), dm());
+        // The first rows land ahead of the weight, which the first contraction waits for anyway.
+        land(device, 0, &mut first);
+        land(device, 1, &mut second);
+        let weights = weights(device);
+        for pair in 0..blocks / 2 {
+            let block = 2 * pair;
+            let register = fill(device, &first);
+            contract(device, &weights, &register, &mut even);
+            let next = fill(device, &second);
+            land(device, (block + 2).min(blocks - 1), &mut first);
+            store(device, &even, block);
+            contract(device, &weights, &next, &mut odd);
+            land(device, (block + 3).min(blocks - 1), &mut second);
+            store(device, &odd, block + 1);
+        }
+    }
+
+    /// [`run`] over the first `blocks` blocks, where `contract` may keep a
+    /// scratch of its own beside the weights.
+    pub(crate) fn prefix<I: AxisName, O: AxisName, R: AxisName, C: M, LE: M, RE: M, W>(
+        device: &mut Device,
+        blocks: usize,
+        (land, weights, mut contract, mut store): (
+            impl Fn(&mut Device, usize, &mut Landed<I, O, R, C, LE>),
+            impl FnOnce(&mut Device) -> W,
+            impl FnMut(&mut Device, &mut W, &Register<I, O, R, C>, &mut Projected<bf16, I, O, R, C, RE>),
+            impl FnMut(&mut Device, &Projected<bf16, I, O, R, C, RE>, usize),
+        ),
+    ) {
+        if blocks == 0 {
+            return;
+        }
+        let (mut first, mut second) = (dm(), dm());
+        land(device, 0, &mut first);
+        let mut weights = weights(device);
+        if blocks > 1 {
             land(device, 1, &mut second);
-            let weights = weights(device);
-            for pair in 0..blocks / 2 {
-                let block = 2 * pair;
-                let register = Self::fill(device, &first);
-                contract(device, &weights, &register, &mut even);
-                let next = Self::fill(device, &second);
-                land(device, (block + 2).min(blocks - 1), &mut first);
-                store(device, &even, block);
-                contract(device, &weights, &next, &mut odd);
-                land(device, (block + 3).min(blocks - 1), &mut second);
-                store(device, &odd, block + 1);
-            }
         }
-
-        /// [`Self::pass`] over the first `blocks` blocks, where `contract` may keep a
-        /// scratch of its own beside the weights.
-        pub(crate) fn prefix<C: M, LE: M, RE: M, W>(
-            device: &mut Device,
-            blocks: usize,
-            (land, weights, mut contract, mut store): (
-                impl Fn(&mut Device, usize, &mut Landed<I, O, R, C, LE>),
-                impl FnOnce(&mut Device) -> W,
-                impl FnMut(
-                    &mut Device,
-                    &mut W,
-                    &Register<I, O, R, C>,
-                    &mut Projected<bf16, I, O, R, C, RE>,
-                ),
-                impl FnMut(&mut Device, &Projected<bf16, I, O, R, C, RE>, usize),
-            ),
-        ) {
-            if blocks == 0 {
-                return;
-            }
-            let (mut first, mut second) = (dm(), dm());
-            land(device, 0, &mut first);
-            let mut weights = weights(device);
-            if blocks > 1 {
-                land(device, 1, &mut second);
-            }
-            let (mut even, mut odd) = (dm(), dm());
-            let last = blocks - 1;
-            let register = Self::fill(device, &first);
+        let (mut even, mut odd) = (dm(), dm());
+        let last = blocks - 1;
+        let register = fill(device, &first);
+        contract(device, &mut weights, &register, &mut even);
+        land(device, 2.min(last), &mut first);
+        // Each buffer keeps its role through the loop; the parity of the count chooses only the
+        // last stores.
+        for pair in 0..last / 2 {
+            let at = 2 * pair + 1;
+            let register = fill(device, &second);
+            contract(device, &mut weights, &register, &mut odd);
+            land(device, (at + 2).min(last), &mut second);
+            store(device, &even, at - 1);
+            let register = fill(device, &first);
             contract(device, &mut weights, &register, &mut even);
-            land(device, 2.min(last), &mut first);
-            // Each buffer keeps its role through the loop; the parity of the count chooses only the
-            // last stores.
-            for pair in 0..last / 2 {
-                let at = 2 * pair + 1;
-                let register = Self::fill(device, &second);
-                contract(device, &mut weights, &register, &mut odd);
-                land(device, (at + 2).min(last), &mut second);
-                store(device, &even, at - 1);
-                let register = Self::fill(device, &first);
-                contract(device, &mut weights, &register, &mut even);
-                land(device, (at + 3).min(last), &mut first);
-                store(device, &odd, at);
-            }
-            if blocks.is_multiple_of(2) {
-                let register = Self::fill(device, &second);
-                contract(device, &mut weights, &register, &mut odd);
-                store(device, &even, last - 1);
-                store(device, &odd, last);
-            } else {
-                store(device, &even, last);
-            }
+            land(device, (at + 3).min(last), &mut first);
+            store(device, &odd, at);
         }
-
-        fn fill<C: M, E: M>(
-            device: &mut Device,
-            landed: &Landed<I, O, R, C, E>,
-        ) -> Register<I, O, R, C> {
-            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                landed.view(),
-            )
+        if blocks.is_multiple_of(2) {
+            let register = fill(device, &second);
+            contract(device, &mut weights, &register, &mut odd);
+            store(device, &even, last - 1);
+            store(device, &odd, last);
+        } else {
+            store(device, &even, last);
         }
+    }
 
-        fn land<C: M>(
-            device: &mut Device,
-            input: &HbmTensor<bf16, C, m![R, I]>,
-            block: usize,
-            landed: &mut Landed<I, O, R, C, Lines<I, O, R>>,
-        ) {
-            let blocks =
-                view::relabel::<HbmTensorView<_, C, m![{ N<R> }, { B<R> }, I]>, _>(input.view());
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    view::tile::<m![{ N<R> }], 1, m![{ N<R> } = 1 # ({ N<R> }), { B<R> }, I], _>(
-                        blocks, block,
-                    ),
-                    landed.view_mut(),
-                ),
-            );
-        }
+    fn fill<I: AxisName, O: AxisName, R: AxisName, C: M, E: M>(
+        device: &mut Device,
+        landed: &Landed<I, O, R, C, E>,
+    ) -> Register<I, O, R, C> {
+        contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            landed.view(),
+        )
+    }
 
-        /// Pass `pass` of `weight`.
-        pub(crate) fn slab<C: M>(
-            device: &mut Device,
-            weight: &HbmTensor<bf16, C, m![O, I]>,
-            pass: usize,
-        ) -> Slab<I, O, R, C> {
-            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                device,
-                view::tile::<m![O / ({ Pass<I, O, R> })], 1, m![O % ({ Pass<I, O, R> }) # O, I], _>(
-                    weight.view(),
-                    pass,
-                ),
-            )
-        }
-
-        /// A part's share of the bias of pass `pass`, which is exact: a power of two divides it.
-        fn shares<C: M>(
-            device: &mut Device,
-            bias: &HbmTensor<f32, C, m![O]>,
-            pass: usize,
-        ) -> Shares<I, O, R, C> {
-            let bias = contramap::<
-                DmTensor<f32, C, Cluster<R>, Slices<I, O, R>, m![O % ({ Output<I, O, R> })]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(
-                device,
-                view::tile::<m![O / ({ Pass<I, O, R> })], 1, m![O % ({ Pass<I, O, R> }) # O], _>(
-                    bias.view(),
-                    pass,
-                ),
-            );
-            map(
-                device,
-                Map::<VrfTensor<f32, _, _, _, _>, Packets<Places<I, O, R>, m![O % 8]>>::fours(
-                    |x| x.mul(const { <Input<I, O, R> as M>::SIZE as f32 / I::SIZE as f32 }),
-                ),
-                bias.view(),
-            )
-        }
-
-        /// A block against a pass of the weight, the parts' sums rounded where they meet.
-        pub(crate) fn contract<C: M, D: Float, E: M>(
-            device: &mut Device,
-            slab: &Slab<I, O, R, C>,
-            register: &Register<I, O, R, C>,
-            output: &mut Projected<D, I, O, R, C, E>,
-        ) {
-            contract(
-                device,
-                Contract::<
-                    DmTensor<D, C, Cluster<R>, Reduced<I, O, R>, m![1]>,
-                    { Transport::Direct(Tu::Main) },
-                    Loops<D, I, O, R>,
-                >::then(LaneMode::Interleaved, |x| {
-                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Kept<I, O, R> }) / 8, O % 8]>(
-                    )
-                }),
-                (slab.view(), register, output.view_mut()),
-            );
-        }
-
-        /// The same with each part's share of a bias.
-        fn offset<C: M, D: Float, E: M>(
-            device: &mut Device,
-            (slab, shares): &(Slab<I, O, R, C>, Shares<I, O, R, C>),
-            register: &Register<I, O, R, C>,
-            output: &mut Projected<D, I, O, R, C, E>,
-        ) {
-            contract(
-                device,
-                Contract::<
-                    DmTensor<D, C, Cluster<R>, Reduced<I, O, R>, m![1]>,
-                    { Transport::Direct(Tu::Main) },
-                    Loops<D, I, O, R>,
-                >::then(LaneMode::Interleaved, |x| {
-                    x.plain()
-                        .plus(shares)
-                        .reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Kept<I, O, R> }) / 8, O % 8]>()
-                }),
-                (slab.view(), register, output.view_mut()),
-            );
-        }
-
-        fn store<C: M, D: MaterializableScalar>(
-            device: &mut Device,
-            rows: &Projected<D, I, O, R, C, Rows<I, O, R>>,
-            output: &mut HbmTensor<D, C, m![R, O]>,
-            (block, pass): (usize, usize),
-        ) {
-            type Target<I, O, R> = m![
-                { N<R> } = 1 #{!} ({ N<R> }),
-                { B<R> },
-                O / ({ Pass<I, O, R> }) = 1 #{!} (O / ({ Pass<I, O, R> })),
-                O % ({ Pass<I, O, R> })
-            ];
-            let blocks = view::relabel::<HbmTensorViewMut<_, C, m![{ N<R> }, { B<R> }, O]>, _>(
-                output.view_mut(),
-            );
-            let block =
-                view::tile::<m![{ N<R> }], 1, m![{ N<R> } = 1 #{!} ({ N<R> }), { B<R> }, O], _>(
+    fn land<I: AxisName, O: AxisName, R: AxisName, C: M>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, I]>,
+        block: usize,
+        landed: &mut Landed<I, O, R, C, Lines<I, O, R>>,
+    ) {
+        let blocks =
+            view::relabel::<HbmTensorView<_, C, m![{ N<R> }, { B<R> }, I]>, _>(input.view());
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::tile::<m![{ N<R> }], 1, m![{ N<R> } = 1 # ({ N<R> }), { B<R> }, I], _>(
                     blocks, block,
-                );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    rows.view(),
-                    view::tile::<m![O / ({ Pass<I, O, R> })], 1, Target<I, O, R>, _>(block, pass),
                 ),
-            );
-        }
+                landed.view_mut(),
+            ),
+        );
+    }
+
+    /// Pass `pass` of `weight`.
+    pub(crate) fn slab<I: AxisName, O: AxisName, R: AxisName, C: M>(
+        device: &mut Device,
+        weight: &HbmTensor<bf16, C, m![O, I]>,
+        pass: usize,
+    ) -> Slab<I, O, R, C> {
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            view::tile::<m![O / ({ Pass<I, O, R> })], 1, m![O % ({ Pass<I, O, R> }) # O, I], _>(
+                weight.view(),
+                pass,
+            ),
+        )
+    }
+
+    /// A part's share of the bias of pass `pass`, which is exact: a power of two divides it.
+    fn shares<I: AxisName, O: AxisName, R: AxisName, C: M>(
+        device: &mut Device,
+        bias: &HbmTensor<f32, C, m![O]>,
+        pass: usize,
+    ) -> Shares<I, O, R, C> {
+        let bias = contramap::<
+            DmTensor<f32, C, Cluster<R>, Slices<I, O, R>, m![O % ({ Output<I, O, R> })]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(
+            device,
+            view::tile::<m![O / ({ Pass<I, O, R> })], 1, m![O % ({ Pass<I, O, R> }) # O], _>(
+                bias.view(),
+                pass,
+            ),
+        );
+        map(
+            device,
+            Map::<VrfTensor<f32, _, _, _, _>, Packets<Places<I, O, R>, m![O % 8]>>::fours(|x| {
+                x.mul(const { <Input<I, O, R> as M>::SIZE as f32 / I::SIZE as f32 })
+            }),
+            bias.view(),
+        )
+    }
+
+    /// A block against a pass of the weight, the parts' sums rounded where they meet.
+    pub(crate) fn multiply<I: AxisName, O: AxisName, R: AxisName, C: M, D: Float, E: M>(
+        device: &mut Device,
+        slab: &Slab<I, O, R, C>,
+        register: &Register<I, O, R, C>,
+        output: &mut Projected<D, I, O, R, C, E>,
+    ) {
+        contract(
+            device,
+            Contract::<
+                DmTensor<D, C, Cluster<R>, Reduced<I, O, R>, m![1]>,
+                { Transport::Direct(Tu::Main) },
+                Loops<D, I, O, R>,
+            >::then(LaneMode::Interleaved, |x| {
+                x.reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Kept<I, O, R> }) / 8, O % 8]>()
+            }),
+            (slab.view(), register, output.view_mut()),
+        );
+    }
+
+    /// The same with each part's share of a bias.
+    fn offset<I: AxisName, O: AxisName, R: AxisName, C: M, D: Float, E: M>(
+        device: &mut Device,
+        (slab, shares): &(Slab<I, O, R, C>, Shares<I, O, R, C>),
+        register: &Register<I, O, R, C>,
+        output: &mut Projected<D, I, O, R, C, E>,
+    ) {
+        contract(
+            device,
+            Contract::<
+                DmTensor<D, C, Cluster<R>, Reduced<I, O, R>, m![1]>,
+                { Transport::Direct(Tu::Main) },
+                Loops<D, I, O, R>,
+            >::then(LaneMode::Interleaved, |x| {
+                x.plain()
+                    .plus(shares)
+                    .reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Kept<I, O, R> }) / 8, O % 8]>()
+            }),
+            (slab.view(), register, output.view_mut()),
+        );
+    }
+
+    fn store<I: AxisName, O: AxisName, R: AxisName, C: M, D: MaterializableScalar>(
+        device: &mut Device,
+        rows: &Projected<D, I, O, R, C, Rows<I, O, R>>,
+        output: &mut HbmTensor<D, C, m![R, O]>,
+        (block, pass): (usize, usize),
+    ) {
+        type Target<I, O, R> = m![
+            { N<R> } = 1 #{!} ({ N<R> }),
+            { B<R> },
+            O / ({ Pass<I, O, R> }) = 1 #{!} (O / ({ Pass<I, O, R> })),
+            O % ({ Pass<I, O, R> })
+        ];
+        let blocks = view::relabel::<HbmTensorViewMut<_, C, m![{ N<R> }, { B<R> }, O]>, _>(
+            output.view_mut(),
+        );
+        let block = view::tile::<m![{ N<R> }], 1, m![{ N<R> } = 1 #{!} ({ N<R> }), { B<R> }, O], _>(
+            blocks, block,
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                rows.view(),
+                view::tile::<m![O / ({ Pass<I, O, R> })], 1, Target<I, O, R>, _>(block, pass),
+            ),
+        );
     }
 
     #[cfg(test)]
@@ -4401,7 +4356,7 @@ pub(crate) mod tile {
             input: &HbmTensor<bf16, m![1], m![Lines, Deep]>,
             weight: &HbmTensor<bf16, m![1], m![Wide, Deep]>,
         ) -> HbmTensor<bf16, m![1], m![Lines, Wide]> {
-            Tile::<Deep, Wide, Lines>::project(device, input, weight)
+            project::<Deep, Wide, Lines, _>(device, input, weight)
         }
 
         type Part = HbmTensor<bf16, m![1], m![Lines, Third]>;
@@ -4412,7 +4367,7 @@ pub(crate) mod tile {
             input: &HbmTensor<bf16, m![1], m![Lines, Wide]>,
             weight: &HbmTensor<bf16, m![1], m![Joint, Wide]>,
         ) -> (Part, Part, Part) {
-            let [first, second, third] = Tile::<Wide, Joint, Lines>::split(device, input, weight);
+            let [first, second, third] = split::<Wide, Joint, Lines, _, _>(device, input, weight);
             (first, second, third)
         }
 
@@ -4423,7 +4378,7 @@ pub(crate) mod tile {
             weight: &HbmTensor<bf16, m![1], m![Narrow, Source]>,
             bias: &HbmTensor<f32, m![1], m![Narrow]>,
         ) -> HbmTensor<f32, m![1], m![Lines, Narrow]> {
-            Tile::<Source, Narrow, Lines>::affine(device, input, weight, bias)
+            affine::<Source, Narrow, Lines, _, _>(device, input, weight, bias)
         }
 
         async fn place<E: M + Cells>(
@@ -4636,84 +4591,68 @@ pub(crate) mod span {
     type Sums<H, C> = DmTensor<f32, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, { F<H> }]>;
     type Attended<H, C> = Queries<H, C>;
 
-    /// Attention over heads of `H` features, `WIDTH` of them, whose scores are times `scale`.
-    pub(crate) struct Attend<H, const WIDTH: usize> {
-        pub(crate) scale: f32,
-        pub(crate) heads: PhantomData<H>,
+    /// The attended rows of head-major queries, keys and values: heads of `H` features, `WIDTH` of them,
+    /// whose scores are times `scale`.
+    pub(crate) fn major<H: AxisName, W: AxisName, C: M, const WIDTH: usize>(
+        device: &mut Device,
+        scale: f32,
+        [query, key, value]: [&Major<W, H, C>; 3],
+        visible: &Visible<C>,
+    ) -> Major<W, H, C> {
+        type Trip<W, H, R> = m![{ T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, { R }, H];
+        let mut output = hbm::<bf16, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>();
+        let keys = |device: &mut Device, rows: &Major<W, H, C>, trip: usize| -> Keys<H, C> {
+            let rows = view::relabel::<HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Key, H]>, _>(
+                rows.view(),
+            );
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Key]>, _>(rows, trip),
+            )
+        };
+        run::<H, C, WIDTH>(
+            device,
+            scale,
+            Trips::<W, H>::SIZE,
+            visible,
+            (
+                |device: &mut Device, trip| {
+                    let rows = view::relabel::<
+                        HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>,
+                        _,
+                    >(query.view());
+                    contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
+                        device,
+                        view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
+                    )
+                },
+                |device: &mut Device, trip| keys(device, key, trip),
+                |device: &mut Device, trip| keys(device, value, trip),
+                |device: &mut Device, rows: &Attended<H, C>, trip| {
+                    let target = view::tile::<
+                        m![{ T<W, H> }],
+                        1,
+                        m![{ T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, Rows, H],
+                        _,
+                    >(output.view_mut(), trip);
+                    contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
+                },
+            ),
+        );
+        view::relabel(output)
     }
 
-    impl<H: AxisName, const WIDTH: usize> Attend<H, WIDTH> {
-        pub(crate) const fn new(scale: f32) -> Self {
-            assert!(H::SIZE == WIDTH);
-            Self {
-                scale,
-                heads: PhantomData,
-            }
-        }
-
-        /// The attended rows of head-major queries, keys and values.
-        pub(crate) fn major<W: AxisName, C: M>(
-            &self,
-            device: &mut Device,
-            [query, key, value]: [&Major<W, H, C>; 3],
-            visible: &Visible<C>,
-        ) -> Major<W, H, C> {
-            type Trip<W, H, R> = m![{ T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, { R }, H];
-            let mut output = hbm::<bf16, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>();
-            let keys = |device: &mut Device, rows: &Major<W, H, C>, trip: usize| -> Keys<H, C> {
-                let rows = view::relabel::<
-                    HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Key, H]>,
-                    _,
-                >(rows.view());
-                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                    device,
-                    view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Key]>, _>(rows, trip),
-                )
-            };
-            self.run(
-                device,
-                Trips::<W, H>::SIZE,
-                visible,
-                (
-                    |device: &mut Device, trip| {
-                        let rows = view::relabel::<
-                            HbmTensorView<_, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>,
-                            _,
-                        >(query.view());
-                        contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
-                            device,
-                            view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
-                        )
-                    },
-                    |device: &mut Device, trip| keys(device, key, trip),
-                    |device: &mut Device, trip| keys(device, value, trip),
-                    |device: &mut Device, rows: &Attended<H, C>, trip| {
-                        let target = view::tile::<
-                            m![{ T<W, H> }],
-                            1,
-                            m![{ T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, Rows, H],
-                            _,
-                        >(output.view_mut(), trip);
-                        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
-                    },
-                ),
-            );
-            view::relabel(output)
-        }
-
-        /// The attended rows of queries, keys and values that hold a row's heads in order.
-        pub(crate) fn rows<R: AxisName, W: AxisName, C: M>(
-            &self,
-            device: &mut Device,
-            [query, key, value]: [&HbmTensor<bf16, C, m![R, W]>; 3],
-            visible: &Visible<C>,
-        ) -> HbmTensor<bf16, C, m![R, W]> {
-            type Trip<W, H, R> = m![{ R }, { T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, H];
-            let mut output = hbm::<bf16, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>();
-            let keys = |device: &mut Device,
-                        rows: &HbmTensor<bf16, C, m![R, W]>,
-                        trip: usize|
-             -> Keys<H, C> {
+    /// The attended rows of queries, keys and values that hold a row's heads in order.
+    pub(crate) fn rows<H: AxisName, R: AxisName, W: AxisName, C: M, const WIDTH: usize>(
+        device: &mut Device,
+        scale: f32,
+        [query, key, value]: [&HbmTensor<bf16, C, m![R, W]>; 3],
+        visible: &Visible<C>,
+    ) -> HbmTensor<bf16, C, m![R, W]> {
+        type Trip<W, H, R> = m![{ R }, { T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, H];
+        let mut output = hbm::<bf16, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>();
+        let keys =
+            |device: &mut Device, rows: &HbmTensor<bf16, C, m![R, W]>, trip: usize| -> Keys<H, C> {
                 let rows = view::relabel::<
                     HbmTensorView<_, C, m![Key, { T<W, H> }, { Heads<H> }, H]>,
                     _,
@@ -4723,329 +4662,323 @@ pub(crate) mod span {
                     view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Key]>, _>(rows, trip),
                 )
             };
-            self.run(
-                device,
-                Trips::<W, H>::SIZE,
-                visible,
-                (
-                    |device: &mut Device, trip| {
-                        let rows = view::relabel::<
-                            HbmTensorView<_, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>,
-                            _,
-                        >(query.view());
-                        contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
-                            device,
-                            view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
-                        )
-                    },
-                    |device: &mut Device, trip| keys(device, key, trip),
-                    |device: &mut Device, trip| keys(device, value, trip),
-                    |device: &mut Device, rows: &Attended<H, C>, trip| {
-                        let target = view::tile::<
-                            m![{ T<W, H> }],
-                            1,
-                            m![Rows, { T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, H],
-                            _,
-                        >(output.view_mut(), trip);
-                        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
-                    },
-                ),
-            );
-            view::relabel(output)
-        }
-
-        /// `trips` times the heads of both clusters. A trip weighs its values while the next one's
-        /// keys are scored and its values staged.
-        fn run<C: M>(
-            &self,
-            device: &mut Device,
-            trips: usize,
-            visible: &Visible<C>,
-            (query, key, value, mut store): (
-                impl Fn(&mut Device, usize) -> Queries<H, C>,
-                impl Fn(&mut Device, usize) -> Keys<H, C>,
-                impl Fn(&mut Device, usize) -> Keys<H, C>,
-                impl FnMut(&mut Device, &Attended<H, C>, usize),
+        run::<H, C, WIDTH>(
+            device,
+            scale,
+            Trips::<W, H>::SIZE,
+            visible,
+            (
+                |device: &mut Device, trip| {
+                    let rows = view::relabel::<
+                        HbmTensorView<_, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>,
+                        _,
+                    >(query.view());
+                    contramap::<Queries<H, C>, { Transport::Tdma }, (), _>(
+                        device,
+                        view::tile::<m![{ T<W, H> }], 1, Trip<W, H, m![Rows]>, _>(rows, trip),
+                    )
+                },
+                |device: &mut Device, trip| keys(device, key, trip),
+                |device: &mut Device, trip| keys(device, value, trip),
+                |device: &mut Device, rows: &Attended<H, C>, trip| {
+                    let target = view::tile::<
+                        m![{ T<W, H> }],
+                        1,
+                        m![Rows, { T<W, H> } = 1 #{!} ({ T<W, H> }), { Heads<H> }, H],
+                        _,
+                    >(output.view_mut(), trip);
+                    contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
+                },
             ),
-        ) {
-            let seen = contramap::<Seen<H, C>, { Transport::Tdma }, (), _>(device, visible);
-            let land = |device: &mut Device, trip: usize| {
-                let (query, key) = (query(device, trip), key(device, trip));
-                let value = value(device, trip);
-                (Self::score(device, &query, &key), value)
-            };
-            let mut values: Values<H, C> = dm();
-            let (mut scores, first) = land(device, 0);
-            Self::stage(device, &first, &seen, &mut values);
-            drop(first);
-            #[unroll]
-            for trip in 0..trips - 1 {
-                let (next, value) = land(device, trip + 1);
-                let sums = self.weigh(device, &scores, &values);
-                Self::stage(device, &value, &seen, &mut values);
-                let rows = Self::average(device, &sums);
-                store(device, &rows, trip);
-                scores = next;
-            }
-            let sums = self.weigh(device, &scores, &values);
-            let rows = Self::average(device, &sums);
-            store(device, &rows, trips - 1);
-        }
+        );
+        view::relabel(output)
+    }
 
-        /// Every row of a group against every key of a slice: a query streams from the slice that
-        /// holds it past the group's 32 key slices.
-        fn score<C: M>(
-            device: &mut Device,
-            query: &Queries<H, C>,
-            key: &Keys<H, C>,
-        ) -> Scores<H, C> {
-            type Stream<H> = m![
-                { Owned<H> } / 2,
-                Key % 64 / 16,
-                { Grouped<H> } / ({ N<H> }),
-                H / 16
-            ];
-            type Sums<H> = m![
-                { Owned<H> } / 2,
-                Key % 64 / 16,
-                { Grouped<H> } / ({ N<H> }),
-                Key % 16 / 8
-            ];
-            let register = contramap::<
-                KeyRegister<H, C>,
-                { Transport::Direct(Tu::Main) },
-                Packets<m![Key % 8, Key % 64 / 16, H / 16, Key % 16 / 8], m![H % 16]>,
-                _,
-            >(device, key.view());
-            contract(
-                device,
-                Contract::<
-                    Scores<H, C>,
-                    { Transport::Switch(Tu::Main) },
-                    Nest<
-                        Routed<
-                            Stream<H>,
-                            Packets<
-                                m![{ Stream<H> }, Rows % 2],
-                                m![H % 16],
-                                m![H % 16],
-                                m![{ Owned<H> } / 2, Key % 64 / 16, H / 16],
-                                m![Rows % 2, H % 16],
+    /// `trips` times the heads of both clusters. A trip weighs its values while the next one's
+    /// keys are scored and its values staged.
+    fn run<H: AxisName, C: M, const WIDTH: usize>(
+        device: &mut Device,
+        scale: f32,
+        trips: usize,
+        visible: &Visible<C>,
+        (query, key, value, mut store): (
+            impl Fn(&mut Device, usize) -> Queries<H, C>,
+            impl Fn(&mut Device, usize) -> Keys<H, C>,
+            impl Fn(&mut Device, usize) -> Keys<H, C>,
+            impl FnMut(&mut Device, &Attended<H, C>, usize),
+        ),
+    ) {
+        const { assert!(H::SIZE == WIDTH) };
+        let seen = contramap::<Seen<H, C>, { Transport::Tdma }, (), _>(device, visible);
+        // Every row of a group against every key of a slice: a query streams from the slice that
+        // holds it past the group's 32 key slices.
+        let score =
+            |device: &mut Device, query: &Queries<H, C>, key: &Keys<H, C>| -> Scores<H, C> {
+                type Stream<H> = m![
+                    { Owned<H> } / 2,
+                    Key % 64 / 16,
+                    { Grouped<H> } / ({ N<H> }),
+                    H / 16
+                ];
+                type Sums<H> = m![
+                    { Owned<H> } / 2,
+                    Key % 64 / 16,
+                    { Grouped<H> } / ({ N<H> }),
+                    Key % 16 / 8
+                ];
+                let register = contramap::<
+                    KeyRegister<H, C>,
+                    { Transport::Direct(Tu::Main) },
+                    Packets<m![Key % 8, Key % 64 / 16, H / 16, Key % 16 / 8], m![H % 16]>,
+                    _,
+                >(device, key.view());
+                contract(
+                    device,
+                    Contract::<
+                        Scores<H, C>,
+                        { Transport::Switch(Tu::Main) },
+                        Nest<
+                            Routed<
+                                Stream<H>,
+                                Packets<
+                                    m![{ Stream<H> }, Rows % 2],
+                                    m![H % 16],
+                                    m![H % 16],
+                                    m![{ Owned<H> } / 2, Key % 64 / 16, H / 16],
+                                    m![Rows % 2, H % 16],
+                                >,
                             >,
+                            Packets<m![{ Stream<H> }, Key % 16 / 8], m![Rows % 2, H % 16]>,
+                            Packets<Sums<H>, m![Rows % 2]>,
+                            Packets<m![{ Sums<H> }, Rows % 2], m![Key % 8], Narrowed<m![Key % 8]>>,
                         >,
-                        Packets<m![{ Stream<H> }, Key % 16 / 8], m![Rows % 2, H % 16]>,
-                        Packets<Sums<H>, m![Rows % 2]>,
-                        Packets<m![{ Sums<H> }, Rows % 2], m![Key % 8], Narrowed<m![Key % 8]>>,
-                    >,
-                >::new(LaneMode::Interleaved),
-                (
+                    >::new(LaneMode::Interleaved),
                     (
-                        query.view(),
-                        SwitchConfig::Broadcast01 {
-                            slice1: 32,
-                            slice0: 1,
-                            time0: H::SIZE / 16,
-                        },
+                        (
+                            query.view(),
+                            SwitchConfig::Broadcast01 {
+                                slice1: 32,
+                                slice0: 1,
+                                time0: H::SIZE / 16,
+                            },
+                        ),
+                        &register,
+                        (),
                     ),
-                    &register,
-                    (),
-                ),
-            )
+                )
+            };
+        let land = |device: &mut Device, trip: usize| {
+            let (query, key) = (query(device, trip), key(device, trip));
+            let value = value(device, trip);
+            (score(device, &query, &key), value)
+        };
+        let mut values: Values<H, C> = dm();
+        let (mut scores, first) = land(device, 0);
+        stage::<H, C, WIDTH>(device, &first, &seen, &mut values);
+        drop(first);
+        #[unroll]
+        for trip in 0..trips - 1 {
+            let (next, value) = land(device, trip + 1);
+            let sums = weigh::<H, C, WIDTH>(device, scale, &scores, &values);
+            stage::<H, C, WIDTH>(device, &value, &seen, &mut values);
+            let rows = average::<H, C, WIDTH>(device, &sums);
+            store(device, &rows, trip);
+            scores = next;
         }
+        let sums = weigh::<H, C, WIDTH>(device, scale, &scores, &values);
+        let rows = average::<H, C, WIDTH>(device, &sums);
+        store(device, &rows, trips - 1);
+    }
 
-        /// `value` channel-major with every absent key's values cleared, and the keys' visibility in
-        /// the channels of the mass.
-        fn stage<C: M>(
-            device: &mut Device,
-            value: &Keys<H, C>,
-            seen: &Seen<H, C>,
-            values: &mut Values<H, C>,
-        ) {
-            let keep: VrfTensor<f32, C, m![Duo], KeySlices<H>, m![Key % 64]> =
-                contramap::<
-                    VrfTensor<_, _, _, _, _>,
-                    { Transport::Direct(Tu::Sub) },
+    /// `value` channel-major with every absent key's values cleared, and the keys' visibility in
+    /// the channels of the mass.
+    fn stage<H: AxisName, C: M, const WIDTH: usize>(
+        device: &mut Device,
+        value: &Keys<H, C>,
+        seen: &Seen<H, C>,
+        values: &mut Values<H, C>,
+    ) {
+        let keep: VrfTensor<f32, C, m![Duo], KeySlices<H>, m![Key % 64]> = contramap::<
+            VrfTensor<_, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![Key % 64 / 8], m![Key % 8], m![Key % 8], m![Key % 64 / 16], m![Key % 16]>,
+            _,
+        >(
+            device, seen.view()
+        );
+        let kept: Keys<H, C> = zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(|x, keep| x.mul(keep)),
+            (value.view(), &keep),
+        );
+        let features = view::tile::<
+            m![{ F<H> }],
+            WIDTH,
+            m![{ F<H> } = { WIDTH } #{!} ({ F<H> }), Key % 64],
+            _,
+        >(values.view_mut(), 0);
+        let features = view::relabel::<
+            DmTensorViewMut<_, C, m![Duo], KeySlices<H>, m![H #{!} ({ F<H> }), Key % 64]>,
+            _,
+        >(features);
+        contramap::<
+            DmTensor<_, _, _, _, m![H, Key % 64]>,
+            { Transport::Te(Tu::Sub) },
+            Columns<bf16, m![1], m![H], m![Key % 64]>,
+            _,
+        >(device, (kept.view(), features));
+        let mass = view::tile::<m![{ F<H> }], 16, m![{ F<H> } = 16 #{!} ({ F<H> }), Key % 64], _>(
+            values.view_mut(),
+            WIDTH,
+        );
+        let mass = view::relabel::<
+            DmTensorViewMut<_, C, m![Duo], KeySlices<H>, m![[16] #{!} ({ F<H> }), Key % 64]>,
+            _,
+        >(mass);
+        contramap::<
+            DmTensor<bf16, C, m![Duo], KeySlices<H>, m![[16], Key % 64]>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![16, Key % 64 / 16], m![Key % 16]>,
+            _,
+        >(device, (seen.view(), mass));
+    }
+
+    /// The values weighted by `exp(scale * (score - peak))`, `peak` a row's largest score.
+    fn weigh<H: AxisName, C: M, const WIDTH: usize>(
+        device: &mut Device,
+        scale: f32,
+        scores: &Scores<H, C>,
+        values: &Values<H, C>,
+    ) -> Sums<H, C> {
+        let peak = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Max },
+                DmTensor<f32, C, m![Duo], KeySlices<H>, Grouped<H>>,
+                Along<
+                    Key,
                     Packets<
-                        m![Key % 64 / 8],
+                        m![{ Grouped<H> }, Key % 64 / 8],
                         m![Key % 8],
                         m![Key % 8],
-                        m![Key % 64 / 16],
+                        m![{ Grouped<H> }, Key % 64 / 16],
                         m![Key % 16],
                     >,
-                    _,
-                >(device, seen.view());
-            let kept: Keys<H, C> = zip_with(
+                    Grouped<H>,
+                    Turned<m![{ Grouped<H> } / 2], m![Rows % 2]>,
+                >,
+                { Tu::Sub },
+            >::on(|x| x.fours(), |m| m.pad()),
+            scores.view(),
+        );
+        let peak: DmTensor<f32, C, m![Duo], Agreed<H>, Grouped<H>> = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Max },
+                DmTensor<f32, _, _, _, _>,
+                reduce::Slices<Packets<m![{ Grouped<H> } / 8], m![Rows % 8]>>,
+                { Tu::Sub },
+            >::after(|x| x.fp(|x| x.mul(scale))),
+            peak.view(),
+        );
+        let peak: VrfTensor<f32, C, m![Duo], Agreed<H>, Grouped<H>> =
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
-                ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(|x, keep| x.mul(keep)),
-                (value.view(), &keep),
-            );
-            let features = view::tile::<
-                m![{ F<H> }],
-                WIDTH,
-                m![{ F<H> } = { WIDTH } #{!} ({ F<H> }), Key % 64],
-                _,
-            >(values.view_mut(), 0);
-            let features = view::relabel::<
-                DmTensorViewMut<_, C, m![Duo], KeySlices<H>, m![H #{!} ({ F<H> }), Key % 64]>,
-                _,
-            >(features);
-            contramap::<
-                DmTensor<_, _, _, _, m![H, Key % 64]>,
-                { Transport::Te(Tu::Sub) },
-                Columns<bf16, m![1], m![H], m![Key % 64]>,
-                _,
-            >(device, (kept.view(), features));
-            let mass = view::tile::<m![{ F<H> }], 16, m![{ F<H> } = 16 #{!} ({ F<H> }), Key % 64], _>(
-                values.view_mut(),
-                WIDTH,
-            );
-            let mass = view::relabel::<
-                DmTensorViewMut<_, C, m![Duo], KeySlices<H>, m![[16] #{!} ({ F<H> }), Key % 64]>,
-                _,
-            >(mass);
-            contramap::<
-                DmTensor<bf16, C, m![Duo], KeySlices<H>, m![[16], Key % 64]>,
-                { Transport::Direct(Tu::Sub) },
-                Packets<m![16, Key % 64 / 16], m![Key % 16]>,
-                _,
-            >(device, (seen.view(), mass));
-        }
-
-        /// The values weighted by `exp(scale * (score - peak))`, `peak` a row's largest score.
-        fn weigh<C: M>(
-            &self,
-            device: &mut Device,
-            scores: &Scores<H, C>,
-            values: &Values<H, C>,
-        ) -> Sums<H, C> {
-            let scale = self.scale;
-            let peak = reduce(
-                device,
-                Reduce::<
-                    { ReduceOp::Max },
-                    DmTensor<f32, C, m![Duo], KeySlices<H>, Grouped<H>>,
-                    Along<
-                        Key,
-                        Packets<
-                            m![{ Grouped<H> }, Key % 64 / 8],
-                            m![Key % 8],
-                            m![Key % 8],
-                            m![{ Grouped<H> }, Key % 64 / 16],
-                            m![Key % 16],
-                        >,
-                        Grouped<H>,
-                        Turned<m![{ Grouped<H> } / 2], m![Rows % 2]>,
-                    >,
-                    { Tu::Sub },
-                >::on(|x| x.fours(), |m| m.pad()),
-                scores.view(),
-            );
-            let peak: DmTensor<f32, C, m![Duo], Agreed<H>, Grouped<H>> = reduce(
-                device,
-                Reduce::<
-                    { ReduceOp::Max },
-                    DmTensor<f32, _, _, _, _>,
-                    reduce::Slices<Packets<m![{ Grouped<H> } / 8], m![Rows % 8]>>,
-                    { Tu::Sub },
-                >::after(|x| x.fp(|x| x.mul(scale))),
                 peak.view(),
             );
-            let peak: VrfTensor<f32, C, m![Duo], Agreed<H>, Grouped<H>> =
-                contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                    device,
-                    peak.view(),
-                );
-            // Every key slice of a group holds its rows' peaks.
-            let peak: VrfTensor<f32, C, m![Duo], KeySlices<H>, Grouped<H>> = view::relabel(peak);
-            let weights: Scores<H, C> = zip_with(
-                device,
-                ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(
-                    |x, (peak, scale): (_, f32)| x.mul_add(-scale, peak).neg_exp(),
-                ),
-                (scores.view(), (&peak, scale)),
-            );
-            let register = contramap::<
-                ValueRegister<H, C>,
+        // Every key slice of a group holds its rows' peaks.
+        let peak: VrfTensor<f32, C, m![Duo], KeySlices<H>, Grouped<H>> = view::relabel(peak);
+        let weights: Scores<H, C> = zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(
+                |x, (peak, scale): (_, f32)| x.mul_add(-scale, peak).neg_exp(),
+            ),
+            (scores.view(), (&peak, scale)),
+        );
+        let register = contramap::<
+            ValueRegister<H, C>,
+            { Transport::Direct(Tu::Main) },
+            Packets<
+                m![{ F<H> } % 8, { F<H> } / 16, Key % 64 / 16, { F<H> } % 16 / 8],
+                m![Key % 16],
+            >,
+            _,
+        >(device, values.view());
+        type Stream<H> = m![
+            { Owned<H> } / 2,
+            { F<H> } / 16,
+            { Grouped<H> } / ({ N<H> }),
+            Key % 64 / 16
+        ];
+        type Folded<H> = m![
+            { Owned<H> } / 2,
+            { F<H> } / 16,
+            { Grouped<H> } / ({ N<H> }),
+            { F<H> } % 16 / 8
+        ];
+        let mut sums: Sums<H, C> = dm();
+        contract(
+            device,
+            Contract::<
+                DmTensor<f32, _, _, RowSlices<H>, m![1]>,
                 { Transport::Direct(Tu::Main) },
-                Packets<
-                    m![{ F<H> } % 8, { F<H> } / 16, Key % 64 / 16, { F<H> } % 16 / 8],
-                    m![Key % 16],
-                >,
-                _,
-            >(device, values.view());
-            type Stream<H> = m![
-                { Owned<H> } / 2,
-                { F<H> } / 16,
-                { Grouped<H> } / ({ N<H> }),
-                Key % 64 / 16
-            ];
-            type Folded<H> = m![
-                { Owned<H> } / 2,
-                { F<H> } / 16,
-                { Grouped<H> } / ({ N<H> }),
-                { F<H> } % 16 / 8
-            ];
-            let mut sums: Sums<H, C> = dm();
-            contract(
-                device,
-                Contract::<
-                    DmTensor<f32, _, _, RowSlices<H>, m![1]>,
-                    { Transport::Direct(Tu::Main) },
-                    Nest<
-                        Packets<
-                            m![{ Stream<H> }, Rows % 2],
-                            m![Key % 16],
-                            m![Key % 16],
-                            Stream<H>,
-                            m![Rows % 2, Key % 16],
-                        >,
-                        Packets<m![{ Stream<H> }, { F<H> } % 16 / 8], m![Rows % 2, Key % 16]>,
-                        Packets<Folded<H>, m![Rows % 2]>,
-                        Packets<m![{ Folded<H> }, Rows % 2], m![{ F<H> } % 8]>,
+                Nest<
+                    Packets<
+                        m![{ Stream<H> }, Rows % 2],
+                        m![Key % 16],
+                        m![Key % 16],
+                        Stream<H>,
+                        m![Rows % 2, Key % 16],
                     >,
-                >::then(LaneMode::Interleaved, |x| {
-                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![
-                        { Owned<H> } / 2,
-                        { F<H> } / 16,
-                        { F<H> } % 16 / 8,
-                        Rows % 2
-                    ]>()
-                }),
-                (weights.view(), &register, sums.view_mut()),
-            );
-            sums
-        }
+                    Packets<m![{ Stream<H> }, { F<H> } % 16 / 8], m![Rows % 2, Key % 16]>,
+                    Packets<Folded<H>, m![Rows % 2]>,
+                    Packets<m![{ Folded<H> }, Rows % 2], m![{ F<H> } % 8]>,
+                >,
+            >::then(LaneMode::Interleaved, |x| {
+                x.reduce_slices::<{ ReduceOp::Sum }, _, m![
+                    { Owned<H> } / 2,
+                    { F<H> } / 16,
+                    { F<H> } % 16 / 8,
+                    Rows % 2
+                ]>()
+            }),
+            (weights.view(), &register, sums.view_mut()),
+        );
+        sums
+    }
 
-        /// Every row's weighted values over its mass.
-        fn average<C: M>(device: &mut Device, sums: &Sums<H, C>) -> Attended<H, C> {
-            let mass = view::tile::<m![{ F<H> }], 8, m![{ Owned<H> }, { F<H> } = 8 # ({ F<H> })], _>(
-                sums.view(),
-                WIDTH,
+    /// Every row's weighted values over its mass.
+    fn average<H: AxisName, C: M, const WIDTH: usize>(
+        device: &mut Device,
+        sums: &Sums<H, C>,
+    ) -> Attended<H, C> {
+        let mass = view::tile::<m![{ F<H> }], 8, m![{ Owned<H> }, { F<H> } = 8 # ({ F<H> })], _>(
+            sums.view(),
+            WIDTH,
+        );
+        let mass = view::relabel::<
+            DmTensorView<_, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, [1 # 8] # ({ F<H> })]>,
+            _,
+        >(mass);
+        let mass: VrfTensor<f32, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, 1 # 8]> =
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device, mass,
             );
-            let mass = view::relabel::<
-                DmTensorView<_, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, [1 # 8] # ({ F<H> })]>,
-                _,
-            >(mass);
-            let mass: VrfTensor<f32, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, 1 # 8]> =
-                contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                    device, mass,
-                );
-            let values = view::tile::<
-                m![{ F<H> }],
-                WIDTH,
-                m![{ Owned<H> }, { F<H> } = { WIDTH } # ({ F<H> })],
-                _,
-            >(sums.view(), 0);
-            let values = view::relabel::<
-                DmTensorView<_, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, H # ({ F<H> })]>,
-                _,
-            >(values);
-            zip_with(
-                device,
-                ZipWith::<DmTensor<bf16, _, _, _, _>>::on(|x, mass| x.div(mass)),
-                (values, &mass),
-            )
-        }
+        let values = view::tile::<
+            m![{ F<H> }],
+            WIDTH,
+            m![{ Owned<H> }, { F<H> } = { WIDTH } # ({ F<H> })],
+            _,
+        >(sums.view(), 0);
+        let values = view::relabel::<
+            DmTensorView<_, C, m![Duo], RowSlices<H>, m![{ Owned<H> }, H # ({ F<H> })]>,
+            _,
+        >(values);
+        zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(|x, mass| x.div(mass)),
+            (values, &mass),
+        )
     }
 
     #[cfg(test)]
@@ -5064,11 +4997,7 @@ pub(crate) mod span {
             visible: &Visible<m![1]>,
         ) -> Major<Width, Narrow, m![1]> {
             let [query, key, value] = rows;
-            Attend::<Narrow, { Narrow::SIZE }>::new(0.125).major(
-                device,
-                [query, key, value],
-                visible,
-            )
+            major::<Narrow, _, _, { Narrow::SIZE }>(device, 0.125, [query, key, value], visible)
         }
 
         #[device(chip = 1)]
@@ -5078,7 +5007,12 @@ pub(crate) mod span {
             visible: &Visible<m![1]>,
         ) -> HbmTensor<bf16, m![1], m![Rows, Width]> {
             let [query, key, value] = rows;
-            Attend::<Wide, { Wide::SIZE }>::new(0.125).rows(device, [query, key, value], visible)
+            super::rows::<Wide, _, _, _, { Wide::SIZE }>(
+                device,
+                0.125,
+                [query, key, value],
+                visible,
+            )
         }
 
         /// The queries, keys and values of token-major rows, absent keys four times larger so that a

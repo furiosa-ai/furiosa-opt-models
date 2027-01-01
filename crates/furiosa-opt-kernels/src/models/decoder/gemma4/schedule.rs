@@ -92,14 +92,10 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
     ) -> Tokens {
         const RUN: usize = SLIDING / FULL;
         let live = Live::<(), Batch>::read(&input.live);
-        let own = Context {
-            turns: turns(device, &input.attention.rotation.sliding),
-            reads: &input.attention.sliding,
-        };
-        let global = Context {
-            turns: turns(device, &input.attention.rotation.full),
-            reads: &input.attention.full,
-        };
+        let own = turns(device, &input.attention.rotation.sliding);
+        let own = (&own, &input.attention.sliding);
+        let global = turns(device, &input.attention.rotation.full);
+        let global = (&global, &input.attention.full);
         let Gemma4ForCausalLM(Readout(
             Normalized {
                 body:
@@ -125,9 +121,9 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
             #[unroll]
             for offset in 0..RUN {
                 let at = period * RUN + offset;
-                hidden = sliding_layers[at].run(device, live, hidden, &own, &mut sliding[at]);
+                hidden = sliding_layers[at].run(device, live, hidden, own, &mut sliding[at]);
             }
-            hidden = full_layers[period].run(device, live, hidden, &global, &mut full[period]);
+            hidden = full_layers[period].run(device, live, hidden, global, &mut full[period]);
         }
         let normed = normed(device, live, norm, &hidden);
         let head = head.stage(&mut *device);
@@ -162,14 +158,7 @@ impl<'i, 'c> Module<(&'i Input<Operands, Batch>, Caches<'c>)> for Scheduled<Gemm
     }
 }
 
-/// What the layers of one kind read of a launch: each row's rotation, and where it stands in their
-/// caches.
-struct Context<'i, P: AxisName, Rotated: AxisName, Windows: AxisName> {
-    turns: Turns<Rotated>,
-    reads: &'i Reads<Windows, P>,
-}
-
-impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, Windows> {
+impl<Windows: AxisName, P: AxisName> Reads<Windows, P> {
     /// Every live row's key and value in its slot of the cache.
     #[inline]
     fn store<KvHeads: AxisName, Head: AxisName>(
@@ -199,7 +188,7 @@ impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, 
         };
         land(device, keys, 0);
         land(device, values, 1);
-        Scatter.forward(device, (cache, (&self.reads.slots, live), &tokens));
+        Scatter.forward(device, (cache, (&self.slots, live), &tokens));
     }
 
     /// The live rows attended over their histories, a pass after another: a pass's first window issues
@@ -242,7 +231,7 @@ impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, 
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
-                        view::tile::<m![Batch / P], 1, At<P>, _>(self.reads.longest.view(), pass),
+                        view::tile::<m![Batch / P], 1, At<P>, _>(self.longest.view(), pass),
                         longest.view_mut(),
                     ),
                 );
@@ -261,14 +250,14 @@ impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, 
                 self.window::<KvHeads, Groups, Head>(device, (pass, at), cache)
             };
             let mut next = following(device, 0);
-            let mut share = first.weigh(device, &asked);
+            let mut share = Self::weigh(device, &first, &asked);
             for at in 0..rest {
                 let held = next;
                 next = following(device, at + 1);
-                let other = held.weigh(device, &asked);
-                share = share.fold(device, &other);
+                let other = Self::weigh(device, &held, &asked);
+                share = Self::fold(device, &share, &other);
             }
-            let heads = share.merge(device);
+            let heads = Self::merge(device, &share);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -303,7 +292,7 @@ impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, 
             lengths,
             bias,
             ..
-        } = self.reads;
+        } = self;
         let mut named: HbmTensor<i32, Chip, m![Batch % P, BlockIndex]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -383,75 +372,14 @@ impl<P: AxisName, Rotated: AxisName, Windows: AxisName> Context<'_, P, Rotated, 
                 at,
             ),
         );
-        Window {
-            tokens: view::relabel(tokens),
-            bias,
-        }
+        (view::relabel(tokens), bias)
     }
-}
 
-/// The keys of a window that one slice holds: the KV heads of the rows of a pass fill the slices.
-#[derive(Clone, Debug)]
-struct ShardKeys<P, KvHeads>(PhantomData<(P, KvHeads)>);
-
-impl<P: AxisName, KvHeads: AxisName> AxisName for ShardKeys<P, KvHeads> {
-    const NAME: Ident = Ident::new("ShardKeys");
-    const SIZE: usize = Keys::SIZE / Split::<P, KvHeads>::SIZE;
-}
-
-/// The cache blocks of [`ShardKeys`].
-#[derive(Clone, Debug)]
-struct ShardBlocks<P, KvHeads>(PhantomData<(P, KvHeads)>);
-
-impl<P: AxisName, KvHeads: AxisName> AxisName for ShardBlocks<P, KvHeads> {
-    const NAME: Ident = Ident::new("ShardBlocks");
-    const SIZE: usize = ShardKeys::<P, KvHeads>::SIZE / Block::SIZE;
-}
-
-/// The slices a KV head's window spreads over.
-#[derive(Clone, Debug)]
-struct Split<P, KvHeads>(PhantomData<(P, KvHeads)>);
-
-impl<P: AxisName, KvHeads: AxisName> AxisName for Split<P, KvHeads> {
-    const NAME: Ident = Ident::new("Split");
-    const SIZE: usize = 2 * SLICES / (P::SIZE * KvHeads::SIZE);
-}
-
-type At<P> = m![Batch / P = 1 # (Batch / P)];
-type PassCluster<P> = m![Batch % P / (P / 2)];
-type Own<P, KvHeads> = m![Keys % ({ Symbol<ShardKeys<P, KvHeads>> })];
-type Shards<P, KvHeads> = m![KvHeads, Batch % (P / 2), Keys / ({ Symbol<ShardKeys<P, KvHeads>> })];
-type Copies<P, KvHeads> = m![KvHeads, Batch % (P / 2), { Symbol<Split<P, KvHeads>> }];
-type Sharded<D, P, KvHeads, E> = DmTensor<D, Chip, PassCluster<P>, Shards<P, KvHeads>, E>;
-type Operand<P, KvHeads, E> = VrfTensor<f32, Chip, PassCluster<P>, Shards<P, KvHeads>, E>;
-/// A statistic of each query head of a shard in registers.
-type Statistic<P, KvHeads, Groups> = Operand<P, KvHeads, m![Groups, 1 # 8]>;
-
-/// One window of a pass: the keys and values of each row's blocks, and their mask.
-struct Window<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
-    tokens: Sharded<bf16, P, KvHeads, m![KeyValue, { Own<P, KvHeads> }, Head]>,
-    bias: Sharded<f32, P, KvHeads, m![Groups, { Own<P, KvHeads> }]>,
-}
-
-/// What the keys of each shard give: their part of the values, and the log-sum-exp that weighs it.
-struct Share<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
-    values: Sharded<f32, P, KvHeads, m![Groups, Head]>,
-    mass: Sharded<f32, P, KvHeads, m![Groups, 1 # 8]>,
-}
-
-/// The tag of a mass that is no negative infinity: a shard that holds keys.
-const PRESENT: Guard = Guard::clear(0);
-/// The least divisor of a softmax, which an empty shard has.
-const LEAST: f32 = 1e-6;
-
-impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
-    Window<P, KvHeads, Groups, Head>
-{
     /// The queries' softmax over the keys of each shard alone, so no score leaves its slice.
     #[inline]
-    fn weigh(
-        &self,
+    fn weigh<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         device: &mut Device,
+        (tokens, bias): &Window<P, KvHeads, Groups, Head>,
         query: &Sharded<bf16, P, KvHeads, m![Groups, Head]>,
     ) -> Share<P, KvHeads, Groups, Head> {
         type Pairs<P, KvHeads, Groups> = m![Groups, { Own<P, KvHeads> }];
@@ -460,7 +388,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
         type Scores<D, P, KvHeads, Groups> = Sharded<D, P, KvHeads, Pairs<P, KvHeads, Groups>>;
         let half = |at: usize| {
             view::tile::<m![KeyValue], 1, m![KeyValue = 1 # 2, { Own<P, KvHeads> }, Head], _>(
-                self.tokens.view(),
+                tokens.view(),
                 at,
             )
         };
@@ -503,7 +431,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 x.and(0.0_f32)
                     .or(tag::imm(Guard::set(0), f32::from_bits(u32::MAX)))
             }),
-            self.bias.view(),
+            bias.view(),
         );
         let bias = map(
             &mut *device,
@@ -514,7 +442,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 x.and(0.0_f32)
                     .or(tag::imm(Guard::clear(0), f32::NEG_INFINITY))
             }),
-            self.bias.view(),
+            bias.view(),
         );
         let scores = contract(
             &mut *device,
@@ -631,27 +559,27 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 >::on(|pair| pair.zip_add()),
                 (high.view(), low.view()),
             );
-        Share { values, mass }
+        (values, mass)
     }
-}
 
-impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
-    Share<P, KvHeads, Groups, Head>
-{
     /// What the keys of both shares give each shard: either's values by its part of their mass.
     #[inline]
-    fn fold(&self, device: &mut Device, other: &Self) -> Self {
+    fn fold<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+        device: &mut Device,
+        share: &Share<P, KvHeads, Groups, Head>,
+        other: &Share<P, KvHeads, Groups, Head>,
+    ) -> Share<P, KvHeads, Groups, Head> {
         axes![Summand = 2];
         type Terms<P, KvHeads, Groups, Head> =
             Sharded<f32, P, KvHeads, m![Groups, Head / 8, Summand, Head % 8]>;
         type One<Groups> = Packets<m![Groups], m![1 # 8]>;
-        let held = operand(device, &self.mass);
+        let held = operand(device, &share.1);
         let top: Statistic<P, KvHeads, Groups> = map(
             &mut *device,
             Map::<Statistic<P, KvHeads, Groups>, One<Groups>>::on(|x| x.first().pad().max(&held)),
-            other.mass.view(),
+            other.1.view(),
         );
-        let shifted = |device: &mut Device, share: &Self| {
+        let shifted = |device: &mut Device, share: &Share<P, KvHeads, Groups, Head>| {
             zip_with(
                 device,
                 ZipWith::<Sharded<f32, P, KvHeads, m![Groups, 1 # 8]>>::eights(|x, top| {
@@ -661,10 +589,10 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                         .exp()
                         .pad()
                 }),
-                (share.mass.view(), &top),
+                (share.1.view(), &top),
             )
         };
-        let (old, new) = (shifted(device, self), shifted(device, other));
+        let (old, new) = (shifted(device, share), shifted(device, other));
         let added = operand(device, &new);
         let total = zip_with(
             &mut *device,
@@ -676,7 +604,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
         let divisor = operand(device, &total);
         let mut terms = alloc::<Terms<P, KvHeads, Groups, Head>>();
         let mut scale = |device: &mut Device,
-                         share: &Self,
+                         share: &Share<P, KvHeads, Groups, Head>,
                          mass: &Sharded<f32, P, KvHeads, m![Groups, 1 # 8]>,
                          at: usize| {
             let part: Statistic<P, KvHeads, Groups> = map(
@@ -692,7 +620,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                     x.plain().fp(|x| x.mul(part))
                 }),
                 (
-                    share.values.view(),
+                    share.0.view(),
                     &part,
                     view::tile::<
                         m![Summand],
@@ -705,7 +633,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 ),
             );
         };
-        scale(device, self, &old, 0);
+        scale(device, share, &old, 0);
         scale(device, other, &new, 1);
         let values = reduce(
             &mut *device,
@@ -728,15 +656,15 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             }),
             (total.view(), &top),
         );
-        Self { values, mass }
+        (values, mass)
     }
 
     /// The heads over all the shards of each, a slice a row and a KV head. A shard without keys has no
     /// share, and its values may be any bits: one that is not finite is cleared before it is weighed.
     #[inline]
-    fn merge(
-        &self,
+    fn merge<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
         device: &mut Device,
+        (values, mass): &Share<P, KvHeads, Groups, Head>,
     ) -> DmTensor<
         bf16,
         Chip,
@@ -756,7 +684,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 |x| x.first(),
                 |largest| largest.pad(),
             ),
-            self.mass.view(),
+            mass.view(),
         );
         let top: Statistic<P, KvHeads, Groups> = view::relabel(top);
         // Each of a head's slices adds its part of the epsilon, so it is added once.
@@ -770,7 +698,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 },
             )
             .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
-            self.mass.view(),
+            mass.view(),
         );
         let total: Statistic<P, KvHeads, Groups> = view::relabel(total);
         let shares: Statistic<P, KvHeads, Groups> = map(
@@ -785,7 +713,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                         .pad()
                 },
             ),
-            self.mass.view(),
+            mass.view(),
         );
         let weighted: Sharded<f32, P, KvHeads, m![Groups, Head]> = zip_with(
             &mut *device,
@@ -799,7 +727,7 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
                 .and(tag::two_imm((PRESENT, 0.0_f32), (second, 0.0_f32)))
                 .fp(|x| x.mul(shares))
             }),
-            (self.values.view(), &shares),
+            (values.view(), &shares),
         );
         reduce(
             device,
@@ -818,6 +746,60 @@ impl<P: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
         )
     }
 }
+
+/// The keys of a window that one slice holds: the KV heads of the rows of a pass fill the slices.
+#[derive(Clone, Debug)]
+struct ShardKeys<P, KvHeads>(PhantomData<(P, KvHeads)>);
+
+impl<P: AxisName, KvHeads: AxisName> AxisName for ShardKeys<P, KvHeads> {
+    const NAME: Ident = Ident::new("ShardKeys");
+    const SIZE: usize = Keys::SIZE / Split::<P, KvHeads>::SIZE;
+}
+
+/// The cache blocks of [`ShardKeys`].
+#[derive(Clone, Debug)]
+struct ShardBlocks<P, KvHeads>(PhantomData<(P, KvHeads)>);
+
+impl<P: AxisName, KvHeads: AxisName> AxisName for ShardBlocks<P, KvHeads> {
+    const NAME: Ident = Ident::new("ShardBlocks");
+    const SIZE: usize = ShardKeys::<P, KvHeads>::SIZE / Block::SIZE;
+}
+
+/// The slices a KV head's window spreads over.
+#[derive(Clone, Debug)]
+struct Split<P, KvHeads>(PhantomData<(P, KvHeads)>);
+
+impl<P: AxisName, KvHeads: AxisName> AxisName for Split<P, KvHeads> {
+    const NAME: Ident = Ident::new("Split");
+    const SIZE: usize = 2 * SLICES / (P::SIZE * KvHeads::SIZE);
+}
+
+type At<P> = m![Batch / P = 1 # (Batch / P)];
+type PassCluster<P> = m![Batch % P / (P / 2)];
+type Own<P, KvHeads> = m![Keys % ({ Symbol<ShardKeys<P, KvHeads>> })];
+type Shards<P, KvHeads> = m![KvHeads, Batch % (P / 2), Keys / ({ Symbol<ShardKeys<P, KvHeads>> })];
+type Copies<P, KvHeads> = m![KvHeads, Batch % (P / 2), { Symbol<Split<P, KvHeads>> }];
+type Sharded<D, P, KvHeads, E> = DmTensor<D, Chip, PassCluster<P>, Shards<P, KvHeads>, E>;
+type Operand<P, KvHeads, E> = VrfTensor<f32, Chip, PassCluster<P>, Shards<P, KvHeads>, E>;
+/// A statistic of each query head of a shard in registers.
+type Statistic<P, KvHeads, Groups> = Operand<P, KvHeads, m![Groups, 1 # 8]>;
+
+/// One window of a pass: the keys and values of each row's blocks, and their mask.
+type Window<P, KvHeads, Groups, Head> = (
+    Sharded<bf16, P, KvHeads, m![KeyValue, { Own<P, KvHeads> }, Head]>,
+    Sharded<f32, P, KvHeads, m![Groups, { Own<P, KvHeads> }]>,
+);
+
+/// What the keys of each shard give: their part of the values, and the log-sum-exp that weighs it.
+type Share<P, KvHeads, Groups, Head> = (
+    Sharded<f32, P, KvHeads, m![Groups, Head]>,
+    Sharded<f32, P, KvHeads, m![Groups, 1 # 8]>,
+);
+
+/// The tag of a mass that is no negative infinity: a shard that holds keys.
+const PRESENT: Guard = Guard::clear(0);
+/// The least divisor of a softmax, which an empty shard has.
+const LEAST: f32 = 1e-6;
 
 type Chunk<W> = Symbol<normalization::Chunk<W>>;
 
@@ -878,161 +860,14 @@ type DenseClusters<O> = m![O % ({ Symbol<Slab<O>> }) / (({ Symbol<Slab<O>> }) / 
 type DenseBlocks<I, O> = m![O % (({ Symbol<Slab<O>> }) / 2) / ({ Symbol<DenseOutputs<I, O>> })];
 type DenseSlices<I, O> = m![{ DenseBlocks<I, O> }, I / ({ Symbol<DenseInputs<I>> })];
 
-/// A BF16 weight whose first slab lands before the rows it multiplies are ready.
-struct Dense<'w, I: AxisName, O: AxisName> {
-    weight: &'w HbmTensor<bf16, Chip, m![O, I]>,
-    slab: DmTensor<
-        bf16,
-        Chip,
-        DenseClusters<O>,
-        DenseSlices<I, O>,
-        m![{ Computed<I, O> }, { Inputs<I> }],
-    >,
-}
-
-impl<'w, I: AxisName, O: AxisName> Dense<'w, I, O> {
-    #[inline]
-    fn land(device: &mut Device, projection: &'w Project<I, O>) -> Self {
-        Self::load(device, &projection.weight.tensor, 0)
-    }
-
-    /// Issues slab `at` of `weight`.
-    #[inline]
-    fn load(device: &mut Device, weight: &'w HbmTensor<bf16, Chip, m![O, I]>, at: usize) -> Self {
-        let slab = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            view::tile::<Slabs<O>, 1, m![O % ({ Symbol<Slab<O>> }) # O, I], _>(weight.view(), at),
-        );
-        Self { weight, slab }
-    }
-
-    /// The live rows of `staged` through the weight, stored.
-    #[inline]
-    fn project(
-        self,
-        device: &mut Device,
-        live: Live<(), Batch>,
-        staged: &Staged<I, DenseInputs<I>>,
-    ) -> Rows<O> {
-        type DenseGathered<I, O> =
-            m![{ DenseBlocks<I, O> }, 1 # (I / ({ Symbol<DenseInputs<I>> }))];
-        type Sums<I, O> = DmTensor<
-            bf16,
-            Chip,
-            DenseClusters<O>,
-            DenseGathered<I, O>,
-            m![{ Slabs<O> }, Batch, { Computed<I, O> } / 4, O % 4],
-        >;
-        type Lanes<I, O> =
-            TrfTensor<bf16, Chip, DenseClusters<O>, DenseSlices<I, O>, m![Batch % 8], Inputs<I>>;
-        let rows = view::relabel::<
-            DmTensorView<_, Chip, DenseClusters<O>, DenseSlices<I, O>, m![Batch, { Inputs<I> }]>,
-            _,
-        >(staged.view());
-        let mut sums: Sums<I, O> = dm();
-        let mut multiply = |device: &mut Device, held: &Self, slab: usize| {
-            for at in 0..live.count::<Eight>() {
-                let lanes = contramap::<Lanes<I, O>, { Transport::Direct(Tu::Sub) }, (), _>(
-                    device,
-                    view::tile::<
-                        m![Batch / 8],
-                        1,
-                        m![
-                            Batch / 8 = 1 # (Batch / 8), Batch % 8, { Inputs<I> }
-                        ],
-                        _,
-                    >(rows.clone(), at),
-                );
-                contract(
-                    &mut *device,
-                    Contract::<
-                        DmTensor<bf16, Chip, DenseClusters<O>, DenseGathered<I, O>, m![1]>,
-                        { Transport::Direct(Tu::Main) },
-                        Nest<
-                            Packets<m![{ Computed<I, O> }, { Inputs<I> } / 16], m![I % 16]>,
-                            Packets<m![{ Computed<I, O> }, { Inputs<I> } / 32], m![I % 32]>,
-                            Packets<Computed<I, O>, m![1]>,
-                            Packets<
-                                Computed<I, O>,
-                                m![Batch % 8],
-                                order::Turned<m![{ Computed<I, O> } / 4, Batch % 8], m![O % 4]>,
-                            >,
-                        >,
-                    >::then(LaneMode::Interleaved, |x| {
-                        x.reduce_slices::<{ ReduceOp::Sum }, _, Computed<I, O>>()
-                    }),
-                    (
-                        held.slab.view(),
-                        &lanes,
-                        view::tile::<
-                            m![Batch / 8],
-                            1,
-                            m![
-                                { Slabs<O> } = 1 #{!} ({ Slabs<O> }),
-                                Batch / 8 = 1 #{!} (Batch / 8),
-                                Batch % 8,
-                                { Computed<I, O> } / 4,
-                                O % 4
-                            ],
-                            _,
-                        >(
-                            view::tile::<
-                                Slabs<O>,
-                                1,
-                                m![
-                                    { Slabs<O> } = 1 #{!} ({ Slabs<O> }),
-                                    Batch,
-                                    { Computed<I, O> } / 4,
-                                    O % 4
-                                ],
-                                _,
-                            >(sums.view_mut(), slab),
-                            at,
-                        ),
-                    ),
-                );
-            }
-        };
-        let weight = self.weight;
-        let mut next = self;
-        #[unroll]
-        for slab in 1..<Slabs<O> as M>::SIZE {
-            let held = next;
-            next = Self::load(device, weight, slab);
-            multiply(device, &held, slab - 1);
-        }
-        multiply(device, &next, const { <Slabs<O> as M>::SIZE - 1 });
-        let mut projected = alloc::<Rows<O>>();
-        for at in 0..live.count::<Eight>() {
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    view::tile::<
-                        m![Batch / 8],
-                        1,
-                        m![
-                            { Slabs<O> },
-                            Batch / 8 = 1 # (Batch / 8),
-                            Batch % 8,
-                            { Computed<I, O> } / 4,
-                            O % 4
-                        ],
-                        _,
-                    >(sums.view(), at),
-                    view::tile::<
-                        m![Batch / 8],
-                        1,
-                        m![
-                            Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, O
-                        ],
-                        _,
-                    >(projected.view_mut(), at),
-                ),
-            );
-        }
-        projected
-    }
-}
+/// A slab of a BF16 weight, the first of which lands before the rows it multiplies are ready.
+type DenseSlab<I, O> = DmTensor<
+    bf16,
+    Chip,
+    DenseClusters<O>,
+    DenseSlices<I, O>,
+    m![{ Computed<I, O> }, { Inputs<I> }],
+>;
 
 // The inputs of an NVFP4 projection that one slice holds, three panels.
 axes![Panels = 384];
@@ -1050,228 +885,12 @@ type Projected<I, O> = DmTensor<bf16, Chip, m![O / (O / 2)], Gathered<I, O>, m![
 type Place<O, Runs, Own> =
     m![{ Runs } = 1 #{!} ({ Runs }), { Own }, O % 672 / 84 = 1 #{!} 8, O % 84];
 
-/// An NVFP4 weight, a tile of which lands before the rows it multiplies are ready: its codes and
-/// their block scales, a panel after another.
-struct Coded<'w, I: AxisName, O: AxisName> {
-    weight: &'w Quantized<I, O>,
-    codes: Sliced<f4e2m1, I, O, m![I % 384 / 128, O % 84, I % 128]>,
-    scales: Sliced<f8e4m3, I, O, m![I % 384 / 128, O % 84, I % 128 / 16]>,
-}
-
-impl<'w, I: AxisName, O: AxisName> Coded<'w, I, O> {
-    #[inline]
-    fn land(device: &mut Device, weight: &'w Quantized<I, O>) -> Self {
-        Self::load(device, weight, 0)
-    }
-
-    /// Issues weight tile `at`.
-    #[inline]
-    fn load(device: &mut Device, weight: &'w Quantized<I, O>, at: usize) -> Self {
-        type Tile<O> = m![O / 672, O % 672 / 84 = 1 # 8, O % 84];
-        let codes = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            view::tile::<m![O % 672 / 84], 1, m![I / 128, { Tile<O> }, I % 128], _>(
-                weight.codes.view(),
-                at,
-            ),
-        );
-        let scales = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            view::tile::<m![O % 672 / 84], 1, m![I / 128, { Tile<O> }, I % 128 / 16], _>(
-                weight.scales.view(),
-                at,
-            ),
-        );
-        Self {
-            weight,
-            codes,
-            scales,
-        }
-    }
-
-    /// The live rows of `staged` through the weight. Eight rows or fewer multiply the codes as they
-    /// stream, and a sum a block takes its scale; more share one restoration of each tile.
-    // A tile takes about 7 us for eight rows streamed, and 14 us restored then 5.2 us for each 32.
-    #[inline]
-    fn project(
-        self,
-        device: &mut Device,
-        live: Live<(), Batch>,
-        staged: &Staged<I, Panels>,
-    ) -> Projected<I, O> {
-        type Lanes<I, O, Time> = TrfTensor<
-            bf16,
-            Chip,
-            m![O / (O / 2)],
-            CodedSlices<I, O>,
-            m![Batch % 8],
-            m![{ Time }, I % 384],
-        >;
-        type Register<I, O, E> = VrfTensor<f32, Chip, m![O / (O / 2)], CodedSlices<I, O>, E>;
-        /// Codes read a flit at a time, output row by output row.
-        type Flits<I, O, const WIDTH: usize> = Packets<
-            m![O % 84, I % 384 / { WIDTH }],
-            m![I % { WIDTH }],
-            m![I % { WIDTH }],
-            m![O % 84, I % 384 / 32],
-            m![I % 32],
-        >;
-        let rows = view::relabel::<
-            DmTensorView<_, Chip, m![O / (O / 2)], CodedSlices<I, O>, m![Batch, I % 384]>,
-            _,
-        >(staged.view());
-        let weight = self.weight;
-        let factor: Register<I, O, m![1 # 8]> = view::relabel(broadcast(device, &weight.extra.0));
-        let hold = |device: &mut Device, tile: &Self| {
-            contramap::<
-                Register<I, O, m![O % 84, I % 384 / 16]>,
-                { Transport::Direct(Tu::Sub) },
-                Packets<
-                    m![O % 84, I % 384 / 128],
-                    m![I / 16 % 8],
-                    m![I / 16 % 8],
-                    m![O % 84, I % 384 / 128],
-                    m![I / 16 % 8],
-                >,
-                _,
-            >(device, tile.scales.view())
-        };
-        let mut projected = alloc::<Projected<I, O>>();
-        let mut next = self;
-        if live.rows() <= 8 {
-            type Sums<I, O> = m![O % 84, I % 384 / 16];
-            let lanes = contramap::<Lanes<I, O, m![1]>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                view::tile::<
-                    m![Batch / 8],
-                    1,
-                    m![
-                        Batch / 8 = 1 # (Batch / 8), Batch % 8, I % 384
-                    ],
-                    _,
-                >(rows, 0),
-            );
-            let mut stream = |device: &mut Device, held: &Self, tile: usize| {
-                let scales = hold(device, held);
-                contract(
-                    device,
-                    Contract::<
-                        DmTensor<bf16, Chip, m![O / (O / 2)], Gathered<I, O>, m![1]>,
-                        { Transport::Direct(Tu::Main) },
-                        Nest<
-                            Looked<bf16, Flits<I, O, 16>>,
-                            Packets<Sums<I, O>, m![I % 16]>,
-                            Packets<Sums<I, O>, m![1]>,
-                            Packets<
-                                Sums<I, O>,
-                                m![Batch % 8],
-                                order::Turned<m![O % 84 / 4, Batch % 8], m![O % 84 % 4]>,
-                            >,
-                        >,
-                    >::then(LaneMode::Interleaved, |x| {
-                        x.plain()
-                            .fours()
-                            .mul(&scales)
-                            .mul1(&factor)
-                            .reduce::<{ ReduceOp::Sum }, I, m![O % 84, Batch % 8 / 4], m![Batch % 8 % 4]>()
-                            .eights()
-                            .reduce_slices::<{ ReduceOp::Sum }, _, m![O % 84]>()
-                    }),
-                    (
-                        held.codes.view(),
-                        &lanes,
-                        Self::place::<m![Batch / 8], m![Batch % 8]>(&mut projected, (tile, 0)),
-                    ),
-                );
-            };
-            #[unroll]
-            for tile in 1..8 {
-                let held = next;
-                next = Self::load(device, weight, tile);
-                stream(device, &held, tile - 1);
-            }
-            stream(device, &next, 7);
-            return projected;
-        }
-        let mut multiply = |device: &mut Device, held: &Self, tile: usize| {
-            let scales = hold(device, held);
-            let restored = map(
-                &mut *device,
-                Map::<Sliced<bf16, I, O, m![O % 84, I % 384]>, Looked<f8e4m3, Flits<I, O, 8>>>::looked(
-                    |x| x.fp(|x| x.mul(&scales)),
-                ),
-                held.codes.view(),
-            );
-            for wave in 0..live.count::<live::Rows<32>>() {
-                let lanes = contramap::<
-                    Lanes<I, O, m![Batch % 32 / 8]>,
-                    { Transport::Direct(Tu::Sub) },
-                    (),
-                    _,
-                >(
-                    device,
-                    view::tile::<
-                        m![Batch / 32],
-                        1,
-                        m![
-                            Batch / 32 = 1 # (Batch / 32), Batch % 32, I % 384
-                        ],
-                        _,
-                    >(rows.clone(), wave),
-                );
-                contract(
-                    &mut *device,
-                    Contract::<
-                        DmTensor<bf16, Chip, m![O / (O / 2)], Gathered<I, O>, m![1]>,
-                        { Transport::Direct(Tu::Main) },
-                        Nest<
-                            Packets<m![O % 84, I % 384 / 16], m![I % 16]>,
-                            Packets<m![O % 84, I % 384 / 32, Batch % 32 / 8], m![I % 32]>,
-                            Packets<m![O % 84, Batch % 32 / 8], m![1]>,
-                            Packets<
-                                m![O % 84, Batch % 32 / 8],
-                                m![Batch % 8],
-                                order::Turned<m![O % 84 / 4, Batch % 32], m![O % 84 % 4]>,
-                            >,
-                        >,
-                    >::then(LaneMode::Interleaved, |x| {
-                        x.plain()
-                            .fp(|x| x.mul(&factor))
-                            .reduce_slices::<{ ReduceOp::Sum }, _, m![O % 84, Batch % 32 / 8]>()
-                    }),
-                    (
-                        restored.view(),
-                        &lanes,
-                        Self::place::<m![Batch / 32], m![Batch % 32]>(&mut projected, (tile, wave)),
-                    ),
-                );
-            }
-        };
-        #[unroll]
-        for tile in 1..8 {
-            let held = next;
-            next = Self::load(device, weight, tile);
-            multiply(device, &held, tile - 1);
-        }
-        multiply(device, &next, 7);
-        projected
-    }
-
-    /// Where tile `.0` of rows `Own`, run `.1` of `Runs`, goes among the outputs.
-    #[inline]
-    fn place<'o, Runs: M + Count, Own: M>(
-        projected: &'o mut Projected<I, O>,
-        (tile, run): (usize, usize),
-    ) -> DmTensorViewMut<'o, bf16, Chip, m![O / (O / 2)], Gathered<I, O>, Place<O, Runs, Own>> {
-        view::tile::<m![O % 672 / 84], 1, _, _>(
-            view::tile::<Runs, 1, m![{ Runs } = 1 #{!} ({ Runs }), { Own }, O % 672], _>(
-                projected.view_mut(),
-                run,
-            ),
-            tile,
-        )
-    }
-}
+/// A tile of an NVFP4 weight, the first of which lands before the rows it multiplies are ready: its
+/// codes and their block scales, a panel after another.
+type CodedTile<I, O> = (
+    Sliced<f4e2m1, I, O, m![I % 384 / 128, O % 84, I % 128]>,
+    Sliced<f8e4m3, I, O, m![I % 384 / 128, O % 84, I % 128 / 16]>,
+);
 
 /// The outputs of a slice whose FP32 values for eight rows fit the registers: a third, 7 KiB of them.
 #[derive(Clone, Debug)]
@@ -1363,7 +982,7 @@ impl SlidingLayer {
         device: &mut Device,
         live: Live<(), Batch>,
         hidden: Spread<Hidden>,
-        context: &Context<'_, SlidingPass, sliding::Head, sliding::Windows>,
+        (turns, reads): (&Turns<sliding::Head>, &Reads<sliding::Windows, SlidingPass>),
         cache: &mut Blocks<sliding::Heads, sliding::Head>,
     ) -> Spread<Hidden> {
         let Projection {
@@ -1371,14 +990,14 @@ impl SlidingLayer {
             k_proj: key,
             v_proj: value,
         } = &self.layer.self_attn.qkv.projection;
-        let first = Dense::land(device, &query.heads.projection);
+        let first = load(device, &query.heads.projection, 0);
         let rows = normed(device, live, &self.layer.input_layernorm, &hidden);
         let staged = stage(device, live, &rows);
-        let second = Dense::land(device, &key.heads.projection);
-        let queries = first.project(device, live, &staged);
-        let third = Dense::land(device, &value.heads.projection);
-        let keys = second.project(device, live, &staged);
-        let values = third.project(device, live, &staged);
+        let second = load(device, &key.heads.projection, 0);
+        let queries = project(device, live, (&query.heads.projection, first), &staged);
+        let third = load(device, &value.heads.projection, 0);
+        let keys = project(device, live, (&key.heads.projection, second), &staged);
+        let values = project(device, live, (&value.heads.projection, third), &staged);
         let (mut asked, mut kept) = (
             alloc::<Stored<_, _>>(),
             (alloc::<Stored<_, _>>(), alloc::<Stored<_, _>>()),
@@ -1386,23 +1005,23 @@ impl SlidingLayer {
         for wave in 0..live.count::<Sixteen>() {
             let heads = whole(device, &queries, wave);
             let heads = normalize(device, &heads, &query.norm);
-            let heads = turn(device, heads, &context.turns, wave);
+            let heads = turn(device, heads, turns, wave);
             place::<Queries, _>(device, &heads, &mut asked, wave);
             let heads = whole(device, &keys, wave);
             let heads = normalize(device, &heads, &key.norm);
-            let heads = turn(device, heads, &context.turns, wave);
+            let heads = turn(device, heads, turns, wave);
             place::<sliding::Heads, _>(device, &heads, &mut kept.0, wave);
             let heads = whole(device, &values, wave);
             let heads = normalize_unit(device, &heads);
             place::<sliding::Heads, _>(device, &heads, &mut kept.1, wave);
         }
-        attend_and_feed::<_, _, _, _, _, sliding::Groups, _, _, _, _>(
+        attend_and_feed::<_, _, _, _, _, sliding::Groups, _, _, _>(
             device,
             live,
             self,
             hidden,
             (asked, kept),
-            context,
+            reads,
             cache,
         )
     }
@@ -1416,7 +1035,7 @@ impl FullLayer {
         device: &mut Device,
         live: Live<(), Batch>,
         hidden: Spread<Hidden>,
-        context: &Context<'_, FullPass, full::Rotated, full::Windows>,
+        (turns, reads): (&Turns<full::Rotated>, &Reads<full::Windows, FullPass>),
         cache: &mut Blocks<full::Heads, full::Head>,
     ) -> Spread<Hidden> {
         let Projection {
@@ -1424,12 +1043,12 @@ impl FullLayer {
             k_proj: key,
             v_proj: ByKey(_),
         } = &self.layer.self_attn.qkv.projection;
-        let first = Dense::land(device, &query.heads.projection);
+        let first = load(device, &query.heads.projection, 0);
         let rows = normed(device, live, &self.layer.input_layernorm, &hidden);
         let staged = stage(device, live, &rows);
-        let second = Dense::land(device, &key.heads.projection);
-        let queries = first.project(device, live, &staged);
-        let keys = second.project(device, live, &staged);
+        let second = load(device, &key.heads.projection, 0);
+        let queries = project(device, live, (&query.heads.projection, first), &staged);
+        let keys = project(device, live, (&key.heads.projection, second), &staged);
         let (mut asked, mut kept) = (
             alloc::<Stored<_, _>>(),
             (alloc::<Stored<_, _>>(), alloc::<Stored<_, _>>()),
@@ -1437,22 +1056,22 @@ impl FullLayer {
         for wave in 0..live.count::<Sixteen>() {
             let heads = whole(device, &queries, wave);
             let heads = normalize(device, &heads, &query.norm);
-            let heads = turn(device, heads, &context.turns, wave);
+            let heads = turn(device, heads, turns, wave);
             place::<Queries, _>(device, &heads, &mut asked, wave);
             let heads = whole(device, &keys, wave);
             let turned = normalize(device, &heads, &key.norm);
-            let turned = turn(device, turned, &context.turns, wave);
+            let turned = turn(device, turned, turns, wave);
             place::<full::Heads, _>(device, &turned, &mut kept.0, wave);
             let heads = normalize_unit(device, &heads);
             place::<full::Heads, _>(device, &heads, &mut kept.1, wave);
         }
-        attend_and_feed::<_, _, _, _, _, full::Groups, _, _, _, _>(
+        attend_and_feed::<_, _, _, _, _, full::Groups, _, _, _>(
             device,
             live,
             self,
             hidden,
             (asked, kept),
-            context,
+            reads,
             cache,
         )
     }
@@ -1461,7 +1080,7 @@ impl FullLayer {
 /// The rows of a layer from its heads on: every live row's key and value stored before any row
 /// attends, then the two branches added to their residuals.
 #[inline]
-fn attend_and_feed<Qkv, Position, Attend, Width, KvHeads, Groups, Head, P, Rotated, Windows>(
+fn attend_and_feed<Qkv, Position, Attend, Width, KvHeads, Groups, Head, P, Windows>(
     device: &mut Device,
     live: Live<(), Batch>,
     ScaledLayer {
@@ -1473,7 +1092,7 @@ fn attend_and_feed<Qkv, Position, Attend, Width, KvHeads, Groups, Head, P, Rotat
         Stored<Queries, Head>,
         (Stored<KvHeads, Head>, Stored<KvHeads, Head>),
     ),
-    context: &Context<'_, P, Rotated, Windows>,
+    reads: &Reads<Windows, P>,
     cache: &mut Blocks<KvHeads, Head>,
 ) -> Spread<Hidden>
 where
@@ -1482,20 +1101,20 @@ where
     Groups: AxisName,
     Head: AxisName,
     P: AxisName,
-    Rotated: AxisName,
     Windows: AxisName,
 {
     const {
         assert!(KvHeads::SIZE * Groups::SIZE == Queries::SIZE);
         assert!(Queries::SIZE * Head::SIZE == Width::SIZE)
     };
-    let output = Dense::land(device, &layer.self_attn.o_proj);
-    context.store(device, live, cache, (&keys, &values));
+    let output = &layer.self_attn.o_proj;
+    let first = load(device, output, 0);
+    reads.store(device, live, cache, (&keys, &values));
     let queries: HbmTensor<bf16, Chip, m![Batch, KvHeads, Groups, Head]> = view::relabel(queries);
-    let attended = context.attend(device, live, &queries, cache);
+    let attended = reads.attend(device, live, &queries, cache);
     let attended: Rows<Width> = view::relabel(attended);
     let staged = stage(device, live, &attended);
-    let branch = output.project(device, live, &staged);
+    let branch = project(device, live, (output, first), &staged);
     let rows = spread(device, live, &branch);
     let branch = layer.post_attention_layernorm.forward(&mut *device, &rows);
     // Both are streamed: 64 rows of a slice's features fill its registers.
@@ -1507,15 +1126,17 @@ where
         (hidden.view(), branch.view()),
     );
 
-    let gate = Coded::land(device, &layer.mlp.gate_proj);
+    let gate = &layer.mlp.gate_proj;
+    let first = load_coded(device, gate, 0);
     let normed = (layer.pre_feedforward_layernorm).forward(&mut *device, &hidden);
-    let rows = quantize::<Batch, _, _, _>(device, live, &normed, &gate.weight.extra.1);
+    let rows = quantize::<Batch, _, _, _>(device, live, &normed, &gate.extra.1);
     let rows: Rows<Hidden> = Store.forward(&mut *device, (&rows, live));
     let staged = stage(device, live, &rows);
-    let gated = gate.project(device, live, &staged);
-    let up = Coded::land(device, &layer.mlp.up_proj);
+    let gated = project_coded(device, live, (gate, first), &staged);
+    let up = &layer.mlp.up_proj;
+    let first = load_coded(device, up, 0);
     let gated = Held::gelu(device, live, &gated);
-    let raised = up.project(device, live, &staged);
+    let raised = project_coded(device, live, (up, first), &staged);
     let product = {
         type Eights = m![Batch / 8 = 1 # (Batch / 8), Batch % 8, { Outputs }];
         type Place = m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, { Outputs }];
@@ -1536,11 +1157,12 @@ where
         }
         product
     };
-    let down = Coded::land(device, &layer.mlp.down_proj);
-    let rows = quantize::<Eight, _, _, _>(device, live, &product, &down.weight.extra.1);
+    let down = &layer.mlp.down_proj;
+    let first = load_coded(device, down, 0);
+    let rows = quantize::<Eight, _, _, _>(device, live, &product, &down.extra.1);
     let rows = unstage::<Hidden, Intermediate>(device, live, &rows);
     let staged = stage(device, live, &rows);
-    let branch = down.project(device, live, &staged);
+    let branch = project_coded(device, live, (down, first), &staged);
     let branch = unstage::<Intermediate, Hidden>(device, live, &branch);
     let branch = spread(device, live, &branch);
     let branch = layer
@@ -1581,6 +1203,356 @@ where
         );
     }
     sum
+}
+
+/// Issues slab `at` of `weight`.
+#[inline]
+fn load<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    weight: &Project<I, O>,
+    at: usize,
+) -> DenseSlab<I, O> {
+    contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+        device,
+        view::tile::<Slabs<O>, 1, m![O % ({ Symbol<Slab<O>> }) # O, I], _>(
+            weight.weight.tensor.view(),
+            at,
+        ),
+    )
+}
+
+/// The live rows of `staged` through `weight`, whose first slab is `next`, stored.
+#[inline]
+fn project<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    (weight, mut next): (&Project<I, O>, DenseSlab<I, O>),
+    staged: &Staged<I, DenseInputs<I>>,
+) -> Rows<O> {
+    type DenseGathered<I, O> = m![{ DenseBlocks<I, O> }, 1 # (I / ({ Symbol<DenseInputs<I>> }))];
+    type Sums<I, O> = DmTensor<
+        bf16,
+        Chip,
+        DenseClusters<O>,
+        DenseGathered<I, O>,
+        m![{ Slabs<O> }, Batch, { Computed<I, O> } / 4, O % 4],
+    >;
+    type Lanes<I, O> =
+        TrfTensor<bf16, Chip, DenseClusters<O>, DenseSlices<I, O>, m![Batch % 8], Inputs<I>>;
+    let rows = view::relabel::<
+        DmTensorView<_, Chip, DenseClusters<O>, DenseSlices<I, O>, m![Batch, { Inputs<I> }]>,
+        _,
+    >(staged.view());
+    let mut sums: Sums<I, O> = dm();
+    let mut multiply = |device: &mut Device, held: &DenseSlab<I, O>, slab: usize| {
+        for at in 0..live.count::<Eight>() {
+            let lanes = contramap::<Lanes<I, O>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                view::tile::<
+                    m![Batch / 8],
+                    1,
+                    m![
+                        Batch / 8 = 1 # (Batch / 8), Batch % 8, { Inputs<I> }
+                    ],
+                    _,
+                >(rows.clone(), at),
+            );
+            contract(
+                &mut *device,
+                Contract::<
+                    DmTensor<bf16, Chip, DenseClusters<O>, DenseGathered<I, O>, m![1]>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Packets<m![{ Computed<I, O> }, { Inputs<I> } / 16], m![I % 16]>,
+                        Packets<m![{ Computed<I, O> }, { Inputs<I> } / 32], m![I % 32]>,
+                        Packets<Computed<I, O>, m![1]>,
+                        Packets<
+                            Computed<I, O>,
+                            m![Batch % 8],
+                            order::Turned<m![{ Computed<I, O> } / 4, Batch % 8], m![O % 4]>,
+                        >,
+                    >,
+                >::then(LaneMode::Interleaved, |x| {
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, Computed<I, O>>()
+                }),
+                (
+                    held.view(),
+                    &lanes,
+                    view::tile::<
+                        m![Batch / 8],
+                        1,
+                        m![
+                            { Slabs<O> } = 1 #{!} ({ Slabs<O> }),
+                            Batch / 8 = 1 #{!} (Batch / 8),
+                            Batch % 8,
+                            { Computed<I, O> } / 4,
+                            O % 4
+                        ],
+                        _,
+                    >(
+                        view::tile::<
+                            Slabs<O>,
+                            1,
+                            m![
+                                { Slabs<O> } = 1 #{!} ({ Slabs<O> }),
+                                Batch,
+                                { Computed<I, O> } / 4,
+                                O % 4
+                            ],
+                            _,
+                        >(sums.view_mut(), slab),
+                        at,
+                    ),
+                ),
+            );
+        }
+    };
+    #[unroll]
+    for slab in 1..<Slabs<O> as M>::SIZE {
+        let held = next;
+        next = load(device, weight, slab);
+        multiply(device, &held, slab - 1);
+    }
+    multiply(device, &next, const { <Slabs<O> as M>::SIZE - 1 });
+    let mut projected = alloc::<Rows<O>>();
+    for at in 0..live.count::<Eight>() {
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                view::tile::<
+                    m![Batch / 8],
+                    1,
+                    m![
+                        { Slabs<O> },
+                        Batch / 8 = 1 # (Batch / 8),
+                        Batch % 8,
+                        { Computed<I, O> } / 4,
+                        O % 4
+                    ],
+                    _,
+                >(sums.view(), at),
+                view::tile::<
+                    m![Batch / 8],
+                    1,
+                    m![
+                        Batch / 8 = 1 #{!} (Batch / 8), Batch % 8, O
+                    ],
+                    _,
+                >(projected.view_mut(), at),
+            ),
+        );
+    }
+    projected
+}
+
+/// Issues weight tile `at`.
+#[inline]
+fn load_coded<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    weight: &Quantized<I, O>,
+    at: usize,
+) -> CodedTile<I, O> {
+    type Tile<O> = m![O / 672, O % 672 / 84 = 1 # 8, O % 84];
+    let codes = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+        device,
+        view::tile::<m![O % 672 / 84], 1, m![I / 128, { Tile<O> }, I % 128], _>(
+            weight.codes.view(),
+            at,
+        ),
+    );
+    let scales = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+        device,
+        view::tile::<m![O % 672 / 84], 1, m![I / 128, { Tile<O> }, I % 128 / 16], _>(
+            weight.scales.view(),
+            at,
+        ),
+    );
+    (codes, scales)
+}
+
+/// The live rows of `staged` through `weight`, whose first tile is `next`. Eight rows or fewer
+/// multiply the codes as they stream, and a sum a block takes its scale; more share one restoration
+/// of each tile.
+// A tile takes about 7 us for eight rows streamed, and 14 us restored then 5.2 us for each 32.
+#[inline]
+fn project_coded<I: AxisName, O: AxisName>(
+    device: &mut Device,
+    live: Live<(), Batch>,
+    (weight, mut next): (&Quantized<I, O>, CodedTile<I, O>),
+    staged: &Staged<I, Panels>,
+) -> Projected<I, O> {
+    type Lanes<I, O, Time> = TrfTensor<
+        bf16,
+        Chip,
+        m![O / (O / 2)],
+        CodedSlices<I, O>,
+        m![Batch % 8],
+        m![{ Time }, I % 384],
+    >;
+    type Register<I, O, E> = VrfTensor<f32, Chip, m![O / (O / 2)], CodedSlices<I, O>, E>;
+    /// Codes read a flit at a time, output row by output row.
+    type Flits<I, O, const WIDTH: usize> = Packets<
+        m![O % 84, I % 384 / { WIDTH }],
+        m![I % { WIDTH }],
+        m![I % { WIDTH }],
+        m![O % 84, I % 384 / 32],
+        m![I % 32],
+    >;
+    let rows = view::relabel::<
+        DmTensorView<_, Chip, m![O / (O / 2)], CodedSlices<I, O>, m![Batch, I % 384]>,
+        _,
+    >(staged.view());
+    let factor: Register<I, O, m![1 # 8]> = view::relabel(broadcast(device, &weight.extra.0));
+    let hold = |device: &mut Device, scales: &Sliced<f8e4m3, I, O, _>| {
+        contramap::<
+            Register<I, O, m![O % 84, I % 384 / 16]>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![O % 84, I % 384 / 128],
+                m![I / 16 % 8],
+                m![I / 16 % 8],
+                m![O % 84, I % 384 / 128],
+                m![I / 16 % 8],
+            >,
+            _,
+        >(device, scales.view())
+    };
+    let mut projected = alloc::<Projected<I, O>>();
+    if live.rows() <= 8 {
+        type Sums<I, O> = m![O % 84, I % 384 / 16];
+        let lanes = contramap::<Lanes<I, O, m![1]>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            view::tile::<
+                m![Batch / 8],
+                1,
+                m![
+                    Batch / 8 = 1 # (Batch / 8), Batch % 8, I % 384
+                ],
+                _,
+            >(rows, 0),
+        );
+        let mut stream = |device: &mut Device, (codes, scales): &CodedTile<I, O>, tile: usize| {
+            let scales = hold(device, scales);
+            contract(
+                device,
+                Contract::<
+                    DmTensor<bf16, Chip, m![O / (O / 2)], Gathered<I, O>, m![1]>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Looked<bf16, Flits<I, O, 16>>,
+                        Packets<Sums<I, O>, m![I % 16]>,
+                        Packets<Sums<I, O>, m![1]>,
+                        Packets<
+                            Sums<I, O>,
+                            m![Batch % 8],
+                            order::Turned<m![O % 84 / 4, Batch % 8], m![O % 84 % 4]>,
+                        >,
+                    >,
+                >::then(LaneMode::Interleaved, |x| {
+                    x.plain()
+                        .fours()
+                        .mul(&scales)
+                        .mul1(&factor)
+                        .reduce::<{ ReduceOp::Sum }, I, m![O % 84, Batch % 8 / 4], m![Batch % 8 % 4]>()
+                        .eights()
+                        .reduce_slices::<{ ReduceOp::Sum }, _, m![O % 84]>()
+                }),
+                (
+                    codes.view(),
+                    &lanes,
+                    place_coded::<I, O, m![Batch / 8], m![Batch % 8]>(&mut projected, (tile, 0)),
+                ),
+            );
+        };
+        #[unroll]
+        for tile in 1..8 {
+            let held = next;
+            next = load_coded(device, weight, tile);
+            stream(device, &held, tile - 1);
+        }
+        stream(device, &next, 7);
+        return projected;
+    }
+    let mut multiply = |device: &mut Device, (codes, scales): &CodedTile<I, O>, tile: usize| {
+        let scales = hold(device, scales);
+        let restored = map(
+            &mut *device,
+            Map::<Sliced<bf16, I, O, m![O % 84, I % 384]>, Looked<f8e4m3, Flits<I, O, 8>>>::looked(
+                |x| x.fp(|x| x.mul(&scales)),
+            ),
+            codes.view(),
+        );
+        for wave in 0..live.count::<live::Rows<32>>() {
+            let lanes = contramap::<
+                Lanes<I, O, m![Batch % 32 / 8]>,
+                { Transport::Direct(Tu::Sub) },
+                (),
+                _,
+            >(
+                device,
+                view::tile::<
+                    m![Batch / 32],
+                    1,
+                    m![
+                        Batch / 32 = 1 # (Batch / 32), Batch % 32, I % 384
+                    ],
+                    _,
+                >(rows.clone(), wave),
+            );
+            contract(
+                &mut *device,
+                Contract::<
+                    DmTensor<bf16, Chip, m![O / (O / 2)], Gathered<I, O>, m![1]>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Packets<m![O % 84, I % 384 / 16], m![I % 16]>,
+                        Packets<m![O % 84, I % 384 / 32, Batch % 32 / 8], m![I % 32]>,
+                        Packets<m![O % 84, Batch % 32 / 8], m![1]>,
+                        Packets<
+                            m![O % 84, Batch % 32 / 8],
+                            m![Batch % 8],
+                            order::Turned<m![O % 84 / 4, Batch % 32], m![O % 84 % 4]>,
+                        >,
+                    >,
+                >::then(LaneMode::Interleaved, |x| {
+                    x.plain()
+                        .fp(|x| x.mul(&factor))
+                        .reduce_slices::<{ ReduceOp::Sum }, _, m![O % 84, Batch % 32 / 8]>()
+                }),
+                (
+                    restored.view(),
+                    &lanes,
+                    place_coded::<I, O, m![Batch / 32], m![Batch % 32]>(
+                        &mut projected,
+                        (tile, wave),
+                    ),
+                ),
+            );
+        }
+    };
+    #[unroll]
+    for tile in 1..8 {
+        let held = next;
+        next = load_coded(device, weight, tile);
+        multiply(device, &held, tile - 1);
+    }
+    multiply(device, &next, 7);
+    projected
+}
+
+/// Where tile `.0` of rows `Own`, run `.1` of `Runs`, goes among the outputs.
+#[inline]
+fn place_coded<I: AxisName, O: AxisName, Runs: M + Count, Own: M>(
+    projected: &mut Projected<I, O>,
+    (tile, run): (usize, usize),
+) -> DmTensorViewMut<'_, bf16, Chip, m![O / (O / 2)], Gathered<I, O>, Place<O, Runs, Own>> {
+    view::tile::<m![O % 672 / 84], 1, _, _>(
+        view::tile::<Runs, 1, m![{ Runs } = 1 #{!} ({ Runs }), { Own }, O % 672], _>(
+            projected.view_mut(),
+            run,
+        ),
+        tile,
+    )
 }
 
 /// The live rows in the feature slices, eight a transfer.

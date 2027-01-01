@@ -172,7 +172,7 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
         contramap::<_, { Transport::Tdma }, (), _>(device, (steps, time.view_mut()));
         let video = self.video_patch_proj.forward(device, video);
         let audio = self.audio_patch_proj.forward(device, audio);
-        let hidden = rows.read().join(device, (text, &audio, &video));
+        let hidden = rows.join(device, (text, &audio, &video));
         (hidden, time)
     }
 }
@@ -195,9 +195,9 @@ impl<'i, 'e, R: AxisName, T: AxisName, A: AxisName, V: AxisName>
             &'e RowInputs<R, T, A, V, Chips>,
         ),
     ) -> Self::Output {
-        let layout = rows.read();
-        let video = layout.extract::<2, V, _, _>(device, hidden);
-        let audio = layout.extract::<1, A, _, _>(device, hidden);
+        let copies = rows.read();
+        let video = rows.extract::<2, V, _>(device, &copies, hidden);
+        let audio = rows.extract::<1, A, _>(device, &copies, hidden);
         let heads = &self.0;
         let video = heads.video.forward(device, (&video, time));
         let audio = heads.audio.forward(device, (&audio, time));
