@@ -7,8 +7,10 @@ is licensed under Apache-2.0; third-party components keep their own terms.
 CI audits the repository's Rust dependency graph, direct Python declarations, and plugin wheel
 profiles; exact profile coverage and limits are described below. The plugin wheels do not declare
 vLLM or SGLang; separately installed framework releases and their transitive runtime dependencies
-are outside this repository's dependency audit. A release bundle that includes either framework
-must run a separate composed-release SBOM and license review. The plugin profiles'
+are outside this repository's dependency audit. The framework install profiles in the installation
+guide keep that boundary explicit while still testing each plugin with its supported framework
+version and target. A release bundle that includes either framework must run a separate
+composed-release SBOM and license review. The plugin profiles'
 combined observed license union includes Apache-2.0 (the
 Python aggregate includes
 `Apache-2.0 WITH LLVM-exception`), BSD-2-Clause, BSD-3-Clause (including BSD-3-Clause-Open-MPI),
@@ -46,14 +48,24 @@ versions, subject to upstream extra constraints. It checks the plugin test extra
 3.11 development profile. Source-only direct dependencies are resolved from pinned sdist metadata
 and their declared license files without running package build hooks. The matrix does not install
 separately distributed framework releases; audit their transitive dependencies in a
-composed-release SBOM whenever a release bundle includes them. A finite scanner covers selected
-native or embedded components in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache
-TVM FFI; it does not discover native components in arbitrary Python wheels. PyTorch receives an
-aggregate SPDX expression check and an exact check of its SLEEF BSL-1.0 license text, not a
-component-level native inventory. CI
-also inventories npm packages bundled by the development-only `basedpyright` tool. The engine wheel
-retains a generated Rust license inventory, and Python wheels retain the repository `LICENSE` and
-`NOTICE`.
+composed-release SBOM whenever a release bundle includes them.
+
+The Python audit checks wheel metadata and selected embedded components because package metadata
+alone does not establish the license of native or bundled files. Exact Python clarifications bind
+the reviewed expression to a package release and artifact digest; a changed artifact must be
+reviewed again. A finite scanner covers selected native or embedded components in NumPy, SciPy,
+SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache TVM FFI; it does not discover native components
+in arbitrary Python wheels. PyTorch receives an aggregate SPDX expression check and an exact check
+of its SLEEF BSL-1.0 license text, not a component-level native inventory. CI also inventories npm
+packages bundled by the development-only `basedpyright` tool. Standard Cargo tools remain the
+Rust policy and inventory sources: Cargo Deny checks the dependency license policy, and Cargo About
+generates the Rust license texts.
+
+The generated Rust inventory is checked in because Maturin packages the declared
+`license-files` from the source tree, including for direct source-checkout builds. Replacing it
+with a release-only generation step would require an additional pre-build mechanism for every
+wheel build path. CI regenerates the inventory from the locked graph and verifies that the checked
+in file matches; Python wheels retain that inventory and the repository `LICENSE` and `NOTICE`.
 
 `deny.toml` is the shared license allowlist and Cargo Deny policy. Rust crate clarifications use
 Cargo Deny's schema there; `python-license-clarifications.toml` records exact Python releases and
