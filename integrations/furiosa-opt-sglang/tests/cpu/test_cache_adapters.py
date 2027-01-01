@@ -1222,6 +1222,12 @@ def test_nixl_uses_page_descriptors_and_holds_leases_to_completion(monkeypatch) 
             return Access()
 
     class HostBufferPool:
+        def __len__(self):
+            return 2
+
+        def region(self, index):
+            return [(0x1000, 16), (0x2000, 16)][index]
+
         def regions(self):
             return [(0x1000, 16), (0x2000, 16)]
 
