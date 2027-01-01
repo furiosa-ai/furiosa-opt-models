@@ -6,3 +6,4 @@
 pub(crate) mod device;
 pub(crate) mod gemma4;
 pub(crate) mod qwen3;
+pub(crate) mod text;

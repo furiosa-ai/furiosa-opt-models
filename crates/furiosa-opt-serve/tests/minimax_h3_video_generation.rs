@@ -67,8 +67,8 @@ fn checkpoint_guard_requires_the_pinned_hf_snapshot_ancestor() {
     .is_err());
 }
 
-fn config() -> EngineConfig {
-    let checkpoint = checkpoint_path().to_string_lossy().into_owned();
+fn config(checkpoint: &Path) -> EngineConfig {
+    let checkpoint = checkpoint.to_string_lossy().into_owned();
     serde_json::from_value(serde_json::json!({
         "models": [{
             "alias": "h3",
@@ -86,15 +86,20 @@ fn config() -> EngineConfig {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires FURIOSA_H3_CHECKPOINT and four available NPU chips"]
 async fn minimax_h3_serves_fixed_mp4_video_audio() {
-    let engine = common::device::build(config())
+    let checkpoint = checkpoint_path();
+    let engine = common::device::build(config(&checkpoint))
         .await
         .expect("the pinned H3 video pipeline loads");
 
-    let input = VideoGenerationInput::new(
-        "A red bird flies above a green garden at sunrise".into(),
-        Some(424_242),
-    )
-    .expect("the fixed-profile H3 prompt is valid");
+    let checkpoint = checkpoint.to_string_lossy().into_owned();
+    let processor = common::text::processor(&checkpoint, None).await;
+    let prompt_tokens = common::text::tokenize(
+        &processor,
+        "A red bird flies above a green garden at sunrise",
+        2048,
+    );
+    let input = VideoGenerationInput::new(prompt_tokens, Some(424_242))
+        .expect("the fixed-profile H3 prompt is valid");
     let request = ServiceRequest::new("h3", input).expect("the H3 alias is valid");
     let cancel = CancellationToken::new();
     let response = engine
