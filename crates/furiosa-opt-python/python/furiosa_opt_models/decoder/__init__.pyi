@@ -216,7 +216,7 @@ class Sequence:
     @property
     def past(self) -> builtins.int:
         r"""
-        Positions the sequence already holds in the caches.
+        Positions already committed to the caches before this call.
         """
     @property
     def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Table]:
@@ -255,9 +255,9 @@ class Sequence:
         adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
     ) -> Sequence:
         r"""
-        Append `len` tokens after `past` positions committed before this call, on the entries
-        `cache` names, a `Table` for each cache. `position` follows the cached ones, `mask` is
-        causal and `keep` the last row unless given.
+        Append `len` tokens after the `past` positions committed before this call, on the entries
+        `cache` names, a `Table` for each cache of the call. `position` follows the cached ones,
+        `mask` is causal and `keep` the last row unless given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.
