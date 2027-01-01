@@ -17,13 +17,14 @@ use super::{
 };
 use crate::functional::attention::geometry::{self, QueryGroups};
 use crate::functional::attention::table::BlockIndex;
+use crate::functional::elementwise::mul;
 use crate::functional::normalization::{self, FeatureSlices};
-use crate::functional::rotary::{Rotation, rotate};
 use crate::models::decoder::Input;
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotation;
 use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::hardware::engine::{SLICES, VRF};
 use crate::primitives::order::{Argument, Lanes as _, Packets, Turned};
@@ -799,8 +800,8 @@ fn layer<Position, Windows: AxisName>(
     let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
     let (queries, keys) = match rotation {
         Some(rotation) => (
-            rotate(device, (&queries, rotation)),
-            rotate(device, (&keys, rotation)),
+            mul(device, (&queries, rotation.halves())),
+            mul(device, (&keys, rotation.halves())),
         ),
         None => (queries, keys),
     };

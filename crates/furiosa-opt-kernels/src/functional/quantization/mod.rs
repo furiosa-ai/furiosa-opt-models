@@ -1,10 +1,9 @@
 //! FP8 codes and their FP32 scales: a row's largest magnitude, the scale that takes it to the largest
 //! finite code, and the codes under it.
 
-use crate::functional::On;
 use crate::primitives::order::{Dense, Lanes, Packets};
 use crate::primitives::reduce::Along;
-use crate::primitives::{Command, Contramap, Map, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Command, Contramap, Map, Reduce, Transport, Unit, contramap, map, reduce};
 use crate::tensor::layout::{AxisFactor, FetchWidth, same_mapping};
 use crate::tensor::quantization::{Quantization, Scaled};
 use crate::tensor::{prelude::*, scalar::Finite, view};
@@ -38,7 +37,7 @@ impl<const T: Tu, X, C, S, ScaleS, Lead, K>
             Dm<f32, X, C, ScaleS, Lead>,
             { Quantization::Fp8Channel },
         >,
-    > for On<T, &Dm<bf16, X, C, S, Pair<Lead, K>>>
+    > for (Unit<T>, &Dm<bf16, X, C, S, Pair<Lead, K>>)
 where
     Device: AsMut<TuContext<T>>,
     X: M + 'static,
@@ -59,7 +58,7 @@ where
         Dm<f32, X, C, ScaleS, Lead>,
         { Quantization::Fp8Channel },
     > {
-        let On(rows) = self;
+        let (_, rows) = self;
         const {
             assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
             assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
@@ -139,7 +138,7 @@ where
         Dm<f32, X, C, ScaleS, Lead>,
         { Quantization::Fp8Channel },
     > {
-        On::<{ Tu::Main }, _>(self).execute(device)
+        (Unit::<{ Tu::Main }>, self).execute(device)
     }
 }
 

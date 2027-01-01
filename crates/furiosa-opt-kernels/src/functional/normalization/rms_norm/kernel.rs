@@ -1,11 +1,10 @@
 //! A norm of rows in data memory on either unit: a row whole in its slice, or in parts across slices.
 
-use crate::functional::On;
 use crate::functional::normalization::RmsNorm;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, SliceReduce};
-use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, Unit, contramap, map, reduce};
 use crate::tensor::scalar::{F32, Readable};
 use crate::tensor::{Parameter, dm, layout::Flat, prelude::*, view};
 use core::borrow::Borrow;
@@ -45,14 +44,14 @@ type RowSquares<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
 
 /// Each row over its root mean square, times `gain`, every row whole in a slice beside the whole gain.
 impl<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows> RmsNorm
-    for On<
-        T,
+    for (
+        Unit<T>,
         (
             &Wholes<X, C, S, Rows, Width>,
             &DmTensor<bf16, X, C, S, m![Width]>,
             F32<EPSILON>,
         ),
-    >
+    )
 where
     Device: AsMut<TuContext<T>>,
     Width: AxisName,
@@ -65,7 +64,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        let On((rows, gain, _)) = self;
+        let (_, (rows, gain, _)) = self;
         let squares = reduce(
             device,
             Reduce::<
@@ -116,21 +115,21 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        On::<{ Tu::Main }, _>(self).execute(device)
+        (Unit::<{ Tu::Main }>, self).execute(device)
     }
 }
 
 /// Each row over its root mean square, times `gain`, on `UNIT`: a `Part` of every row lies in each
 /// slice, with that part of the gain in as many clusters.
 impl<const UNIT: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> RmsNorm
-    for On<
-        UNIT,
+    for (
+        Unit<UNIT>,
         (
             &Parts<D, X, C, S, Rows, Width, Part>,
             &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
             F32<EPSILON>,
         ),
-    >
+    )
 where
     Device: AsMut<TuContext<UNIT>>,
     D: Readable,
@@ -146,7 +145,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        let On((rows, gain, _)) = self;
+        let (_, (rows, gain, _)) = self;
         const {
             assert!(
                 C::SIZE == GC::SIZE,
@@ -187,7 +186,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        On::<{ Tu::Main }, _>(self).execute(device)
+        (Unit::<{ Tu::Main }>, self).execute(device)
     }
 }
 

@@ -28,6 +28,10 @@ pub enum Transport {
     Pdma,
 }
 
+/// The Tensor Unit `T`, before the operands of a function that runs on it.
+#[derive(Clone, Copy, Debug)]
+pub struct Unit<const T: Tu>;
+
 /// The first `.0` positions of `Row`, a number known at run time.
 #[derive(Clone, Copy, Debug)]
 pub struct Prefix<Row>(pub usize, PhantomData<fn() -> Row>);

@@ -25,14 +25,12 @@ use super::{
     Input, Launch, LayerCache, LayerWork, Model, Norm, Operands, Outcome, RotHbm, SCALE, Scores,
     Stack, State, Values, WeightScaled, normalize, run_body,
 };
-use crate::functional::On;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::full::head::Scale;
-use crate::functional::elementwise::add;
+use crate::functional::elementwise::{add, mul};
 use crate::functional::linear::nvfp4::tiled;
 use crate::functional::normalization::rms_norm;
 use crate::functional::quantization::quantize;
-use crate::functional::rotary::rotate;
 use crate::models::decoder::{
     self, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Rank, Ranks,
     Reach,
@@ -52,7 +50,7 @@ use crate::primitives::order::{self, Lanes, Looked, Packets, Turned};
 use crate::primitives::reduce::{Along, Slices};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Command, Contract, Contramap, Map, Reduce, Transport, ZipWith, contract, contramap, map,
+    Command, Contract, Contramap, Map, Reduce, Transport, Unit, ZipWith, contract, contramap, map,
     reduce, zip_with,
 };
 use crate::tensor::layout::{AxisFactor, Cells, FetchWidth, Flat, SizeOf, only_axis};
@@ -10134,10 +10132,9 @@ mod sharded {
     use super::{Config, Groups, Head, Hidden, Input, SCALE};
     use crate::functional::activation::swiglu;
     use crate::functional::attention::full::Pieces;
-    use crate::functional::elementwise::add;
+    use crate::functional::elementwise::{add, complex::Turns, mul};
     use crate::functional::embedding::Ids;
     use crate::functional::normalization::Spread;
-    use crate::functional::rotary::{rotate, turn::Turns};
     use crate::functional::shape::Tiles;
     use crate::models::decoder::QueryHeads;
     use crate::modules::collective;
@@ -10753,7 +10750,7 @@ mod sharded {
                             CachePool<'_>,
                         )| {
                             let trf = register::<QkvTrf<CFG, Wide>, _>(device, next);
-                            let turned = rotate(device, (y, turns, f - 1));
+                            let turned = mul(device, (y, turns, f - 1));
                             (
                                 turned,
                                 contract(
@@ -10786,7 +10783,7 @@ mod sharded {
                             (next, y, heads, cache)
                         },
                     );
-                    let turned = rotate(device, (&y, turns, last));
+                    let turned = mul(device, (&y, turns, last));
                     heads =
                         store_heads_row::<CFG, MaxRows, Wide>(device, heads, last, (&turned, &y));
                     if whole == last {
@@ -12741,7 +12738,7 @@ mod sharded {
             let high = turns(device, rot_high);
             let o_sc_dm = dma::<OScaleDm<CFG, T>, _>(device, &*Depth::layer(&stack.o_scale, l));
             let o_w = dma::<OWeightDm<CFG>, _>(device, &*Depth::layer(&stack.o_codes, l));
-            let turned = rotate(device, (&qkv_dm, (&low, &high), 0));
+            let turned = mul(device, (&qkv_dm, (&low, &high), 0));
             let heads = store_heads_row::<CFG, MaxRows, T>(
                 device,
                 (hbm(), hbm(), hbm()),
@@ -14674,7 +14671,10 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 Contract::<OutHidden<C, R>>::new(),
                 (&rows, &by, &w_down, &out),
             );
-            let x = add(device, On::<{ Tu::Sub }, _>((residual.view(), down.view())));
+            let x = add(
+                device,
+                (Unit::<{ Tu::Sub }>, (residual.view(), down.view())),
+            );
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
         }
         x_hbm
@@ -14784,11 +14784,11 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 codes_next =
                     contramap::<pair::HiddenRoute<C>, { Transport::Tdma }, (), _>(device, &x.codes);
                 let q = normalize::<_, _, EPSILON>(device, q, &q_gain);
-                let q = rotate(device, (&q, &low, &high));
+                let q = mul(device, (&q, &low, &high));
                 q_hbm =
                     contramap::<QRowsHbm<C>, { Transport::Tdma }, (), _>(device, (q_hbm, t, &q));
                 let k = normalize::<_, _, EPSILON>(device, k, &k_gain);
-                let k = rotate(device, (&k, &low, &high));
+                let k = mul(device, (&k, &low, &high));
                 k_hbm = contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (k_hbm, t, &k));
                 (rows, scales_next) = (rows_next, x.scales);
             }
@@ -14839,11 +14839,11 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
             let high_last =
                 contramap::<pair::Turn, { Transport::Tdma }, (), _>(device, (high, last));
             let q = normalize::<_, _, EPSILON>(device, q, &q_gain);
-            let q = rotate(device, (&q, &low_before, &high_before));
+            let q = mul(device, (&q, &low_before, &high_before));
             q_hbm =
                 contramap::<QRowsHbm<C>, { Transport::Tdma }, (), _>(device, (q_hbm, before, &q));
             let k = normalize::<_, _, EPSILON>(device, k, &k_gain);
-            let k = rotate(device, (&k, &low_before, &high_before));
+            let k = mul(device, (&k, &low_before, &high_before));
             k_hbm = contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (k_hbm, before, &k));
 
             let w_o = contramap::<pair::OWeightDm<C>, { Transport::Tdma }, (), _>(
@@ -14877,9 +14877,9 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 (&rows, &by_kv, &w_v, &out_v),
             );
             let q = normalize::<_, _, EPSILON>(device, q, &q_gain);
-            let q = rotate(device, (&q, &low_last, &high_last));
+            let q = mul(device, (&q, &low_last, &high_last));
             let k = normalize::<_, _, EPSILON>(device, k, &k_gain);
-            let k = rotate(device, (&k, &low_last, &high_last));
+            let k = mul(device, (&k, &low_last, &high_last));
             let v_hbm =
                 contramap::<KvRowsHbm, { Transport::Tdma }, (), _>(device, (v_hbm, last, &v));
             let q_hbm =
@@ -15225,7 +15225,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                      wave: usize,
                      x: &NormRows<C>|
          -> WaveCodes<C> {
-            let x: NormCodes<C> = quantize(device, On::<{ Tu::Sub }, _>(x));
+            let x: NormCodes<C> = quantize(device, (Unit::<{ Tu::Sub }>, x));
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -15313,7 +15313,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 (&stack.input_layernorm.weight.tensor, 0),
             );
             let query = query_half(device, 0, 0);
-            let x = rms_norm(device, On::<{ Tu::Sub }, _>((&x, &gain, F32::<EPSILON>)));
+            let x = rms_norm(device, (Unit::<{ Tu::Sub }>, (&x, &gain, F32::<EPSILON>)));
             let codes = coded(device, WaveCodes::new(), 0, &x);
             let staged = stage(device, staged, &codes, 0);
             (codes, staged, query)
@@ -15428,13 +15428,13 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 // The first wave, beside the second one's norm.
                 let (rows, by) = fill(device, &staged);
                 let q_low = query_sums(device, &rows, &w_low);
-                let x = rms_norm(device, On::<{ Tu::Sub }, _>((&x, &gain, F32::<EPSILON>)));
+                let x = rms_norm(device, (Unit::<{ Tu::Sub }>, (&x, &gain, F32::<EPSILON>)));
                 let q_high = query_sums(device, &rows, &w_high);
                 let codes = coded(device, codes, 1, &x);
                 let staged = stage(device, staged, &codes, 1);
                 let low = query(device, (&q_low, &by), 0);
                 let k = head_sums(device, &rows, &w_k);
-                let low = rotate(device, On::<{ Tu::Sub }, _>((&low, &low_q, &high_q)));
+                let low = mul(device, (Unit::<{ Tu::Sub }>, (&low, &low_q, &high_q)));
                 q_hbm = store_query(device, q_hbm, &low, 0, 0);
                 let v = head_sums(device, &rows, &w_v);
                 let high = query(device, (&q_high, &by), 1);
@@ -15446,27 +15446,27 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                     (&stack.self_attn.o_proj, l),
                 );
                 let q_low = query_sums(device, &rows, &w_low);
-                let high = rotate(device, On::<{ Tu::Sub }, _>((&high, &low_q, &high_q)));
+                let high = mul(device, (Unit::<{ Tu::Sub }>, (&high, &low_q, &high_q)));
                 q_hbm = store_query(device, q_hbm, &high, 0, 1);
                 let v = halves(device, (&v, &by), &v_scales);
                 v_hbm = store(device, v_hbm, &v, 0);
                 let q_high = query_sums(device, &rows, &w_high);
                 let k = halves(device, (&k, &by), &k_scales);
                 let k = normalize_aside::<_, _, EPSILON>(device, k, &k_gain);
-                let k = rotate(device, On::<{ Tu::Sub }, _>((&k, &low_k, &high_k)));
+                let k = mul(device, (Unit::<{ Tu::Sub }>, (&k, &low_k, &high_k)));
                 k_hbm = store(device, k_hbm, &k, 0);
                 let ((low_q, high_q), (low_k, high_k)) = turns(device, 1);
                 let low = query(device, (&q_low, &by_next), 0);
                 let k = head_sums(device, &rows, &w_k);
-                let low = rotate(device, On::<{ Tu::Sub }, _>((&low, &low_q, &high_q)));
+                let low = mul(device, (Unit::<{ Tu::Sub }>, (&low, &low_q, &high_q)));
                 q_hbm = store_query(device, q_hbm, &low, 1, 0);
                 let v = head_sums(device, &rows, &w_v);
                 let high = query(device, (&q_high, &by_next), 1);
-                let high = rotate(device, On::<{ Tu::Sub }, _>((&high, &low_q, &high_q)));
+                let high = mul(device, (Unit::<{ Tu::Sub }>, (&high, &low_q, &high_q)));
                 q_hbm = store_query(device, q_hbm, &high, 1, 1);
                 let k = halves(device, (&k, &by_next), &k_scales);
                 let k = normalize_aside::<_, _, EPSILON>(device, k, &k_gain);
-                let k = rotate(device, On::<{ Tu::Sub }, _>((&k, &low_k, &high_k)));
+                let k = mul(device, (Unit::<{ Tu::Sub }>, (&k, &low_k, &high_k)));
                 k_hbm = store(device, k_hbm, &k, 1);
                 // The values last: a vector pass on `Sub` leaves state that corrupts the tags
                 // `Main` logs next, and their switch clears it.
@@ -15518,7 +15518,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                 device,
                 waves.tile::<m![Wave], 1, MiddleWave<C>>(0),
             );
-            let m = rms_norm(device, On::<{ Tu::Sub }, _>((&m, &gain, F32::<EPSILON>)));
+            let m = rms_norm(device, (Unit::<{ Tu::Sub }>, (&m, &gain, F32::<EPSILON>)));
             let wave_codes = coded(device, WaveCodes::new(), 0, &m);
             // A new buffer: attention takes the pages of the one its heads read.
             let staged = stage(device, Staged::unwritten(), &wave_codes, 0);
@@ -15585,7 +15585,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                  -> (PartsHbm<C>, RowScalesHbm) {
                     let (gate, up): (InPartRows<C, bf16>, InPartRows<C, bf16>) =
                         (gate.relabel(), up.relabel());
-                    let product = swiglu(device, On::<{ Tu::Sub }, _>((&gate, &up)));
+                    let product = swiglu(device, (Unit::<{ Tu::Sub }>, (&gate, &up)));
                     // A slice's outputs lie in parts, each part's rows in one run.
                     let max = reduce(
                         device,
@@ -15670,7 +15670,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                     device,
                     waves.tile::<m![Wave], 1, MiddleWave<C>>(1),
                 );
-                let x = rms_norm(device, On::<{ Tu::Sub }, _>((&x, &gain, F32::<EPSILON>)));
+                let x = rms_norm(device, (Unit::<{ Tu::Sub }>, (&x, &gain, F32::<EPSILON>)));
                 let codes = coded(device, codes, 1, &x);
                 let staged = stage(device, staged, &codes, 1);
                 let next = inter_sums(device, &rows, &gate_high);
@@ -15776,7 +15776,7 @@ fn forward_coded<const C: Config, Down: Operand, Qkv, const DEPTH: usize, const 
                     (&stack.input_layernorm.weight.tensor, l + 1),
                 );
                 let query = query_half(device, l + 1, 0);
-                let x = rms_norm(device, On::<{ Tu::Sub }, _>((&x, &gain, F32::<EPSILON>)));
+                let x = rms_norm(device, (Unit::<{ Tu::Sub }>, (&x, &gain, F32::<EPSILON>)));
                 let codes = coded(device, WaveCodes::new(), 0, &x);
                 let staged = stage(device, staged, &codes, 0);
                 (codes, staged, query)
@@ -16051,7 +16051,10 @@ fn narrow<const C: Config, R: AxisName, Qkv, const DEPTH: usize, const EPSILON: 
         let down = add(device, (part.view(), peer.view()));
         let down: DownFull<C, R> = joined::<Intermediate<C>, _, _, _, _, _>(down);
         let down = contramap::<OutHidden<C, R>, { Transport::Tdma }, (), _>(device, &down);
-        let x = add(device, On::<{ Tu::Sub }, _>((residual.view(), down.view())));
+        let x = add(
+            device,
+            (Unit::<{ Tu::Sub }>, (residual.view(), down.view())),
+        );
         x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
     }
     x_hbm
@@ -16142,7 +16145,7 @@ fn output<const C: Config, R: AxisName, RowE: Operand, Cl: M, Spread: M>(
         Contract::<OutHidden<C, R>>::new(),
         (rows, &by, w_o, &out),
     );
-    add(device, On::<{ Tu::Sub }, _>((residual.view(), o.view())))
+    add(device, (Unit::<{ Tu::Sub }>, (residual.view(), o.view())))
 }
 
 /// The codes of a tile's gated product, each row's scale, and the same in every slice.
@@ -16255,7 +16258,7 @@ fn normalize_aside<S: Cells, Rows: Cells, const EPSILON: usize>(
     gain: &Option<HeadGainDm<S>>,
 ) -> DmTensor<bf16, Chip, ClQ, S, m![{ Rows }, Head]> {
     match gain {
-        Some(gain) => rms_norm(device, On::<{ Tu::Sub }, _>((&rows, gain, F32::<EPSILON>))),
+        Some(gain) => rms_norm(device, (Unit::<{ Tu::Sub }>, (&rows, gain, F32::<EPSILON>))),
         None => rows,
     }
 }

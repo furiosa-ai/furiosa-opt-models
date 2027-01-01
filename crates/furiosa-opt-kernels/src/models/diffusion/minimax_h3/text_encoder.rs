@@ -15,9 +15,9 @@ use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
 use crate::functional::collective::Part;
+use crate::functional::elementwise::mul;
 use crate::functional::embedding::Ids;
-use crate::functional::normalization::{Chunk, Spread};
-use crate::functional::rotary::{NormalizedHeads, rotate};
+use crate::functional::normalization::{self, Chunk, FeatureSlices, Spread};
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
 use crate::modules::activation::Silu;
@@ -368,12 +368,19 @@ impl Layer<&Dram> {
         type Own = Symbol<Local<Queries>>;
         type C = Symbol<Chunk<Head>>;
         type Panel<N> = HbmTensor<bf16, Chips, m![KeyPanel, N, Head]>;
+        type Normalized<N> = DmTensor<
+            bf16,
+            Chips,
+            normalization::Cluster,
+            FeatureSlices<Head>,
+            m![N, KeyPanel, Head % ({ C })],
+        >;
         /// Every head of a panel, `read` and normalized one at a time.
         fn heads<N: AxisName, P>(
             device: &mut Device,
             norm: &P,
             read: impl Fn(&mut Device, usize) -> Spread<Head, KeyPanel, Chips>,
-        ) -> NormalizedHeads<N, KeyPanel, Head, Chips>
+        ) -> Normalized<N>
         where
             P: for<'x> Module<
                     &'x Spread<Head, KeyPanel, Chips>,
@@ -395,7 +402,7 @@ impl Layer<&Dram> {
                     ),
                 );
             }
-            NormalizedHeads(output)
+            output
         }
         /// Writes panel `panel`.
         fn write<N: AxisName>(
@@ -469,8 +476,8 @@ impl Layer<&Dram> {
             type Turns = m![KeyPanel, Head];
             let low = view::alias_tile::<m![Panels], 1, Turns, Turns, _, _, _>(low, panel);
             let high = view::alias_tile::<m![Panels], 1, Turns, Turns, _, _, _>(high, panel);
-            let query: Panel<Local<Queries>> = rotate(device, (&query, [&*low, &*high]));
-            let key: Panel<Local<KvHeads>> = rotate(device, (&key, [&*low, &*high]));
+            let query: Panel<Local<Queries>> = mul(device, (&query, [&*low, &*high]));
+            let key: Panel<Local<KvHeads>> = mul(device, (&key, [&*low, &*high]));
             write(device, &query, &mut queries, panel);
             write(device, &key, &mut keys, panel);
         }

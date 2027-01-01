@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 
 pub mod add;
 pub mod cast;
+pub mod complex;
 pub mod lerp;
 pub mod multiply;
 

@@ -1,10 +1,13 @@
 //! Rotations read from a table of every position's coefficients.
 
+use super::{InputHalf, OutputHalf};
 use crate::Module;
-use crate::functional::embedding::embedding;
-use crate::functional::rotary::group::{Gather, Table, Tempered};
 use crate::tensor::{Chip, memory::Transfer, prelude::*};
 use core::marker::PhantomData;
+
+/// The coefficients of every position.
+pub(crate) type Table<Position, Half> =
+    HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
 
 /// Half-split rotary pairs with a load-time frequency spectrum.
 #[derive(DeviceSend, Transfer)]
@@ -38,34 +41,5 @@ impl<D: Scalar, Head: AxisName, Q: AxisName, K: AxisName, R: AxisName>
         todo!(
             "NPU half-split per-head rotary: angle=position*frequency, FP32 sine/cosine and products, source-dtype output"
         )
-    }
-}
-
-impl<Position: AxisName, R: AxisName> Module<&HbmTensor<i32, Chip, m![R]>> for Tempered<Position> {
-    type Output = HbmTensor<i32, Chip, m![R]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        positions: &HbmTensor<i32, Chip, m![R]>,
-    ) -> Self::Output {
-        Self::apply(device, positions)
-    }
-}
-
-impl<Head, Position, Half, All, S> Module<Gather<'_, All, S, Half>>
-    for SplitHalf<Head, &Table<Position, Half>>
-where
-    Head: AxisName,
-    Position: AxisName,
-    Half: AxisName,
-    All: AxisName,
-    S: AxisName,
-{
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, input: Gather<'_, All, S, Half>) {
-        const { assert!(Head::SIZE == 2 * Half::SIZE) };
-        embedding(device, (input, self.frequency))
     }
 }

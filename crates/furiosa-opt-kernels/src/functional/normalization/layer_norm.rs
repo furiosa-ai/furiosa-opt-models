@@ -1,10 +1,9 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
 use super::{LayerNorm, Operand, Tile, TilePart, TileRows};
-use crate::functional::On;
 use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, SliceReduce};
-use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, Unit, contramap, map, reduce};
 use crate::tensor::{dm, hbm, prelude::*, scalar::Readable, view};
 
 /// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.
@@ -135,8 +134,8 @@ where
 /// weight + bias)`, the variance of the centered rows, FP32 inside. A slice's registers hold its part
 /// of the weight and of the bias, and the epsilon.
 impl<const T: Tu, D, W, X, C, S, Rows, Part> LayerNorm
-    for On<
-        T,
+    for (
+        Unit<T>,
         (
             DmTensorView<'_, D, X, C, S, m![{ Rows }, W % ({ Part })]>,
             (
@@ -146,7 +145,7 @@ impl<const T: Tu, D, W, X, C, S, Rows, Part> LayerNorm
             ),
             DmTensorViewMut<'_, bf16, X, C, S, m![{ Rows }, W % ({ Part })]>,
         ),
-    >
+    )
 where
     Device: AsMut<TuContext<T>>,
     D: Readable,
@@ -161,7 +160,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        let On((rows, (weight, bias, epsilon), normalized)) = self;
+        let (_, (rows, (weight, bias, epsilon), normalized)) = self;
         const { S::NO_COPIES };
         type Statistic<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
         type Total<W, Rows, Part> = Along<W, Eights<W, Rows, Part>, Rows, m![1 # 8], true>;
@@ -240,7 +239,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) {
-        On::<{ Tu::Main }, _>(self).execute(device)
+        (Unit::<{ Tu::Main }>, self).execute(device)
     }
 }
 

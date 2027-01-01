@@ -11,7 +11,6 @@ use super::{
     Coordinates, EPSILON, Embed, Embedders, Encoder, Offsets, Patch, Patches, Positions, Table,
     Text,
 };
-use crate::functional::On;
 use crate::functional::elementwise::add;
 use crate::functional::normalization::{layer_norm, rms_norm};
 use crate::modules::normalization::LayerNorm;
@@ -19,7 +18,9 @@ use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::hardware::ve::{Packets, Routed, Turned};
 use crate::primitives::reduce::SliceReduce;
-use crate::primitives::{Contract, Keyed, Map, Transport, contract, contramap, flat_map, map};
+use crate::primitives::{
+    Contract, Keyed, Map, Transport, Unit, contract, contramap, flat_map, map,
+};
 use crate::tensor::memory::{Dram, Rows};
 use crate::tensor::{Chip, dm, hbm, prelude::*, scalar::F32};
 use crate::{Module, Scheduled};
@@ -125,7 +126,10 @@ impl<S: SliceReduce<W, Part> + 'static, W: AxisName, Part: Count + 'static> Stan
         let mut normed = dm();
         layer_norm(
             device,
-            On::<{ Tu::Sub }, _>((rows.view(), (&weight, &bias, &epsilon), normed.view_mut())),
+            (
+                Unit::<{ Tu::Sub }>,
+                (rows.view(), (&weight, &bias, &epsilon), normed.view_mut()),
+            ),
         );
         normed
     }
@@ -246,10 +250,13 @@ impl<'x, 's, R: AxisName>
         };
         let between = |device: &mut Device, rows: &EmbedRows, [x, y]: [&EmbedRows; 2]| {
             let rows = hidden.norm::<m![Tile % 16]>(device, rows);
-            let place = add(device, On::<{ Tu::Sub }, _>((x.view(), y.view())));
-            let rows = add(device, On::<{ Tu::Sub }, _>((rows.view(), place.view())));
+            let place = add(device, (Unit::<{ Tu::Sub }>, (x.view(), y.view())));
+            let rows = add(device, (Unit::<{ Tu::Sub }>, (rows.view(), place.view())));
             let rows = placed.norm::<m![Tile % 16]>(device, &rows);
-            let rows = rms_norm(device, On::<{ Tu::Sub }, _>((&rows, &ones, F32::<EPSILON>)));
+            let rows = rms_norm(
+                device,
+                (Unit::<{ Tu::Sub }>, (&rows, &ones, F32::<EPSILON>)),
+            );
             // SAFETY: as for the patches.
             let rows = unsafe {
                 rows.view()

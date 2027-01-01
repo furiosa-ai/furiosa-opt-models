@@ -32,7 +32,7 @@ pub use contract::{Contract, contract};
 pub(crate) use contramap::Contramap;
 pub use contramap::contramap;
 pub use flat_map::{Entry, Keyed, Lengths, flat_map};
-pub use hardware::engine::{Prefix, Transport};
+pub use hardware::engine::{Prefix, Transport, Unit};
 pub use hardware::ve::tag;
 pub use map::{Map, map};
 pub use reduce::{Reduce, reduce};

@@ -7,11 +7,10 @@
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
 use super::Swiglu;
-use crate::functional::On;
 use crate::primitives::order::Packets;
 use crate::primitives::stage::Stash;
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::primitives::{Map, Transport, Unit, ZipWith, contramap, map, zip_with};
 use crate::tensor::{dm, layout::Flat, prelude::*, scalar::Float, view};
 use core::marker::PhantomData;
 
@@ -106,13 +105,13 @@ impl<O: AxisName, Time: M, Chips: M, Cluster: M, Slice: M, E: M> Swiglu
 
 /// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
 impl<const UNIT: Tu, D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
-    for On<
-        UNIT,
+    for (
+        Unit<UNIT>,
         (
             &DmTensor<D, Chips, Cluster, Slice, Elem>,
             &DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
-    >
+    )
 where
     Device: AsMut<TuContext<UNIT>>,
 {
@@ -120,7 +119,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        let On((gate, up)) = self;
+        let (_, (gate, up)) = self;
         const {
             assert!(
                 Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
@@ -220,7 +219,7 @@ impl<D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        On::<{ Tu::Main }, _>(self).execute(device)
+        (Unit::<{ Tu::Main }>, self).execute(device)
     }
 }
 

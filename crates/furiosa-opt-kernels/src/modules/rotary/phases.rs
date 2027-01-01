@@ -1,9 +1,17 @@
 //! Rotations by a cosine and a sine computed for each position.
 
 use crate::Module;
-use crate::functional::rotary::{Phases, Qkv};
 use crate::tensor::{layout, prelude::*};
 use core::marker::PhantomData;
+
+/// Cosine and sine for adjacent feature pairs, in token order.
+type Phases<Rows, Head> = (
+    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+);
+
+type Dense<Width, Rows> = HbmTensor<f32, m![1], m![Rows, Width]>;
+type Qkv<Width, Rows> = (Dense<Width, Rows>, Dense<Width, Rows>, Dense<Width, Rows>);
 
 #[derive(DeviceSend)]
 pub struct Adjacent<Head>(pub PhantomData<Head>);

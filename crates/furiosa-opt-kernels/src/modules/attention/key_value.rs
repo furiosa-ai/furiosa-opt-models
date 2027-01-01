@@ -4,11 +4,11 @@
 use super::Context;
 use crate::Module;
 use crate::functional::attention::full::paged;
-use crate::functional::rotary;
-use crate::functional::rotary::group;
-use crate::functional::rotary::group::Tile;
+use crate::functional::elementwise::add;
+use crate::functional::elementwise::complex::{Gathered, Row, Tile};
+use crate::functional::embedding::embedding;
 use crate::modules::language::Selected;
-use crate::modules::rotary::SplitHalf;
+use crate::modules::rotary::{SplitHalf, Table};
 use crate::tensor::{Chip, hbm, live::Live, prelude::*};
 use std::marker::PhantomData;
 
@@ -41,7 +41,7 @@ impl<'a, R, Reach, Sequences, Slots, Heads, Groups, Head, Position, Waves, W>
     Module<(
         Live<(), R>,
         &mut &'a Operands<R, Reach, Sequences, Slots, Heads, Groups, Head, Waves, W>,
-    )> for SplitHalf<Head, &group::Table<Position, rotary::Row<Head>>>
+    )> for SplitHalf<Head, &Table<Position, Row<Head>>>
 where
     Position: AxisName,
     R: AxisName,
@@ -56,7 +56,7 @@ where
 {
     type Output = (
         Context<
-            SplitHalf<Head, group::Rotation<Slots, rotary::Row<Head>>>,
+            SplitHalf<Head, Gathered<Slots, Row<Head>>>,
             &'a HbmTensor<i32, Chip, m![Reach]>,
             paged::Context<'a, Sequences, Heads, Groups, Head, Waves, W, R>,
         >,
@@ -85,30 +85,29 @@ where
             head: PhantomData,
         };
         let live = live.count::<Tile>();
-        Module::forward(
-            self,
+        embedding::<(), _>(
             &mut *device,
-            group::Gather {
-                positions: &operands.batch.positions,
-                coefficients: &mut rotation.frequency,
-                start: 0,
+            (
+                self.frequency,
+                &operands.batch.positions,
+                (&mut rotation.frequency, 0),
                 live,
-            },
+            ),
         );
         // The queries' own rotations follow every position's in the table, and the keys' in the
         // slots.
         if const { Slots::SIZE > R::SIZE.div_ceil(Tile::SIZE) } {
-            let positions = group::Tempered::<Position>(PhantomData)
-                .forward(&mut *device, &operands.batch.positions);
-            Module::forward(
-                self,
+            let offset = const { (Position::SIZE / 2) as i32 };
+            let tiles = const { R::SIZE.div_ceil(Tile::SIZE) };
+            let positions = add(&mut *device, (&operands.batch.positions, offset));
+            embedding::<(), _>(
                 &mut *device,
-                group::Gather {
-                    positions: &positions,
-                    coefficients: &mut rotation.frequency,
-                    start: const { R::SIZE.div_ceil(Tile::SIZE) },
+                (
+                    self.frequency,
+                    &positions,
+                    (&mut rotation.frequency, tiles),
                     live,
-                },
+                ),
             );
         }
         (

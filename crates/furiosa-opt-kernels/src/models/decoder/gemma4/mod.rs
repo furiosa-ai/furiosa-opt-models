@@ -9,7 +9,6 @@ use crate::Module;
 use crate::functional::attention::geometry;
 use crate::functional::attention::table::BlockIndex;
 use crate::functional::normalization::EPSILON;
-use crate::functional::rotary::Rotation;
 use crate::models::decoder::NormalizedHeads;
 use crate::modules::activation::NewGelu;
 use crate::modules::attention::dot_product::DotProduct;
@@ -21,7 +20,7 @@ use crate::modules::indexing::Scatter;
 use crate::modules::language::{self, Embedding, Greedy};
 use crate::modules::linear::Linear;
 use crate::modules::normalization::RmsNorm;
-use crate::modules::rotary::Rotary;
+use crate::modules::rotary::{Rotary, Rotation};
 use crate::modules::transformer::SandwichNorm;
 use crate::tensor::quantization::{
     Activations, CodePanels, InputScales, Quantization, ScalePanels, ScalePoint, TensorScale,

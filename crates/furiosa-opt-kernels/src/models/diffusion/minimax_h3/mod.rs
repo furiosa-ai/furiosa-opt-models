@@ -7,7 +7,7 @@
 //! decoder parameters.
 
 #[doc(inline)]
-pub use crate::functional::rotary::Rotation;
+pub use crate::modules::rotary::Rotation;
 #[doc(inline)]
 pub use transformer::RowInputs;
 

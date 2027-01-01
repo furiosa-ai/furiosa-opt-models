@@ -1,16 +1,16 @@
 //! Elementwise sums, in FP32 and rounded once.
 
 use super::{Add, AddCmul, Elements as Part, Flat, Registers, Rows, Window};
-use crate::functional::On;
 use crate::functional::convolution::frames::{Blocked, Row, Span};
 use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
-use crate::primitives::order::{Lanes as _, Own};
+use crate::primitives::order::{Lanes as _, Own, Packets};
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::primitives::{Map, Transport, Unit, ZipWith, contramap, map, zip_with};
+use crate::tensor::layout::{BroadcastClusters, BroadcastSlices, Single};
 use crate::tensor::scalar::{F32, Float};
-use crate::tensor::{dm, hbm, layout::Single, prelude::*, view};
+use crate::tensor::{dm, hbm, prelude::*, view};
 
 type Elements<E> = m![{ Symbol<Flat<E>> }];
 
@@ -211,13 +211,13 @@ impl<W: AxisName, R: AxisName, Chips: M> AddCmul
 /// `left + right` on `UNIT` in any common layout: FP32 inside, rounded once, both terms streamed
 /// from data memory.
 impl<const UNIT: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Add
-    for On<
-        UNIT,
+    for (
+        Unit<UNIT>,
         (
             DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
             DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
         ),
-    >
+    )
 where
     Device: AsMut<TuContext<UNIT>>,
 {
@@ -225,7 +225,7 @@ where
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        let On((left, right)) = self;
+        let (_, (left, right)) = self;
         const {
             assert!(
                 Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
@@ -256,7 +256,27 @@ impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Add
 
     #[inline(always)]
     fn execute(self, device: &mut Device) -> Self::Output {
-        On::<{ Tu::Main }, _>(self).execute(device)
+        (Unit::<{ Tu::Main }>, self).execute(device)
+    }
+}
+
+/// Every row's index moved by `offset`.
+impl<R: AxisName, Chips: M> Add for (&HbmTensor<i32, Chips, m![R]>, i32) {
+    type Output = HbmTensor<i32, Chips, m![R]>;
+
+    #[inline(always)]
+    fn execute(self, device: &mut Device) -> Self::Output {
+        type Indices<Chips, R> = DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![R]>;
+        let (indices, offset) = self;
+        let indices = contramap::<Indices<Chips, R>, { Transport::Tdma }, (), _>(device, indices);
+        let moved = map(
+            &mut *device,
+            Map::<Indices<Chips, R>, Packets<m![R / 8], m![R % 8]>>::words(|index| {
+                index.add(offset)
+            }),
+            indices.view(),
+        );
+        contramap::<HbmTensor<i32, Chips, m![R]>, { Transport::Tdma }, (), _>(device, &moved)
     }
 }
 

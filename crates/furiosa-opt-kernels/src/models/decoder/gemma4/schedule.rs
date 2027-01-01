@@ -24,12 +24,12 @@ use super::{
 use crate::functional::attention::table::BlockIndex;
 use crate::functional::normalization::{self, EPSILON};
 use crate::functional::quantization::nvfp4::{Group, Layout};
-use crate::functional::rotary::Rotation;
 use crate::models::decoder::Input;
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Backbone, Normalized, Readout};
 use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotation;
 use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::hardware::engine::SLICES;

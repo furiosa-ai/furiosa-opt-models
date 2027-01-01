@@ -143,7 +143,6 @@ const TREE: &[(&str, &[&str])] = &[
             "mod.rs",
             "normalization",
             "quantization",
-            "rotary",
             "routing.rs",
             "shape",
         ],
@@ -183,7 +182,6 @@ const CANONICAL: &[(&str, &[&str])] = &[
     ("linear/mod.rs", &["argmax", "linear"]),
     ("normalization/mod.rs", &["layer_norm", "rms_norm"]),
     ("quantization/mod.rs", &["quantize"]),
-    ("rotary/mod.rs", &["rotate"]),
     ("routing.rs", &["normalize", "topk"]),
     ("shape/mod.rs", &["cat", "reshape"]),
 ];

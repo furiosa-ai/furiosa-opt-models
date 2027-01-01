@@ -19,12 +19,11 @@ use crate::functional::activation::swiglu::GateUp;
 use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry;
+use crate::functional::elementwise::complex::{Gathered, Tile};
+use crate::functional::embedding;
 use crate::functional::linear::affine::Columns;
 use crate::functional::linear::fp8;
 use crate::functional::normalization::{Blocked, Offset, Part, rms_norm};
-use crate::functional::rotary::group;
-use crate::functional::rotary::group::{InputHalf, OutputHalf, TableIn};
-use crate::functional::{embedding, rotary};
 use crate::models::decoder::{
     BaseModel, Chunks, Config, ForCausalLM, ForSequenceClassification, Groups, Head, Hidden,
     Intermediate, KvHeads, QueryHeads, QueryWidth, Vocabulary, Windows,
@@ -39,7 +38,7 @@ use crate::modules::language::{Backbone, Embedding, Greedy, Normalized, Selected
 use crate::modules::linear::{HeadWidth, Linear};
 use crate::modules::lora::{Layer as Projections, Rank, Ranks};
 use crate::modules::normalization::{RmsNorm, head};
-use crate::modules::rotary::{Rotary, SplitHalf};
+use crate::modules::rotary::{InputHalf, OutputHalf, Rotary, Row, SplitHalf, Table};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, lora};
 use crate::primitives::{Transport, contramap};
@@ -492,8 +491,7 @@ pub type Operands<const C: Config> = key_value::Operands<
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-pub(crate) type Position<const C: Config> =
-    SplitHalf<Head, TableIn<Rotations<C>, rotary::Row<Head>>>;
+pub(crate) type Position<const C: Config> = SplitHalf<Head, Table<Rotations<C>, Row<Head>>>;
 
 /// The base model over the body `B` of `N` layers `L`, with the rotary table its launches gather their
 /// rows' rotation from.
@@ -564,7 +562,7 @@ pub struct Adapted<'t, const C: Config, const N: usize> {
 /// its rows' rotation and cache slots, its attention work and the rows it returns.
 pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
     attention::Context<
-        SplitHalf<Head, group::Rotation<Slots, rotary::Row<Head>>>,
+        SplitHalf<Head, Gathered<Slots, Row<Head>>>,
         &'a HbmTensor<i32, Chip, m![Reach]>,
         paged::Context<'a, Sequences, KvHeads, Groups, Head, Waves, W, Capacity>,
     >,
@@ -833,11 +831,10 @@ where
 #[inline]
 pub(crate) fn split_rotary<const C: Config, const SHIFT: usize>(
     device: &mut Device,
-    grouped: &rotary::group::Rotation<Slots<C>, rotary::Row<Head>>,
+    grouped: &Gathered<Slots<C>, Row<Head>>,
     live: Live<(), Capacity>,
 ) -> (RotHbm, RotHbm) {
-    type Half = rotary::Row<Head>;
-    type Tile = crate::functional::rotary::group::Tile;
+    type Half = Row<Head>;
     type Tiles = m![{ Symbol<Capacity> } / Tile];
     type StageDm =
         DmTensor<bf16, Chip, m![Tile / 64], m![Tile % 64, OutputHalf, Half / 32], m![Half % 32]>;

@@ -1,17 +1,44 @@
 //! Rotary position embeddings: the layers that rotate query and key heads by their positions.
 
-pub use crate::functional::rotary::group::{InputHalf, OutputHalf};
-use crate::functional::rotary::rotate;
-pub use crate::functional::rotary::{Rotation, Row};
-use crate::tensor::{Chip, live::Live, memory::Transfer, prelude::*};
+use crate::functional::elementwise::complex::Coefficients;
+pub use crate::functional::elementwise::complex::{InputHalf, OutputHalf, Row};
+use crate::functional::elementwise::mul;
+use crate::tensor::{Chip, layout::Single, live::Live, memory::Transfer, prelude::*};
+use core::fmt;
 use core::marker::PhantomData;
 pub use phases::{Adjacent, Frequencies};
 pub use table::SplitHalf;
+pub(crate) use table::Table;
 
 mod phases;
 mod resident;
 mod rows;
 mod table;
+
+/// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
+/// half and `[-sin | cos]` for the second.
+#[derive(DeviceSend)]
+pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = Single> {
+    pub low: Coefficients<Rows, Rotated, Chips>,
+    pub high: Coefficients<Rows, Rotated, Chips>,
+}
+
+impl<Rotated: AxisName, Chips: M, Rows: AxisName> Rotation<Rotated, Chips, Rows> {
+    /// The coefficients of each input half.
+    #[inline(always)]
+    pub(crate) fn halves(&self) -> [&Coefficients<Rows, Rotated, Chips>; 2] {
+        [&self.low, &self.high]
+    }
+}
+
+impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotated, Chips, Rows> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rotation")
+            .field("low", &self.low)
+            .field("high", &self.high)
+            .finish()
+    }
+}
 
 /// Rotate the first Rotated/2 pairs across the two Head/2 halves by each row's rotation; `D` is
 /// the element type of the rotated key output.
@@ -64,7 +91,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             &mut HbmTensor<bf16, Chips, m![R, Width]>,
         ),
     ) -> Live<(), R> {
-        rotate(device, (input, rotation, output))
+        mul(device, (input, rotation.halves(), output))
     }
 }
 

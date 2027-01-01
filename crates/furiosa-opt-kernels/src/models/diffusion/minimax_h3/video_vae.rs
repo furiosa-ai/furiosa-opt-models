@@ -18,14 +18,14 @@ use super::transformer::{Chips, span};
 pub use super::transformer::{Key, Visible, span::Rows};
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
+use crate::functional::elementwise::mul;
 use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::At;
 pub use crate::functional::embedding::scatter::{RegisterShape, Run};
-use crate::functional::rotary::{self, rotate};
 use crate::modules::activation::SwiGlu;
 use crate::modules::identity::{First, Identity};
 use crate::modules::normalization::{LayerNorm, RmsNorm};
-use crate::modules::{attention, elementwise, feedforward, linear};
+use crate::modules::{attention, elementwise, feedforward, linear, rotary};
 use crate::tensor::layout::Single;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::prelude::*;
@@ -383,8 +383,8 @@ impl<C: M> Module<(&Major<C>, &Major<C>, &Major<C>, (&Rotation<C>, &Visible<C>))
             (&Rotation<C>, &Visible<C>),
         ),
     ) -> Self::Output {
-        let query = rotate(device, (query, rotation));
-        let key = rotate(device, (key, rotation));
+        let query = mul(device, (query, rotation.halves()));
+        let key = mul(device, (key, rotation.halves()));
         let heads = [&query, &key, value];
         span::major::<HeadWidth, _, _, { HeadWidth::SIZE }>(device, SCALE, heads, visible)
     }

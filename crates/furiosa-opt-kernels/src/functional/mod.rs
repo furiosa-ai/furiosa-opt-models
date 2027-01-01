@@ -3,12 +3,11 @@
 //!
 //! - A function takes the device, then a tuple of its operands, and by the types of those tells how
 //!   it runs.
-//! - [`On`] around the operands names the Tensor Unit, where that is not `Main`.
+//! - A [`Unit`](super::primitives::Unit) before the operands names the Tensor Unit, where that is
+//!   not `Main`.
 //! - Where the operands leave the output open, the caller names its type: `reshape::<Out, _>`.
 
 #![deny(clippy::arbitrary_source_item_ordering)]
-
-use crate::tensor::prelude::Tu;
 
 pub mod activation;
 pub mod attention;
@@ -19,10 +18,5 @@ pub mod embedding;
 pub mod linear;
 pub mod normalization;
 pub mod quantization;
-pub mod rotary;
 pub mod routing;
 pub mod shape;
-
-/// The operands `A` of a function that runs on `UNIT`.
-#[derive(Clone, Copy, Debug)]
-pub struct On<const UNIT: Tu, A>(pub A);
