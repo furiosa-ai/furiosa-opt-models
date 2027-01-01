@@ -11,6 +11,8 @@ use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use tokio_util::sync::CancellationToken;
 
+const AUDIO_NOISE_SEED_DOMAIN: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// One video/audio sigma pair for the next H3 model call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct H3DenoiseStep {
@@ -71,6 +73,8 @@ impl H3DenoiseSchedule {
         let shifts = shifts.unwrap_or_else(|| pipeline.shifts());
         let video_shift = checked_shift(f64::from(shifts.video), "video")?;
         let audio_shift = checked_shift(f64::from(shifts.audio), "audio")?;
+        let video_sigmas = sigma_steps(video_shift, steps)?;
+        let audio_sigmas = sigma_steps(audio_shift, steps)?;
         let audio_values = H3Input::T2VA_AUDIO_LATENT_SHAPE.into_iter().product();
         let video_latent_values = H3Input::T2VA_VIDEO_LATENT_SHAPE.into_iter().product();
         let noise_cancel = cancel.clone();
@@ -119,8 +123,8 @@ impl H3DenoiseSchedule {
             )
             .await?;
         Ok(Self {
-            video_sigmas: sigma_steps(video_shift, steps)?,
-            audio_sigmas: sigma_steps(audio_shift, steps)?,
+            video_sigmas,
+            audio_sigmas,
             video: video_noise,
             audio: audio_noise,
             video_scratch,
@@ -315,7 +319,9 @@ fn initialize_t2va_noise(
     check()?;
     let video = H3Input::pack_t2va_video_latent_with_check(&raw_video, &mut check)?;
     check()?;
-    let raw_audio = standard_normal_checked(seed, audio_values, "audio", &mut check)?;
+    // Keep request seeds reproducible while domain-separating the modality streams.
+    let audio_seed = seed ^ AUDIO_NOISE_SEED_DOMAIN;
+    let raw_audio = standard_normal_checked(audio_seed, audio_values, "audio", &mut check)?;
     let audio = H3Input::pack_t2va_audio_latent(&raw_audio)
         .map_err(|error| EngineError::Capacity(format!("H3 audio noise layout failed: {error}")))?;
     check()?;
@@ -490,15 +496,17 @@ fn f32_bytes_with_check(
 mod tests {
     use super::*;
 
-    /// Pin opt-serve's seeded noise values and verify audio channel/time/feature row mapping.
+    /// Pin independent modality streams and verify audio channel/time/feature row mapping.
     #[test]
-    fn seeded_noise_matches_opt_serve_fixture_and_audio_layout() {
+    fn seeded_noise_matches_modality_fixtures_and_audio_layout() {
         let seed = 42;
         let video_values = H3Input::T2VA_VIDEO_LATENT_SHAPE.into_iter().product();
         let audio_values = H3Input::T2VA_AUDIO_LATENT_SHAPE.into_iter().product();
         let video = standard_normal_checked(seed, video_values, "video", || Ok(())).unwrap();
-        let raw_audio = standard_normal_checked(seed, audio_values, "audio", || Ok(())).unwrap();
-        let expected = [
+        let audio_seed = seed ^ AUDIO_NOISE_SEED_DOMAIN;
+        let raw_audio =
+            standard_normal_checked(audio_seed, audio_values, "audio", || Ok(())).unwrap();
+        let expected_video = [
             -0.582_958_34,
             -0.051_594_34,
             -0.802_405_9,
@@ -508,14 +516,30 @@ mod tests {
             0.344_122_44,
             0.602_577_3,
         ];
-        for ((video, audio), expected) in video.iter().zip(&raw_audio).zip(expected) {
-            assert!((*video - expected).abs() < 1e-6);
-            assert!((*audio - expected).abs() < 1e-6);
+        let expected_audio = [
+            -0.096_783_6,
+            -1.569_388_9,
+            0.610_184_1,
+            -1.463_040_5,
+            0.032_027_22,
+            -0.664_066_97,
+            -1.750_019,
+            -0.974_124_5,
+        ];
+        for (actual, expected) in video.iter().zip(expected_video) {
+            assert!((*actual - expected).abs() < 1e-6);
         }
+        for (actual, expected) in raw_audio.iter().zip(expected_audio) {
+            assert!((*actual - expected).abs() < 1e-6);
+        }
+        assert_ne!(
+            &video[..expected_audio.len()],
+            &raw_audio[..expected_audio.len()]
+        );
         let (packed_video, packed_audio) =
             initialize_t2va_noise(seed, video_values, audio_values, || Ok(())).unwrap();
-        assert!((packed_video[0] - expected[0]).abs() < 1e-6);
-        assert!((packed_audio[0] - expected[0]).abs() < 1e-6);
+        assert_eq!(packed_video[0], expected_video[0]);
+        assert_eq!(packed_audio[0], expected_audio[0]);
         let audio = H3Input::pack_t2va_audio_latent(&raw_audio).unwrap();
         for &(channel, feature, time) in &[(0, 0, 0), (0, 31, 206), (1, 17, 103), (1, 31, 206)] {
             let source = (channel * 32 + feature) * 207 + time;
@@ -585,5 +609,15 @@ mod tests {
             sigma_steps(3.0, usize::MAX),
             Err(EngineError::Capacity(_))
         ));
+    }
+
+    #[test]
+    fn unrepresentable_sigma_schedule_is_rejected_before_noise_initialization() {
+        let shift = checked_shift(f64::from(f32::MAX), "video").unwrap();
+        assert!(matches!(
+            sigma_steps(shift, 50),
+            Err(EngineError::Config(message)) if message.contains("strictly")
+        ));
+        assert_eq!(sigma_steps(3.0, 50).unwrap().len(), 51);
     }
 }

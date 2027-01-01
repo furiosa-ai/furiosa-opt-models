@@ -1,6 +1,6 @@
 //! Declarative model task and output-format profiles.
 
-use crate::ServeError;
+use crate::EngineError;
 use serde::{Deserialize, Serialize};
 
 /// Host activation declared by a fixed-label classification profile.
@@ -24,10 +24,10 @@ pub enum ScoringTaskProfile {
 
 impl ScoringTaskProfile {
     /// Validate the profile before checkpoint inspection or device allocation.
-    pub fn validate(&self) -> Result<(), ServeError> {
+    pub fn validate(&self) -> Result<(), EngineError> {
         if let Self::Classification { labels, .. } = self {
             if labels.is_empty() || labels.iter().any(|label| label.trim().is_empty()) {
-                return Err(ServeError::Config(
+                return Err(EngineError::Config(
                     "classification profile labels must be non-empty".into(),
                 ));
             }
@@ -37,7 +37,7 @@ impl ScoringTaskProfile {
                 .len()
                 != labels.len()
             {
-                return Err(ServeError::Config(
+                return Err(EngineError::Config(
                     "classification profile labels must be unique".into(),
                 ));
             }
@@ -135,9 +135,9 @@ impl SpeculationConfig {
             | Self::DraftModel { max_tokens, .. } => *max_tokens,
         }
     }
-    pub(crate) fn validate(&self) -> Result<(), ServeError> {
+    pub(crate) fn validate(&self) -> Result<(), EngineError> {
         if self.max_tokens() == 0 {
-            return Err(ServeError::Config(
+            return Err(EngineError::Config(
                 "speculative max_tokens must be positive".into(),
             ));
         }
@@ -146,22 +146,22 @@ impl SpeculationConfig {
                 min_ngram,
                 max_ngram,
                 ..
-            } if *min_ngram == 0 || min_ngram > max_ngram => Err(ServeError::Config(
+            } if *min_ngram == 0 || min_ngram > max_ngram => Err(EngineError::Config(
                 "ngram bounds must satisfy 1 <= min_ngram <= max_ngram".into(),
             )),
             Self::Suffix {
                 max_corpus_tokens, ..
-            } if *max_corpus_tokens == 0 => Err(ServeError::Config(
+            } if *max_corpus_tokens == 0 => Err(EngineError::Config(
                 "suffix corpus must hold at least one token".into(),
             )),
             Self::DraftModel { checkpoint, .. } if checkpoint.trim().is_empty() => Err(
-                ServeError::Config("draft model checkpoint must not be empty".into()),
+                EngineError::Config("draft model checkpoint must not be empty".into()),
             ),
             Self::DraftModel {
                 mask_token_id: Some(_),
                 parallel_drafting: false,
                 ..
-            } => Err(ServeError::Config(
+            } => Err(EngineError::Config(
                 "mask_token_id requires parallel_drafting=true".into(),
             )),
             _ => Ok(()),
@@ -191,12 +191,12 @@ impl Default for TeaCacheConfig {
     }
 }
 impl TeaCacheConfig {
-    pub(crate) fn validate(&self) -> Result<(), ServeError> {
+    pub(crate) fn validate(&self) -> Result<(), EngineError> {
         if !self.rel_l1_thresh.is_finite()
             || self.rel_l1_thresh <= 0.0
             || self.coefficients.iter().any(|v| !v.is_finite())
         {
-            return Err(ServeError::Config(
+            return Err(EngineError::Config(
                 "TeaCache requires positive finite threshold and finite coefficients".into(),
             ));
         }
@@ -252,7 +252,7 @@ mod union_tests {
                 ..
             }
         ));
-        assert!(matches!(config.validate(), Err(ServeError::Config(_))));
+        assert!(matches!(config.validate(), Err(EngineError::Config(_))));
 
         let parallel: SpeculationConfig = serde_json::from_value(serde_json::json!({
             "method": "draft_model",

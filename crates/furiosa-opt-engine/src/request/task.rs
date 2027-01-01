@@ -1,5 +1,5 @@
-use std::num::NonZeroUsize;
 use std::time::Duration;
+use std::{num::NonZeroUsize, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -194,7 +194,7 @@ impl EncodedFeatures {
 /// One owned completion input with a positive output-token bound.
 #[derive(Clone, Debug)]
 pub struct GenerateInput {
-    prompt_tokens: Vec<u32>,
+    prompt_tokens: Arc<[u32]>,
     max_output_tokens: NonZeroUsize,
     sampling: SamplingOptions,
     stop_sequences: Vec<TokenStopSequence>,
@@ -641,7 +641,7 @@ impl GenerateInput {
         }
         sampling.validate()?;
         Ok(Self {
-            prompt_tokens,
+            prompt_tokens: prompt_tokens.into(),
             max_output_tokens,
             sampling,
             stop_sequences,
@@ -650,6 +650,10 @@ impl GenerateInput {
 
     pub fn prompt_tokens(&self) -> &[u32] {
         &self.prompt_tokens
+    }
+
+    pub(crate) fn shared_prompt_tokens(&self) -> Arc<[u32]> {
+        Arc::clone(&self.prompt_tokens)
     }
 
     pub const fn max_output_tokens(&self) -> usize {
@@ -662,6 +666,21 @@ impl GenerateInput {
 
     pub fn stop_sequences(&self) -> &[TokenStopSequence] {
         &self.stop_sequences
+    }
+}
+
+#[cfg(test)]
+mod generate_input_tests {
+    use super::*;
+
+    #[test]
+    fn cloned_generation_inputs_share_immutable_prompt_tokens() {
+        let input =
+            GenerateInput::new(vec![1, 2, 3], 4, SamplingOptions::default(), Vec::new()).unwrap();
+        let clone = input.clone();
+
+        assert!(Arc::ptr_eq(&input.prompt_tokens, &clone.prompt_tokens));
+        assert_eq!(clone.prompt_tokens(), [1, 2, 3]);
     }
 }
 

@@ -714,11 +714,31 @@ mod wire_conformance_fixtures {
             context: crate::RequestContext,
             _: CancellationToken,
         ) -> Result<EmbeddingResponse, EngineError> {
+            let count = input.count();
+            let return_token_embeddings = input.return_token_embeddings();
             self.capture.lock().unwrap().embedding = Some((input, context));
             Ok(EmbeddingResponse {
-                embeddings: vec![vec![0.25, 0.75], vec![0.9, 0.1]],
+                embeddings: (0..count)
+                    .map(|index| {
+                        if index == 0 {
+                            vec![0.25, 0.75]
+                        } else {
+                            vec![0.9, 0.1]
+                        }
+                    })
+                    .collect(),
                 prompt_tokens: 5,
-                token_embeddings: Some(vec![vec![vec![0.25, 0.75]], vec![vec![0.9, 0.1]]]),
+                token_embeddings: return_token_embeddings.then(|| {
+                    (0..count)
+                        .map(|index| {
+                            vec![if index == 0 {
+                                vec![0.25, 0.75]
+                            } else {
+                                vec![0.9, 0.1]
+                            }]
+                        })
+                        .collect()
+                }),
             })
         }
     }
@@ -731,13 +751,11 @@ mod wire_conformance_fixtures {
             context: crate::RequestContext,
             _: CancellationToken,
         ) -> Result<RerankResponse, EngineError> {
+            let index = input.pair_tokens().len() - 1;
             self.capture.lock().unwrap().rerank = Some((input, context));
             Ok(RerankResponse {
                 prompt_tokens: 4,
-                results: vec![crate::request::RerankResult {
-                    index: 1,
-                    score: 0.91,
-                }],
+                results: vec![crate::request::RerankResult { index, score: 0.91 }],
             })
         }
     }
@@ -754,7 +772,7 @@ mod wire_conformance_fixtures {
             context: crate::RequestContext,
             _: CancellationToken,
         ) -> Result<ClassificationResponse, EngineError> {
-            let input_count = input.inputs().len();
+            let input_count = input.token_ids().len();
             self.capture.lock().unwrap().classification = Some((input, context));
             Ok(ClassificationResponse {
                 prompt_tokens: 3,
@@ -943,7 +961,8 @@ mod wire_conformance_fixtures {
 
         let capture = executor.capture.lock().unwrap();
         let (input, context) = capture.embedding.as_ref().unwrap();
-        assert_eq!(input.text_inputs().unwrap(), ["first", "second"]);
+        assert_eq!(input.token_ids().len(), 2);
+        assert!(input.token_ids().iter().all(|tokens| !tokens.is_empty()));
         assert_eq!(input.dimensions(), Some(2));
         assert_eq!(input.pooling(), crate::profiles::EmbeddingPooling::Mean);
         assert!(!input.normalize());
@@ -1019,8 +1038,8 @@ mod wire_conformance_fixtures {
 
         let capture = executor.capture.lock().unwrap();
         let (input, context) = capture.rerank.as_ref().unwrap();
-        assert_eq!(input.query(), "which answer?");
-        assert_eq!(input.documents(), ["first answer", "best answer"]);
+        assert_eq!(input.pair_tokens().len(), 2);
+        assert!(input.pair_tokens().iter().all(|tokens| !tokens.is_empty()));
         assert_eq!(input.top_n().unwrap().get(), 1);
         assert_eq!(context.tenant(), Some("tenant-a"));
         drop(capture);
@@ -1053,7 +1072,8 @@ mod wire_conformance_fixtures {
 
         let capture = executor.capture.lock().unwrap();
         let (input, context) = capture.classification.as_ref().unwrap();
-        assert_eq!(input.inputs(), ["a", "b"]);
+        assert_eq!(input.token_ids().len(), 2);
+        assert!(input.token_ids().iter().all(|tokens| !tokens.is_empty()));
         assert!(!input.use_activation());
         assert_eq!(context.tenant(), Some("tenant-a"));
         drop(capture);
@@ -1065,25 +1085,91 @@ mod wire_conformance_fixtures {
         let fixture: Value = serde_json::from_str(EMBEDDING_REQUEST).unwrap();
         let request: OpenAiEmbeddingRequest =
             serde_json::from_value(fixture["request"].clone()).unwrap();
-        let input = match request.input {
-            OpenAiEmbeddingInput::One(input) => {
-                EmbeddingInput::new(vec![input], request.dimensions)
-            }
-            OpenAiEmbeddingInput::Many(inputs) => EmbeddingInput::new(inputs, request.dimensions),
-            OpenAiEmbeddingInput::TokenIds(tokens) => {
-                EmbeddingInput::from_token_ids(vec![tokens], request.dimensions)
-            }
-            OpenAiEmbeddingInput::TokenBatch(tokens) => {
-                EmbeddingInput::from_token_ids(tokens, request.dimensions)
-            }
-        };
-        let input = input.unwrap();
-
         assert_eq!(request.model, fixture["expected"]["model"]);
-        assert_eq!(input.text_inputs().unwrap(), ["first", "second"]);
-        assert_eq!(input.dimensions(), Some(2));
+        assert!(
+            matches!(&request.input, OpenAiEmbeddingInput::Many(inputs) if inputs == &["first", "second"])
+        );
+        assert_eq!(request.dimensions, Some(2));
         assert_eq!(request.encoding_format.as_deref(), Some("base64"));
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
+    }
+
+    #[tokio::test]
+    async fn scalar_task_inputs_and_omitted_defaults_reach_handlers() {
+        let executor = Arc::new(ProbeTaskExecutor::new());
+
+        let embedding_engine = Arc::new(crate::engine::test_support::embedding_engine(
+            crate::EngineConfig::default(),
+            executor.clone(),
+        ));
+        let embedding: OpenAiEmbeddingRequest = serde_json::from_value(serde_json::json!({
+            "model": "transport-fixture",
+            "input": "one embedding"
+        }))
+        .unwrap();
+        assert_eq!(embedding.encoding_format, None);
+        let state =
+            crate::ServeState::with_test_text(embedding_engine.clone(), "transport-fixture");
+        let response = embeddings(State(state), Ok(Json(embedding))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body["data"][0]["embedding"].is_array());
+        let capture = executor.capture.lock().unwrap();
+        let (input, _) = capture.embedding.as_ref().unwrap();
+        assert_eq!(input.count(), 1);
+        assert_eq!(input.pooling(), crate::profiles::EmbeddingPooling::First);
+        assert!(input.normalize());
+        assert!(!input.return_token_embeddings());
+        assert_eq!(input.token_ids().len(), 1);
+        drop(capture);
+        embedding_engine.shutdown().await.unwrap();
+
+        let rerank_engine = Arc::new(crate::engine::test_support::rerank_engine(
+            crate::EngineConfig::default(),
+            executor.clone(),
+        ));
+        let rerank: OpenAiRerankRequest = serde_json::from_value(serde_json::json!({
+            "model": "transport-fixture",
+            "query": "query",
+            "documents": "single document"
+        }))
+        .unwrap();
+        assert_eq!(rerank.top_n, None);
+        let state = crate::ServeState::with_test_text(rerank_engine.clone(), "transport-fixture");
+        let Json(response) = rerank(State(state), Ok(Json(rerank))).await.unwrap();
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].index, 0);
+        assert_eq!(response.results[0].document.text, "single document");
+        let capture = executor.capture.lock().unwrap();
+        let (input, _) = capture.rerank.as_ref().unwrap();
+        assert_eq!(input.pair_tokens().len(), 1);
+        drop(capture);
+        rerank_engine.shutdown().await.unwrap();
+
+        let classify_engine = Arc::new(crate::engine::test_support::classify_engine(
+            crate::EngineConfig::default(),
+            executor.clone(),
+        ));
+        let classify: OpenAiClassificationRequest = serde_json::from_value(serde_json::json!({
+            "model": "transport-fixture",
+            "input": "single classification"
+        }))
+        .unwrap();
+        assert!(classify.use_activation);
+        let state = crate::ServeState::with_test_text(classify_engine.clone(), "transport-fixture");
+        let Json(response) = classify(State(state), Ok(Json(classify))).await.unwrap();
+        assert_eq!(response.data.len(), 1);
+        let capture = executor.capture.lock().unwrap();
+        let (input, _) = capture.classification.as_ref().unwrap();
+        assert_eq!(input.token_ids().len(), 1);
+        assert!(input.use_activation());
+        drop(capture);
+        classify_engine.shutdown().await.unwrap();
     }
 
     #[test]
@@ -1137,21 +1223,12 @@ mod wire_conformance_fixtures {
         let fixture: Value = serde_json::from_str(RERANK_REQUEST).unwrap();
         let request: OpenAiRerankRequest =
             serde_json::from_value(fixture["request"].clone()).unwrap();
-        let documents = match request.documents {
-            OpenAiRerankDocuments::One(document) => vec![document],
-            OpenAiRerankDocuments::Many(documents) => documents,
-        };
-        let input = RerankInput::new(
-            request.query,
-            Arc::<[String]>::from(documents),
-            request.top_n,
-        )
-        .unwrap();
-
         assert_eq!(request.model, fixture["expected"]["model"]);
-        assert_eq!(input.query(), "which answer?");
-        assert_eq!(input.documents(), ["first answer", "best answer"]);
-        assert_eq!(input.top_n().unwrap().get(), 1);
+        assert_eq!(request.query, "which answer?");
+        assert!(
+            matches!(&request.documents, OpenAiRerankDocuments::Many(documents) if documents == &["first answer", "best answer"])
+        );
+        assert_eq!(request.top_n.unwrap().get(), 1);
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
     }
 
@@ -1203,15 +1280,11 @@ mod wire_conformance_fixtures {
         let fixture: Value = serde_json::from_str(CLASSIFY_REQUEST).unwrap();
         let request: OpenAiClassificationRequest =
             serde_json::from_value(fixture["request"].clone()).unwrap();
-        let inputs = match request.input {
-            OpenAiClassificationInput::One(input) => vec![input],
-            OpenAiClassificationInput::Many(inputs) => inputs,
-        };
-        let input = ClassificationInput::new(inputs, request.use_activation).unwrap();
-
         assert_eq!(request.model, fixture["expected"]["model"]);
-        assert_eq!(input.inputs(), ["first input", "second input"]);
-        assert!(!input.use_activation());
+        assert!(
+            matches!(&request.input, OpenAiClassificationInput::Many(inputs) if inputs == &["first input", "second input"])
+        );
+        assert!(!request.use_activation);
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
     }
 

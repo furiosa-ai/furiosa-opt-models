@@ -158,3 +158,63 @@ fn greatest_common_divisor(mut left: u32, mut right: u32) -> u32 {
     }
     left
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_matches_transformers_fixture(wav: &[u8], expected: &[u8]) {
+        let values = process_audio(
+            crate::MediaInput {
+                bytes: wav.to_vec(),
+                mime_type: "audio/wav".into(),
+            },
+            Gemma4MediaProfile {
+                patch_size: 16,
+                pooling_kernel: 3,
+                image_tokens: 280,
+                video_tokens: 280,
+                audio_samples_per_token: 640,
+                audio_sampling_rate: 16_000,
+            },
+            &ServeInputLimits::default(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let expected = expected
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(values.len(), expected.len());
+        for (actual, expected) in values.iter().zip(expected) {
+            assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn mono_16khz_audio_matches_transformers_5_13_reference() {
+        assert_matches_transformers_fixture(
+            include_bytes!("../../../tests/fixtures/gemma4/mono-16khz-pcm16-657-samples.wav"),
+            include_bytes!("../../../tests/fixtures/gemma4/mono-16khz-transformers-5.13.0.f32le"),
+        );
+    }
+
+    #[test]
+    fn stereo_44100hz_audio_matches_transformers_5_13_reference() {
+        assert_matches_transformers_fixture(
+            include_bytes!("../../../tests/fixtures/gemma4/stereo-44100hz-pcm16-1816-samples.wav"),
+            include_bytes!(
+                "../../../tests/fixtures/gemma4/stereo-44100hz-transformers-5.13.0.f32le"
+            ),
+        );
+    }
+
+    #[test]
+    fn stereo_48khz_audio_matches_transformers_5_13_reference() {
+        assert_matches_transformers_fixture(
+            include_bytes!("../../../tests/fixtures/gemma4/stereo-48khz-pcm16-1973-samples.wav"),
+            include_bytes!("../../../tests/fixtures/gemma4/stereo-48khz-transformers-5.13.0.f32le"),
+        );
+    }
+}

@@ -137,7 +137,7 @@ struct Command {
 
 /// Tokenized one-choice work accepted by the execution group.
 struct PreparedGeneration {
-    prompt_tokens: Vec<u32>,
+    prompt_tokens: Arc<[u32]>,
     max_cached_prefix_tokens: usize,
     max_output_tokens: usize,
     sampling: SamplingOptions,
@@ -163,7 +163,7 @@ enum WorkerMessage {
         reply: tokio::sync::oneshot::Sender<PrefixProbe>,
     },
     Score {
-        inputs: Vec<Vec<u32>>,
+        inputs: Vec<Arc<[u32]>>,
         pooling: EmbeddingPooling,
         return_token_rows: bool,
         adapter: Option<String>,
@@ -355,16 +355,16 @@ impl DecoderExecutor {
             .iter()
             .try_fold(0usize, |total, input| total.checked_add(input.len()))
             .ok_or_else(|| EngineError::InvalidRequest("score token count overflows".into()))?;
+        let inputs = inputs
+            .into_iter()
+            .map(Arc::<[u32]>::from)
+            .collect::<Vec<_>>();
         check_lifecycle(cancel, context.deadline())?;
         let tenant = context.tenant().unwrap_or("default").to_owned();
         let namespace = request_namespace(&self.cache_namespace_prefix, &tenant, context.adapter());
-        let probe_inputs = inputs
-            .iter()
-            .map(|tokens| Arc::<[u32]>::from(tokens.clone()))
-            .collect::<Vec<_>>();
         let probes = join_all(self.workers.iter().map(|worker| async {
             let cached = join_all(
-                probe_inputs
+                inputs
                     .iter()
                     .cloned()
                     .map(|tokens| worker.probe_prefix(namespace.clone(), tokens)),
@@ -468,7 +468,7 @@ impl GenerationExecutor for DecoderExecutor {
             }
         }
         let deadline = context.deadline();
-        let token_ids = request.prompt_tokens().to_vec();
+        let token_ids = request.shared_prompt_tokens();
         if token_ids.len() > self.limits.input.max_prompt_tokens {
             return Err(EngineError::InvalidRequest(
                 "prompt token count exceeds configured limit".into(),
@@ -512,7 +512,7 @@ impl GenerationExecutor for DecoderExecutor {
         let mut event_receiver = worker
             .submit_generation(
                 PreparedGeneration {
-                    prompt_tokens: token_ids.to_vec(),
+                    prompt_tokens: Arc::clone(&token_ids),
                     max_cached_prefix_tokens: prefix_matches.get(&group).copied().unwrap_or(0),
                     max_output_tokens,
                     sampling,

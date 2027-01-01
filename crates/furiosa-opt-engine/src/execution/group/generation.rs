@@ -89,12 +89,12 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         context.tenant().unwrap_or("default"),
         context.adapter(),
     );
-    let prompt_tokens: Arc<[u32]> = token_ids.into();
+    let prompt_tokens: Arc<[u32]> = token_ids;
     let lease = match state
         .group
         .reserve_restored(
             namespace.clone(),
-            prompt_tokens.to_vec(),
+            Arc::clone(&prompt_tokens),
             max_cached_prefix_tokens,
         )
         .await
@@ -581,16 +581,32 @@ fn publish_step_outputs(
         };
         let output_tokens = tokens
             .get(output_at..output_at + retained_rows)
-            .ok_or_else(|| EngineError::Device("decoder token rows are missing".into()))?
-            .iter()
-            .map(|&token| checked_output_token(token))
-            .collect::<Result<Vec<_>, _>>()?;
-        output_at += retained_rows;
-        if prefill_finishes != !output_tokens.is_empty() {
+            .ok_or_else(|| EngineError::Device("decoder token rows are missing".into()))?;
+        if prefill_finishes != (retained_rows != 0) {
             return Err(EngineError::Device(
                 "decoder output selection disagrees with prompt completion".into(),
             ));
         }
+
+        if retained_rows == 1 {
+            let token = checked_output_token(output_tokens[0])?;
+            output_at += 1;
+            let Some(sequence) = state.sequences.get(&sequence_id) else {
+                continue;
+            };
+            if let Err(error) = check_lifecycle(&sequence.cancel, sequence.deadline) {
+                finish_sequence(state, sequence_id, Some(Err(error.into())));
+                continue;
+            }
+            emit_token(state, sequence_id, token)?;
+            continue;
+        }
+
+        let output_tokens = output_tokens
+            .iter()
+            .map(|&token| checked_output_token(token))
+            .collect::<Result<Vec<_>, _>>()?;
+        output_at += retained_rows;
         for token in output_tokens {
             let Some(sequence) = state.sequences.get(&sequence_id) else {
                 break;

@@ -30,12 +30,6 @@ pub fn prometheus_handle() -> Result<PrometheusHandle, EngineError> {
         })
 }
 
-pub(crate) fn try_prometheus_snapshot() -> Option<String> {
-    let handle = prometheus_handle().ok()?;
-    handle.run_upkeep();
-    Some(handle.render())
-}
-
 pub(crate) fn record_task_outcome<T>(
     task: &'static str,
     started: Instant,

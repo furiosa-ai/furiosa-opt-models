@@ -3,7 +3,7 @@
 use crate::{
     EngineError, RequestId,
     protocol::ChatToolParser,
-    request::{FinishReason, SamplingOptions},
+    request::FinishReason,
     text::{ChatToolDefinition, GenerationSettings, ReasoningParser},
 };
 use serde::{Deserialize, Serialize};
@@ -92,29 +92,36 @@ impl OpenAiSamplingOptions {
             .map(u64::try_from)
             .transpose()
             .map_err(|_| EngineError::InvalidRequest("seed must be non-negative".into()))?;
-        let settings = GenerationSettings {
-            sampler: SamplingOptions {
-                seed,
-                min_tokens: self.min_tokens.unwrap_or(0),
-                temperature: self.temperature.unwrap_or(0.0),
-                top_p: self.top_p.unwrap_or(1.0),
-                top_k: self.top_k.filter(|top_k| *top_k > 0),
-                min_p: self.min_p,
-                stop_token_ids: self.stop_token_ids.unwrap_or_default(),
-                repetition_penalty: self.repetition_penalty.unwrap_or(1.0),
-                presence_penalty: self.presence_penalty.unwrap_or(0.0),
-                frequency_penalty: self.frequency_penalty.unwrap_or(0.0),
-                logit_bias,
-                allowed_token_ids: self.allowed_token_ids,
-                logprobs: None,
-            },
-            stop,
-            include_stop_str_in_output: self.include_stop_str_in_output.unwrap_or(false),
-            prompt_logprobs: self.prompt_logprobs,
-            ignore_eos: false,
-            skip_special_tokens: true,
-            chat_template_kwargs: Default::default(),
-        };
+        let mut settings = GenerationSettings::default();
+        settings.sampler.seed = seed;
+        if let Some(value) = self.min_tokens {
+            settings.sampler.min_tokens = value;
+        }
+        if let Some(value) = self.temperature {
+            settings.sampler.temperature = value;
+        }
+        if let Some(value) = self.top_p {
+            settings.sampler.top_p = value;
+        }
+        settings.sampler.top_k = self.top_k.filter(|top_k| *top_k > 0);
+        settings.sampler.min_p = self.min_p;
+        settings.sampler.stop_token_ids = self.stop_token_ids.unwrap_or_default();
+        if let Some(value) = self.repetition_penalty {
+            settings.sampler.repetition_penalty = value;
+        }
+        if let Some(value) = self.presence_penalty {
+            settings.sampler.presence_penalty = value;
+        }
+        if let Some(value) = self.frequency_penalty {
+            settings.sampler.frequency_penalty = value;
+        }
+        settings.sampler.logit_bias = logit_bias;
+        settings.sampler.allowed_token_ids = self.allowed_token_ids;
+        settings.stop = stop;
+        if let Some(include) = self.include_stop_str_in_output {
+            settings.include_stop_str_in_output = include;
+        }
+        settings.prompt_logprobs = self.prompt_logprobs;
         settings.validate()?;
         Ok(settings)
     }

@@ -106,6 +106,11 @@ impl ServingEngine {
         config: EngineConfig,
         supplied_devices: Option<Vec<furiosa_opt_std::prelude::Device>>,
     ) -> Result<Self, EngineError> {
+        if config.models().is_empty() {
+            return Err(EngineError::Config(
+                "serving engine requires at least one model".into(),
+            ));
+        }
         let mut devices = supplied_devices.map_or_else(
             crate::devices::Devices::default,
             crate::devices::Devices::supplied,
@@ -234,9 +239,18 @@ impl ServingEngine {
             shutdown_complete: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
         })
     }
+}
 
-    pub(crate) fn default_max_output_tokens(&self) -> usize {
-        self.config.limits().input.max_output_tokens
+#[cfg(test)]
+mod construction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn active_engine_requires_at_least_one_model() {
+        assert!(matches!(
+            ServingEngine::new(EngineConfig::default()).await,
+            Err(EngineError::Config(message)) if message.contains("at least one model")
+        ));
     }
 }
 

@@ -79,7 +79,7 @@ fn process_image_rgb_with_check(
             .map_err(|_| EngineError::InvalidRequest("resized image width overflows".into()))?;
         let target_height = u32::try_from(target_height)
             .map_err(|_| EngineError::InvalidRequest("resized image height overflows".into()))?;
-        resize_gemma4_rgb_bicubic(&image, target_width, target_height)
+        resize_gemma4_rgb_bicubic_with_check(&image, target_width, target_height, check)?
     };
     let cell = profile
         .patch_size
@@ -149,9 +149,20 @@ pub(crate) fn resize_gemma4_rgb_bicubic(
     width: u32,
     height: u32,
 ) -> image::RgbImage {
+    resize_gemma4_rgb_bicubic_with_check(image, width, height, &mut || Ok(()))
+        .expect("unchecked Gemma4 image resize cannot fail")
+}
+
+fn resize_gemma4_rgb_bicubic_with_check(
+    image: &image::RgbImage,
+    width: u32,
+    height: u32,
+    check: &mut impl FnMut() -> Result<(), EngineError>,
+) -> Result<image::RgbImage, EngineError> {
+    check()?;
     let (source_width, source_height) = image.dimensions();
     if width == source_width && height == source_height {
-        return image.clone();
+        return Ok(image.clone());
     }
 
     let source_height_delta = i64::from(source_height) - i64::from(height);
@@ -162,23 +173,23 @@ pub(crate) fn resize_gemma4_rgb_bicubic(
         let image = if width == source_width {
             image.clone()
         } else {
-            resample_rgb_axis(image, width, true)
+            resample_rgb_axis(image, width, true, check)?
         };
         if height == source_height {
-            image
+            Ok(image)
         } else {
-            resample_rgb_axis(&image, height, false)
+            resample_rgb_axis(&image, height, false, check)
         }
     } else {
         let image = if height == source_height {
             image.clone()
         } else {
-            resample_rgb_axis(image, height, false)
+            resample_rgb_axis(image, height, false, check)?
         };
         if width == source_width {
-            image
+            Ok(image)
         } else {
-            resample_rgb_axis(&image, width, true)
+            resample_rgb_axis(&image, width, true, check)
         }
     }
 }
@@ -187,7 +198,8 @@ fn resample_rgb_axis(
     image: &image::RgbImage,
     output_size: u32,
     horizontal: bool,
-) -> image::RgbImage {
+    check: &mut impl FnMut() -> Result<(), EngineError>,
+) -> Result<image::RgbImage, EngineError> {
     let (input_width, input_height) = image.dimensions();
     let input_size = (if horizontal {
         input_width
@@ -206,7 +218,7 @@ fn resample_rgb_axis(
         output_size as u32
     };
     if input_size == output_size {
-        return image.clone();
+        return Ok(image.clone());
     }
 
     let kernels = cached_resample_kernels(input_size, output_size);
@@ -219,6 +231,9 @@ fn resample_rgb_axis(
     match (horizontal, kernels) {
         (true, Some(kernels)) => {
             for y in 0..input_height as usize {
+                if y % 16 == 0 {
+                    check()?;
+                }
                 let source_base = y * input_width * 3;
                 for (x, kernel) in kernels.iter().enumerate() {
                     let destination_base = (y * output_width + x) * 3;
@@ -235,8 +250,12 @@ fn resample_rgb_axis(
         }
         (true, None) => {
             for x in 0..output_size {
+                check()?;
                 let kernel = bicubic_resample_kernel(input_size, output_size, x);
                 for y in 0..input_height as usize {
+                    if y % 16_384 == 0 {
+                        check()?;
+                    }
                     let source_base = y * input_width * 3;
                     let destination_base = (y * output_width + x) * 3;
                     convolve_rgb_pixel(
@@ -252,6 +271,9 @@ fn resample_rgb_axis(
         }
         (false, kernels) => {
             for y in 0..output_size {
+                if y % 16 == 0 {
+                    check()?;
+                }
                 let generated_kernel;
                 let kernel = if let Some(kernels) = kernels.as_ref() {
                     &kernels[y]
@@ -273,7 +295,8 @@ fn resample_rgb_axis(
             }
         }
     }
-    output
+    check()?;
+    Ok(output)
 }
 
 fn cached_resample_kernels(input_size: usize, output_size: usize) -> Option<Vec<ResampleKernel>> {
@@ -488,5 +511,40 @@ mod tests {
                 192.0 / 255.0,
             ]
         );
+    }
+
+    #[test]
+    fn favicon_resize_matches_transformers_5_13_reference_pixels() {
+        let source =
+            image::load_from_memory(include_bytes!("../../../../../docs/assets/favicon-64.png"))
+                .unwrap()
+                .into_rgb8();
+        let expected = image::load_from_memory(include_bytes!(
+            "../../../tests/fixtures/gemma4/favicon-resized-transformers-5.13.0.png"
+        ))
+        .unwrap()
+        .into_rgb8();
+
+        let actual = resize_gemma4_rgb_bicubic(&source, 768, 768);
+
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        assert_eq!(actual.as_raw(), expected.as_raw());
+    }
+
+    #[test]
+    fn resize_stops_when_cancellation_is_observed_during_a_pass() {
+        let image = image::RgbImage::from_pixel(100, 100, image::Rgb([32, 64, 128]));
+        let mut checks = 0;
+        let result = resize_gemma4_rgb_bicubic_with_check(&image, 768, 768, &mut || {
+            checks += 1;
+            if checks == 3 {
+                Err(EngineError::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(matches!(result, Err(EngineError::Cancelled)));
+        assert_eq!(checks, 3);
     }
 }

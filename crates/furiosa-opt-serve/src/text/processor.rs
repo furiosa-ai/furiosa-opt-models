@@ -1031,22 +1031,9 @@ fn preflight_texts<'a>(
     limits: &ServeInputLimits,
 ) -> Result<(), EngineError> {
     limits.validate()?;
-    let mut bytes = 0usize;
+    let mut usage = PromptUsage::default();
     for text in texts {
-        if text.is_empty() {
-            return Err(EngineError::InvalidRequest(
-                "text input must not be empty".into(),
-            ));
-        }
-        bytes = bytes
-            .checked_add(text.len())
-            .ok_or_else(|| EngineError::RequestTooLarge("text byte count overflow".into()))?;
-        if bytes > limits.max_text_bytes {
-            return Err(EngineError::RequestTooLarge(format!(
-                "text input exceeds configured byte limit {}",
-                limits.max_text_bytes
-            )));
-        }
+        usage.add_text(text, limits)?;
     }
     Ok(())
 }

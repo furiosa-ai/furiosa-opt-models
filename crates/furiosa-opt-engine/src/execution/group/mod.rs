@@ -217,7 +217,7 @@ impl DecoderGroupHandle {
     /// Run host-prepared score rows through the execution group and await its typed result.
     pub(super) async fn score(
         &self,
-        inputs: Vec<Vec<u32>>,
+        inputs: Vec<Arc<[u32]>>,
         pooling: crate::profiles::EmbeddingPooling,
         return_token_rows: bool,
         adapter: Option<String>,
@@ -790,7 +790,7 @@ mod mailbox_tests {
 
     fn submission() -> (PreparedGeneration, RequestContext) {
         let generation = PreparedGeneration {
-            prompt_tokens: vec![1],
+            prompt_tokens: vec![1].into(),
             max_cached_prefix_tokens: 0,
             max_output_tokens: 1,
             sampling: SamplingOptions::default(),

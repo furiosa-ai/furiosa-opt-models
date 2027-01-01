@@ -122,12 +122,12 @@ pub(super) async fn native_generate(
     let cancel = CancellationToken::new();
     let max_output_tokens = wire
         .max_output_tokens
-        .unwrap_or_else(|| engine.default_max_output_tokens());
+        .unwrap_or(engine.config().limits().input.max_output_tokens);
     let input = engine
         .text_processors
         .prepare_generation(
             &wire.model,
-            &wire.prompt,
+            wire.prompt,
             max_output_tokens,
             wire.sampling,
             &cancel,
@@ -533,7 +533,6 @@ mod tests {
             Ok(GenerationEvent::Delta {
                 choice: 0,
                 token_ids: vec![1],
-                text: "partial".into(),
             }),
         ]));
         let mut relayed = relay_generation_stream(stream, CancellationToken::new(), 1);

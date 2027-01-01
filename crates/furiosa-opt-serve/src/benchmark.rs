@@ -205,7 +205,7 @@ pub async fn benchmark(
                 .ok_or_else(|| EngineError::Internal("benchmark text processor is missing".into()))?
                 .prepare_generation(
                     plan.model.as_str(),
-                    &Prompt::Text(text.clone()),
+                    Prompt::Text(text.clone()),
                     plan.max_output_tokens.get(),
                     GenerationSettings {
                         ignore_eos: plan.ignore_eos,

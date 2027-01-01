@@ -7,7 +7,7 @@ use crate::{
     profiles::EmbeddingPooling,
 };
 use furiosa_opt_models::decoder::Keep;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -27,7 +27,7 @@ impl From<EngineError> for ScoreFailure {
 
 pub(super) async fn execute_scores(
     state: &mut WorkerState,
-    inputs: Vec<Vec<u32>>,
+    inputs: Vec<Arc<[u32]>>,
     pooling: EmbeddingPooling,
     return_token_rows: bool,
     adapter_name: Option<String>,
@@ -43,7 +43,7 @@ pub(super) async fn execute_scores(
         return Err(EngineError::Unsupported("model does not return floating rows".into()).into());
     }
     if inputs.is_empty()
-        || inputs.iter().any(Vec::is_empty)
+        || inputs.iter().any(|input| input.is_empty())
         || inputs
             .iter()
             .any(|input| input.len() > profile.context_window())
@@ -315,6 +315,22 @@ mod tests {
                 accumulator.push(&row).unwrap();
             }
             assert_eq!(accumulator.finish().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn first_last_and_mean_accumulators_retain_one_hidden_width() {
+        let row = [1.0, 2.0, 3.0];
+        for pooling in [
+            EmbeddingPooling::First,
+            EmbeddingPooling::Last,
+            EmbeddingPooling::Mean,
+        ] {
+            let mut accumulator = PoolAccumulator::new(pooling);
+            for _ in 0..1024 {
+                accumulator.push(&row).unwrap();
+                assert_eq!(accumulator.values.as_ref().unwrap().len(), row.len());
+            }
         }
     }
 

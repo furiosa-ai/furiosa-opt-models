@@ -458,6 +458,12 @@ impl ModelConfig {
                 "sleep mode and host KV offloading cannot share the cache being released".into(),
             ));
         }
+        if self.host_kv_cache_bytes > 0 && self.tensor_parallel != 1 {
+            return Err(EngineError::Unsupported(format!(
+                "host KV prefix offloading currently requires tensor_parallel=1, got {}",
+                self.tensor_parallel
+            )));
+        }
         if let Some(speculation) = &self.speculation {
             speculation.validate()?;
         }
@@ -799,6 +805,19 @@ mod task_option_tests {
         assert!(matches!(
             model.validate(),
             Err(EngineError::Config(message)) if message == "adapter_capacity requires enable_lora"
+        ));
+    }
+
+    #[test]
+    fn host_prefix_offload_rejects_tensor_parallel_models_at_configuration_time() {
+        let mut model = model();
+        model.tensor_parallel = 2;
+        model.chips = vec![0, 1];
+        model.host_kv_cache_bytes = 1;
+
+        assert!(matches!(
+            EngineConfig::new(vec![model]),
+            Err(EngineError::Unsupported(message)) if message.contains("tensor_parallel=1")
         ));
     }
 

@@ -166,18 +166,18 @@ impl TextProcessors {
     pub async fn prepare_generation(
         &self,
         alias: &str,
-        prompt: &Prompt,
+        prompt: Prompt,
         max_output_tokens: usize,
         settings: GenerationSettings,
         cancel: &CancellationToken,
     ) -> Result<PreparedGeneration, EngineError> {
-        let estimated_bytes = generation_work_bytes(prompt, &settings);
+        let estimated_bytes = generation_work_bytes(&prompt, &settings);
         if !uses_blocking_text_work(estimated_bytes) {
             crate::lifecycle::check_lifecycle(cancel, None)?;
             let skip_special_tokens = settings.skip_special_tokens;
             let prepared = if let Some(model) = self.models.get(alias) {
                 PreparedGeneration {
-                    input: model.prepare_generation(prompt, max_output_tokens, settings)?,
+                    input: model.prepare_generation(&prompt, max_output_tokens, settings)?,
                     processor: Some(model.processor_handle()),
                     skip_special_tokens,
                 }
@@ -195,7 +195,7 @@ impl TextProcessors {
                 }
                 PreparedGeneration {
                     input: GenerateInput::new(
-                        prompt_tokens.clone(),
+                        prompt_tokens,
                         max_output_tokens,
                         settings.sampler,
                         Vec::new(),
@@ -210,7 +210,6 @@ impl TextProcessors {
 
         let model = self.models.get(alias).cloned();
         let alias = alias.to_owned();
-        let prompt = prompt.clone();
         run_text_work(cancel, estimated_bytes, "text prompt tokenization", move || {
             settings.validate()?;
             let skip_special_tokens = settings.skip_special_tokens;
@@ -511,5 +510,34 @@ mod text_work_policy_tests {
             &prompt,
             &GenerationSettings::default(),
         )));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_prompt_work_runs_inline() {
+        let caller = std::thread::current().id();
+        let cancel = CancellationToken::new();
+        let actual = run_text_work(&cancel, INLINE_TEXT_WORK_BYTES, "inline test work", || {
+            Ok(std::thread::current().id())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(actual, caller);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn large_prompt_work_uses_blocking_pool() {
+        let caller = std::thread::current().id();
+        let cancel = CancellationToken::new();
+        let actual = run_text_work(
+            &cancel,
+            INLINE_TEXT_WORK_BYTES + 1,
+            "blocking test work",
+            || Ok(std::thread::current().id()),
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(actual, caller);
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use furiosa_opt_models::{Tensor, host};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 #[derive(Clone)]
 struct HostPrefix {
@@ -141,12 +141,12 @@ impl DecoderGroupInstance {
     pub(crate) async fn reserve_restored(
         &mut self,
         namespace: CacheNamespace,
-        tokens: Vec<u32>,
+        tokens: Arc<[u32]>,
         limit: usize,
     ) -> Result<SequenceCacheLease, EngineError> {
         let mut lease = self.cache.reserve_sequence_with_prefix_limit(
             namespace.clone(),
-            tokens.clone(),
+            Arc::clone(&tokens),
             limit,
         )?;
         let Some((index, matched)) = self

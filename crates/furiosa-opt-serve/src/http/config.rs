@@ -44,12 +44,9 @@ impl<'de> Deserialize<'de> for HttpServerConfig {
 
 impl Default for HttpServerConfig {
     fn default() -> Self {
-        Self::new(
-            SocketAddr::from(([127, 0, 0, 1], 8000)),
-            None,
-            16 * 1024 * 1024,
-        )
-        .expect("default HTTP settings are valid")
+        let data = HttpServerConfigData::default();
+        Self::new(data.bind, data.api_key_env, data.max_request_bytes)
+            .expect("default HTTP settings are valid")
     }
 }
 

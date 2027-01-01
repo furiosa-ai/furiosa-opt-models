@@ -131,7 +131,7 @@ pub(crate) async fn chat_completions(
         }
         (_, Some(new)) => new,
         (Some(old), None) => old,
-        (None, None) => engine.default_max_output_tokens(),
+        (None, None) => engine.config().limits().input.max_output_tokens,
     };
     let streaming = wire.stream.unwrap_or(false);
     validate_stream_options(wire.stream_options.as_ref(), streaming)?;
@@ -144,7 +144,7 @@ pub(crate) async fn chat_completions(
     let cancel = CancellationToken::new();
     let prepared = engine
         .text_processors
-        .prepare_generation(&model, &prompt, max_output_tokens, sampling, &cancel)
+        .prepare_generation(&model, prompt, max_output_tokens, sampling, &cancel)
         .await?;
     let processor = prepared.processor.ok_or_else(|| {
         EngineError::Unsupported("chat completions require a configured text processor".into())
@@ -259,13 +259,7 @@ pub(crate) async fn completions(
         prepared_prompts.push(
             engine
                 .text_processors
-                .prepare_generation(
-                    &model,
-                    &prompt,
-                    max_output_tokens,
-                    sampling.clone(),
-                    &cancel,
-                )
+                .prepare_generation(&model, prompt, max_output_tokens, sampling.clone(), &cancel)
                 .await?,
         );
     }

@@ -226,7 +226,7 @@ impl ResponsesRequest {
         )?;
         let max_output_tokens = self.max_output_tokens.unwrap_or(default_max_output_tokens);
         let prepared = text_processors
-            .prepare_generation(&self.model, &prompt, max_output_tokens, sampling, cancel)
+            .prepare_generation(&self.model, prompt, max_output_tokens, sampling, cancel)
             .await?;
         let processor = prepared.processor.ok_or_else(|| {
             EngineError::Unsupported("Responses requires a configured text processor".into())
@@ -287,7 +287,7 @@ pub(crate) async fn responses(
     let (request, settings, processor, skip_special_tokens) = wire
         .into_generation(
             parser,
-            engine.default_max_output_tokens(),
+            engine.config().limits().input.max_output_tokens,
             &engine.text_processors,
             &cancel,
         )

@@ -269,7 +269,7 @@ impl ServingEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_rerank(&input, self.config.limits())?;
-        let document_count = input.documents().len();
+        let document_count = input.pair_tokens().len();
         let top_n = input.top_n();
         let executors = self.executors(model)?;
         let executor = executors.reranking().ok_or_else(|| {
@@ -306,7 +306,7 @@ impl ServingEngine {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_classification(&input, self.config.limits())?;
-        let input_count = input.inputs().len();
+        let input_count = input.token_ids().len();
         let use_activation = input.use_activation();
         let executors = self.executors(model)?;
         let executor = executors.classification().ok_or_else(|| {
