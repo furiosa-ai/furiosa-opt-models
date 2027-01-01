@@ -2,6 +2,8 @@
 
 pub(super) mod stored;
 
+pub(in crate::checkpoint::load) use stored::folded;
+
 use std::marker::PhantomData;
 
 use furiosa_opt_kernels::tensor::Chip;

@@ -39,8 +39,9 @@ pub(crate) struct Loader<'a> {
     quantization: Option<Online>,
     optional: bool,
     path: Vec<String>,
-    /// Where in the path the index of a stack's layer goes, in the field of a stack.
-    stack: Option<usize>,
+    /// Where in the path the name of a stack's layer goes, in the field of a stack, and that of each
+    /// index.
+    stack: Option<(usize, fn(usize) -> String)>,
     /// The config key the current leaf reads instead of a tensor, and those of the fields above it.
     config: Option<String>,
     scope: Vec<String>,
@@ -192,7 +193,16 @@ impl<'a> Loader<'a> {
     /// Runs `visit` for the current field, which may be a stack: its leaves store each layer under
     /// the layer's index below the current name.
     pub(crate) fn stacked<R>(&mut self, visit: impl FnOnce(&mut Self) -> R) -> R {
-        let outer = self.stack.replace(self.path.len());
+        self.stacked_at(|index| index.to_string(), visit)
+    }
+
+    /// As [`Self::stacked`], for a stack whose layer `index` lies at `name(index)` instead.
+    pub(crate) fn stacked_at<R>(
+        &mut self,
+        name: fn(usize) -> String,
+        visit: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.stack.replace((self.path.len(), name));
         assert!(outer.is_none(), "a stack cannot nest inside another stack");
         let result = visit(self);
         self.stack = None;
@@ -297,18 +307,18 @@ impl<'a> Loader<'a> {
         let Some(depth) = depth else {
             return Ok(vec![layer(self)?]);
         };
-        let at = self.stack.take();
-        let at = at.expect("a stack's leaf lies in a stacked field");
+        let stack = self.stack.take();
+        let (at, name) = stack.expect("a stack's leaf lies in a stacked field");
         let mut children = Children::default();
         let layers = (0..depth)
             .map(|index| {
-                self.path.insert(at, index.to_string());
+                self.path.insert(at, name(index));
                 let read = layer(self);
                 self.path.remove(at);
                 children.ask(read)
             })
             .collect::<Result<Vec<_>, _>>();
-        self.stack = Some(at);
+        self.stack = stack;
         children.node(layers?.into_iter().collect::<Option<Vec<_>>>())
     }
 
