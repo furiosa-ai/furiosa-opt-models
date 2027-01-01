@@ -434,15 +434,21 @@ CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
 
 # What offloading through `CONNECTOR` asks of its transfer config, whose `kv_connector_extra_config`
 # keys are read as vLLM's offloading reads them.
-def supported_offloading_spec(transfer: KVTransferConfig) -> bool:
-    return supported_spec(transfer.kv_connector_extra_config)
+def supported_offloading_spec(transfer: KVTransferConfig | Mapping[str, object]) -> bool:
+    """Whether a vLLM offloading leaf's spec is the stock or plugin-supported spec."""
+    extra = (
+        transfer.get("kv_connector_extra_config", {})
+        if isinstance(transfer, Mapping)
+        else transfer.kv_connector_extra_config
+    )
+    return isinstance(extra, Mapping) and supported_spec(extra)
 
 
 TRANSFER: Final[tuple[Contract[KVTransferConfig], ...]] = (
     Contract(
         "kv_connector_extra_config",
         lambda t: all(
-            supported_offloading_spec(leaf.kv_connector_extra_config)
+            supported_offloading_spec(leaf)
             for leaf in connector_leaves(t)
             if is_offloading(leaf)
         ),

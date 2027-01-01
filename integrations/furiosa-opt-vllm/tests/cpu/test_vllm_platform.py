@@ -37,7 +37,7 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.cache import offload
-from furiosa_opt_vllm.decoder.config import Placement, Section, quantization
+from furiosa_opt_vllm.decoder.config import TRANSFER, Placement, Section, quantization
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
@@ -504,6 +504,42 @@ def connector(name: str, module: str | None = None) -> KVTransferConfig:
         kv_role="kv_both",
         kv_connector_extra_config={"cpu_bytes_to_use": 1 << 30},
     )
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "supported"),
+    [
+        ({}, True),
+        ({"spec_name": "CPUOffloadingSpec"}, True),
+        ({"spec_name": "TieringOffloadingSpec", "secondary_tiers": [{"type": "fs"}]}, True),
+        (
+            {
+                "spec_name": "FuriosaOffloadingSpec",
+                "spec_module_path": "furiosa_opt_vllm.decoder.cache.offload.spec",
+            },
+            True,
+        ),
+        ({"spec_name": "ExternalOffloadingSpec"}, False),
+    ],
+)
+def test_admits_offloading_specs_in_multiconnector(
+    extra_config: dict[str, object], supported: bool
+) -> None:
+    """The contract reads nested MultiConnector leaves in vLLM's extra-config dictionaries."""
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "RNGDOffloadingConnector",
+                    "kv_connector_module_path": "furiosa_opt_vllm.decoder.cache.offload",
+                    "kv_connector_extra_config": extra_config,
+                }
+            ]
+        },
+    )
+
+    assert TRANSFER[0].accepts(transfer) is supported
 
 
 @pytest.mark.usefixtures("platform_env")
