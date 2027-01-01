@@ -3,7 +3,7 @@
 A model is a tree of modules that all implement one trait, `Module`.
 The tree also holds the model's weights, which load from a checkpoint by its field names.
 It runs on the device whole, or a tile of rows at a time.
-The worked example is Mistral NeMo ([`models/decoder/mistral/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs)); to add a model, see [Adding a model](add-model.md).
+The worked example is Mistral NeMo ([`models/decoder/mistral.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/mistral.rs)); to add a model, see [Adding a model](add-model.md).
 
 ## The `Module` contract
 
@@ -98,7 +98,7 @@ What fails the test goes elsewhere:
 NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs:composition"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
 `MistralForCausalLM` composes the generic `language::Decoder` and `transformer::PreNorm` from NeMo's sized leaves.

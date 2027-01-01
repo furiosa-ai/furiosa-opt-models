@@ -17,7 +17,6 @@ src/functional/attention/full/paged/gqa/items/wide/attend.rs
 src/functional/attention/full/paged/gqa/items/wide/merge.rs
 src/functional/attention/full/paged/gqa/items/wide/mod.rs
 src/functional/attention/full/paged/mod.rs
-src/functional/linear/restore.rs
 src/functional/rotary/ahead.rs
 src/functional/rotary/group.rs
 src/functional/rotary/mod.rs

@@ -119,7 +119,7 @@ const TREE: &[(&str, &[&str])] = &[
             "llama",
             "mamba.rs",
             "mamba2.rs",
-            "mistral",
+            "mistral.rs",
             "mistral3.rs",
             "mixtral.rs",
             "mod.rs",

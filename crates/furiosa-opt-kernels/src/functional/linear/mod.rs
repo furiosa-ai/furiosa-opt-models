@@ -10,7 +10,6 @@ mod dense;
 pub(crate) mod experts;
 pub mod fp8;
 pub mod nvfp4;
-pub mod restore;
 
 /// Features, the weight that projects them, its bias or `()`, and the output when the caller holds
 /// it, in this order, by how each lies: [`linear`].

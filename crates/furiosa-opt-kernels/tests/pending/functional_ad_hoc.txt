@@ -48,7 +48,6 @@ src/functional/embedding/scatter.rs: enum RegisterShape
 src/functional/embedding/scatter.rs: struct At
 src/functional/embedding/scatter.rs: struct Rows
 src/functional/embedding/scatter.rs: struct Written
-src/functional/linear/restore.rs: struct Operands
 src/functional/mod.rs: struct On
 src/functional/rotary/group.rs: struct Gather
 src/functional/rotary/group.rs: struct Tempered

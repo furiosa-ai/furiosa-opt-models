@@ -9,11 +9,6 @@ src/models/decoder/llama/schedule.rs: .relabel x33
 src/models/decoder/llama/schedule.rs: .reshape x8
 src/models/decoder/llama/schedule.rs: .tile x38
 src/models/decoder/llama/schedule.rs: unsafe x7
-src/models/decoder/mistral/schedule.rs: .alias x3
-src/models/decoder/mistral/schedule.rs: .relabel x20
-src/models/decoder/mistral/schedule.rs: .reshape x15
-src/models/decoder/mistral/schedule.rs: .tile x53
-src/models/decoder/mistral/schedule.rs: unsafe x18
 src/models/decoder/muse_glimmer/schedule.rs: .relabel x6
 src/models/decoder/muse_glimmer/schedule.rs: .tile x6
 src/models/diffusion/autoencoder_kl.rs: .reshape

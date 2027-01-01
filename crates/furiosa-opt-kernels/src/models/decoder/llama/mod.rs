@@ -58,6 +58,245 @@ pub(in crate::models::decoder) use schedule::{CodedLayer, CodedProjections};
 
 mod schedule;
 
+/// Two-chip tensor-parallel FP8 decoder binding over a model's [`Config`]: the weights in the slab
+/// layouts its schedule reads, and a launch's operands over an E4M3 cache.
+pub mod sharded {
+    use crate::functional::attention::full::paged::causal::{self, CausalChunkPages};
+    use crate::functional::attention::full::paged::{
+        Items, ItemsShape, LayerPool, Records, Waves, WideTime128, slots,
+    };
+    use crate::functional::collective::{Part, Shard};
+    use crate::functional::embedding::Ids;
+    use crate::models::decoder::{
+        Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, Vocabulary,
+    };
+    use crate::modules::language::{Argmax, Greedy};
+    use crate::modules::linear::Linear;
+    use crate::modules::normalization::RmsNorm;
+    use crate::tensor::cache::{Block, Blocks};
+    use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
+    use crate::tensor::scalar::{F32, Index};
+    use crate::tensor::{Parameter, live, prelude::*};
+
+    axes![MaxRows = 2048];
+
+    /// Rows in one prompt fill of a two-chip launch.
+    pub type Wide = live::Rows<256>;
+
+    /// Combined local Q, K and V heads on one chip.
+    #[derive(Clone, Debug)]
+    pub struct QkvHeads<const C: Config>;
+
+    impl<const C: Config> AxisName for QkvHeads<C> {
+        const NAME: Ident = Ident::new("QkvHeads");
+        const SIZE: usize = (C.query_heads() + 2 * C.kv_heads) / 2;
+    }
+
+    /// Windows of 512 cached keys a prompt chunk attends at most.
+    #[derive(Clone, Debug)]
+    pub struct AttnWindows<const C: Config>;
+
+    impl<const C: Config> AxisName for AttnWindows<C> {
+        const NAME: Ident = Ident::new("AttnWindows");
+        const SIZE: usize = C.windows / 2;
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct LocalQHeads<const C: Config>;
+
+    impl<const C: Config> AxisName for LocalQHeads<C> {
+        const NAME: Ident = Ident::new("LocalQHeads");
+        const SIZE: usize = C.query_heads() / 2;
+    }
+
+    pub(crate) type DecodeWaves = Waves<64>;
+    pub(crate) type WideTime = WideTime128;
+    pub(crate) type SlotRun = slots::Run<LocalKvHeads, f8e4m3>;
+    pub(crate) type SlotCount = slots::Slot<LocalKvHeads, f8e4m3>;
+    pub(crate) type CausalReach<const C: Config> = causal::Reach<AttnWindows<C>>;
+    pub(crate) type PositionTable<const C: Config> = causal::PositionTable<AttnWindows<C>, Chips>;
+
+    pub type Chips = m![{ Symbol<Shard<2>> }];
+    pub type HalfHidden<const C: Config> = m![{ Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2)];
+    pub type LocalHidden<const C: Config> = Part<Hidden<C>, 2>;
+    pub type LocalKvHeads = Part<KvHeads, 2>;
+    pub type LocalIntermediate<const C: Config> = Part<Intermediate<C>, 2>;
+
+    pub type QkvCluster<const C: Config> =
+        m![{ Symbol<QkvHeads<C>> } / ({ Symbol<QkvHeads<C>> } / 2)];
+    pub type QkvBlocks<const C: Config> = m![
+        { Symbol<QkvHeads<C>> } % ({ Symbol<QkvHeads<C>> } / 2) / ({ Symbol<QkvHeads<C>> } / 8)
+    ];
+    pub type QkvParts<const C: Config> = m![{ Symbol<Hidden<C>> } / ({ Symbol<Hidden<C>> } / 64)];
+    pub type QkvSlices<const C: Config> = m![{ QkvBlocks<C> }, { QkvParts<C> }];
+    pub type QkvElem<const C: Config> = Pair<
+        m![{ Symbol<QkvHeads<C>> } % ({ Symbol<QkvHeads<C>> } / 8), Head / 4],
+        m![
+            { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 64) / 16,
+            Head % 4,
+            { Symbol<Hidden<C>> } % 16
+        ],
+    >;
+    pub type QkvSlabs<const C: Config> =
+        m![{ QkvCluster<C> }, { QkvBlocks<C> }, { QkvParts<C> }, { QkvElem<C> }];
+    pub type QkvScaleElem<const C: Config> = m![
+        { QkvCluster<C> },
+        { QkvBlocks<C> },
+        { Symbol<QkvHeads<C>> } % ({ Symbol<QkvHeads<C>> } / 8),
+        Head
+    ];
+
+    pub type OCluster<const C: Config> = m![
+        { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2) / ({ Symbol<Hidden<C>> } / 4)
+    ];
+    pub type OBlocks<const C: Config> = m![
+        { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 4) / ({ Symbol<Hidden<C>> } / 16)
+    ];
+    pub type OParts<const C: Config> = m![{ Symbol<QueryHeads<C>> }, Head / 64];
+    pub type OSlices<const C: Config> = m![{ OBlocks<C> }, { OParts<C> }];
+    pub type OElem<const C: Config> = m![
+        { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 16) / 4,
+        Head % 64 / 16,
+        { Symbol<Hidden<C>> } % 4,
+        Head % 16
+    ];
+    pub type OSlabs<const C: Config> =
+        m![{ OCluster<C> }, { OBlocks<C> }, { OParts<C> }, { OElem<C> }];
+
+    pub type MlpCluster<const C: Config> =
+        m![{ Symbol<LocalIntermediate<C>> } / ({ Symbol<LocalIntermediate<C>> } / 2)];
+    pub type MlpBlocks<const C: Config> = m![
+        { Symbol<LocalIntermediate<C>> } % ({ Symbol<LocalIntermediate<C>> } / 2)
+            / ({ Symbol<LocalIntermediate<C>> } / 8)
+    ];
+    pub type MlpParts<const C: Config> = m![{ Symbol<Hidden<C>> } / ({ Symbol<Hidden<C>> } / 64)];
+    pub type MlpSlices<const C: Config> = m![{ MlpBlocks<C> }, { MlpParts<C> }];
+    pub type MlpElem<const C: Config> = m![
+        { Symbol<LocalIntermediate<C>> } % ({ Symbol<LocalIntermediate<C>> } / 8) / 4,
+        { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 64) / 16,
+        { Symbol<LocalIntermediate<C>> } % 4,
+        { Symbol<Hidden<C>> } % 16
+    ];
+    pub type MlpSlabs<const C: Config> =
+        m![{ MlpCluster<C> }, { MlpBlocks<C> }, { MlpParts<C> }, { MlpElem<C> }];
+
+    pub type DownOwner<const C: Config> = m![{ Symbol<Hidden<C>> } / ({ Symbol<Hidden<C>> } / 2)];
+    pub type DownBlocks<const C: Config> = m![
+        { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 2) / ({ Symbol<Hidden<C>> } / 8)
+    ];
+    pub type DownParts<const C: Config> =
+        m![{ Symbol<LocalIntermediate<C>> } / ({ Symbol<LocalIntermediate<C>> } / 64)];
+    pub type DownSlices<const C: Config> = m![{ DownBlocks<C> }, { DownParts<C> }];
+    pub type DownElem<const C: Config> = m![
+        { Symbol<Hidden<C>> } % ({ Symbol<Hidden<C>> } / 8) / 4,
+        { Symbol<LocalIntermediate<C>> } % ({ Symbol<LocalIntermediate<C>> } / 64) / 16,
+        { Symbol<Hidden<C>> } % 4,
+        { Symbol<LocalIntermediate<C>> } % 16
+    ];
+    pub type DownSlabs<const C: Config> =
+        m![{ DownOwner<C> }, { DownBlocks<C> }, { DownParts<C> }, { DownElem<C> }];
+
+    pub type ScaleScalar = m![1 # 8];
+    pub type HalfRows<const C: Config> = HbmTensor<bf16, Chips, m![MaxRows, { HalfHidden<C> }]>;
+    pub type RotRows = HbmTensor<bf16, Chips, m![MaxRows, Head]>;
+    pub type SlotTable = HbmTensor<i32, Chips, m![MaxRows]>;
+
+    /// APPROX: keys and values are rounded to FP8, which the checkpoint does not ask for.
+    pub type AttnBlocks = Blocks<LocalKvHeads, Head, Block, f8e4m3, Chips>;
+    pub type CachePool<'a> = LayerPool<'a, LocalKvHeads, Head, f8e4m3, Chips>;
+    pub type DecodeItems<const C: Config> =
+        Items<LocalKvHeads, Groups<C>, Head, Waves<64>, Chips, WideTime128, f8e4m3>;
+    #[allow(private_interfaces, reason = "only this crate implements `Records`")]
+    pub type DecodeShape = ItemsShape<<f8e4m3 as Records>::Shape>;
+    pub type AttnPages<const C: Config> = CausalChunkPages<AttnWindows<C>, Chips>;
+
+    /// One layer's TP2 static FP8 parameters in memory `X`, a stack of them in `(Depth<L>, X)`.
+    #[derive(DeviceSend, Transfer)]
+    #[transfer(manual)]
+    pub struct Layers<const C: Config, X: Memory> {
+        pub input_norm: X::Tensor<bf16, Chips, HalfHidden<C>>,
+        pub qkv_inv: X::Tensor<f32, Chips, ScaleScalar>,
+        pub qkv_codes: X::Tensor<f8e4m3, Chips, QkvSlabs<C>>,
+        pub qkv_scale: X::Tensor<f32, Chips, QkvScaleElem<C>>,
+        pub o_inv: X::Tensor<f32, Chips, ScaleScalar>,
+        pub o_codes: X::Tensor<f8e4m3, Chips, OSlabs<C>>,
+        pub o_scale: X::Tensor<f32, Chips, ScaleScalar>,
+        pub post_norm: X::Tensor<bf16, Chips, HalfHidden<C>>,
+        pub mlp_inv: X::Tensor<f32, Chips, ScaleScalar>,
+        pub gate_codes: X::Tensor<f8e4m3, Chips, MlpSlabs<C>>,
+        pub gate_scale: X::Tensor<f32, Chips, ScaleScalar>,
+        pub up_codes: X::Tensor<f8e4m3, Chips, MlpSlabs<C>>,
+        pub up_scale: X::Tensor<f32, Chips, ScaleScalar>,
+        pub down_inv: X::Tensor<f32, Chips, ScaleScalar>,
+        pub down_codes: X::Tensor<f8e4m3, Chips, DownSlabs<C>>,
+        pub down_scale: X::Tensor<f32, Chips, ScaleScalar>,
+    }
+
+    /// Two-chip FP8 causal language model holding `N` distinct stacked layers. A chip embeds its
+    /// half of the hidden features; both chips hold the final norm and the head whole.
+    #[derive(DeviceSend, Transfer)]
+    #[transfer(manual)]
+    pub struct ForCausalLM<
+        const C: Config,
+        const N: usize,
+        const E: usize,
+        X: Memory = Dram,
+        Stack = Layers<C, (Depth<N>, X)>,
+    > {
+        pub embed_tokens:
+            X::Tensor<bf16, Chips, m![{ Symbol<Vocabulary<C>> }, { Symbol<LocalHidden<C>> }]>,
+        pub layers: Stack,
+        pub norm: RmsNorm<
+            Hidden<C>,
+            F32<E>,
+            Chips,
+            Parameter<
+                m![{ Symbol<Hidden<C>> }],
+                Chips,
+                X::Tensor<bf16, Chips, m![{ Symbol<Hidden<C>> }]>,
+            >,
+        >,
+        pub lm_head: Greedy<
+            Hidden<C>,
+            Vocabulary<C>,
+            Linear<
+                X::Tensor<bf16, Chips, m![{ Symbol<Vocabulary<C>> }, { Symbol<Hidden<C>> }]>,
+                X::Tensor<f32, Chips, m![{ Symbol<Vocabulary<C>> }]>,
+            >,
+            Argmax<Vocabulary<C>, Chips, X::Tensor<i32, Chips, m![{ Symbol<Vocabulary<C>> }]>>,
+        >,
+    }
+
+    /// A launch's next tokens, one for each selected row in order; the tokens past them are unspecified.
+    pub type Tokens = HbmTensor<i32, Chips, m![MaxRows]>;
+
+    /// What a launch reads beside its tokens, a copy on both chips; a row past the live ones holds token 0.
+    #[derive(DeviceSend)]
+    pub struct Operands<const C: Config> {
+        /// The count of rows whose next token the launch returns, and those rows.
+        pub selected: (Index<Chips>, Ids<MaxRows, Chips>),
+        /// The cosines and sines of each row's position, as the rotation multiplies them.
+        pub rotation: (RotRows, RotRows),
+        /// Each row's cache slot, a byte offset in a layer.
+        pub slots: SlotTable,
+        /// The rows that attend alone over their history.
+        pub items: DecodeItems<C>,
+        /// The rows of one prompt chunk, or none.
+        pub pages: AttnPages<C>,
+    }
+
+    /// Orders the 24 heads of a chip's fused projection: a slice holds two query heads, then a key
+    /// head on cluster 0 or a value head on cluster 1.
+    pub const fn fused_head(position: usize) -> usize {
+        let (cluster, block, third) = (position / 12, position % 12 / 3, position % 3);
+        if third < 2 {
+            8 * cluster + 2 * block + third
+        } else {
+            16 + 4 * cluster + block
+        }
+    }
+}
+
 /// Llama's causal model of dimensions `C` and `N` layers `L`.
 pub type LlamaForCausalLM<const C: Config, L, const N: usize> = Model<C, L, N, EPSILON>;
 

@@ -51,7 +51,7 @@ A decoder's dimensions are one `Config`, a constant of plain numbers that is a c
 It lists only independent numbers, as the checkpoint's config does:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs:config"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:config"
 ```
 
 Widths that follow from these, such as `query_width()`, are methods of `Config`, so no two numbers can disagree.
@@ -62,7 +62,7 @@ Axes such as `Hidden<C>` and `QueryHeads<C>` take their sizes from the `Config` 
 Compose existing modules at those dimensions:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs:composition"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
 - Derive `DeviceSend` and `Transfer` on each struct the composition adds: `#[derive(DeviceSend, Transfer)]`. The first lets a launch take the struct, and the second moves its leaves between memories, so a model writes no transfer code.

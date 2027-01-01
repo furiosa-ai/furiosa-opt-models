@@ -30,7 +30,6 @@ use crate::functional::activation::swiglu;
 use crate::functional::attention::full::head::Scale;
 use crate::functional::elementwise::add;
 use crate::functional::linear::nvfp4::tiled;
-use crate::functional::linear::restore;
 use crate::functional::normalization::rms_norm;
 use crate::functional::quantization::quantize;
 use crate::functional::rotary::rotate;
@@ -2065,6 +2064,26 @@ mod blocks {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct Span<E>(PhantomData<fn() -> E>);
+
+    impl<E: M + 'static> AxisName for Span<E> {
+        const NAME: Ident = Ident::new("Span");
+        const SIZE: usize = {
+            let mut tiles = 1;
+            while (E::SIZE / tiles / BLOCK + LANES) * size_of::<f32>() > VRF
+                || !E::SIZE.is_multiple_of(tiles * 8 * BLOCK)
+            {
+                tiles += 1;
+                assert!(
+                    tiles <= E::SIZE,
+                    "a slice holds whole flits of block scales"
+                );
+            }
+            E::SIZE / tiles
+        };
+    }
+
     /// A weight tile restored to BF16 on `Main`.
     pub(crate) struct Restored;
 
@@ -2078,17 +2097,81 @@ mod blocks {
             scale: (&Factors, usize),
             landed: Staged<Cl, S, Out, In>,
         ) -> DmTensor<bf16, Chip, Cl, S, Pair<Out, In>> {
+            type Codes<E> = Symbol<Flat<E>>;
+            type Window<E> = Symbol<Span<E>>;
+            type Values<E> = m![{ Codes<E> } % ({ Window<E> })];
+            type Tile<E> = m![{ Codes<E> } / ({ Window<E> })];
+            type Scales<E> = m![{ Values<E> } / 16];
+            type E<Out, In> = Pair<Out, In>;
             let factor = contramap::<
                 VrfTensor<f32, Chip, Cl, S, m![1 # 8]>,
                 { Transport::Direct(Tu::Sub) },
                 OfValue,
                 _,
             >(&mut *device, factor::<Cl, S>(scale));
-            restore::Operands {
-                codes: landed.codes.view(),
-                scales: landed.scales.view(),
+            let codes = view::relabel::<
+                DmTensorView<_, Chip, Cl, S, m![{ Tile<E<Out, In>> }, { Values<E<Out, In>> }]>,
+                _,
+            >(landed.codes.view());
+            let scales = view::relabel::<
+                DmTensorView<_, Chip, Cl, S, m![{ Tile<E<Out, In>> }, { Scales<E<Out, In>> }]>,
+                _,
+            >(landed.scales.view());
+            let mut restored: DmTensor<
+                bf16,
+                Chip,
+                Cl,
+                S,
+                m![{ Tile<E<Out, In>> }, { Values<E<Out, In>> }],
+            > = dm();
+            #[unroll]
+            for tile in 0..<Tile<E<Out, In>> as M>::SIZE {
+                let scales: VrfTensor<f32, Chip, Cl, S, Scales<E<Out, In>>> = contramap::<
+                    VrfTensor<_, _, _, _, _>,
+                    { Transport::Direct(Tu::Sub) },
+                    (),
+                    _,
+                >(
+                    device,
+                    view::tile::<
+                        Tile<E<Out, In>>,
+                        1,
+                        m![{ Tile<E<Out, In>> } = 1 # ({ Tile<E<Out, In>> }), { Scales<E<Out, In>> }],
+                        _,
+                    >(scales.clone(), tile),
+                );
+                map(
+                    &mut *device,
+                    Map::<
+                        DmTensor<bf16, _, _, _, m![1]>,
+                        Looked<
+                            f8e4m3,
+                            Packets<
+                                m![{ Values<E<Out, In>> } / 8],
+                                m![{ Values<E<Out, In>> } % 8],
+                                m![{ Values<E<Out, In>> } % 8],
+                                m![{ Values<E<Out, In>> } / 32],
+                                m![{ Values<E<Out, In>> } % 32],
+                            >,
+                        >,
+                    >::looked(|x| x.fp(|x| x.mul(&scales).mul1(&factor))),
+                    (
+                        view::tile::<
+                            Tile<E<Out, In>>,
+                            1,
+                            m![{ Tile<E<Out, In>> } = 1 # ({ Tile<E<Out, In>> }), { Values<E<Out, In>> }],
+                            _,
+                        >(codes.clone(), tile),
+                        view::tile::<
+                            Tile<E<Out, In>>,
+                            1,
+                            m![{ Tile<E<Out, In>> } = 1 #{!} ({ Tile<E<Out, In>> }), { Values<E<Out, In>> }],
+                            _,
+                        >(restored.view_mut(), tile),
+                    ),
+                );
             }
-            .restore(device, &factor)
+            view::relabel(restored)
         }
 
         #[inline]
@@ -3134,6 +3217,10 @@ mod wave {
 }
 
 mod attention {
+    use super::super::sharded::{
+        CachePool, Chips, DecodeItems, DecodeShape, DecodeWaves, LocalKvHeads, LocalQHeads,
+        SlotCount, SlotRun, Wide as ShardedWide, WideTime,
+    };
     use super::super::{Sequences, Waves};
     use super::{
         Config, Groups, Head, KvHeads, KvRowsHbm, LayerCache, LayerWork, QRowsHbm, Reach, SCALE,
@@ -3145,13 +3232,13 @@ mod attention {
     use crate::primitives::Prefix;
     use crate::primitives::contract::{LaneMode, Nest};
     use crate::primitives::contramap::{Columns as TeColumns, Fill, SwitchConfig};
-    use crate::primitives::order::{Lanes as _, Packets, Turned};
+    use crate::primitives::order::{Lanes as _, Looked, Packets, Turned};
     use crate::primitives::reduce::{Along, Down, Slices};
     use crate::primitives::tag::{self, Guard};
     use crate::primitives::zip_with::Interleave;
     use crate::primitives::{
-        Contract, Keyed, Lengths, Map, Reduce, Transport, ZipWith, contract, contramap, flat_map,
-        map, reduce, zip_with,
+        Contract, Entry, Keyed, Lengths, Map, Reduce, Transport, ZipWith, contract, contramap,
+        flat_map, map, reduce, zip_with,
     };
     use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
     use crate::tensor::live::Rows;
@@ -3176,6 +3263,7 @@ mod attention {
         Round = 16,
         Slot = 64,
         Pack = 2,
+        Half = 2,
         WideTime64 = 64,
         Eight = 8,
         Lane = 8,
@@ -3284,59 +3372,128 @@ mod attention {
         Stage<'a, D1, Src1, Cl1, S1, E1>,
     );
 
+    #[derive(Clone, Debug)]
+    struct LocalHeads<KvH>(PhantomData<fn() -> KvH>);
+    impl<KvH: AxisName> AxisName for LocalHeads<KvH> {
+        const NAME: Ident = Ident::new("LocalHeads");
+        const SIZE: usize = {
+            let half = KvH::SIZE.div_ceil(2);
+            if half < 4 { half } else { 4 }
+        };
+    }
+
+    type Local<KvH> = Symbol<LocalHeads<KvH>>;
+    type ShardedReach = Rows<512>;
     type WideColumns = Rows<SLOTS>;
     type WideDecodes = Rows<DECODES>;
-    type ItemCluster = m![KvHeads / 4 # 2];
-    type ItemDm<S, D, E> = DmTensor<D, Chip, ItemCluster, S, E>;
-    type ItemVrf<S, D, E> = VrfTensor<D, Chip, ItemCluster, S, E>;
-    type ItemKept<S, R> = (
-        ItemDm<S, f32, m![{ R }, Head]>,
-        ItemDm<S, f32, m![{ R }, 1 # 8]>,
-        ItemVrf<S, f32, m![{ R }, 1 # 8]>,
+    type ItemCluster<KvH = KvHeads> = m![{ Symbol<KvH> } / ({ Local<KvH> }) # 2];
+    type ItemDm<S, D, E, P = Chip, KvH = KvHeads> = DmTensor<D, P, ItemCluster<KvH>, S, E>;
+    type ItemVrf<S, D, E, P = Chip, KvH = KvHeads> = VrfTensor<D, P, ItemCluster<KvH>, S, E>;
+    type ItemKept<S, R, P = Chip, KvH = KvHeads> = (
+        ItemDm<S, f32, m![{ R }, Head], P, KvH>,
+        ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH>,
+        ItemVrf<S, f32, m![{ R }, 1 # 8], P, KvH>,
     );
     type ColumnSlices<Inner> = m![WideCol / 4, WideCol % 2, WideCol % 4 / 2, { Inner }];
-    type PackedDm<D, E> = ItemDm<m![PackedCol, Block / 4], D, E>;
-    type PackedVrf<D, E> = ItemVrf<m![PackedCol, Block / 4], D, E>;
-    type PackedInDm = PackedDm<bf16, m![Slot, KeyValue, KvHeads % 4, Head]>;
-    type PackedKeys = PackedDm<i32, m![Pack, Slot]>;
-    type PackedLimits = PackedDm<i32, m![PackedWaves % 4, Pack, 1 # 8]>;
-    type PackedQueries<const C: Config> = DmTensor<
+    type PackedDm<D, E, P = Chip, KvH = KvHeads> = ItemDm<m![PackedCol, Block / 4], D, E, P, KvH>;
+    type PackedVrf<D, E, P = Chip, KvH = KvHeads> = ItemVrf<m![PackedCol, Block / 4], D, E, P, KvH>;
+    type PackedInDm<D = bf16, P = Chip, KvH = KvHeads> =
+        PackedDm<D, m![Slot, KeyValue, { Symbol<KvH> } % ({ Local<KvH> }), Head], P, KvH>;
+    type PackedKeys<P = Chip, KvH = KvHeads> = PackedDm<i32, m![Pack, Slot], P, KvH>;
+    type PackedLimits<P = Chip, KvH = KvHeads> =
+        PackedDm<i32, m![PackedWaves % 4, Pack, 1 # 8], P, KvH>;
+    type PackedQueries<const C: Config, P = Chip, KvH = KvHeads> = DmTensor<
         bf16,
-        Chip,
-        ItemCluster,
-        m![PackedCol, KvHeads % 4 # 4],
+        P,
+        ItemCluster<KvH>,
+        m![PackedCol, { Symbol<KvH> } % ({ Local<KvH> }) # 4],
         m![PackedWaves % 4, Pack, { Symbol<Groups<C>> }, Head],
     >;
-    type PackedLanes<const C: Config> = (PackedQueries<C>, PackedLimits);
-    type PackedRows<const C: Config> = m![Pack, KvHeads % 4, { Symbol<Groups<C>> }];
-    type PackedRounded<const C: Config> =
-        PackedDm<bf16, m![PackedWaves % 2, { PackedRows<C> }, Head]>;
+    type PackedLanes<const C: Config, P = Chip, KvH = KvHeads> =
+        (PackedQueries<C, P, KvH>, PackedLimits<P, KvH>);
+    type PackedRows<const C: Config, KvH = KvHeads> =
+        m![Pack, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }];
+    type PackedRounded<const C: Config, P = Chip, KvH = KvHeads> =
+        PackedDm<bf16, m![PackedWaves % 2, { PackedRows<C, KvH> }, Head], P, KvH>;
 
-    type WideDm<D, E> = ItemDm<ColumnSlices<m![Block]>, D, E>;
-    type WideVrf<D, E> = ItemVrf<ColumnSlices<m![Block]>, D, E>;
-    type WideInDm = WideDm<bf16, m![WideTime64, KeyValue, KvHeads % 4, Head]>;
-    type WideKeys = WideDm<i32, m![WideTime64]>;
-    type WideLimit = WideDm<i32, m![1 # 8]>;
-    type WideLimits<const C: Config> =
-        DmTensor<i32, Chip, ItemCluster, ColumnSlices<m![1 # 16]>, m![{ Symbol<Waves<C>> }, 1 # 8]>;
-    type WideQueries<const C: Config> = DmTensor<
+    type WideDm<D, E, P = Chip, KvH = KvHeads> = ItemDm<ColumnSlices<m![Block]>, D, E, P, KvH>;
+    type WideVrf<D, E, P = Chip, KvH = KvHeads> = ItemVrf<ColumnSlices<m![Block]>, D, E, P, KvH>;
+    type WideInDm<D = bf16, Time = WideTime64, P = Chip, KvH = KvHeads> =
+        WideDm<D, m![{ Symbol<Time> }, KeyValue, { Symbol<KvH> } % ({ Local<KvH> }), Head], P, KvH>;
+    type WideKeys<Time = WideTime64, P = Chip, KvH = KvHeads> =
+        WideDm<i32, m![{ Symbol<Time> }], P, KvH>;
+    type WideLimit<P = Chip, KvH = KvHeads> = WideDm<i32, m![1 # 8], P, KvH>;
+    type WideLimits<const C: Config, W = Waves<C>, P = Chip, KvH = KvHeads> =
+        DmTensor<i32, P, ItemCluster<KvH>, ColumnSlices<m![1 # 16]>, m![{ Symbol<W> }, 1 # 8]>;
+    type WideQueries<const C: Config, W = Waves<C>, P = Chip, KvH = KvHeads> = DmTensor<
         bf16,
-        Chip,
-        ItemCluster,
-        ColumnSlices<m![KvHeads % 4 # 4, { Symbol<Groups<C>> } # 4]>,
-        m![{ Symbol<Waves<C>> } % 4, Head],
+        P,
+        ItemCluster<KvH>,
+        ColumnSlices<m![{ Symbol<KvH> } % ({ Local<KvH> }) # 4, { Symbol<Groups<C>> } # 4]>,
+        m![{ Symbol<W> } % 4, Head],
     >;
-    type WideRows<const C: Config> = m![KvHeads % 4, { Symbol<Groups<C>> }];
-    type WideRounded<const C: Config> =
-        WideDm<bf16, m![{ Symbol<Waves<C>> } % 2, { WideRows<C> }, Head]>;
-    type WideKept<const C: Config> = ItemKept<ColumnSlices<m![Block]>, WideRows<C>>;
-    type WideLocal<const C: Config> = WideDm<f32, m![KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8]>;
-    type WidePartials<const C: Config> =
-        HbmTensor<f32, Chip, m![{ Symbol<WideColumns> }, KvHeads, { Symbol<Groups<C>> }, Head]>;
-    type WideScales<const C: Config> =
-        HbmTensor<f32, Chip, m![{ Symbol<WideColumns> }, KvHeads, { Symbol<Groups<C>> }, Lane]>;
-    type MergeDm<E> = DmTensor<f32, Chip, ItemCluster, m![Eight, Input / 2], E>;
-    type Jobs<T> = DmTensor<i32, Chip, m![1 # 2], m![1 # 256], m![{ T }, 1 # 8]>;
+    type WideRows<const C: Config, KvH = KvHeads> =
+        m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }];
+    type WideRounded<const C: Config, W = Waves<C>, P = Chip, KvH = KvHeads> =
+        WideDm<bf16, m![{ Symbol<W> } % 2, { WideRows<C, KvH> }, Head], P, KvH>;
+    type WideKept<const C: Config, P = Chip, KvH = KvHeads> =
+        ItemKept<ColumnSlices<m![Block]>, WideRows<C, KvH>, P, KvH>;
+    type WideLocal<const C: Config, P = Chip, KvH = KvHeads> =
+        WideDm<f32, m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8], P, KvH>;
+    type WidePartials<const C: Config, P = Chip, KvH = KvHeads> = HbmTensor<
+        f32,
+        P,
+        m![{ Symbol<WideColumns> }, { Symbol<KvH> }, { Symbol<Groups<C>> }, Head],
+    >;
+    type WideScales<const C: Config, P = Chip, KvH = KvHeads> = HbmTensor<
+        f32,
+        P,
+        m![{ Symbol<WideColumns> }, { Symbol<KvH> }, { Symbol<Groups<C>> }, Lane],
+    >;
+    type MergeDm<E, P = Chip, KvH = KvHeads> =
+        DmTensor<f32, P, ItemCluster<KvH>, m![Eight, Input / 2], E>;
+    type Jobs<T, P = Chip> = DmTensor<i32, P, m![1 # 2], m![1 # 256], m![{ T }, 1 # 8]>;
+
+    type SlotsDm<D, E> = DmTensor<D, Chips, m![Half], ColumnSlices<m![Block]>, E>;
+    type SlotsVrf<D, E> = VrfTensor<D, Chips, m![Half], ColumnSlices<m![Block]>, E>;
+    type SlotsInDm = SlotsDm<
+        f8e4m3,
+        m![{ Symbol<SlotCount> }, { Symbol<SlotRun> }, KeyValue, { Symbol<LocalKvHeads> }, Head],
+    >;
+    type SlotsDecoded = SlotsDm<
+        bf16,
+        m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<SlotRun> }, Head],
+    >;
+    type SlotsQueries<const C: Config> = DmTensor<
+        bf16,
+        Chips,
+        m![Half],
+        ColumnSlices<m![1 # 16]>,
+        m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+    >;
+    type SlotsRows<const C: Config> =
+        m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }];
+    type SlotsScores<const C: Config> = SlotsDm<f32, m![{ SlotsRows<C> }, { Symbol<SlotRun> }]>;
+    type SlotsWeights<const C: Config> = SlotsDm<bf16, m![{ SlotsRows<C> }, { Symbol<SlotRun> }]>;
+    type SlotsLocal<const C: Config> = SlotsDm<f32, m![{ SlotsRows<C> }, 1 # 8]>;
+    type SlotsOperand<const C: Config> = SlotsVrf<f32, m![{ SlotsRows<C> }, 1 # 8]>;
+    type SlotsPartial<const C: Config> = SlotsDm<f32, m![{ SlotsRows<C> }, Head]>;
+    type SlotsRunning<const C: Config> = (SlotsLocal<C>, SlotsLocal<C>, SlotsPartial<C>);
+    type SlotsLimits = DmTensor<
+        i32,
+        Chips,
+        m![Half],
+        ColumnSlices<m![1 # 16]>,
+        m![{ Symbol<DecodeWaves> }, { Symbol<SlotCount> }, 1 # 8],
+    >;
+    type SlotsTables<'a, const C: Config> = (
+        (
+            &'a SlotsDm<i32, m![{ Symbol<SlotRun> }]>,
+            &'a SlotsLimits,
+            &'a SlotsDm<bf16, m![{ SlotsRows<C> }, Head]>,
+        ),
+        usize,
+    );
 
     type Cluster = m![KvHeads / 4];
     type Slice<const C: Config> = m![KvHeads % 4, { Symbol<Groups<C>> } # 4, Row / 8];
@@ -3696,6 +3853,8 @@ mod attention {
                      in_dm: &PackedInDm,
                      (wave, rounded): (usize, &mut PackedRounded<C>)| {
                         let heads: PackedDm<bf16, m![{ PackedRows<C> }, Head]> = spread::<
+                            Chip,
+                            KvHeads,
                             m![Pack, { Symbol<Groups<C>> }, Head / 16],
                             m![Pack, { Symbol<Groups<C>> }, Head / 16, KvHeads % 4],
                             _,
@@ -3720,11 +3879,32 @@ mod attention {
                                 wave % 4,
                             ),
                         );
-                        attend_wave::<m![Pack, { Symbol<Groups<C>> }], _, Slot, _, _, _, PackedWaves>(
+                        attend_wave::<
+                            Chip,
+                            KvHeads,
+                            m![Pack, { Symbol<Groups<C>> }],
+                            _,
+                            Slot,
+                            _,
+                            _,
+                            _,
+                            PackedWaves,
+                            _,
+                        >(
                             device,
-                            ((&heads, &limit), (&keys, in_dm)),
+                            (&limit, &keys),
                             (shape.units, shape.depth),
                             (wave, rounded),
+                            |device| {
+                                prepare_bf16::<
+                                    Chip,
+                                    KvHeads,
+                                    m![Pack, { Symbol<Groups<C>> }],
+                                    _,
+                                    Slot,
+                                    _,
+                                >(device, &heads, in_dm, shape.units)
+                            },
                         );
                     };
                 for pair in 0..rest / 2 {
@@ -3895,6 +4075,8 @@ mod attention {
                              (wave, rounded): (usize, &mut WideRounded<C>)|
                  -> WideKept<C> {
                     let heads: WideDm<bf16, m![{ WideRows<C> }, Head]> = spread::<
+                        Chip,
+                        KvHeads,
                         m![Head / 16],
                         m![Head / 16, KvHeads % 4, { Symbol<Groups<C>> }],
                         _,
@@ -3930,11 +4112,30 @@ mod attention {
                         (),
                         _,
                     >(device, limit.view());
-                    attend_wave::<m![{ Symbol<Groups<C>> }], _, WideTime64, _, _, _, Waves<C>>(
+                    attend_wave::<
+                        Chip,
+                        KvHeads,
+                        m![{ Symbol<Groups<C>> }],
+                        _,
+                        WideTime64,
+                        _,
+                        _,
+                        _,
+                        Waves<C>,
+                        _,
+                    >(
                         device,
-                        ((&heads, &limit), (&keys, in_dm)),
+                        (&limit, &keys),
                         (shape.units, shape.depth),
                         (wave, rounded),
+                        |device| {
+                            prepare_bf16::<Chip, KvHeads, m![{ Symbol<Groups<C>> }], _, WideTime64, _>(
+                                device,
+                                &heads,
+                                in_dm,
+                                shape.units,
+                            )
+                        },
                     )
                 };
                 for pair in 0..rest / 2 {
@@ -3967,299 +4168,14 @@ mod attention {
                     keep(device, rest, only, &mut kept);
                 }
                 for tile in 0..shape.merges {
-                    let mut rows = |table: &HbmTensor<
-                        i32,
-                        Chip,
-                        m![{ Symbol<WideDecodes> }, 1 # 8],
-                    >|
-                     -> Jobs<m![Eight]> {
-                        let rows = view::alias_tile::<
-                            m![{ Symbol<WideDecodes> }],
-                            8,
-                            m![1 # 8],
-                            m![Eight, 1 # 8],
-                            _,
-                            _,
-                            _,
-                        >(table, 8 * tile);
-                        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                            device, &*rows,
-                        )
-                    };
                     let jobs = &items.jobs;
-                    let (firsts, counts, indices) =
-                        (rows(&jobs.firsts), rows(&jobs.counts), rows(&jobs.rows));
-                    let merging = map(
+                    merge_tile::<C, Chip, KvHeads, Reach, _>(
                         device,
-                        Map::<Jobs<m![Eight]>>::words(|x| x.add(-1).max(0).min(1)),
-                        counts.view(),
+                        (&jobs.firsts, &jobs.counts, &jobs.rows, &jobs.inputs),
+                        (&kept.0, &kept.1),
+                        tile,
+                        attended.view_mut(),
                     );
-                    let to_vrf = |device: &mut Device,
-                                  input: &Jobs<m![Eight]>|
-                     -> VrfTensor<
-                        i32,
-                        Chip,
-                        m![1 # 2],
-                        m![1 # 256],
-                        m![Eight, 1 # 8],
-                    > {
-                        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                            device,
-                            input.view(),
-                        )
-                    };
-                    let merging = to_vrf(device, &merging);
-                    let inputs = zip_with(
-                        device,
-                        ZipWith::<Jobs<m![Eight]>>::words(|x, merging| x.mul(merging)),
-                        (counts.view(), &merging),
-                    );
-                    let width = const {
-                        (<m![KvHeads, { Symbol<Groups<C>> }, Head]>::SIZE * size_of::<bf16>())
-                            as i32
-                    };
-                    let spare = const {
-                        ((Reach::SIZE - 1) * <m![KvHeads, { Symbol<Groups<C>> }, Head]>::SIZE * 2)
-                            as i32
-                    };
-                    let targets = map(
-                        device,
-                        Map::<Jobs<m![Eight]>>::words(|x| x.mul(width).add(-spare)),
-                        indices.view(),
-                    );
-                    let targets = zip_with(
-                        device,
-                        ZipWith::<Jobs<m![Eight]>>::words(|x, merging| x.mul(merging).add(spare)),
-                        (targets.view(), &merging),
-                    );
-                    let (firsts, limits) = (to_vrf(device, &firsts), to_vrf(device, &inputs));
-                    let ordinals = contramap::<Jobs<m![Eight, Input]>, { Transport::Tdma }, (), _>(
-                        device,
-                        &jobs.inputs,
-                    );
-                    let slots = zip_with(
-                        device,
-                        ZipWith::<Jobs<m![Eight, Input]>>::words(|x, firsts| x.add(firsts)),
-                        (ordinals.view(), &firsts),
-                    );
-                    let live = zip_with(
-                        device,
-                        ZipWith::<Jobs<m![Eight, Input]>>::words(|x, limits| {
-                            x.sub(limits).shr1(31)
-                        }),
-                        (ordinals.view(), &limits),
-                    );
-                    let bytes = |device: &mut Device,
-                                 size: i32|
-                     -> HbmTensor<i32, Chip, m![Eight, Input]> {
-                        let bytes = map(
-                            device,
-                            Map::<Jobs<m![Eight, Input]>>::words(move |x| x.mul(size)),
-                            slots.view(),
-                        );
-                        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &bytes)
-                    };
-                    let partial_stride = const {
-                        (<m![KvHeads, { Symbol<Groups<C>> }, Head]>::SIZE * size_of::<f32>()) as i32
-                    };
-                    let scale_stride = const {
-                        (<m![KvHeads, { Symbol<Groups<C>> }, Lane]>::SIZE * size_of::<f32>()) as i32
-                    };
-                    let pieces = bytes(device, partial_stride);
-                    let parts = bytes(device, scale_stride);
-                    let inputs =
-                        contramap::<HbmTensor<i32, Chip, m![Eight]>, { Transport::Tdma }, (), _>(
-                            device, &inputs,
-                        );
-                    let targets =
-                        contramap::<HbmTensor<i32, Chip, m![Eight]>, { Transport::Tdma }, (), _>(
-                            device, &targets,
-                        );
-                    let live = contramap::<
-                        HbmTensor<i32, Chip, m![Eight, Input]>,
-                        { Transport::Tdma },
-                        (),
-                        _,
-                    >(device, &live);
-                    let live = contramap::<
-                        DmTensor<i32, Chip, ItemCluster, m![Eight, Input / 2], m![Input % 2]>,
-                        { Transport::Tdma },
-                        (),
-                        _,
-                    >(device, &live);
-                    let pieces = flat_map::<
-                        MergeDm<m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, Head]>,
-                        Keyed<
-                            m![{ Symbol<WideColumns> }],
-                            m![KvHeads, { Symbol<Groups<C>> }, Head],
-                        >,
-                        _,
-                    >(
-                        device,
-                        (&kept.0, &pieces, Lengths::<m![Input], _>::new(&inputs, 0)),
-                    );
-                    let terms = flat_map::<
-                        MergeDm<m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, Lane]>,
-                        Keyed<
-                            m![{ Symbol<WideColumns> }],
-                            m![KvHeads, { Symbol<Groups<C>> }, Lane],
-                        >,
-                        _,
-                    >(
-                        device,
-                        (&kept.1, &parts, Lengths::<m![Input], _>::new(&inputs, 0)),
-                    );
-                    let terms: MergeDm<m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8]> =
-                        view::relabel(terms);
-                    let tags: VrfTensor<
-                        i4,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, Input / 2],
-                        m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8],
-                    > = map(
-                        device,
-                        Map::<VrfTensor<i4, _, _, _, _>>::tags([
-                            Cmp::Equal(0),
-                            Cmp::False,
-                            Cmp::False,
-                            Cmp::False,
-                        ]),
-                        live.view(),
-                    );
-                    let terms: MergeDm<m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8]> =
-                        zip_with(
-                            device,
-                            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, tags| {
-                                x.tagged(tags)
-                                    .and(tag::imm(ADMITTED, 0.0f32))
-                                    .plus(tag::imm(ADMITTED, f32::NEG_INFINITY))
-                            }),
-                            (terms.view(), &tags),
-                        );
-                    type Summands<const C: Config> = Along<
-                        Input,
-                        Packets<m![KvHeads % 4, { Symbol<Groups<C>> }, Input % 2], m![1 # 8]>,
-                        m![KvHeads % 4, { Symbol<Groups<C>> }],
-                        m![1 # 8],
-                        true,
-                    >;
-                    let top: VrfTensor<
-                        f32,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, 32],
-                        m![KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8],
-                    > = reduce(
-                        device,
-                        Reduce::<{ ReduceOp::Max }, VrfTensor<f32, _, _, _, _>, Summands<C>>::on(
-                            |x| x.first(),
-                            |largest| largest.pad(),
-                        ),
-                        terms.view(),
-                    );
-                    let top: VrfTensor<
-                        f32,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, Input / 2],
-                        m![KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8],
-                    > = view::relabel(top);
-                    let total: VrfTensor<
-                        f32,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, 32],
-                        m![KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8],
-                    > = reduce(
-                        device,
-                        Reduce::<{ ReduceOp::Sum }, VrfTensor<f32, _, _, _, _>, Summands<C>>::on(
-                            |x| x.first().sub(tag::reg(CLEARED, &top)).exp(),
-                            |sum| sum.pad().plus(1e-6f32 / 32.0),
-                        )
-                        .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
-                        terms.view(),
-                    );
-                    let total: VrfTensor<
-                        f32,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, Input / 2],
-                        m![KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8],
-                    > = view::relabel(total);
-                    let shares: VrfTensor<
-                        f32,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, Input / 2],
-                        m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, 1 # 8],
-                    > = map(
-                        device,
-                        Map::<
-                            VrfTensor<f32, _, _, _, _>,
-                            Packets<m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }], m![1 # 8]>,
-                        >::tagged(
-                            [Cmp::Equal(f32::NEG_INFINITY); 4],
-                            |x| {
-                                x.first()
-                                    .sub(tag::reg(CLEARED, &top))
-                                    .exp()
-                                    .div(&total)
-                                    .pad()
-                            },
-                        ),
-                        terms.view(),
-                    );
-                    let weighted: MergeDm<m![Input % 2, KvHeads % 4, { Symbol<Groups<C>> }, Head]> =
-                        zip_with(
-                            device,
-                            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, shares| {
-                                x.compared([
-                                    Cmp::Less(f32::INFINITY),
-                                    Cmp::Greater(f32::NEG_INFINITY),
-                                    Cmp::False,
-                                    Cmp::False,
-                                ])
-                                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND, 0.0f32)))
-                                .fp(|x| x.mul(shares))
-                            }),
-                            (pieces.view(), &shares),
-                        );
-                    let merged: DmTensor<
-                        bf16,
-                        Chip,
-                        ItemCluster,
-                        m![Eight, 1 # 32],
-                        m![KvHeads % 4, { Symbol<Groups<C>> }, Head],
-                    > = reduce(
-                        device,
-                        Reduce::<
-                            { ReduceOp::Sum },
-                            DmTensor<
-                                bf16,
-                                Chip,
-                                ItemCluster,
-                                m![Eight, 1 # 32],
-                                m![KvHeads % 4, { Symbol<Groups<C>> }, Head],
-                            >,
-                            Down<
-                                Input,
-                                Packets<
-                                    m![KvHeads % 4, { Symbol<Groups<C>> }, Head / 8, Input % 2],
-                                    m![Head % 8],
-                                >,
-                                m![KvHeads % 4, { Symbol<Groups<C>> }, Head / 8],
-                                m![Head % 8],
-                                true,
-                            >,
-                        >::on(|x| x.fours(), |sum| sum.eights()),
-                        weighted.view(),
-                    );
-                    flat_map::<
-                        HbmTensor<_, _, _>,
-                        Keyed<m![{ Symbol<Reach> }], m![KvHeads, { Symbol<Groups<C>> }, Head]>,
-                        _,
-                    >(device, (attended.view_mut(), &targets, merged.view()));
                 }
             }
         }
@@ -5542,6 +5458,820 @@ mod attention {
         }
     }
 
+    #[inline]
+    pub(super) fn attend_sharded<const C: Config>(
+        device: &mut Device,
+        query: &HbmTensor<
+            bf16,
+            Chips,
+            m![{ Symbol<ShardedWide> }, { Symbol<LocalQHeads<C>> }, Head],
+        >,
+        cache: &CachePool<'_>,
+        items: &DecodeItems<C>,
+        shape: &DecodeShape,
+        layer: usize,
+    ) -> HbmTensor<bf16, Chips, m![{ Symbol<ShardedWide> }, { Symbol<LocalQHeads<C>> }, Head]> {
+        const {
+            assert!(LocalKvHeads::SIZE == 4);
+            assert!(Groups::<C>::SIZE <= 4);
+            assert!(Head::SIZE == 128);
+            assert!(ShardedReach::SIZE == ShardedWide::SIZE + 2 * PackedCol::SIZE * Pack::SIZE);
+        }
+        let q_heads = view::alias::<
+            m![{ Symbol<ShardedWide> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+            _,
+            _,
+            _,
+        >(query);
+        let mut attended: HbmTensor<
+            bf16,
+            Chips,
+            m![{ Symbol<ShardedReach> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+        > = hbm();
+        let pool = Layer {
+            blocks: &*cache.blocks,
+            entry: layer * cache.stride,
+        };
+
+        // # Packed decode items
+        {
+            let items = &items.packed;
+            let shape = shape.packed;
+            let history =
+                |device: &mut Device, wave: usize| -> PackedInDm<f8e4m3, Chips, LocalKvHeads> {
+                    let indices = table_row(&items.tables.entries, wave);
+                    let lengths = table_row(&items.tables.lengths, wave);
+                    let in_dm: PackedDm<
+                        f8e4m3,
+                        m![Round, Block % 4, KeyValue, { Symbol<LocalKvHeads> } % 2, Head],
+                        Chips,
+                        LocalKvHeads,
+                    > = embedding(
+                        &mut *device,
+                        GatherPrefix {
+                            read: GatherRead {
+                                pool,
+                                indices: &*indices,
+                                output: PhantomData,
+                            },
+                            lengths: &*lengths,
+                            offset: 0,
+                            sparse: PhantomData::<m![Round]>,
+                        },
+                    );
+                    view::relabel(in_dm)
+                };
+            let stage = |device: &mut Device,
+                         ((queries, limits), pair): (
+                &mut PackedLanes<C, Chips, LocalKvHeads>,
+                usize,
+            )| {
+                let rows = table_pair(&items.tables.queries, pair);
+                flat_map::<
+                    DmTensor<_, _, _, _, _>,
+                    Keyed<
+                        m![{ Symbol<ShardedWide> }],
+                        m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                    >,
+                    _,
+                >(
+                    device,
+                    (
+                        &*q_heads,
+                        &*rows,
+                        view::tile::<
+                            m![PackedWaves % 4 / 2],
+                            1,
+                            m![1 #{!} 2, PackedWaves % 2, Pack, { Symbol<Groups<C>> }, Head],
+                            _,
+                        >(queries.view_mut(), pair % 2),
+                    ),
+                );
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    device,
+                    (
+                        table_pair(&items.limits, pair).view(),
+                        view::tile::<
+                            m![PackedWaves % 4 / 2],
+                            1,
+                            m![1 #{!} 2, PackedWaves % 2, Pack, 1 # 8],
+                            _,
+                        >(limits.view_mut(), pair % 2),
+                    ),
+                );
+            };
+            let store = |device: &mut Device,
+                         pair: usize,
+                         rounded: &PackedRounded<C, Chips, LocalKvHeads>,
+                         dst: HbmTensorViewMut<
+                '_,
+                bf16,
+                Chips,
+                m![{ Symbol<ShardedReach> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+            >| {
+                let leads: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    ItemCluster<LocalKvHeads>,
+                    m![PackedCol, 1 # 4],
+                    m![
+                        PackedWaves % 2,
+                        Pack,
+                        { Symbol<LocalKvHeads> } % 2,
+                        { Symbol<Groups<C>> },
+                        Head
+                    ],
+                > = view::relabel(rounded.view());
+                let outputs = table_pair(&items.tables.outputs, pair);
+                flat_map::<
+                    HbmTensor<_, _, _>,
+                    Keyed<
+                        m![{ Symbol<ShardedReach> }],
+                        m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                    >,
+                    _,
+                >(device, (dst, &*outputs, leads));
+            };
+            let store_last = |device: &mut Device,
+                              wave: usize,
+                              rounded: &PackedRounded<C, Chips, LocalKvHeads>,
+                              dst: HbmTensorViewMut<
+                '_,
+                bf16,
+                Chips,
+                m![{ Symbol<ShardedReach> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+            >| {
+                let leads: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    ItemCluster<LocalKvHeads>,
+                    m![PackedCol, 1 # 4],
+                    m![
+                        PackedWaves % 2,
+                        Pack,
+                        { Symbol<LocalKvHeads> } % 2,
+                        { Symbol<Groups<C>> },
+                        Head
+                    ],
+                > = view::relabel(rounded.view());
+                let lead = view::tile::<
+                    m![PackedWaves % 2],
+                    1,
+                    m![
+                        1 # 2,
+                        Pack,
+                        { Symbol<LocalKvHeads> } % 2,
+                        { Symbol<Groups<C>> },
+                        Head
+                    ],
+                    _,
+                >(leads, wave % 2);
+                let outputs = table_row(&items.tables.outputs, wave);
+                flat_map::<
+                    HbmTensor<_, _, _>,
+                    Keyed<
+                        m![{ Symbol<ShardedReach> }],
+                        m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                    >,
+                    _,
+                >(device, (dst, &*outputs, lead));
+            };
+            let (any, rest) = (shape.waves.min(1), shape.waves.max(1) - 1);
+            for _ in 0..any {
+                let mut rounded = alloc::<PackedRounded<C, Chips, LocalKvHeads>>();
+                let mut lanes = (
+                    alloc::<PackedQueries<C, Chips, LocalKvHeads>>(),
+                    alloc::<PackedLimits<Chips, LocalKvHeads>>(),
+                );
+                let keys = contramap::<PackedKeys<Chips, LocalKvHeads>, { Transport::Tdma }, (), _>(
+                    device,
+                    &items.keys,
+                );
+                stage(device, (&mut lanes, 0));
+                let mut in_dm = history(device, 0);
+                let chain = |device: &mut Device,
+                             (queries, limits): &PackedLanes<C, Chips, LocalKvHeads>,
+                             in_dm: &PackedInDm<f8e4m3, Chips, LocalKvHeads>,
+                             (wave, rounded): (
+                    usize,
+                    &mut PackedRounded<C, Chips, LocalKvHeads>,
+                )| {
+                    let heads: PackedDm<
+                        bf16,
+                        m![{ PackedRows<C, LocalKvHeads> }, Head],
+                        Chips,
+                        LocalKvHeads,
+                    > = spread::<
+                        Chips,
+                        LocalKvHeads,
+                        m![Pack, { Symbol<Groups<C>> }, Head / 16],
+                        m![
+                            Pack,
+                            { Symbol<Groups<C>> },
+                            Head / 16,
+                            { Symbol<LocalKvHeads> } % 2
+                        ],
+                        _,
+                        _,
+                        PackedWaves,
+                        _,
+                        _,
+                    >(
+                        device,
+                        (queries, wave),
+                        SwitchConfig::CustomBroadcast { ring_size: 4 },
+                    );
+                    let limit: PackedVrf<i32, m![Pack, 1 # 8], Chips, LocalKvHeads> = contramap::<
+                        VrfTensor<_, _, _, _, _>,
+                        { Transport::Direct(Tu::Sub) },
+                        (),
+                        _,
+                    >(
+                        device,
+                        view::tile::<m![PackedWaves % 4], 1, m![1 # 4, Pack, 1 # 8], _>(
+                            limits.view(),
+                            wave % 4,
+                        ),
+                    );
+                    attend_wave::<
+                        Chips,
+                        LocalKvHeads,
+                        m![Pack, { Symbol<Groups<C>> }],
+                        _,
+                        Slot,
+                        _,
+                        _,
+                        _,
+                        PackedWaves,
+                        _,
+                    >(
+                        device,
+                        (&limit, &keys),
+                        (shape.units, shape.depth),
+                        (wave, rounded),
+                        |device| {
+                            prepare_fp8::<
+                                Chips,
+                                LocalKvHeads,
+                                m![Pack, { Symbol<Groups<C>> }],
+                                _,
+                                Slot,
+                                _,
+                            >(device, &heads, in_dm, shape.units)
+                        },
+                    );
+                };
+                for pair in 0..rest / 2 {
+                    let next = history(device, 2 * pair + 1);
+                    chain(device, &lanes, &in_dm, (2 * pair, &mut rounded));
+                    stage(device, (&mut lanes, pair + 1));
+                    in_dm = history(device, 2 * pair + 2);
+                    chain(device, &lanes, &next, (2 * pair + 1, &mut rounded));
+                    store(device, pair, &rounded, attended.view_mut());
+                }
+                for _ in 0..rest % 2 {
+                    let other = history(device, rest);
+                    chain(device, &lanes, &in_dm, (rest - 1, &mut rounded));
+                    chain(device, &lanes, &other, (rest, &mut rounded));
+                    store(device, rest / 2, &rounded, attended.view_mut());
+                }
+                for _ in 0..1 - rest % 2 {
+                    chain(device, &lanes, &in_dm, (rest, &mut rounded));
+                    store_last(device, rest, &rounded, attended.view_mut());
+                }
+            }
+        }
+
+        // # Wide decode items and merge
+        {
+            let items = &items.wide;
+            let shape = shape.wide;
+            let history = |device: &mut Device,
+                           wave: usize|
+             -> WideInDm<f8e4m3, WideTime, Chips, LocalKvHeads> {
+                let indices = table_row(&items.tables.entries, wave);
+                let lengths = table_row(&items.tables.lengths, wave);
+                embedding(
+                    &mut *device,
+                    GatherPrefix {
+                        read: GatherRead {
+                            pool,
+                            indices: &*indices,
+                            output: PhantomData,
+                        },
+                        lengths: &*lengths,
+                        offset: 0,
+                        sparse: PhantomData::<m![{ Symbol<WideTime> }]>,
+                    },
+                )
+            };
+            let stage = |device: &mut Device,
+                         (queries, pair): (
+                &mut WideQueries<C, DecodeWaves, Chips, LocalKvHeads>,
+                usize,
+            )| {
+                let rows = table_pair(&items.tables.queries, pair);
+                flat_map::<
+                    DmTensor<_, _, _, _, _>,
+                    Keyed<
+                        m![{ Symbol<ShardedWide> }],
+                        m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                    >,
+                    _,
+                >(
+                    device,
+                    (
+                        &*q_heads,
+                        &*rows,
+                        view::tile::<
+                            m![{ Symbol<DecodeWaves> } % 4 / 2],
+                            1,
+                            m![1 #{!} 2, { Symbol<DecodeWaves> } % 2, Head],
+                            _,
+                        >(queries.view_mut(), pair % 2),
+                    ),
+                );
+            };
+            let store = |device: &mut Device,
+                         pair: usize,
+                         rounded: &WideRounded<C, DecodeWaves, Chips, LocalKvHeads>,
+                         dst: HbmTensorViewMut<
+                '_,
+                bf16,
+                Chips,
+                m![{ Symbol<ShardedReach> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+            >| {
+                let leads: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    ItemCluster<LocalKvHeads>,
+                    ColumnSlices<m![1 # 16]>,
+                    m![
+                        { Symbol<DecodeWaves> } % 2,
+                        { Symbol<LocalKvHeads> } % 2,
+                        { Symbol<Groups<C>> },
+                        Head
+                    ],
+                > = view::relabel(rounded.view());
+                let outputs = table_pair(&items.tables.outputs, pair);
+                flat_map::<
+                    HbmTensor<_, _, _>,
+                    Keyed<
+                        m![{ Symbol<ShardedReach> }],
+                        m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                    >,
+                    _,
+                >(device, (dst, &*outputs, leads));
+            };
+            let keep = |device: &mut Device,
+                        wave: usize,
+                        (output, mass, top): WideKept<C, Chips, LocalKvHeads>,
+                        (partials, scales): &mut (
+                WidePartials<C, Chips, LocalKvHeads>,
+                WideScales<C, Chips, LocalKvHeads>,
+            )| {
+                for _ in 0..shape.merges.min(1) {
+                    let lse: WideLocal<C, Chips, LocalKvHeads> = zip_with(
+                        device,
+                        ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, top| {
+                            x.plain().first().ln().add(top).pad()
+                        }),
+                        (mass.view(), &top),
+                    );
+                    let (output, lse): (
+                        DmTensorView<
+                            '_,
+                            f32,
+                            Chips,
+                            ItemCluster<LocalKvHeads>,
+                            ColumnSlices<m![1 # 16]>,
+                            m![{ Symbol<LocalKvHeads> } % 2, { Symbol<Groups<C>> }, Head],
+                        >,
+                        DmTensorView<
+                            '_,
+                            f32,
+                            Chips,
+                            ItemCluster<LocalKvHeads>,
+                            ColumnSlices<m![1 # 16]>,
+                            m![{ Symbol<LocalKvHeads> } % 2, { Symbol<Groups<C>> }, Lane],
+                        >,
+                    ) = (
+                        view::relabel(output.view()),
+                        view::relabel(view::flatten(lse.view())),
+                    );
+                    let (to, by) = (
+                        table_row(&items.tables.partials, wave),
+                        table_row(&items.tables.scales, wave),
+                    );
+                    flat_map::<
+                        HbmTensor<_, _, _>,
+                        Keyed<
+                            m![{ Symbol<WideColumns> }],
+                            m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                        >,
+                        _,
+                    >(device, (partials.view_mut(), &*to, output));
+                    flat_map::<
+                        HbmTensor<_, _, _>,
+                        Keyed<
+                            m![{ Symbol<WideColumns> }],
+                            m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Lane],
+                        >,
+                        _,
+                    >(device, (scales.view_mut(), &*by, lse));
+                }
+            };
+            let (any, rest) = (shape.waves.min(1), shape.waves.max(1) - 1);
+            for _ in 0..any {
+                let mut kept = (
+                    alloc::<WidePartials<C, Chips, LocalKvHeads>>(),
+                    alloc::<WideScales<C, Chips, LocalKvHeads>>(),
+                );
+                let mut rounded = alloc::<WideRounded<C, DecodeWaves, Chips, LocalKvHeads>>();
+                let mut queries = alloc::<WideQueries<C, DecodeWaves, Chips, LocalKvHeads>>();
+                let keys = contramap::<
+                    WideKeys<WideTime, Chips, LocalKvHeads>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(device, &items.keys);
+                let limits = contramap::<
+                    WideLimits<C, DecodeWaves, Chips, LocalKvHeads>,
+                    { Transport::Tdma },
+                    (),
+                    _,
+                >(device, &items.limits);
+                stage(device, (&mut queries, 0));
+                let mut in_dm = history(device, 0);
+                let chain = |device: &mut Device,
+                             queries: &WideQueries<C, DecodeWaves, Chips, LocalKvHeads>,
+                             in_dm: &WideInDm<f8e4m3, WideTime, Chips, LocalKvHeads>,
+                             (wave, rounded): (
+                    usize,
+                    &mut WideRounded<C, DecodeWaves, Chips, LocalKvHeads>,
+                )|
+                 -> WideKept<C, Chips, LocalKvHeads> {
+                    let heads: WideDm<
+                        bf16,
+                        m![{ WideRows<C, LocalKvHeads> }, Head],
+                        Chips,
+                        LocalKvHeads,
+                    > = spread::<
+                        Chips,
+                        LocalKvHeads,
+                        m![Head / 16],
+                        m![Head / 16, { Symbol<LocalKvHeads> } % 2, { Symbol<Groups<C>> }],
+                        _,
+                        _,
+                        DecodeWaves,
+                        _,
+                        _,
+                    >(
+                        device,
+                        (queries, wave),
+                        SwitchConfig::CustomBroadcast { ring_size: 16 },
+                    );
+                    let limit: WideLimit<Chips, LocalKvHeads> = contramap::<
+                        DmTensor<_, _, _, _, _>,
+                        { Transport::Switch(Tu::Main) },
+                        (),
+                        _,
+                    >(
+                        device,
+                        (
+                            view::tile::<
+                                m![{ Symbol<DecodeWaves> }],
+                                1,
+                                m![{ Symbol<DecodeWaves> } = 1 # ({ Symbol<DecodeWaves> }), 1 # 8],
+                                _,
+                            >(limits.view(), wave),
+                            SwitchConfig::CustomBroadcast { ring_size: 16 },
+                        ),
+                    );
+                    let limit: WideVrf<i32, m![1 # 8], Chips, LocalKvHeads> = contramap::<
+                        VrfTensor<_, _, _, _, _>,
+                        { Transport::Direct(Tu::Sub) },
+                        (),
+                        _,
+                    >(
+                        device,
+                        limit.view(),
+                    );
+                    attend_wave::<
+                        Chips,
+                        LocalKvHeads,
+                        m![{ Symbol<Groups<C>> }],
+                        _,
+                        WideTime,
+                        _,
+                        _,
+                        _,
+                        DecodeWaves,
+                        _,
+                    >(
+                        device,
+                        (&limit, &keys),
+                        (shape.units, shape.depth),
+                        (wave, rounded),
+                        |device| {
+                            prepare_fp8::<
+                                Chips,
+                                LocalKvHeads,
+                                m![{ Symbol<Groups<C>> }],
+                                _,
+                                WideTime,
+                                _,
+                            >(device, &heads, in_dm, shape.units)
+                        },
+                    )
+                };
+                if shape.merges == 0 {
+                    for pair in 0..rest / 2 {
+                        let next = history(device, 2 * pair + 1);
+                        let _ = chain(device, &queries, &in_dm, (2 * pair, &mut rounded));
+                        stage(device, (&mut queries, pair + 1));
+                        in_dm = history(device, 2 * pair + 2);
+                        let _ = chain(device, &queries, &next, (2 * pair + 1, &mut rounded));
+                        store(device, pair, &rounded, attended.view_mut());
+                    }
+                    for _ in 0..rest % 2 {
+                        let other = history(device, rest);
+                        let _ = chain(device, &queries, &in_dm, (rest - 1, &mut rounded));
+                        let _ = chain(device, &queries, &other, (rest, &mut rounded));
+                        store(device, rest / 2, &rounded, attended.view_mut());
+                    }
+                    for _ in 0..1 - rest % 2 {
+                        let _ = chain(device, &queries, &in_dm, (rest, &mut rounded));
+                        store(device, rest / 2, &rounded, attended.view_mut());
+                    }
+                } else {
+                    for pair in 0..rest / 2 {
+                        let next = history(device, 2 * pair + 1);
+                        let first = chain(device, &queries, &in_dm, (2 * pair, &mut rounded));
+                        stage(device, (&mut queries, pair + 1));
+                        keep(device, 2 * pair, first, &mut kept);
+                        in_dm = history(device, 2 * pair + 2);
+                        let second = chain(device, &queries, &next, (2 * pair + 1, &mut rounded));
+                        store(device, pair, &rounded, attended.view_mut());
+                        keep(device, 2 * pair + 1, second, &mut kept);
+                    }
+                    for _ in 0..rest % 2 {
+                        let other = history(device, rest);
+                        let first = chain(device, &queries, &in_dm, (rest - 1, &mut rounded));
+                        keep(device, rest - 1, first, &mut kept);
+                        let second = chain(device, &queries, &other, (rest, &mut rounded));
+                        store(device, rest / 2, &rounded, attended.view_mut());
+                        keep(device, rest, second, &mut kept);
+                    }
+                    for _ in 0..1 - rest % 2 {
+                        let only = chain(device, &queries, &in_dm, (rest, &mut rounded));
+                        store(device, rest / 2, &rounded, attended.view_mut());
+                        keep(device, rest, only, &mut kept);
+                    }
+                    for tile in 0..shape.merges {
+                        let jobs = &items.jobs;
+                        merge_tile::<C, Chips, LocalKvHeads, ShardedReach, _>(
+                            device,
+                            (&jobs.firsts, &jobs.counts, &jobs.rows, &jobs.inputs),
+                            (&kept.0, &kept.1),
+                            tile,
+                            attended.view_mut(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // # Slot decode items
+        {
+            let items = &items.slots;
+            let shape = shape.slots;
+            let history_into = |device: &mut Device, wave: usize, dst: &mut SlotsInDm| {
+                let indices = table_row(&items.entries, wave);
+                let lengths = table_row(&items.lengths, wave);
+                flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+                    device,
+                    (
+                        Entry::from_layer(pool),
+                        &*indices,
+                        Lengths::<m![{ Symbol<SlotRun> }], _, true>::new(&*lengths, 0),
+                        dst.view_mut(),
+                    ),
+                )
+            };
+            let gather_q = |device: &mut Device, grp: usize, dst: &mut SlotsQueries<C>| {
+                let grp_queries = table_row(&items.queries, grp);
+                flat_map::<
+                    DmTensor<_, _, _, _, _>,
+                    Keyed<
+                        m![{ Symbol<ShardedWide> }],
+                        m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+                    >,
+                    _,
+                >(device, (&*q_heads, &*grp_queries, dst.view_mut()));
+            };
+            let broadcast_q = |device: &mut Device,
+                               staged: &SlotsQueries<C>|
+             -> SlotsDm<bf16, m![{ SlotsRows<C> }, Head]> {
+                contramap::<
+                    DmTensor<_, _, _, ColumnSlices<m![Block]>, _>,
+                    { Transport::Switch(Tu::Main) },
+                    Packets<
+                        m![{ SlotsRows<C> }, Head / 16],
+                        m![Head % 16],
+                        m![Head % 16],
+                        m![{ SlotsRows<C> }, Head / 16],
+                        m![Head % 16],
+                    >,
+                    _,
+                >(
+                    &mut *device,
+                    (
+                        staged.view(),
+                        SwitchConfig::CustomBroadcast { ring_size: 16 },
+                    ),
+                )
+            };
+            let (any, rest) = (shape.groups.min(1), shape.waves.max(1) - 1);
+            let pairs = |device: &mut Device,
+                         (base, tables): (usize, SlotsTables<'_, C>),
+                         (current, other): (&mut SlotsInDm, &mut SlotsInDm),
+                         (even, odd, scale): (
+                &mut SlotsRunning<C>,
+                &mut SlotsRunning<C>,
+                &mut SlotsLocal<C>,
+            )| {
+                history_into(device, base + 1, other);
+                let wave = (base, (&*odd, &mut *even, &mut *scale));
+                slot_wave::<C, true>(device, tables, (current, wave));
+                history_into(device, base + 2, current);
+                let wave = (base + 1, (&*even, &mut *odd, &mut *scale));
+                slot_wave::<C, false>(device, tables, (other, wave));
+                for pair in 1..rest / 2 {
+                    history_into(device, base + 2 * pair + 1, other);
+                    let wave = (base + 2 * pair, (&*odd, &mut *even, &mut *scale));
+                    slot_wave::<C, false>(device, tables, (current, wave));
+                    history_into(device, base + 2 * pair + 2, current);
+                    let wave = (base + 2 * pair + 1, (&*even, &mut *odd, &mut *scale));
+                    slot_wave::<C, false>(device, tables, (other, wave));
+                }
+            };
+            for _ in 0..any {
+                let positions =
+                    contramap::<SlotsDm<i32, m![{ Symbol<SlotRun> }]>, { Transport::Tdma }, (), _>(
+                        device,
+                        &items.positions,
+                    );
+                let limits =
+                    contramap::<SlotsLimits, { Transport::Tdma }, (), _>(device, &items.limits);
+                let mut staged = alloc::<SlotsQueries<C>>();
+                let mut buf_a = alloc::<SlotsInDm>();
+                let mut buf_b = alloc::<SlotsInDm>();
+                let mut even: SlotsRunning<C> = (alloc(), alloc(), alloc());
+                let mut odd: SlotsRunning<C> = (alloc(), alloc(), alloc());
+                let mut scale = alloc::<SlotsLocal<C>>();
+                gather_q(device, 0, &mut staged);
+                history_into(device, 0, &mut buf_a);
+                if rest == 0 {
+                    for grp in 0..shape.groups {
+                        let base = grp * shape.waves;
+                        let grp_outputs = table_row(&items.outputs, grp);
+                        let has_next = (shape.groups - 1 - grp).min(1);
+                        let heads = broadcast_q(device, &staged);
+                        let tables = ((&positions, &limits, &heads), shape.slices);
+                        for _ in 0..has_next {
+                            gather_q(device, grp + 1, &mut staged);
+                            if grp % 2 == 0 {
+                                history_into(device, base + shape.waves, &mut buf_b);
+                            } else {
+                                history_into(device, base + shape.waves, &mut buf_a);
+                            }
+                        }
+                        let wave = (base, (&odd, &mut even, &mut scale));
+                        let rounded = if grp % 2 == 0 {
+                            slot_last::<C, true>(device, tables, (&buf_a, wave))
+                        } else {
+                            slot_last::<C, true>(device, tables, (&buf_b, wave))
+                        };
+                        slot_scatter::<C, _>(
+                            device,
+                            (&*grp_outputs, &rounded),
+                            attended.view_mut(),
+                        );
+                    }
+                } else if rest % 2 == 1 {
+                    for grp in 0..shape.groups {
+                        let base = grp * shape.waves;
+                        let grp_outputs = table_row(&items.outputs, grp);
+                        let has_next = (shape.groups - 1 - grp).min(1);
+                        let heads = broadcast_q(device, &staged);
+                        let tables = ((&positions, &limits, &heads), shape.slices);
+                        if rest == 1 {
+                            history_into(device, base + 1, &mut buf_b);
+                            let wave = (base, (&odd, &mut even, &mut scale));
+                            slot_wave::<C, true>(device, tables, (&buf_a, wave));
+                        } else {
+                            pairs(
+                                device,
+                                (base, tables),
+                                (&mut buf_a, &mut buf_b),
+                                (&mut even, &mut odd, &mut scale),
+                            );
+                            history_into(device, base + rest, &mut buf_b);
+                            let wave = (base + rest - 1, (&odd, &mut even, &mut scale));
+                            slot_wave::<C, false>(device, tables, (&buf_a, wave));
+                        }
+                        for _ in 0..has_next {
+                            gather_q(device, grp + 1, &mut staged);
+                            history_into(device, base + shape.waves, &mut buf_a);
+                        }
+                        let wave = (base + rest, (&even, &mut odd, &mut scale));
+                        let rounded = slot_last::<C, false>(device, tables, (&buf_b, wave));
+                        slot_scatter::<C, _>(
+                            device,
+                            (&*grp_outputs, &rounded),
+                            attended.view_mut(),
+                        );
+                    }
+                } else {
+                    for gpair in 0..shape.groups / 2 {
+                        let grp = 2 * gpair;
+                        let base = grp * shape.waves;
+                        let grp_outputs = table_row(&items.outputs, grp);
+                        let heads = broadcast_q(device, &staged);
+                        let tables = ((&positions, &limits, &heads), shape.slices);
+                        pairs(
+                            device,
+                            (base, tables),
+                            (&mut buf_a, &mut buf_b),
+                            (&mut even, &mut odd, &mut scale),
+                        );
+                        gather_q(device, grp + 1, &mut staged);
+                        history_into(device, base + shape.waves, &mut buf_b);
+                        let wave = (base + rest, (&odd, &mut even, &mut scale));
+                        let rounded = slot_last::<C, false>(device, tables, (&buf_a, wave));
+                        slot_scatter::<C, _>(
+                            device,
+                            (&*grp_outputs, &rounded),
+                            attended.view_mut(),
+                        );
+
+                        let grp = 2 * gpair + 1;
+                        let base = grp * shape.waves;
+                        let grp_outputs = table_row(&items.outputs, grp);
+                        let has_next = (shape.groups - 1 - grp).min(1);
+                        let heads = broadcast_q(device, &staged);
+                        let tables = ((&positions, &limits, &heads), shape.slices);
+                        pairs(
+                            device,
+                            (base, tables),
+                            (&mut buf_b, &mut buf_a),
+                            (&mut even, &mut odd, &mut scale),
+                        );
+                        for _ in 0..has_next {
+                            gather_q(device, grp + 1, &mut staged);
+                            history_into(device, base + shape.waves, &mut buf_a);
+                        }
+                        let wave = (base + rest, (&odd, &mut even, &mut scale));
+                        let rounded = slot_last::<C, false>(device, tables, (&buf_b, wave));
+                        slot_scatter::<C, _>(
+                            device,
+                            (&*grp_outputs, &rounded),
+                            attended.view_mut(),
+                        );
+                    }
+                    for _ in 0..shape.groups % 2 {
+                        let grp = shape.groups - 1;
+                        let base = grp * shape.waves;
+                        let grp_outputs = table_row(&items.outputs, grp);
+                        let heads = broadcast_q(device, &staged);
+                        let tables = ((&positions, &limits, &heads), shape.slices);
+                        pairs(
+                            device,
+                            (base, tables),
+                            (&mut buf_a, &mut buf_b),
+                            (&mut even, &mut odd, &mut scale),
+                        );
+                        let wave = (base + rest, (&odd, &mut even, &mut scale));
+                        let rounded = slot_last::<C, false>(device, tables, (&buf_a, wave));
+                        slot_scatter::<C, _>(
+                            device,
+                            (&*grp_outputs, &rounded),
+                            attended.view_mut(),
+                        );
+                    }
+                }
+            }
+        }
+
+        view::head::<m![{ Symbol<ShardedWide> }], m![{ Symbol<LocalQHeads<C>> }, Head], _, _, _>(
+            attended,
+        )
+    }
+
     const fn field(radices: &[usize], k: usize) -> (usize, usize, usize) {
         let mut word = 0;
         let mut divisor = 1;
@@ -5626,18 +6356,18 @@ mod attention {
     }
 
     #[inline(always)]
-    fn table_row<'a, IndexA: AxisName, CellsA: M + 'static>(
-        table: &'a HbmTensor<i32, Chip, m![IndexA, { CellsA }]>,
+    fn table_row<'a, P: M, IndexA: AxisName, CellsA: M + 'static>(
+        table: &'a HbmTensor<i32, P, m![IndexA, { CellsA }]>,
         at: usize,
-    ) -> Alias<'a, HbmTensor<i32, Chip, CellsA>> {
+    ) -> Alias<'a, HbmTensor<i32, P, CellsA>> {
         view::alias_tile::<m![IndexA], 1, CellsA, CellsA, _, _, _>(table, at)
     }
 
     #[inline(always)]
-    fn table_pair<'a, IndexA: AxisName, CellsA: M + 'static>(
-        table: &'a HbmTensor<i32, Chip, m![IndexA, { CellsA }]>,
+    fn table_pair<'a, P: M, IndexA: AxisName, CellsA: M + 'static>(
+        table: &'a HbmTensor<i32, P, m![IndexA, { CellsA }]>,
         pair: usize,
-    ) -> Alias<'a, HbmTensor<i32, Chip, m![IndexA % 2, { CellsA }]>> {
+    ) -> Alias<'a, HbmTensor<i32, P, m![IndexA % 2, { CellsA }]>> {
         view::alias_tile::<
             m![IndexA / 2],
             1,
@@ -5650,14 +6380,14 @@ mod attention {
     }
 
     #[inline(always)]
-    fn spread<F: M, W: M, Q: M, P: M, WavesA: AxisName, S: M, R: M>(
+    fn spread<P: M, KvH: AxisName, F: M, W: M, Q: M, SrcS: M, WavesA: AxisName, S: M, R: M>(
         device: &mut Device,
         (queries, wave): (
-            &DmTensor<bf16, Chip, ItemCluster, P, m![WavesA % 4, { Q }]>,
+            &DmTensor<bf16, P, ItemCluster<KvH>, SrcS, m![WavesA % 4, { Q }]>,
             usize,
         ),
         switch: SwitchConfig,
-    ) -> ItemDm<S, bf16, m![{ R }, Head]> {
+    ) -> ItemDm<S, bf16, m![{ R }, Head], P, KvH> {
         contramap::<
             DmTensor<_, _, _, S, _>,
             { Transport::Switch(Tu::Main) },
@@ -5673,75 +6403,66 @@ mod attention {
     }
 
     #[inline(always)]
-    fn attend_wave<L: M, S: M, T: AxisName, R: M, Keys: M, Limit: M, WavesA: AxisName>(
+    fn prepare_bf16<P: M, KvH: AxisName, L: M, S: M, T: AxisName, R: M>(
         device: &mut Device,
-        ((heads, limit), (keys, in_dm)): (
-            (&ItemDm<S, bf16, m![{ R }, Head]>, &ItemVrf<S, i32, Limit>),
-            (
-                &ItemDm<S, i32, Keys>,
-                &ItemDm<S, bf16, m![T, KeyValue, KvHeads % 4, Head]>,
-            ),
-        ),
-        (units, depth): (usize, usize),
-        (wave, rounded): (usize, &mut ItemDm<S, bf16, m![WavesA % 2, { R }, Head]>),
-    ) -> ItemKept<S, R> {
-        let to_vrf = |device: &mut Device,
-                      local: &ItemDm<S, f32, m![{ R }, 1 # 8]>|
-         -> ItemVrf<S, f32, m![{ R }, 1 # 8]> {
-            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                local.view(),
-            )
-        };
-        let distance: ItemDm<S, i32, Keys> = zip_with(
+        heads: &ItemDm<S, bf16, m![{ R }, Head], P, KvH>,
+        in_dm: &ItemDm<S, bf16, m![T, KeyValue, { Symbol<KvH> } % ({ Local<KvH> }), Head], P, KvH>,
+        units: usize,
+    ) -> (
+        ItemDm<S, f32, m![T / 8, { R }, T % 8], P, KvH>,
+        ItemDm<S, bf16, m![1, { Symbol<KvH> } % ({ Local<KvH> }), Head / 32, T, Head % 32], P, KvH>,
+    ) {
+        let mut raw = alloc::<ItemDm<S, f32, m![T / 8, { R }, T % 8], P, KvH>>();
+        let lanes: TrfTensor<
+            bf16,
+            P,
+            ItemCluster<KvH>,
+            S,
+            L,
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), Head],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
-            ZipWith::<DmTensor<i32, _, _, _, _>>::words(|x, limit| x.sub(limit)),
-            (keys.view(), limit),
+            heads.view(),
         );
-        let present: ItemVrf<S, i4, m![{ R }, T]> = map(
-            device,
-            Map::<VrfTensor<i4, _, _, _, _>>::tags([
-                Cmp::Less(0),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]),
-            distance.view(),
-        );
-        let mut raw = alloc::<ItemDm<S, f32, m![T / 8, { R }, T % 8]>>();
-        let lanes: TrfTensor<bf16, Chip, ItemCluster, S, L, m![KvHeads % 4, Head]> =
-            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                heads.view(),
-            );
-        type KeyIdx<T> = m![T / 8, KvHeads % 4, T % 8];
-        type Fetches<T> = Packets<m![{ KeyIdx<T> }, Head / 16], m![Head % 16]>;
+        type KeyIdx<KvH, T> = m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), T % 8];
+        type Fetches<KvH, T> = Packets<m![{ KeyIdx<KvH, T> }, Head / 16], m![Head % 16]>;
         contract(
             &mut *device,
             Contract::<
                 DmTensor<f32, _, _, _, m![1]>,
                 { Transport::Direct(Tu::Main) },
                 Nest<
-                    Fetches<T>,
-                    Packets<m![{ KeyIdx<T> }, Head / 32], m![Head % 32]>,
-                    Packets<KeyIdx<T>, m![1]>,
+                    Fetches<KvH, T>,
+                    Packets<m![{ KeyIdx<KvH, T> }, Head / 32], m![Head % 32]>,
+                    Packets<KeyIdx<KvH, T>, m![1]>,
                     Packets<
-                        KeyIdx<T>,
+                        KeyIdx<KvH, T>,
                         m![{ L } # 8],
-                        Turned<m![T / 8, KvHeads % 4, T % 8 / 2, { L }], m![T % 2]>,
+                        Turned<
+                            m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), T % 8 / 2, { L }],
+                            m![T % 2],
+                        >,
                     >,
                 >,
             >::then(LaneMode::Interleaved, |x| x.scale(ATTN_SCALE)),
             (
-                view::tile::<m![KeyValue], 1, m![T, KeyValue = 1 # 2, KvHeads % 4, Head], _>(
-                    in_dm.view(),
-                    0,
-                ),
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![T, KeyValue = 1 # 2, { Symbol<KvH> } % ({ Local<KvH> }), Head],
+                    _,
+                >(in_dm.view(), 0),
                 &lanes,
                 (raw.view_mut(), Prefix::<m![T / 8]>::new(units)),
             ),
         );
-        let values: ItemDm<S, bf16, m![1, KvHeads % 4, Head / 32, T, Head % 32]> = map(
+        let values: ItemDm<
+            S,
+            bf16,
+            m![1, { Symbol<KvH> } % ({ Local<KvH> }), Head / 32, T, Head % 32],
+            P,
+            KvH,
+        > = map(
             device,
             Map::<DmTensor<bf16, _, _, _, _>>::eights(|x| {
                 x.compared([
@@ -5752,16 +6473,175 @@ mod attention {
                 ])
                 .and(tag::two_imm((CLEARED, 0.0f32), (SECOND, 0.0f32)))
             }),
-            view::tile::<m![KeyValue], 1, m![T, KeyValue = 1 # 2, KvHeads % 4, Head], _>(
-                in_dm.view(),
+            view::tile::<
+                m![KeyValue],
                 1,
+                m![T, KeyValue = 1 # 2, { Symbol<KvH> } % ({ Local<KvH> }), Head],
+                _,
+            >(in_dm.view(), 1),
+        );
+        (raw, values)
+    }
+
+    #[inline(always)]
+    fn prepare_fp8<P: M, KvH: AxisName, L: M, S: M, T: AxisName, R: M>(
+        device: &mut Device,
+        heads: &ItemDm<S, bf16, m![{ R }, Head], P, KvH>,
+        in_dm: &ItemDm<
+            S,
+            f8e4m3,
+            m![T, KeyValue, { Symbol<KvH> } % ({ Local<KvH> }), Head],
+            P,
+            KvH,
+        >,
+        units: usize,
+    ) -> (
+        ItemDm<S, f32, m![T / 8, { R }, T % 8], P, KvH>,
+        ItemDm<
+            S,
+            bf16,
+            m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), Head / 32, T % 8, Head % 32],
+            P,
+            KvH,
+        >,
+    ) {
+        let mut raw = alloc::<ItemDm<S, f32, m![T / 8, { R }, T % 8], P, KvH>>();
+        let lanes: TrfTensor<
+            bf16,
+            P,
+            ItemCluster<KvH>,
+            S,
+            L,
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), Head],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            heads.view(),
+        );
+        type KeyIdx<KvH, T> = m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), T % 8];
+        contract(
+            device,
+            Contract::<
+                ItemDm<S, f32, m![T / 8, { R }, T % 8], P, KvH>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Looked<bf16, Packets<m![{ KeyIdx<KvH, T> }, Head / 16], m![Head % 16]>>,
+                    Packets<m![{ KeyIdx<KvH, T> }, Head / 32], m![Head % 32]>,
+                    Packets<KeyIdx<KvH, T>, m![1]>,
+                    Packets<
+                        KeyIdx<KvH, T>,
+                        m![{ L } # 8],
+                        Turned<
+                            m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), T % 8 / 2, { L }],
+                            m![T % 2],
+                        >,
+                    >,
+                >,
+            >::then(LaneMode::Interleaved, |x| x.scale(ATTN_SCALE)),
+            (
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![T, KeyValue = 1 # 2, { Symbol<KvH> } % ({ Local<KvH> }), Head],
+                    _,
+                >(in_dm.view(), 0),
+                &lanes,
+                (raw.view_mut(), Prefix::<m![T / 8]>::new(units)),
             ),
         );
-        let local: ItemDm<S, f32, m![{ R }, 1 # 8]> = reduce(
+        let mut values: ItemDm<
+            S,
+            bf16,
+            m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), Head / 32, T % 8, Head % 32],
+            P,
+            KvH,
+        > = dm();
+        map(
+            device,
+            Map::<
+                ItemDm<
+                    S,
+                    bf16,
+                    m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), Head / 32, T % 8, Head % 32],
+                    P,
+                    KvH,
+                >,
+                Packets<
+                    m![T / 8, { Symbol<KvH> } % ({ Local<KvH> }), Head / 32, T % 8, Head % 32 / 8],
+                    m![Head % 8],
+                >,
+            >::on(|x| x),
+            (
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![T, KeyValue = 1 # 2, { Symbol<KvH> } % ({ Local<KvH> }), Head],
+                    _,
+                >(in_dm.view(), 1),
+                (values.view_mut(), Prefix::<m![T / 8]>::new(units)),
+            ),
+        );
+        (raw, values)
+    }
+
+    #[inline(always)]
+    fn attend_wave<
+        P: M,
+        KvH: AxisName,
+        L: M,
+        S: M,
+        T: AxisName,
+        R: M,
+        Keys: M,
+        Limit: M,
+        WavesA: AxisName,
+        ValuesE: M,
+    >(
+        device: &mut Device,
+        (limit, keys): (
+            &ItemVrf<S, i32, Limit, P, KvH>,
+            &ItemDm<S, i32, Keys, P, KvH>,
+        ),
+        (units, depth): (usize, usize),
+        (wave, rounded): (
+            usize,
+            &mut ItemDm<S, bf16, m![WavesA % 2, { R }, Head], P, KvH>,
+        ),
+        prepare: impl FnOnce(
+            &mut Device,
+        ) -> (
+            ItemDm<S, f32, m![T / 8, { R }, T % 8], P, KvH>,
+            ItemDm<S, bf16, ValuesE, P, KvH>,
+        ),
+    ) -> ItemKept<S, R, P, KvH> {
+        let to_vrf = |device: &mut Device,
+                      local: &ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH>|
+         -> ItemVrf<S, f32, m![{ R }, 1 # 8], P, KvH> {
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                local.view(),
+            )
+        };
+        let distance: ItemDm<S, i32, Keys, P, KvH> = zip_with(
+            device,
+            ZipWith::<DmTensor<i32, _, _, _, _>>::words(|x, limit| x.sub(limit)),
+            (keys.view(), limit),
+        );
+        let present: ItemVrf<S, i4, m![{ R }, T], P, KvH> = map(
+            device,
+            Map::<VrfTensor<i4, _, _, _, _>>::tags([
+                Cmp::Less(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]),
+            distance.view(),
+        );
+        let (raw, values) = prepare(device);
+        let local: ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH> = reduce(
             device,
             Reduce::<
                 { ReduceOp::Max },
-                ItemDm<S, f32, m![{ R }, 1 # 8]>,
+                ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH>,
                 Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
             >::untagged(
                 |x| {
@@ -5774,18 +6654,18 @@ mod attention {
             ),
             raw.view(),
         );
-        let top: ItemDm<S, f32, m![{ R }, 1 # 8]> = reduce(
+        let top: ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH> = reduce(
             device,
             Reduce::<
                 { ReduceOp::Max },
-                ItemDm<S, f32, m![{ R }, 1 # 8]>,
+                ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH>,
                 Slices<Packets<R, m![1 # 8]>>,
             >::new()
             .within(depth),
             local.view(),
         );
         let top = to_vrf(device, &top);
-        let probabilities: ItemDm<S, bf16, m![{ R }, T]> = zip_with(
+        let probabilities: ItemDm<S, bf16, m![{ R }, T], P, KvH> = zip_with(
             device,
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, (present, top)| {
                 x.tagged(present).and(tag::imm(CLEARED, 0.0f32)).fp(|x| {
@@ -5795,47 +6675,56 @@ mod attention {
             }),
             (raw.view(), (&present, &top)),
         );
-        let local: ItemDm<S, f32, m![{ R }, 1 # 8]> = reduce(
+        let local: ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH> = reduce(
             device,
             Reduce::<
                 { ReduceOp::Sum },
-                ItemDm<S, f32, m![{ R }, 1 # 8]>,
+                ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH>,
                 Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
             >::on(|x| x.fours(), |s| s.pad().plus(1e-6f32 / 2.0)),
             probabilities.view(),
         );
-        let mass: ItemDm<S, f32, m![{ R }, 1 # 8]> = reduce(
+        let mass: ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH> = reduce(
             device,
             Reduce::<
                 { ReduceOp::Sum },
-                ItemDm<S, f32, m![{ R }, 1 # 8]>,
+                ItemDm<S, f32, m![{ R }, 1 # 8], P, KvH>,
                 Slices<Packets<R, m![1 # 8]>>,
             >::new()
             .within(depth),
             local.view(),
         );
         let total = to_vrf(device, &mass);
-        let weights: TrfTensor<bf16, Chip, ItemCluster, S, L, m![KvHeads % 4, T]> =
-            contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
-                device,
-                probabilities.view(),
-            );
-        let output: ItemDm<S, f32, m![{ R }, Head]> = contract(
+        let weights: TrfTensor<
+            bf16,
+            P,
+            ItemCluster<KvH>,
+            S,
+            L,
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), T],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            probabilities.view(),
+        );
+        let output: ItemDm<S, f32, m![{ R }, Head], P, KvH> = contract(
             device,
             Contract::<
-                ItemDm<S, f32, m![{ R }, Head]>,
+                ItemDm<S, f32, m![{ R }, Head], P, KvH>,
                 { Transport::Direct(Tu::Main) },
                 Nest<
                     Packets<
-                        m![Head / 32, KvHeads % 4, T, Head % 32 / 16],
+                        m![Head / 32, { Symbol<KvH> } % ({ Local<KvH> }), T, Head % 32 / 16],
                         m![Head % 16],
                         m![Head % 16],
-                        m![Head / 32, KvHeads % 4, T],
+                        m![Head / 32, { Symbol<KvH> } % ({ Local<KvH> }), T],
                         m![Head % 32],
                     >,
-                    Packets<m![Head / 32, KvHeads % 4, T], m![Head % 32]>,
-                    Packets<m![Head / 32, KvHeads % 4], m![Head % 32]>,
-                    Packets<m![Head / 32, KvHeads % 4, { L }, Head % 32 / 8], m![Head % 8]>,
+                    Packets<m![Head / 32, { Symbol<KvH> } % ({ Local<KvH> }), T], m![Head % 32]>,
+                    Packets<m![Head / 32, { Symbol<KvH> } % ({ Local<KvH> })], m![Head % 32]>,
+                    Packets<
+                        m![Head / 32, { Symbol<KvH> } % ({ Local<KvH> }), { L }, Head % 32 / 8],
+                        m![Head % 8],
+                    >,
                 >,
             >::then(LaneMode::Sequential, |x| {
                 x.reduce_span::<{ ReduceOp::Sum }>(depth)
@@ -5857,6 +6746,948 @@ mod attention {
             ),
         );
         (output, mass, top)
+    }
+
+    #[inline(always)]
+    fn merge_tile<const C: Config, P: M + 'static, KvH: AxisName, RowsA: AxisName, InE: M>(
+        device: &mut Device,
+        (firsts_tbl, counts_tbl, rows_tbl, inputs_tbl): (
+            &HbmTensor<i32, P, m![{ Symbol<WideDecodes> }, 1 # 8]>,
+            &HbmTensor<i32, P, m![{ Symbol<WideDecodes> }, 1 # 8]>,
+            &HbmTensor<i32, P, m![{ Symbol<WideDecodes> }, 1 # 8]>,
+            &HbmTensor<i32, P, InE>,
+        ),
+        (partials, scales): (&WidePartials<C, P, KvH>, &WideScales<C, P, KvH>),
+        tile: usize,
+        attended: HbmTensorViewMut<'_, bf16, P, m![RowsA, KvH, { Symbol<Groups<C>> }, Head]>,
+    ) {
+        let mut rows =
+            |table: &HbmTensor<i32, P, m![{ Symbol<WideDecodes> }, 1 # 8]>| -> Jobs<m![Eight], P> {
+                let rows = view::alias_tile::<
+                    m![{ Symbol<WideDecodes> }],
+                    8,
+                    m![1 # 8],
+                    m![Eight, 1 # 8],
+                    _,
+                    _,
+                    _,
+                >(table, 8 * tile);
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(device, &*rows)
+            };
+        let (firsts, counts, indices) = (rows(firsts_tbl), rows(counts_tbl), rows(rows_tbl));
+        let merging = map(
+            device,
+            Map::<Jobs<m![Eight], P>>::words(|x| x.add(-1).max(0).min(1)),
+            counts.view(),
+        );
+        let to_vrf = |device: &mut Device,
+                      input: &Jobs<m![Eight], P>|
+         -> VrfTensor<i32, P, m![1 # 2], m![1 # 256], m![Eight, 1 # 8]> {
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                input.view(),
+            )
+        };
+        let merging = to_vrf(device, &merging);
+        let inputs = zip_with(
+            device,
+            ZipWith::<Jobs<m![Eight], P>>::words(|x, merging| x.mul(merging)),
+            (counts.view(), &merging),
+        );
+        let width =
+            const { (<m![KvH, { Symbol<Groups<C>> }, Head]>::SIZE * size_of::<bf16>()) as i32 };
+        let spare =
+            const { ((RowsA::SIZE - 1) * <m![KvH, { Symbol<Groups<C>> }, Head]>::SIZE * 2) as i32 };
+        let targets = map(
+            device,
+            Map::<Jobs<m![Eight], P>>::words(|x| x.mul(width).add(-spare)),
+            indices.view(),
+        );
+        let targets = zip_with(
+            device,
+            ZipWith::<Jobs<m![Eight], P>>::words(|x, merging| x.mul(merging).add(spare)),
+            (targets.view(), &merging),
+        );
+        let (firsts, limits) = (to_vrf(device, &firsts), to_vrf(device, &inputs));
+        let ordinals =
+            contramap::<Jobs<m![Eight, Input], P>, { Transport::Tdma }, (), _>(device, inputs_tbl);
+        let slots = zip_with(
+            device,
+            ZipWith::<Jobs<m![Eight, Input], P>>::words(|x, firsts| x.add(firsts)),
+            (ordinals.view(), &firsts),
+        );
+        let live = zip_with(
+            device,
+            ZipWith::<Jobs<m![Eight, Input], P>>::words(|x, limits| x.sub(limits).shr1(31)),
+            (ordinals.view(), &limits),
+        );
+        let bytes = |device: &mut Device, size: i32| -> HbmTensor<i32, P, m![Eight, Input]> {
+            let bytes = map(
+                device,
+                Map::<Jobs<m![Eight, Input], P>>::words(move |x| x.mul(size)),
+                slots.view(),
+            );
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &bytes)
+        };
+        let partial_stride =
+            const { (<m![KvH, { Symbol<Groups<C>> }, Head]>::SIZE * size_of::<f32>()) as i32 };
+        let scale_stride =
+            const { (<m![KvH, { Symbol<Groups<C>> }, Lane]>::SIZE * size_of::<f32>()) as i32 };
+        let pieces = bytes(device, partial_stride);
+        let parts = bytes(device, scale_stride);
+        let inputs =
+            contramap::<HbmTensor<i32, P, m![Eight]>, { Transport::Tdma }, (), _>(device, &inputs);
+        let targets =
+            contramap::<HbmTensor<i32, P, m![Eight]>, { Transport::Tdma }, (), _>(device, &targets);
+        let live = contramap::<HbmTensor<i32, P, m![Eight, Input]>, { Transport::Tdma }, (), _>(
+            device, &live,
+        );
+        let live = contramap::<
+            DmTensor<i32, P, ItemCluster<KvH>, m![Eight, Input / 2], m![Input % 2]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, &live);
+        let pieces = flat_map::<
+            MergeDm<
+                m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Head],
+                P,
+                KvH,
+            >,
+            Keyed<m![{ Symbol<WideColumns> }], m![KvH, { Symbol<Groups<C>> }, Head]>,
+            _,
+        >(
+            device,
+            (partials, &pieces, Lengths::<m![Input], _>::new(&inputs, 0)),
+        );
+        let terms = flat_map::<
+            MergeDm<
+                m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Lane],
+                P,
+                KvH,
+            >,
+            Keyed<m![{ Symbol<WideColumns> }], m![KvH, { Symbol<Groups<C>> }, Lane]>,
+            _,
+        >(
+            device,
+            (scales, &parts, Lengths::<m![Input], _>::new(&inputs, 0)),
+        );
+        let terms: MergeDm<
+            m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+            P,
+            KvH,
+        > = view::relabel(terms);
+        let tags: VrfTensor<
+            i4,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, Input / 2],
+            m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+        > = map(
+            device,
+            Map::<VrfTensor<i4, _, _, _, _>>::tags([
+                Cmp::Equal(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]),
+            live.view(),
+        );
+        let terms: MergeDm<
+            m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+            P,
+            KvH,
+        > = zip_with(
+            device,
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, tags| {
+                x.tagged(tags)
+                    .and(tag::imm(ADMITTED, 0.0f32))
+                    .plus(tag::imm(ADMITTED, f32::NEG_INFINITY))
+            }),
+            (terms.view(), &tags),
+        );
+        type Summands<const C: Config, KvH> = Along<
+            Input,
+            Packets<
+                m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Input % 2],
+                m![1 # 8],
+            >,
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }],
+            m![1 # 8],
+            true,
+        >;
+        let top: VrfTensor<
+            f32,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, 32],
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+        > = reduce(
+            device,
+            Reduce::<{ ReduceOp::Max }, VrfTensor<f32, _, _, _, _>, Summands<C, KvH>>::on(
+                |x| x.first(),
+                |largest| largest.pad(),
+            ),
+            terms.view(),
+        );
+        let top: VrfTensor<
+            f32,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, Input / 2],
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+        > = view::relabel(top);
+        let total: VrfTensor<
+            f32,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, 32],
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+        > = reduce(
+            device,
+            Reduce::<{ ReduceOp::Sum }, VrfTensor<f32, _, _, _, _>, Summands<C, KvH>>::on(
+                |x| x.first().sub(tag::reg(CLEARED, &top)).exp(),
+                |sum| sum.pad().plus(1e-6f32 / 32.0),
+            )
+            .tagged([Cmp::Equal(f32::NEG_INFINITY); 4]),
+            terms.view(),
+        );
+        let total: VrfTensor<
+            f32,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, Input / 2],
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+        > = view::relabel(total);
+        let shares: VrfTensor<
+            f32,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, Input / 2],
+            m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, 1 # 8],
+        > = map(
+            device,
+            Map::<
+                VrfTensor<f32, _, _, _, _>,
+                Packets<
+                    m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }],
+                    m![1 # 8],
+                >,
+            >::tagged([Cmp::Equal(f32::NEG_INFINITY); 4], |x| {
+                x.first()
+                    .sub(tag::reg(CLEARED, &top))
+                    .exp()
+                    .div(&total)
+                    .pad()
+            }),
+            terms.view(),
+        );
+        let weighted: MergeDm<
+            m![Input % 2, { Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Head],
+            P,
+            KvH,
+        > = zip_with(
+            device,
+            ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, shares| {
+                x.compared([
+                    Cmp::Less(f32::INFINITY),
+                    Cmp::Greater(f32::NEG_INFINITY),
+                    Cmp::False,
+                    Cmp::False,
+                ])
+                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND, 0.0f32)))
+                .fp(|x| x.mul(shares))
+            }),
+            (pieces.view(), &shares),
+        );
+        let merged: DmTensor<
+            bf16,
+            P,
+            ItemCluster<KvH>,
+            m![Eight, 1 # 32],
+            m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Head],
+        > = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<
+                    bf16,
+                    P,
+                    ItemCluster<KvH>,
+                    m![Eight, 1 # 32],
+                    m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Head],
+                >,
+                Down<
+                    Input,
+                    Packets<
+                        m![
+                            { Symbol<KvH> } % ({ Local<KvH> }),
+                            { Symbol<Groups<C>> },
+                            Head / 8,
+                            Input % 2
+                        ],
+                        m![Head % 8],
+                    >,
+                    m![{ Symbol<KvH> } % ({ Local<KvH> }), { Symbol<Groups<C>> }, Head / 8],
+                    m![Head % 8],
+                    true,
+                >,
+            >::on(|x| x.fours(), |sum| sum.eights()),
+            weighted.view(),
+        );
+        flat_map::<HbmTensor<_, _, _>, Keyed<m![RowsA], m![KvH, { Symbol<Groups<C>> }, Head]>, _>(
+            device,
+            (attended, &targets, merged.view()),
+        );
+    }
+
+    #[inline(always)]
+    fn slot_operand<const C: Config>(
+        device: &mut Device,
+        tensor: &SlotsLocal<C>,
+    ) -> SlotsOperand<C> {
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            tensor.view(),
+        )
+    }
+
+    #[inline(always)]
+    fn slot_scores<const C: Config>(
+        device: &mut Device,
+        ((positions, limits, heads), _): SlotsTables<'_, C>,
+        (in_dm, wave): (&SlotsInDm, usize),
+    ) -> (
+        SlotsScores<C>,
+        SlotsVrf<i4, m![{ SlotsRows<C> }, { Symbol<SlotRun> }]>,
+        SlotsDecoded,
+        SlotsLocal<C>,
+    ) {
+        let lanes: TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![{ Symbol<Groups<C>> }],
+            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, Head],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            heads.view(),
+        );
+        let scores: SlotsScores<C> = contract(
+            device,
+            Contract::<
+                SlotsScores<C>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Looked<
+                        bf16,
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                { Symbol<SlotRun> },
+                                Head / 16
+                            ],
+                            m![Head % 16],
+                        >,
+                    >,
+                    Packets<
+                        m![
+                            { Symbol<SlotCount> },
+                            { Symbol<LocalKvHeads> },
+                            { Symbol<SlotRun> },
+                            Head / 32
+                        ],
+                        m![Head % 32],
+                    >,
+                    Packets<
+                        m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<SlotRun> }],
+                        m![1],
+                    >,
+                    Packets<
+                        m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<SlotRun> }],
+                        m![{ Symbol<Groups<C>> } # 8],
+                        Turned<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                { Symbol<SlotRun> } / 2,
+                                { Symbol<Groups<C>> }
+                            ],
+                            m![{ Symbol<SlotRun> } % 2],
+                        >,
+                    >,
+                >,
+            >::then(LaneMode::Interleaved, |x| x.scale(ATTN_SCALE)),
+            (
+                view::tile::<
+                    m![KeyValue],
+                    1,
+                    m![
+                        { Symbol<SlotCount> },
+                        { Symbol<SlotRun> },
+                        KeyValue = 1 # 2,
+                        { Symbol<LocalKvHeads> },
+                        Head
+                    ],
+                    _,
+                >(in_dm.view(), 0),
+                &lanes,
+                (),
+            ),
+        );
+        let limit: SlotsDm<i32, m![{ Symbol<SlotCount> }, 1 # 8]> = contramap::<
+            SlotsDm<i32, m![{ Symbol<SlotCount> }, 1 # 8]>,
+            { Transport::Switch(Tu::Main) },
+            (),
+            _,
+        >(
+            device,
+            (
+                view::tile::<
+                    m![{ Symbol<DecodeWaves> }],
+                    1,
+                    m![
+                        { Symbol<DecodeWaves> } = 1 # ({ Symbol<DecodeWaves> }),
+                        { Symbol<SlotCount> },
+                        1 # 8
+                    ],
+                    _,
+                >(limits.view(), wave),
+                SwitchConfig::CustomBroadcast { ring_size: 16 },
+            ),
+        );
+        let limit: SlotsVrf<i32, m![{ Symbol<SlotCount> }, 1 # 8]> =
+            contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                limit.view(),
+            );
+        let distance: SlotsDm<i32, m![{ Symbol<SlotCount> }, { Symbol<SlotRun> }]> = zip_with(
+            device,
+            ZipWith::<DmTensor<i32, _, _, _, _>>::words(|x, limit| x.sub(limit)),
+            (positions.view(), &limit),
+        );
+        let present: SlotsVrf<i4, m![{ SlotsRows<C> }, { Symbol<SlotRun> }]> = map(
+            device,
+            Map::<VrfTensor<i4, _, _, _, _>>::tags([
+                Cmp::Less(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]),
+            distance.view(),
+        );
+        let values: SlotsDecoded = map(
+            device,
+            Map::<DmTensor<bf16, _, _, _, _>>::eights(|x| {
+                x.compared([
+                    Cmp::Less(f32::INFINITY),
+                    Cmp::Greater(f32::NEG_INFINITY),
+                    Cmp::False,
+                    Cmp::False,
+                ])
+                .and(tag::two_imm((CLEARED, 0.0f32), (SECOND, 0.0f32)))
+            }),
+            view::tile::<
+                m![KeyValue],
+                1,
+                m![
+                    { Symbol<SlotCount> },
+                    { Symbol<SlotRun> },
+                    KeyValue = 1 # 2,
+                    { Symbol<LocalKvHeads> },
+                    Head
+                ],
+                _,
+            >(in_dm.view(), 1),
+        );
+        let local: SlotsLocal<C> = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Max },
+                SlotsLocal<C>,
+                Along<
+                    SlotRun,
+                    Packets<
+                        m![{ SlotsRows<C> }, { Symbol<SlotRun> } / 8],
+                        m![{ Symbol<SlotRun> } % 8],
+                    >,
+                    SlotsRows<C>,
+                >,
+            >::untagged(
+                |x| {
+                    x.tagged(&present)
+                        .and(tag::imm(CLEARED, 0.0f32))
+                        .fours()
+                        .add(tag::imm(CLEARED, f32::NEG_INFINITY))
+                },
+                |m| m.pad(),
+            ),
+            scores.view(),
+        );
+        (scores, present, values, local)
+    }
+
+    #[inline(always)]
+    fn slot_weights<const C: Config>(
+        device: &mut Device,
+        (scores, present, top): (
+            &SlotsScores<C>,
+            &SlotsVrf<i4, m![{ SlotsRows<C> }, { Symbol<SlotRun> }]>,
+            &SlotsOperand<C>,
+        ),
+    ) -> (
+        TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![{ Symbol<Groups<C>> }],
+            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<SlotRun> }],
+        >,
+        SlotsLocal<C>,
+    ) {
+        let probabilities: SlotsWeights<C> = zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, (present, top)| {
+                x.tagged(present).and(tag::imm(CLEARED, 0.0f32)).fp(|x| {
+                    x.sub(tag::imm(CLEARED, f32::INFINITY).rf(ADMITTED.into(), top))
+                        .exp()
+                })
+            }),
+            (scores.view(), (present, top)),
+        );
+        let weights: TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![{ Symbol<Groups<C>> }],
+            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<SlotRun> }],
+        > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            probabilities.view(),
+        );
+        let local: SlotsLocal<C> = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                SlotsLocal<C>,
+                Along<
+                    SlotRun,
+                    Packets<
+                        m![{ SlotsRows<C> }, { Symbol<SlotRun> } / 8],
+                        m![{ Symbol<SlotRun> } % 8],
+                    >,
+                    SlotsRows<C>,
+                >,
+            >::on(|x| x.fours(), |s| s.pad()),
+            probabilities.view(),
+        );
+        (weights, local)
+    }
+
+    #[inline(always)]
+    fn slot_body<const C: Config>(
+        device: &mut Device,
+        tables @ (_, slices): SlotsTables<'_, C>,
+        (in_dm, (wave, (old, new, scale))): (
+            &SlotsInDm,
+            (
+                usize,
+                (&SlotsRunning<C>, &mut SlotsRunning<C>, &mut SlotsLocal<C>),
+            ),
+        ),
+    ) -> (SlotsPartial<C>, SlotsOperand<C>) {
+        let (scores, present, values, local) = slot_scores::<C>(device, tables, (in_dm, wave));
+        let before = slot_operand::<C>(device, &old.0);
+        reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Max },
+                SlotsLocal<C>,
+                Slices<Packets<SlotsRows<C>, m![1 # 8]>>,
+            >::after(|x| x.max(&before))
+            .within(slices),
+            (local.view(), new.0.view_mut()),
+        );
+        let top = slot_operand::<C>(device, &new.0);
+        zip_with(
+            device,
+            ZipWith::<DmTensor<f32, _, _, _, m![{ SlotsRows<C> }, 1 # 8]>>::eights(|x, top| {
+                x.compared([
+                    Cmp::Greater(f32::NEG_INFINITY),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ])
+                .first()
+                .sub(tag::imm(CLEARED, f32::INFINITY).rf(ADMITTED.into(), top))
+                .exp()
+                .pad()
+            }),
+            (old.0.view(), &top, scale.view_mut()),
+        );
+        let (weights, local) = slot_weights::<C>(device, (&scores, &present, &top));
+        let now: SlotsLocal<C> = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                SlotsLocal<C>,
+                Slices<Packets<SlotsRows<C>, m![1 # 8]>>,
+            >::new()
+            .within(slices),
+            local.view(),
+        );
+        let weighted: SlotsPartial<C> = contract(
+            device,
+            Contract::<
+                SlotsPartial<C>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<
+                        m![
+                            { Symbol<SlotCount> },
+                            { Symbol<LocalKvHeads> },
+                            Head / 32,
+                            { Symbol<SlotRun> },
+                            Head % 32 / 16
+                        ],
+                        m![Head % 16],
+                        m![Head % 16],
+                        m![
+                            { Symbol<SlotCount> },
+                            { Symbol<LocalKvHeads> },
+                            Head / 32,
+                            { Symbol<SlotRun> }
+                        ],
+                        m![Head % 32],
+                    >,
+                    Packets<
+                        m![
+                            { Symbol<SlotCount> },
+                            { Symbol<LocalKvHeads> },
+                            Head / 32,
+                            { Symbol<SlotRun> }
+                        ],
+                        m![Head % 32],
+                    >,
+                    Packets<
+                        m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, Head / 32],
+                        m![Head % 32],
+                    >,
+                    Packets<
+                        m![
+                            { Symbol<SlotCount> },
+                            { Symbol<LocalKvHeads> },
+                            Head / 32,
+                            { Symbol<Groups<C>> },
+                            Head % 32 / 8
+                        ],
+                        m![Head % 8],
+                    >,
+                >,
+            >::then(LaneMode::Sequential, |x| {
+                x.reduce_span::<{ ReduceOp::Sum }>(slices)
+            }),
+            (values.view(), &weights, ()),
+        );
+        let factor = slot_operand::<C>(device, scale);
+        let (carried, wave_mass, mass): (
+            DmTensorView<
+                '_,
+                f32,
+                Chips,
+                m![Half],
+                ColumnSlices<m![Block]>,
+                m![{ SlotsRows<C> }, Lane],
+            >,
+            DmTensorView<
+                '_,
+                f32,
+                Chips,
+                m![Half],
+                ColumnSlices<m![Block]>,
+                m![{ SlotsRows<C> }, Lane],
+            >,
+            DmTensorViewMut<
+                '_,
+                f32,
+                Chips,
+                m![Half],
+                ColumnSlices<m![Block]>,
+                m![{ SlotsRows<C> }, Lane],
+            >,
+        ) = (
+            view::relabel(view::flatten(old.1.view())),
+            view::relabel(view::flatten(now.view())),
+            view::relabel(new.1.view_mut()),
+        );
+        zip_with(
+            device,
+            ZipWith::<SlotsDm<f32, m![{ SlotsRows<C> }, Lane]>, Interleave<SlotsRows<C>>>::with(
+                |pair, factor| pair.mul(factor, ()).zip_add(),
+            ),
+            (carried, wave_mass, &factor, mass),
+        );
+        (weighted, factor)
+    }
+
+    #[inline(always)]
+    fn slot_first<const C: Config>(
+        device: &mut Device,
+        tables @ (_, slices): SlotsTables<'_, C>,
+        (in_dm, (wave, new)): (&SlotsInDm, (usize, &mut SlotsRunning<C>)),
+    ) -> (
+        SlotsDecoded,
+        TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![{ Symbol<Groups<C>> }],
+            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<SlotRun> }],
+        >,
+    ) {
+        let (scores, present, values, local) = slot_scores::<C>(device, tables, (in_dm, wave));
+        reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Max },
+                SlotsLocal<C>,
+                Slices<Packets<SlotsRows<C>, m![1 # 8]>>,
+            >::new()
+            .within(slices),
+            (local.view(), new.0.view_mut()),
+        );
+        let top = slot_operand::<C>(device, &new.0);
+        let (weights, local) = slot_weights::<C>(device, (&scores, &present, &top));
+        reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                SlotsLocal<C>,
+                Slices<Packets<SlotsRows<C>, m![1 # 8]>>,
+            >::new()
+            .within(slices),
+            (local.view(), new.1.view_mut()),
+        );
+        (values, weights)
+    }
+
+    #[inline(always)]
+    fn slot_wave<const C: Config, const FIRST: bool>(
+        device: &mut Device,
+        tables: SlotsTables<'_, C>,
+        (in_dm, (wave, (old, new, scale))): (
+            &SlotsInDm,
+            (
+                usize,
+                (&SlotsRunning<C>, &mut SlotsRunning<C>, &mut SlotsLocal<C>),
+            ),
+        ),
+    ) {
+        if const { FIRST } {
+            let (values, weights) = slot_first::<C>(device, tables, (in_dm, (wave, new)));
+            contract(
+                device,
+                Contract::<
+                    SlotsPartial<C>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<SlotRun> },
+                                Head % 32 / 16
+                            ],
+                            m![Head % 16],
+                            m![Head % 16],
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<SlotRun> }
+                            ],
+                            m![Head % 32],
+                        >,
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<SlotRun> }
+                            ],
+                            m![Head % 32],
+                        >,
+                        Packets<
+                            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, Head / 32],
+                            m![Head % 32],
+                        >,
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<Groups<C>> },
+                                Head % 32 / 8
+                            ],
+                            m![Head % 8],
+                        >,
+                    >,
+                >::then(LaneMode::Sequential, |x| {
+                    x.reduce_span::<{ ReduceOp::Sum }>(tables.1)
+                }),
+                (values.view(), &weights, new.2.view_mut()),
+            );
+        } else {
+            let (weighted, factor) =
+                slot_body::<C>(device, tables, (in_dm, (wave, (old, new, scale))));
+            zip_with(
+                device,
+                ZipWith::<SlotsPartial<C>, Interleave<m![{ SlotsRows<C> }, Head / 8]>>::with(
+                    |pair, factor| pair.mul(factor, ()).zip_add(),
+                ),
+                (old.2.view(), weighted.view(), &factor, new.2.view_mut()),
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn slot_last<const C: Config, const FIRST: bool>(
+        device: &mut Device,
+        tables: SlotsTables<'_, C>,
+        (in_dm, (wave, (old, new, scale))): (
+            &SlotsInDm,
+            (
+                usize,
+                (&SlotsRunning<C>, &mut SlotsRunning<C>, &mut SlotsLocal<C>),
+            ),
+        ),
+    ) -> SlotsDm<bf16, m![{ SlotsRows<C> }, Head]> {
+        if const { FIRST } {
+            let (values, weights) = slot_first::<C>(device, tables, (in_dm, (wave, new)));
+            let weighted: SlotsPartial<C> = contract(
+                device,
+                Contract::<
+                    SlotsPartial<C>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<SlotRun> },
+                                Head % 32 / 16
+                            ],
+                            m![Head % 16],
+                            m![Head % 16],
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<SlotRun> }
+                            ],
+                            m![Head % 32],
+                        >,
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<SlotRun> }
+                            ],
+                            m![Head % 32],
+                        >,
+                        Packets<
+                            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, Head / 32],
+                            m![Head % 32],
+                        >,
+                        Packets<
+                            m![
+                                { Symbol<SlotCount> },
+                                { Symbol<LocalKvHeads> },
+                                Head / 32,
+                                { Symbol<Groups<C>> },
+                                Head % 32 / 8
+                            ],
+                            m![Head % 8],
+                        >,
+                    >,
+                >::then(LaneMode::Sequential, |x| {
+                    x.reduce_span::<{ ReduceOp::Sum }>(tables.1)
+                }),
+                (values.view(), &weights, ()),
+            );
+            let total: SlotsOperand<C> = map(
+                device,
+                Map::<SlotsOperand<C>, Packets<SlotsRows<C>, m![1 # 8]>>::on(|x| {
+                    x.plus(1e-6f32 / 2.0)
+                }),
+                new.1.view(),
+            );
+            zip_with(
+                device,
+                ZipWith::<DmTensor<bf16, _, _, _, _>>::on(|x, total| x.div(total)),
+                (weighted.view(), &total),
+            )
+        } else {
+            let (weighted, factor) =
+                slot_body::<C>(device, tables, (in_dm, (wave, (old, new, scale))));
+            let total: SlotsOperand<C> = map(
+                device,
+                Map::<SlotsOperand<C>, Packets<SlotsRows<C>, m![1 # 8]>>::on(|x| {
+                    x.plus(1e-6f32 / 2.0)
+                }),
+                new.1.view(),
+            );
+            zip_with(
+                device,
+                ZipWith::<
+                    SlotsDm<bf16, m![{ SlotsRows<C> }, Head]>,
+                    Interleave<m![{ SlotsRows<C> }, Head / 8]>,
+                >::with(|pair, (factor, total)| {
+                    pair.mul(factor, ()).zip_add().div(total)
+                }),
+                (old.2.view(), weighted.view(), (&factor, &total)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn slot_scatter<const C: Config, OutE: M>(
+        device: &mut Device,
+        (outputs, rounded): (
+            &HbmTensor<i32, Chips, OutE>,
+            &SlotsDm<bf16, m![{ SlotsRows<C> }, Head]>,
+        ),
+        attended: HbmTensorViewMut<
+            '_,
+            bf16,
+            Chips,
+            m![{ Symbol<ShardedReach> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+        >,
+    ) {
+        let leads: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![1 # 16]>,
+            m![{ Symbol<SlotCount> }, { Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+        > = view::relabel(rounded.view());
+        flat_map::<
+            HbmTensor<_, _, _>,
+            Keyed<
+                m![{ Symbol<ShardedReach> }],
+                m![{ Symbol<LocalKvHeads> }, { Symbol<Groups<C>> }, Head],
+            >,
+            _,
+        >(device, (attended, outputs, leads));
     }
 
     #[inline(always)]
@@ -8288,6 +10119,3605 @@ mod attention {
         let l = totals::<C, Keys512, Tiles>(device, &flat_w);
         let weights: WinWeights<C, Tiles> = view::relabel(flat_w);
         (weights, l)
+    }
+}
+
+mod sharded {
+    use super::super::sharded::{
+        AttnBlocks, AttnPages, CachePool, CausalReach, Chips, DecodeItems, DecodeShape, DownBlocks,
+        DownElem, DownOwner, DownSlices, ForCausalLM, HalfHidden, HalfRows, Layers, LocalHidden,
+        LocalIntermediate, LocalKvHeads, LocalQHeads, MaxRows, MlpBlocks, MlpCluster, MlpElem,
+        MlpSlices, OBlocks, OCluster, OElem, OSlices, Operands, PositionTable, QkvBlocks,
+        QkvCluster, QkvElem, QkvHeads, QkvSlices, RotRows, ScaleScalar, SlotTable, Tokens, Wide,
+    };
+    use super::attention::attend_sharded;
+    use super::{Config, Groups, Head, Hidden, Input, SCALE};
+    use crate::functional::activation::swiglu;
+    use crate::functional::attention::full::Pieces;
+    use crate::functional::elementwise::add;
+    use crate::functional::embedding::Ids;
+    use crate::functional::normalization::Spread;
+    use crate::functional::rotary::{rotate, turn::Turns};
+    use crate::functional::shape::Tiles;
+    use crate::models::decoder::QueryHeads;
+    use crate::modules::collective;
+    use crate::modules::indexing::{Scatter, Store};
+    use crate::modules::language::Embedding;
+    use crate::primitives::contract::{LaneMode, Nest};
+    use crate::primitives::contramap::{AllGather, Columns, Fill, Permute, SwitchConfig};
+    use crate::primitives::order::{Lanes as _, Packets, Routed};
+    use crate::primitives::reduce::Along;
+    use crate::primitives::tag::{self, Guard};
+    use crate::primitives::zip_with::Interleave;
+    use crate::primitives::{
+        Command, Contract, Contramap, Entry, Map, Reduce, Transport, ZipWith, contract, contramap,
+        flat_map, map, reduce, zip_with,
+    };
+    use crate::tensor::cache::{Block, KeyValue, Layer};
+    use crate::tensor::layout::{Flat, Tile};
+    use crate::tensor::live::{Live, Rows};
+    use crate::tensor::memory::{Depth, Dram};
+    use crate::tensor::view::{self, Alias};
+    use crate::tensor::{alloc, dm, hbm, prelude::*};
+    use crate::{Module, Scheduled};
+    use core::marker::PhantomData;
+
+    axes![Fills = 8, OneFill = 1, FillPair = 2, SliceQueries = 2];
+
+    const ONE: bf16 = bf16::from_f32(1.0);
+    const PEER: &[usize] = &[1, 0];
+    const LOWEST: u32 = 0xff7f_0000;
+
+    type FromTwo<Two> = m![{ Two } = 1 # 2];
+    type IntoTwo<Two> = m![{ Two } = 1 #{!} 2];
+    type Window = Tile<MaxRows, 64>;
+
+    type H<const CFG: Config> = Symbol<Hidden<CFG>>;
+    type HalfH<const CFG: Config> = m![{ H<CFG> } / 2];
+    type HPart<const CFG: Config> = m![{ H<CFG> } / 64];
+    type OStride<const CFG: Config> = m![{ H<CFG> } / 16];
+    type DStride<const CFG: Config> = m![{ H<CFG> } / 8];
+    type I<const CFG: Config> = Symbol<LocalIntermediate<CFG>>;
+    type IBlock<const CFG: Config> = m![{ I<CFG> } / 8];
+    type IPart<const CFG: Config> = m![{ I<CFG> } / 64];
+    type Q<const CFG: Config> = Symbol<QueryHeads<CFG>>;
+    type QHalf<const CFG: Config> = m![{ Q<CFG> } / 2];
+    type Qh<const CFG: Config> = Symbol<QkvHeads<CFG>>;
+    type QhThird<const CFG: Config> = m![{ Qh<CFG> } / 8];
+
+    type HalfHiddenRows<const CFG: Config> =
+        HbmTensor<bf16, Chips, m![MaxRows, { Symbol<LocalHidden<CFG>> }]>;
+    type HalfParts<const CFG: Config> = m![{ H<CFG> } % ({ HalfH<CFG> }) / ({ HPart<CFG> })];
+    type WideGainHbm<const CFG: Config> = HbmTensor<bf16, Chips, HalfHidden<CFG>>;
+
+    type QkvWeightDm<const CFG: Config> =
+        DmTensor<f8e4m3, Chips, QkvCluster<CFG>, QkvSlices<CFG>, QkvElem<CFG>>;
+    type OWeightDm<const CFG: Config> =
+        DmTensor<f8e4m3, Chips, OCluster<CFG>, OSlices<CFG>, OElem<CFG>>;
+    type MlpWeightDm<const CFG: Config> =
+        DmTensor<f8e4m3, Chips, MlpCluster<CFG>, MlpSlices<CFG>, MlpElem<CFG>>;
+    type DownWeightDm<const CFG: Config> =
+        DmTensor<f8e4m3, Chips, DownOwner<CFG>, DownSlices<CFG>, DownElem<CFG>>;
+
+    type TileSlice<T> = m![{ Symbol<T> } / 8 # 64];
+    type QkvRed<const CFG: Config, T> = m![{ QkvBlocks<CFG> }, { TileSlice<T> }];
+    type ORed<const CFG: Config, T> = m![{ OBlocks<CFG> }, { TileSlice<T> }];
+    type MlpRed<const CFG: Config, T> = m![{ MlpBlocks<CFG> }, { TileSlice<T> }];
+    type DownRed<const CFG: Config, T> = m![{ DownBlocks<CFG> }, { TileSlice<T> }];
+
+    type HiddenSpillTile<const CFG: Config, T> = HbmTensor<
+        f8e4m3,
+        Chips,
+        m![{ H<CFG> } / ({ HPart<CFG> }), T, { H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type QkvRepDm<const CFG: Config, T> = DmTensor<
+        f8e4m3,
+        Chips,
+        QkvCluster<CFG>,
+        QkvSlices<CFG>,
+        m![T, { H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type QkvTrf<const CFG: Config, T> = TrfTensor<
+        f8e4m3,
+        Chips,
+        QkvCluster<CFG>,
+        QkvSlices<CFG>,
+        m![T % 8],
+        m![{ H<CFG> } % ({ HPart<CFG> }) / 16, T / 8, { H<CFG> } % 16],
+    >;
+    type QkvScaleDm<const CFG: Config, T> = DmTensor<
+        f32,
+        Chips,
+        QkvCluster<CFG>,
+        QkvRed<CFG, T>,
+        m![{ Qh<CFG> } % ({ QhThird<CFG> }), Head],
+    >;
+    type QkvScaleVrf<const CFG: Config, T> = VrfTensor<
+        f32,
+        Chips,
+        QkvCluster<CFG>,
+        QkvRed<CFG, T>,
+        m![{ Qh<CFG> } % ({ QhThird<CFG> }), Head],
+    >;
+    type QkvProjDm<const CFG: Config, T> = DmTensor<
+        bf16,
+        Chips,
+        QkvCluster<CFG>,
+        QkvRed<CFG, T>,
+        m![T % 8, { Qh<CFG> } % ({ QhThird<CFG> }), Head],
+    >;
+
+    type QHbm<const CFG: Config, R> =
+        HbmTensor<bf16, Chips, m![R, { Symbol<LocalQHeads<CFG>> }, Head]>;
+    type KvHbm<R> = HbmTensor<bf16, Chips, m![R, { Symbol<LocalKvHeads> }, Head]>;
+    type HeadRows<const CFG: Config, R> = (QHbm<CFG, R>, KvHbm<R>, KvHbm<R>);
+
+    type OSpillTile<const CFG: Config, T> =
+        HbmTensor<f8e4m3, Chips, m![{ Q<CFG> }, Head / 64, T, Head % 64]>;
+    type ORepDm<const CFG: Config, T> =
+        DmTensor<f8e4m3, Chips, OCluster<CFG>, OSlices<CFG>, m![T, Head % 64]>;
+    type OTrf<const CFG: Config, T> = TrfTensor<
+        f8e4m3,
+        Chips,
+        OCluster<CFG>,
+        OSlices<CFG>,
+        m![T % 8],
+        m![Head % 64 / 32, T / 8, Head % 32],
+    >;
+    type OScaleDm<const CFG: Config, T> =
+        DmTensor<f32, Chips, OCluster<CFG>, ORed<CFG, T>, ScaleScalar>;
+    type OScaleVrf<const CFG: Config, T> =
+        VrfTensor<f32, Chips, OCluster<CFG>, ORed<CFG, T>, ScaleScalar>;
+    type OProjDm<const CFG: Config, T> = DmTensor<
+        bf16,
+        Chips,
+        OCluster<CFG>,
+        ORed<CFG, T>,
+        m![T % 8, { H<CFG> } % ({ OStride<CFG> })],
+    >;
+    type OHbm<const CFG: Config, T> = HbmTensor<
+        bf16,
+        Chips,
+        m![{ OCluster<CFG> }, { OBlocks<CFG> }, T / 8, T % 8, { H<CFG> } % ({ OStride<CFG> })],
+    >;
+
+    type MlpRepDm<const CFG: Config, T> = DmTensor<
+        f8e4m3,
+        Chips,
+        MlpCluster<CFG>,
+        MlpSlices<CFG>,
+        m![T, { H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type MlpTrf<const CFG: Config, T> = TrfTensor<
+        f8e4m3,
+        Chips,
+        MlpCluster<CFG>,
+        MlpSlices<CFG>,
+        m![T % 8],
+        m![{ H<CFG> } % ({ HPart<CFG> }) / 16, T / 8, { H<CFG> } % 16],
+    >;
+    type MlpScaleDm<const CFG: Config, T> =
+        DmTensor<f32, Chips, MlpCluster<CFG>, MlpRed<CFG, T>, ScaleScalar>;
+    type MlpScaleVrf<const CFG: Config, T> =
+        VrfTensor<f32, Chips, MlpCluster<CFG>, MlpRed<CFG, T>, ScaleScalar>;
+    type MlpOutDm<const CFG: Config, T> = DmTensor<
+        f32,
+        Chips,
+        MlpCluster<CFG>,
+        MlpRed<CFG, T>,
+        m![T % 8, { I<CFG> } % ({ IBlock<CFG> })],
+    >;
+    type MlpProdDm<const CFG: Config, T> = DmTensor<
+        f8e4m3,
+        Chips,
+        MlpCluster<CFG>,
+        MlpRed<CFG, T>,
+        m![
+            { I<CFG> } % ({ IBlock<CFG> }) / ({ IPart<CFG> }),
+            T % 8,
+            { I<CFG> } % ({ IPart<CFG> })
+        ],
+    >;
+    type MlpDownSpillTile<const CFG: Config, T> = HbmTensor<
+        f8e4m3,
+        Chips,
+        m![
+            { MlpCluster<CFG> },
+            { MlpBlocks<CFG> },
+            { I<CFG> } % ({ IBlock<CFG> }) / ({ IPart<CFG> }),
+            T / 8,
+            T % 8,
+            { I<CFG> } % ({ IPart<CFG> })
+        ],
+    >;
+    type MlpDownSpillFull<const CFG: Config> = HbmTensor<
+        f8e4m3,
+        Chips,
+        m![
+            Fills,
+            { MlpCluster<CFG> },
+            { MlpBlocks<CFG> },
+            { I<CFG> } % ({ IBlock<CFG> }) / ({ IPart<CFG> }),
+            { Symbol<Wide> } / 8,
+            { Symbol<Wide> } % 8,
+            { I<CFG> } % ({ IPart<CFG> })
+        ],
+    >;
+    type DownRepDm<const CFG: Config, T> = DmTensor<
+        f8e4m3,
+        Chips,
+        DownOwner<CFG>,
+        DownSlices<CFG>,
+        m![T, { I<CFG> } % ({ IPart<CFG> })],
+    >;
+    type DownTrf<const CFG: Config, T> = TrfTensor<
+        f8e4m3,
+        Chips,
+        DownOwner<CFG>,
+        DownSlices<CFG>,
+        m![T % 8],
+        m![{ I<CFG> } % ({ IPart<CFG> }) / 16, T / 8, { I<CFG> } % 16],
+    >;
+    type DownScaleDm<const CFG: Config, T> =
+        DmTensor<f32, Chips, DownOwner<CFG>, DownRed<CFG, T>, ScaleScalar>;
+    type DownScaleVrf<const CFG: Config, T> =
+        VrfTensor<f32, Chips, DownOwner<CFG>, DownRed<CFG, T>, ScaleScalar>;
+    type DownOutDm<const CFG: Config, T> = DmTensor<
+        bf16,
+        Chips,
+        DownOwner<CFG>,
+        DownRed<CFG, T>,
+        m![T % 8, { H<CFG> } % ({ DStride<CFG> })],
+    >;
+    type DownOwnTile<const CFG: Config, T> = HbmTensor<
+        bf16,
+        Chips,
+        m![{ DownBlocks<CFG> }, T / 8, T % 8, { H<CFG> } % ({ DStride<CFG> })],
+    >;
+    type DownPeerTile<const CFG: Config, T> = HbmTensor<
+        bf16,
+        Chips,
+        m![{ DownOwner<CFG> }, { DownBlocks<CFG> }, T / 8, T % 8, { H<CFG> } % ({ DStride<CFG> })],
+    >;
+
+    #[derive(Clone, Debug)]
+    struct FillOf<T>(PhantomData<T>);
+
+    impl<T: AxisName> AxisName for FillOf<T> {
+        const NAME: Ident = Ident::new("FillRows");
+        const SIZE: usize = if T::SIZE < Wide::SIZE {
+            T::SIZE
+        } else {
+            Wide::SIZE
+        };
+    }
+
+    #[derive(Clone, Debug)]
+    struct SliceRows<T>(PhantomData<T>);
+
+    impl<T: AxisName> AxisName for SliceRows<T> {
+        const NAME: Ident = Ident::new("SliceRows");
+        const SIZE: usize = if FillOf::<T>::SIZE < 64 {
+            4
+        } else {
+            FillOf::<T>::SIZE / 16
+        };
+    }
+
+    type FillRows<T> = Symbol<FillOf<T>>;
+    type RowCluster<T> = m![T % ({ FillRows<T> }) / ({ FillRows<T> } / 2)];
+    type RowSlices<T> = m![T % ({ FillRows<T> } / 2) / ({ Symbol<SliceRows<T>> }) # 8];
+    type RowElem<T> = m![T / ({ FillRows<T> }), T % ({ Symbol<SliceRows<T>> })];
+
+    type NormDm<const CFG: Config, D, T> = DmTensor<
+        D,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { HalfParts<CFG> }],
+        m![{ RowElem<T> }, { H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type NormVrf<const CFG: Config, T> = VrfTensor<
+        f32,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { HalfParts<CFG> }],
+        m![{ RowElem<T> }, { H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type RedDm<T> = DmTensor<
+        f32,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, 1 # 32],
+        m![{ RowElem<T> }, 1 # 8],
+    >;
+    type BcastDm<T> =
+        DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 32], m![{ RowElem<T> }, 1 # 8]>;
+    type InvRmsVrf<const CFG: Config, T> = VrfTensor<
+        f32,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { HalfParts<CFG> }],
+        m![{ RowElem<T> }, 1 # 8],
+    >;
+    type RedScaleDm<T> =
+        DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 1 # 32], ScaleScalar>;
+    type RedScaleVrf<T> =
+        VrfTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 1 # 32], ScaleScalar>;
+    type GainDm<const CFG: Config, T> = DmTensor<
+        bf16,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { HalfParts<CFG> }],
+        m![{ H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type GainVrf<const CFG: Config, T> = VrfTensor<
+        f32,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { HalfParts<CFG> }],
+        m![{ H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type AttnOutDm<const CFG: Config, D, T> = DmTensor<
+        D,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { Symbol<LocalQHeads<CFG>> }, Head / 64],
+        m![{ RowElem<T> }, Head % 64],
+    >;
+    type AttnInvDm<const CFG: Config, T> = DmTensor<
+        f32,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { Symbol<LocalQHeads<CFG>> }, Head / 64],
+        ScaleScalar,
+    >;
+    type AttnInvVrf<const CFG: Config, T> = VrfTensor<
+        f32,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { Symbol<LocalQHeads<CFG>> }, Head / 64],
+        ScaleScalar,
+    >;
+
+    type RowsAllDm<const CFG: Config, D, T> = DmTensor<
+        D,
+        Chips,
+        RowCluster<T>,
+        m![{ RowSlices<T> }, { HalfParts<CFG> }],
+        m![Fills, { RowElem<T> }, { H<CFG> } % ({ HPart<CFG> })],
+    >;
+    type AttendedAllHbm<const CFG: Config, T> = HbmTensor<
+        bf16,
+        Chips,
+        m![
+            Fills,
+            { OCluster<CFG> },
+            { OBlocks<CFG> },
+            T / 8,
+            T % 8,
+            { H<CFG> } % ({ OStride<CFG> })
+        ],
+    >;
+
+    type Halves<D, E> = (HbmTensor<D, Chips, E>, HbmTensor<D, Chips, E>);
+    type Coded<const CFG: Config> =
+        Halves<f8e4m3, m![{ HalfParts<CFG> }, { Symbol<Wide> }, { H<CFG> } % ({ HPart<CFG> })]>;
+    type Sums<const CFG: Config> = Halves<
+        bf16,
+        m![
+            { DownBlocks<CFG> },
+            { Symbol<Wide> } / 8,
+            { Symbol<Wide> } % 8,
+            { H<CFG> } % ({ DStride<CFG> })
+        ],
+    >;
+
+    type HeadSpill<const CFG: Config> = HbmTensor<
+        f8e4m3,
+        Chips,
+        m![
+            MaxRows / 256,
+            { Symbol<LocalKvHeads> },
+            { Symbol<Groups<CFG>> },
+            Head / 64,
+            MaxRows % 256,
+            Head % 64
+        ],
+    >;
+    type PairHeads<const CFG: Config> = m![
+        MaxRows % 512 / 256,
+        { Symbol<LocalKvHeads> },
+        { Symbol<Groups<CFG>> },
+        Head / 64,
+        MaxRows % 256,
+        Head % 64
+    ];
+    type SharedSpill<const CFG: Config> = HbmTensor<
+        f8e4m3,
+        Chips,
+        m![MaxRows / 512, { Q<CFG> } / ({ QHalf<CFG> }), { PairHeads<CFG> }],
+    >;
+    type Attended<const CFG: Config> = (HeadSpill<CFG>, SharedSpill<CFG>, SharedSpill<CFG>);
+    type Chunk<'a, const CFG: Config> = (
+        &'a HbmTensor<
+            bf16,
+            Chips,
+            m![MaxRows, { Symbol<LocalKvHeads> }, { Symbol<Groups<CFG>> }, Head],
+        >,
+        Layer<&'a AttnBlocks>,
+        &'a AttnPages<CFG>,
+        usize,
+        usize,
+    );
+
+    type FillPackets<const CFG: Config> = Packets<
+        m![{ RowElem<Wide> }, { H<CFG> } % ({ HPart<CFG> }) / 8],
+        m![{ H<CFG> } % 8],
+        m![{ H<CFG> } % 8],
+        m![{ RowElem<Wide> }, { H<CFG> } % ({ HPart<CFG> }) / 16],
+        m![{ H<CFG> } % 16],
+    >;
+
+    impl<'i, 'c, const CFG: Config, const N: usize, const EPSILON: usize>
+        Module<(&'i Input<Operands<CFG>, MaxRows, Chips>, &'c mut AttnBlocks)>
+        for Scheduled<ForCausalLM<CFG, N, EPSILON>>
+    {
+        type Output = Tokens;
+
+        const TOPOLOGY: Topology = Topology { chips: 2, pes: 8 };
+
+        #[inline]
+        fn forward(
+            &self,
+            device: &mut Device,
+            (input, cache): (&'i Input<Operands<CFG>, MaxRows, Chips>, &'c mut AttnBlocks),
+        ) -> Tokens {
+            let Self(model) = self;
+            let live = Live::<(), MaxRows>::read(&input.live);
+            let mut rows = alloc::<HalfHiddenRows<CFG>>();
+            for at in 0..live.count::<Window>() {
+                let embedded = lookup::<CFG, _>(device, &model.embed_tokens, &input.tokens, at);
+                let tile = Store.forward(device, &embedded);
+                Store.forward(device, (&tile, (&mut rows, at)));
+            }
+            let stride = cache.tokens.len() / N;
+            let mut cache = CachePool {
+                blocks: cache,
+                stride,
+            };
+            let causal = input.attention.pages.rows.extent::<m![MaxRows]>();
+            let input_rows: HalfRows<CFG> = view::relabel(rows);
+            let rows_live = live.rows();
+            let rot_low = &input.attention.rotation.0;
+            let rot_high = &input.attention.rotation.1;
+            let slots = &input.attention.slots;
+            let items = &input.attention.items;
+            let pages = &input.attention.pages;
+            let shape = items.shape();
+            let (hidden, _) = if rows_live <= 16 {
+                run_tile::<CFG, Rows<16>, N, EPSILON>(
+                    device,
+                    rows_live,
+                    causal,
+                    &model.layers,
+                    input_rows,
+                    rot_low,
+                    rot_high,
+                    cache,
+                    slots,
+                    items,
+                    &shape,
+                    pages,
+                )
+            } else if rows_live <= 64 {
+                if rows_live <= 32 {
+                    run_tile::<CFG, Rows<32>, N, EPSILON>(
+                        device,
+                        rows_live,
+                        causal,
+                        &model.layers,
+                        input_rows,
+                        rot_low,
+                        rot_high,
+                        cache,
+                        slots,
+                        items,
+                        &shape,
+                        pages,
+                    )
+                } else {
+                    run_tile::<CFG, Rows<64>, N, EPSILON>(
+                        device,
+                        rows_live,
+                        causal,
+                        &model.layers,
+                        input_rows,
+                        rot_low,
+                        rot_high,
+                        cache,
+                        slots,
+                        items,
+                        &shape,
+                        pages,
+                    )
+                }
+            } else if rows_live <= Wide::SIZE {
+                if rows_live <= 128 {
+                    run_tile::<CFG, Rows<128>, N, EPSILON>(
+                        device,
+                        rows_live,
+                        causal,
+                        &model.layers,
+                        input_rows,
+                        rot_low,
+                        rot_high,
+                        cache,
+                        slots,
+                        items,
+                        &shape,
+                        pages,
+                    )
+                } else {
+                    run_tile::<CFG, Wide, N, EPSILON>(
+                        device,
+                        rows_live,
+                        causal,
+                        &model.layers,
+                        input_rows,
+                        rot_low,
+                        rot_high,
+                        cache,
+                        slots,
+                        items,
+                        &shape,
+                        pages,
+                    )
+                }
+            } else {
+                let stack = &model.layers;
+                let pairs = rows_live.div_ceil(2 * Wide::SIZE);
+                let fills = 2 * pairs;
+                let last = fills - 1;
+                let whole = rows_live.div_ceil(Wide::SIZE) - 1;
+                let history = pages.history.extent::<m![{ Symbol<CausalReach<CFG>> }]>();
+
+                let mut qkv_w =
+                    dma::<QkvWeightDm<CFG>, _>(device, &*Depth::layer(&stack.qkv_codes, 0));
+                let mut residual = alloc::<RowsAllDm<CFG, bf16, Wide>>();
+                for f in 0..fills {
+                    let x = dma::<NormDm<CFG, bf16, Wide>, _>(device, (&input_rows, f));
+                    contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                        device,
+                        (x.view(), fill_mut(&mut residual, f)),
+                    );
+                }
+                let mut coded;
+                (residual, coded) = encode_all::<CFG, MaxRows, EPSILON>(
+                    device,
+                    residual,
+                    &Depth::layer(&stack.input_norm, 0),
+                    &Depth::layer(&stack.qkv_inv, 0),
+                );
+
+                for l in 0..N {
+                    let after = (l + 1).min(N - 1);
+
+                    let scale = dma::<QkvScaleDm<CFG, Wide>, _>(
+                        device,
+                        &*Depth::layer(&stack.qkv_scale, l),
+                    );
+                    let scale = register::<QkvScaleVrf<CFG, Wide>, _>(device, &scale);
+                    let mut heads: HeadRows<CFG, MaxRows> = (hbm(), hbm(), hbm());
+                    let first = send_coded::<CFG>(device, &coded, 0);
+                    let second = send_coded::<CFG>(device, &coded, 1);
+                    let turns = |device: &mut Device, rows: &RotRows| {
+                        let rows: HbmTensorView<
+                            '_,
+                            bf16,
+                            Chips,
+                            m![Fills, { Symbol<Wide> }, Head],
+                        > = view::relabel(rows.view());
+                        dma::<
+                            Turns<
+                                Chips,
+                                QkvCluster<CFG>,
+                                QkvRed<CFG, Wide>,
+                                Symbol<Fills>,
+                                Wide,
+                                Head,
+                            >,
+                            _,
+                        >(device, rows)
+                    };
+                    let low = turns(device, rot_low);
+                    let high = turns(device, rot_high);
+                    let turns = (&low, &high);
+                    let next: QkvRepDm<CFG, Wide> = land_hidden::<CFG, _, _>(device, &first);
+                    let trf = register::<QkvTrf<CFG, Wide>, _>(device, &next);
+                    let mut y = contract(
+                        device,
+                        Contract::<QkvProjDm<CFG, Wide>>::new(),
+                        (&trf, &qkv_w, &scale),
+                    );
+                    let mut next: QkvRepDm<CFG, Wide> = land_hidden::<CFG, _, _>(device, &second);
+                    (next, y, heads, cache) = walk(
+                        device,
+                        pairs,
+                        (next, y, heads, cache),
+                        |device,
+                         f,
+                         (next, y, _, _): &(
+                            QkvRepDm<CFG, Wide>,
+                            QkvProjDm<CFG, Wide>,
+                            HeadRows<CFG, MaxRows>,
+                            CachePool<'_>,
+                        )| {
+                            let trf = register::<QkvTrf<CFG, Wide>, _>(device, next);
+                            let turned = rotate(device, (y, turns, f - 1));
+                            (
+                                turned,
+                                contract(
+                                    device,
+                                    Contract::<QkvProjDm<CFG, Wide>>::new(),
+                                    (&trf, &qkv_w, &scale),
+                                ),
+                            )
+                        },
+                        |device, f| send_coded::<CFG>(device, &coded, f),
+                        |device,
+                         f,
+                         (mut next, mut y, mut heads, mut cache),
+                         (turned, latest),
+                         coming| {
+                            if let Some(coming) = coming {
+                                next = land_hidden::<CFG, _, _>(device, coming);
+                            }
+                            heads = store_heads_row::<CFG, MaxRows, Wide>(
+                                device,
+                                heads,
+                                f - 1,
+                                (&turned, &y),
+                            );
+                            y = latest;
+                            if f >= 2 && f < whole + 2 {
+                                let rows = (&heads.1, &heads.2);
+                                cache = Scatter.forward(device, (cache, slots, rows, (l, f - 2)));
+                            }
+                            (next, y, heads, cache)
+                        },
+                    );
+                    let turned = rotate(device, (&y, turns, last));
+                    heads =
+                        store_heads_row::<CFG, MaxRows, Wide>(device, heads, last, (&turned, &y));
+                    if whole == last {
+                        let rows = (&heads.1, &heads.2);
+                        cache = Scatter.forward(device, (cache, slots, rows, (l, last - 1)));
+                    }
+                    let live_tail = whole * Wide::SIZE..rows_live;
+                    cache = Scatter
+                        .forward(device, (cache, slots, (&heads.1, &heads.2), (l, live_tail)));
+
+                    let q_by_head = by_head::<CFG>(&heads.0);
+                    let chunk: Chunk<'_, CFG> = (
+                        &*q_by_head,
+                        Layer {
+                            blocks: &*cache.blocks,
+                            entry: l * cache.stride,
+                        },
+                        pages,
+                        rows_live,
+                        history,
+                    );
+                    let (inv, scale) = (
+                        Depth::layer(&stack.o_inv, l),
+                        Depth::layer(&stack.o_scale, l),
+                    );
+                    let (gate_w, up_w);
+                    if history == 0 {
+                        let weight =
+                            dma::<OWeightDm<CFG>, _>(device, &*Depth::layer(&stack.o_codes, l));
+                        let attended;
+                        (attended, (gate_w, up_w)) = streamed::attend::<CFG, { MaxRows::SIZE }, _>(
+                            device,
+                            chunk,
+                            &inv,
+                            |device| {
+                                (
+                                    dma::<MlpWeightDm<CFG>, _>(
+                                        device,
+                                        &*Depth::layer(&stack.gate_codes, l),
+                                    ),
+                                    dma::<MlpWeightDm<CFG>, _>(
+                                        device,
+                                        &*Depth::layer(&stack.up_codes, l),
+                                    ),
+                                )
+                            },
+                        );
+                        residual = project_heads::<CFG>(
+                            device,
+                            &attended,
+                            (&weight, &scale),
+                            pairs,
+                            residual,
+                        );
+                    } else {
+                        let attended =
+                            resident::attend::<CFG, { MaxRows::SIZE }>(device, chunk, &inv);
+                        let weight =
+                            dma::<OWeightDm<CFG>, _>(device, &*Depth::layer(&stack.o_codes, l));
+                        gate_w = dma::<MlpWeightDm<CFG>, _>(
+                            device,
+                            &*Depth::layer(&stack.gate_codes, l),
+                        );
+                        up_w =
+                            dma::<MlpWeightDm<CFG>, _>(device, &*Depth::layer(&stack.up_codes, l));
+                        residual = project_heads::<CFG>(
+                            device,
+                            &attended,
+                            (&weight, &scale),
+                            pairs,
+                            residual,
+                        );
+                    }
+                    (residual, coded) = encode_all::<CFG, MaxRows, EPSILON>(
+                        device,
+                        residual,
+                        &Depth::layer(&stack.post_norm, l),
+                        &Depth::layer(&stack.mlp_inv, l),
+                    );
+
+                    let gate_scale = dma::<MlpScaleDm<CFG, Wide>, _>(
+                        device,
+                        &*Depth::layer(&stack.gate_scale, l),
+                    );
+                    let gate_scale = register::<MlpScaleVrf<CFG, Wide>, _>(device, &gate_scale);
+                    let up_scale =
+                        dma::<MlpScaleDm<CFG, Wide>, _>(device, &*Depth::layer(&stack.up_scale, l));
+                    let up_scale = register::<MlpScaleVrf<CFG, Wide>, _>(device, &up_scale);
+                    let inv =
+                        dma::<MlpScaleDm<CFG, Wide>, _>(device, &*Depth::layer(&stack.down_inv, l));
+                    let inv = register::<MlpScaleVrf<CFG, Wide>, _>(device, &inv);
+                    let mut products = alloc::<MlpDownSpillFull<CFG>>();
+                    let first = send_coded::<CFG>(device, &coded, 0);
+                    let second = send_coded::<CFG>(device, &coded, 1);
+                    let next: MlpRepDm<CFG, Wide> = land_hidden::<CFG, _, _>(device, &first);
+                    let trf = register::<MlpTrf<CFG, Wide>, _>(device, &next);
+                    let down_w =
+                        dma::<DownWeightDm<CFG>, _>(device, &*Depth::layer(&stack.down_codes, l));
+                    let mut gate = contract(
+                        device,
+                        Contract::<MlpOutDm<CFG, Wide>>::new(),
+                        (&trf, &gate_w, &gate_scale),
+                    );
+                    let mut next: MlpRepDm<CFG, Wide> = land_hidden::<CFG, _, _>(device, &second);
+                    let mut up = contract(
+                        device,
+                        Contract::<MlpOutDm<CFG, Wide>>::new(),
+                        (&trf, &up_w, &up_scale),
+                    );
+                    (next, gate, up, products) = walk(
+                        device,
+                        pairs,
+                        (next, gate, up, products),
+                        |device,
+                         _,
+                         (next, _, _, _): &(
+                            MlpRepDm<CFG, Wide>,
+                            MlpOutDm<CFG, Wide>,
+                            MlpOutDm<CFG, Wide>,
+                            MlpDownSpillFull<CFG>,
+                        )| {
+                            let trf = register::<MlpTrf<CFG, Wide>, _>(device, next);
+                            let gated = contract(
+                                device,
+                                Contract::<MlpOutDm<CFG, Wide>>::new(),
+                                (&trf, &gate_w, &gate_scale),
+                            );
+                            (trf, gated)
+                        },
+                        |device, f| send_coded::<CFG>(device, &coded, f),
+                        |device, f, (mut next, gate, up, mut products), (trf, gated), coming| {
+                            if let Some(coming) = coming {
+                                next = land_hidden::<CFG, _, _>(device, coming);
+                            }
+                            products =
+                                activate::<CFG, Wide>(device, products, f - 1, (&gate, &up), &inv);
+                            let upped = contract(
+                                device,
+                                Contract::<MlpOutDm<CFG, Wide>>::new(),
+                                (&trf, &up_w, &up_scale),
+                            );
+                            (next, gated, upped, products)
+                        },
+                    );
+                    products = activate::<CFG, Wide>(device, products, last, (&gate, &up), &inv);
+
+                    let scale = dma::<DownScaleDm<CFG, Wide>, _>(
+                        device,
+                        &*Depth::layer(&stack.down_scale, l),
+                    );
+                    let mut next = dma::<DownRepDm<CFG, Wide>, _>(device, (&products, 0usize));
+                    qkv_w = dma(device, &*Depth::layer(&stack.qkv_codes, after));
+                    let scale = register::<DownScaleVrf<CFG, Wide>, _>(device, &scale);
+                    let mut landed = (
+                        alloc::<RowsAllDm<CFG, bf16, Wide>>(),
+                        alloc::<RowsAllDm<CFG, bf16, Wide>>(),
+                    );
+                    let mut sums: Sums<CFG> = (hbm(), hbm());
+                    for p in 0..pairs {
+                        #[unroll]
+                        for h in 0..2 {
+                            let f = 2 * p + h;
+                            let trf = register::<DownTrf<CFG, Wide>, _>(device, &next);
+                            let y = contract(
+                                device,
+                                Contract::<DownOutDm<CFG, Wide>>::new(),
+                                (&trf, &down_w, &scale),
+                            );
+                            next = dma(device, (&products, (f + 1).min(last)));
+                            if h == 1 || p > 0 {
+                                land::<CFG>(device, &sums.0, &mut landed.0, 2 * p + h - 1);
+                                land::<CFG>(device, &sums.1, &mut landed.1, 2 * p + h - 1);
+                            }
+                            let (mut own, mut away): Sums<CFG> = (hbm(), hbm());
+                            #[unroll]
+                            for chip in 0..2 {
+                                #[unroll]
+                                for kept in 0..2 {
+                                    let to = if kept == 0 { &mut away } else { &mut own };
+                                    let from = y
+                                        .view()
+                                        .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                                        .cluster_tile::<DownOwner<CFG>, 1, FromTwo<DownOwner<CFG>>>(
+                                            (chip + kept + 1) % 2,
+                                        );
+                                    let into =
+                                        to.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                                    contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(
+                                        device,
+                                        (from, into),
+                                    );
+                                }
+                            }
+                            let peer = contramap::<
+                                HbmTensor<_, _, _>,
+                                { Transport::Pdma },
+                                Permute<PEER>,
+                                _,
+                            >(device, &away);
+                            sums = (own, peer);
+                            if p > 0 {
+                                add_fills::<CFG>(
+                                    device,
+                                    &mut residual,
+                                    2 * p + h - 2,
+                                    (&landed.0, &landed.1),
+                                );
+                            }
+                        }
+                    }
+                    land::<CFG>(device, &sums.0, &mut landed.0, last);
+                    land::<CFG>(device, &sums.1, &mut landed.1, last);
+                    add_fills::<CFG>(device, &mut residual, last - 1, (&landed.0, &landed.1));
+                    add_fills::<CFG>(device, &mut residual, last, (&landed.0, &landed.1));
+                    (residual, coded) = encode_all::<CFG, MaxRows, EPSILON>(
+                        device,
+                        residual,
+                        &Depth::layer(&stack.input_norm, after),
+                        &Depth::layer(&stack.qkv_inv, after),
+                    );
+                }
+
+                let mut out = alloc::<HalfRows<CFG>>();
+                for f in 0..fills {
+                    let x = dma::<NormDm<CFG, bf16, Wide>, _>(device, fill_of(&residual, f));
+                    out = dma(device, (out, f, &x));
+                }
+                (out, cache)
+            };
+            let hidden: HalfHiddenRows<CFG> = view::relabel(hidden);
+            let (count, selected) = &input.attention.selected;
+            let mut tokens = alloc::<Tokens>();
+            for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
+                let half = lookup::<CFG, _>(device, &hidden, selected, at);
+                let half = Store.forward(device, &half);
+                let halves = collective::AllGather::<2>.forward(device, &half);
+                let halves: HbmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    m![{ H<CFG> } / ({ HalfH<CFG> }), { Symbol<Window> }, { H<CFG> } % ({ HalfH<CFG> })],
+                > = view::relabel(halves.view());
+                let mut whole: HbmTensor<bf16, Chips, m![{ Symbol<Window> }, { H<CFG> }]> = hbm();
+                contramap::<_, { Transport::Tdma }, (), _>(device, (halves, whole.view_mut()));
+                let rows =
+                    contramap::<Spread<Hidden<CFG>, Window, Chips>, { Transport::Tdma }, (), _>(
+                        device, &whole,
+                    );
+                let rows = model.norm.forward(device, &rows);
+                let head = model.lm_head.stage(device);
+                let chosen = head.forward(device, &rows);
+                let chosen = Store.forward(device, &chosen);
+                let chosen: HbmTensorView<'_, i32, Chips, m![MaxRows % ({ Symbol<Window> })]> =
+                    view::relabel(chosen.view());
+                let window = view::tile::<
+                    m![MaxRows / ({ Symbol<Window> })],
+                    1,
+                    m![
+                        MaxRows / ({ Symbol<Window> }) = 1 #{!} (MaxRows / ({ Symbol<Window> })),
+                        MaxRows % ({ Symbol<Window> })
+                    ],
+                    _,
+                >(tokens.view_mut(), at);
+                contramap::<_, { Transport::Tdma }, (), _>(device, (chosen, window));
+            }
+            tokens
+        }
+    }
+
+    mod streamed {
+        use super::LocalKvHeads as KvHeads;
+        use super::*;
+
+        axes![
+            Blocks = 4,
+            Queries = 512,
+            Keys = 512,
+            Limits = 3,
+            Channels = 160
+        ];
+
+        const NONE: usize = 0;
+        const DIAGONAL: usize = 1;
+        const HIDDEN: Guard = Guard::set(0);
+
+        type Cluster = m![KvHeads / 2];
+        type Slices = m![KvHeads % 2, Queries / 4];
+        type KeySlices = m![KvHeads % 2, Keys / 4];
+        type Rows<const CFG: Config> = m![Queries % 2, { Symbol<Groups<CFG>> }, Queries % 4 / 2];
+
+        type QueriesDm<const CFG: Config> = DmTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![Blocks, Queries % 2, { Symbol<Groups<CFG>> }, Queries % 4 / 2, Head],
+        >;
+        type Landed = DmTensor<f8e4m3, Chips, Cluster, KeySlices, m![Keys % 4, KeyValue, Head]>;
+        type Key = DmTensor<bf16, Chips, Cluster, KeySlices, m![Head / 8, Keys % 4, Head % 8]>;
+        type Values = DmTensor<bf16, Chips, Cluster, KeySlices, m![Keys % 4, Channels]>;
+        type Scores<const CFG: Config> =
+            DmTensor<f32, Chips, Cluster, Slices, m![{ Rows<CFG> }, Keys]>;
+        type Tags<const CFG: Config> =
+            VrfTensor<i4, Chips, Cluster, Slices, m![{ Rows<CFG> }, Keys]>;
+        type Peak<const CFG: Config> =
+            DmTensor<f32, Chips, Cluster, Slices, m![{ Rows<CFG> }, 1 # 2]>;
+        type Peaks<const CFG: Config> =
+            DmTensor<f32, Chips, Cluster, Slices, m![Blocks, { Rows<CFG> }, 1 # 2]>;
+        type Top<const CFG: Config> =
+            VrfTensor<f32, Chips, Cluster, Slices, m![{ Rows<CFG> }, 1 # 2]>;
+        type Weights<const CFG: Config> =
+            DmTensor<bf16, Chips, Cluster, Slices, m![{ Rows<CFG> }, Keys]>;
+        type Product<const CFG: Config> = DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices,
+            m![Queries % 4, { Symbol<Groups<CFG>> }, Channels],
+        >;
+        type Products<const CFG: Config> = DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices,
+            m![Blocks, Queries % 4, { Symbol<Groups<CFG>> }, Channels],
+        >;
+        type Excess = DmTensor<i32, Chips, Cluster, Slices, m![Limits, Queries % 4, Keys]>;
+        type Spaced = DmTensor<i32, Chips, Cluster, KeySlices, m![Keys % 4]>;
+        type Spread = DmTensor<i32, Chips, Cluster, KeySlices, m![Keys % 4, Head]>;
+        type State<const CFG: Config> = (
+            QueriesDm<CFG>,
+            Key,
+            Values,
+            Excess,
+            Peaks<CFG>,
+            Products<CFG>,
+        );
+
+        fn load_queries<const CFG: Config>(
+            device: &mut Device,
+            queries: &mut QueriesDm<CFG>,
+            chunk: &Chunk<'_, CFG>,
+            block: usize,
+        ) {
+            let from: HbmTensorView<
+                '_,
+                bf16,
+                Chips,
+                m![Blocks, Queries, KvHeads, { Symbol<Groups<CFG>> }, Head],
+            > = view::relabel(chunk.0.view());
+            let from = view::tile::<
+                m![Blocks],
+                1,
+                m![Blocks = 1 # Blocks, Queries, KvHeads, { Symbol<Groups<CFG>> }, Head],
+                _,
+            >(from, block);
+            let into = view::tile::<
+                m![Blocks],
+                1,
+                m![
+                    Blocks = 1 #{!} Blocks,
+                    Queries % 2,
+                    { Symbol<Groups<CFG>> },
+                    Queries % 4 / 2,
+                    Head
+                ],
+                _,
+            >(queries.view_mut(), block);
+            contramap::<_, { Transport::Tdma }, (), _>(device, (from, into));
+        }
+
+        fn decode_keys(device: &mut Device, keys: &mut Key, landed: &Landed) {
+            map(
+                device,
+                Map::<DmTensor<bf16, _, _, _, m![Keys % 4, Head]>>::cast(),
+                (tokens(landed, 0), keys.view_mut()),
+            );
+        }
+
+        fn decode_values(device: &mut Device, values: &mut Values, landed: &Landed) {
+            map(
+                device,
+                Map::<DmTensor<bf16, _, _, _, m![Keys % 4, Head]>>::cast(),
+                (tokens(landed, 1), channels(values)),
+            );
+        }
+
+        fn keep_peak<const CFG: Config>(
+            device: &mut Device,
+            peaks: &mut Peaks<CFG>,
+            peak: &Peak<CFG>,
+            block: usize,
+        ) {
+            let into =
+                view::tile::<m![Blocks], 1, m![Blocks = 1 #{!} Blocks, { Rows<CFG> }, 1 # 2], _>(
+                    peaks.view_mut(),
+                    block,
+                );
+            contramap::<
+                DmTensor<_, _, _, _, m![{ Rows<CFG> }, 1 # 2]>,
+                { Transport::Direct(Tu::Main) },
+                (),
+                _,
+            >(device, (peak.view(), into));
+        }
+
+        fn weigh<const CFG: Config>(
+            device: &mut Device,
+            values: &Values,
+            scale: f32,
+            (raw, hidden, top): (&Scores<CFG>, &Tags<CFG>, &Top<CFG>),
+        ) -> Product<CFG> {
+            type Order = m![Channels / 32, Keys / 4, Keys % 4];
+            let weights = zip_with(
+                device,
+                ZipWith::<Weights<CFG>>::eights(|x, (hidden, top)| {
+                    let seen = x
+                        .tagged(hidden)
+                        .select(HIDDEN.into(), const { f32::from_bits(LOWEST) });
+                    seen.fp(|seen| seen.mul_add(-scale, top).neg_exp())
+                }),
+                (raw.view(), (hidden, top)),
+            );
+            let weights = register::<
+                TrfTensor<
+                    bf16,
+                    Chips,
+                    Cluster,
+                    Slices,
+                    m![Queries % 2, { Symbol<Groups<CFG>> }],
+                    m![Queries % 4 / 2, Keys],
+                >,
+                _,
+            >(device, weights.view());
+            contract(
+                device,
+                Contract::<
+                    Product<CFG>,
+                    { Transport::Switch(Tu::Main) },
+                    Nest<
+                        Routed<
+                            Order,
+                            Packets<
+                                m![{ Order }, Channels % 32 / 16],
+                                m![Channels % 16],
+                                m![Channels % 16],
+                                m![Channels / 32, Keys % 4],
+                                m![Channels % 32],
+                            >,
+                        >,
+                        Packets<m![{ Order }, Queries % 4 / 2], m![Channels % 32]>,
+                        Packets<m![Channels / 32, Queries % 4 / 2], m![Channels % 32]>,
+                        Packets<
+                            m![
+                                Channels / 32,
+                                Queries % 4 / 2,
+                                Queries % 2,
+                                { Symbol<Groups<CFG>> },
+                                Channels % 32 / 8
+                            ],
+                            m![Channels % 8],
+                        >,
+                    >,
+                >::new(LaneMode::Sequential),
+                (
+                    (
+                        values.view(),
+                        SwitchConfig::Broadcast01 {
+                            slice1: Keys::SIZE / 4,
+                            slice0: 1,
+                            time0: 4,
+                        },
+                    ),
+                    &weights,
+                    (),
+                ),
+            )
+        }
+
+        fn visit<const CFG: Config>(
+            device: &mut Device,
+            state: &mut State<CFG>,
+            (span, block, limit): (usize, usize, usize),
+            keep: bool,
+            mut settle: impl FnMut(&mut Device, &Product<CFG>, &mut Products<CFG>),
+        ) {
+            let scale = f32::from_bits(SCALE as u32);
+            let hidden: Tags<CFG> = map(
+                device,
+                Map::<VrfTensor<i4, _, _, _, _>>::tags([
+                    Cmp::Greater(0i32),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]),
+                view::tile::<m![Limits], 1, m![Limits = 1 # Limits, Queries % 4, Keys], _>(
+                    state.3.view(),
+                    limit,
+                ),
+            );
+            let queries = register::<
+                TrfTensor<
+                    bf16,
+                    Chips,
+                    Cluster,
+                    Slices,
+                    m![Queries % 2, { Symbol<Groups<CFG>> }],
+                    m![Queries % 4 / 2, Head],
+                >,
+                _,
+            >(
+                device,
+                view::tile::<
+                    m![Blocks],
+                    1,
+                    m![
+                        Blocks = 1 # Blocks,
+                        Queries % 2,
+                        { Symbol<Groups<CFG>> },
+                        Queries % 4 / 2,
+                        Head
+                    ],
+                    _,
+                >(state.0.view(), block),
+            );
+            let raw: Scores<CFG> = contract(
+                device,
+                Contract::<
+                    DmTensor<f32, _, _, _, _>,
+                    { Transport::Switch(Tu::Main) },
+                    Nest<
+                        Routed<
+                            m![Keys / 4, Head / 8],
+                            Packets<
+                                m![Keys / 4, Head / 8, Keys % 4 / 2],
+                                m![Keys % 2, Head % 8],
+                                m![Keys % 2, Head % 8],
+                                m![Head / 8],
+                                m![Keys % 4, Head % 8],
+                            >,
+                        >,
+                        Packets<m![Keys / 4, Head / 8, Queries % 4 / 2], m![Keys % 4, Head % 8]>,
+                        Packets<m![Keys / 4, Queries % 4 / 2], m![Keys % 4]>,
+                        Packets<
+                            m![Keys / 4, Queries % 4 / 2, Queries % 2, { Symbol<Groups<CFG>> }],
+                            m![Keys % 4 # 8],
+                            m![Keys % 4],
+                        >,
+                    >,
+                >::new(LaneMode::Sequential),
+                (
+                    (
+                        state.1.view(),
+                        SwitchConfig::Broadcast01 {
+                            slice1: Keys::SIZE / 4,
+                            slice0: 1,
+                            time0: Head::SIZE / 8,
+                        },
+                    ),
+                    &queries,
+                    (),
+                ),
+            );
+            let peak: Peak<CFG> = reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    DmTensor<f32, _, _, _, _>,
+                    Along<
+                        Keys,
+                        Packets<m![{ Rows<CFG> }, Keys / 8], m![Keys % 8]>,
+                        Rows<CFG>,
+                        m![1 # 2],
+                    >,
+                >::untagged(
+                    |x| {
+                        x.tagged(&hidden)
+                            .select(HIDDEN.into(), const { f32::from_bits(LOWEST) })
+                            .fours()
+                            .mul(scale)
+                    },
+                    |peak| peak.pad(),
+                ),
+                raw.view(),
+            );
+            if span == 0 {
+                let top = register::<Top<CFG>, _>(device, peak.view());
+                if keep {
+                    keep_peak::<CFG>(device, &mut state.4, &peak, block);
+                }
+                let product = weigh::<CFG>(device, &state.2, scale, (&raw, &hidden, &top));
+                settle(device, &product, &mut state.5);
+            } else {
+                type Of<const CFG: Config> = m![Blocks = 1 # Blocks, { Rows<CFG> }, 1 # 2];
+                let before = register::<Top<CFG>, _>(
+                    device,
+                    view::tile::<m![Blocks], 1, Of<CFG>, _>(state.4.view(), block),
+                );
+                let raised = zip_with(
+                    device,
+                    ZipWith::<Peak<CFG>>::eights(|x, before| x.plain().max(before)),
+                    (peak.view(), &before),
+                );
+                let top = register::<Top<CFG>, _>(device, raised.view());
+                let kept = zip_with(
+                    device,
+                    ZipWith::<Peak<CFG>>::on(|x, top| x.sub(top).exp()),
+                    (
+                        view::tile::<m![Blocks], 1, Of<CFG>, _>(state.4.view(), block),
+                        &top,
+                    ),
+                );
+                if keep {
+                    keep_peak::<CFG>(device, &mut state.4, &raised, block);
+                }
+                let share = register::<
+                    VrfTensor<
+                        f32,
+                        Chips,
+                        Cluster,
+                        Slices,
+                        m![Queries % 4, { Symbol<Groups<CFG>> }, 1 # 8],
+                    >,
+                    _,
+                >(device, kept.view());
+                let product = weigh::<CFG>(device, &state.2, scale, (&raw, &hidden, &top));
+                let decayed = zip_with(
+                    device,
+                    ZipWith::<Product<CFG>>::on(|x, share| x.mul(share)),
+                    (
+                        view::tile::<
+                            m![Blocks],
+                            1,
+                            m![Blocks = 1 # Blocks, Queries % 4, { Symbol<Groups<CFG>> }, Channels],
+                            _,
+                        >(state.5.view(), block),
+                        &share,
+                    ),
+                );
+                let sum = add_products(device, &decayed, &product);
+                settle(device, &sum, &mut state.5);
+            }
+        }
+
+        fn tokens(
+            landed: &Landed,
+            kv: usize,
+        ) -> DmTensorView<'_, f8e4m3, Chips, Cluster, KeySlices, m![Keys % 4, KeyValue = 1 # 2, Head]>
+        {
+            view::tile::<m![KeyValue], 1, m![Keys % 4, KeyValue = 1 # 2, Head], _>(
+                landed.view(),
+                kv,
+            )
+        }
+
+        fn channels(
+            values: &mut Values,
+        ) -> DmTensorViewMut<'_, bf16, Chips, Cluster, KeySlices, m![Keys % 4, Head #{!} Channels]>
+        {
+            view::relabel(values.view_mut())
+        }
+
+        fn load_span<const CFG: Config>(
+            device: &mut Device,
+            chunk: &Chunk<'_, CFG>,
+            span: usize,
+        ) -> Landed {
+            let blocks = chunk_span::<CFG, Keys>(chunk.2, span);
+            let landed: DmTensor<
+                f8e4m3,
+                Chips,
+                Cluster,
+                m![KvHeads % 2, Keys / 16, Block / 4],
+                m![Block % 4, KeyValue, Head],
+            > = flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+                device,
+                (Entry::from_layer(chunk.1), &*blocks),
+            );
+            view::relabel(landed)
+        }
+
+        fn spread_dead<const LAST: i32>(device: &mut Device, shifted: &Spaced, grid: &mut Spread) {
+            let distance = map(
+                device,
+                Map::<
+                    VrfTensor<i32, Chips, Cluster, KeySlices, m![Keys % 4, 1 # 8]>,
+                    Packets<m![Keys % 4], m![1 # 8]>,
+                >::words(|x| x.sub_sat(LAST)),
+                shifted.view(),
+            );
+            let mut zeros = alloc::<Spread>();
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                (Fill::<0>, zeros.view_mut()),
+            );
+            zip_with(
+                device,
+                ZipWith::<DmTensor<i32, _, _, _, m![Keys % 4, Head]>>::words(|x, distance| {
+                    x.add_sat(distance)
+                }),
+                (zeros.view(), &distance, grid.view_mut()),
+            );
+        }
+
+        pub(super) fn attend<const CFG: Config, const ROWS: usize, Beside>(
+            device: &mut Device,
+            chunk: Chunk<'_, CFG>,
+            inv: &HbmTensor<f32, Chips, ScaleScalar>,
+            beside: impl FnOnce(&mut Device) -> Beside,
+        ) -> (Attended<CFG>, Beside) {
+            const WIDTH: usize = Keys::SIZE;
+            const LAST: i32 = WIDTH as i32 - 1;
+            const LAST_ODD: i32 = WIDTH as i32 - 2;
+            type Plane = m![Limits = 1 #{!} Limits, Queries % 4, Keys];
+            let positions = &chunk.2.positions;
+            let blocks = chunk.3.div_ceil(WIDTH).min(const { ROWS.div_ceil(WIDTH) });
+            let partial = chunk.3 % WIDTH;
+            let mut out: Attended<CFG> = (hbm(), hbm(), hbm());
+
+            let mut state: State<CFG> = (
+                dm(),
+                dm(),
+                contramap::<Values, { Transport::Direct(Tu::Sub) }, (), _>(
+                    device,
+                    Fill::<{ ONE.to_bits() as u32 }>,
+                ),
+                dm(),
+                dm(),
+                dm(),
+            );
+            let inv = dma::<DmTensor<f32, Chips, Cluster, Slices, ScaleScalar>, _>(device, inv);
+            let spaced = dma::<Spaced, _>(device, window::<CFG, Keys, WIDTH>(positions, 0));
+            let placed = dma::<DmTensor<i32, Chips, Cluster, Slices, m![Queries % 4]>, _>(
+                device,
+                window::<CFG, Queries, WIDTH>(positions, 0),
+            );
+            let mut landed = load_span::<CFG>(device, &chunk, 0);
+            load_queries::<CFG>(device, &mut state.0, &chunk, 0);
+            let beside = beside(device);
+            let mut spread = dm::<i32, Chips, Cluster, Slices, m![Keys]>();
+            contramap::<
+                DmTensor<_, _, _, Slices, m![1]>,
+                { Transport::Switch(Tu::Main) },
+                Packets<m![Keys / 4], m![Keys % 4 # 8], m![Keys % 4], m![1], m![Keys % 4]>,
+                _,
+            >(
+                device,
+                (
+                    spaced.view(),
+                    SwitchConfig::Broadcast01 {
+                        slice1: Keys::SIZE / 4,
+                        slice0: 1,
+                        time0: 1,
+                    },
+                    spread.view_mut(),
+                ),
+            );
+            zip_with(
+                device,
+                ZipWith::<DmTensor<i32, _, _, _, m![Queries % 4, Keys]>>::words(|x, width| {
+                    x.sub_sat(width)
+                }),
+                (
+                    spread.view(),
+                    LAST,
+                    view::tile::<m![Limits], 1, Plane, _>(state.3.view_mut(), NONE),
+                ),
+            );
+            let bound = map(
+                device,
+                Map::<
+                    VrfTensor<i32, Chips, Cluster, Slices, m![Queries % 4, 1 # 8]>,
+                    Packets<m![Queries % 4], m![1 # 8]>,
+                >::words(|x| x.add(0)),
+                placed.view(),
+            );
+            zip_with(
+                device,
+                ZipWith::<DmTensor<i32, _, _, _, m![Queries % 4, Keys]>>::words(|x, rows| {
+                    x.sub_sat(rows)
+                }),
+                (
+                    spread.view(),
+                    &bound,
+                    view::tile::<m![Limits], 1, Plane, _>(state.3.view_mut(), DIAGONAL),
+                ),
+            );
+
+            let finish = |device: &mut Device,
+                          product: &Product<CFG>,
+                          own: &mut HeadSpill<CFG>,
+                          block: usize| {
+                store_heads::<
+                    CFG,
+                    Blocks,
+                    Queries,
+                    Channels,
+                    _,
+                    _,
+                    _,
+                    _,
+                    m![{ Symbol<Groups<CFG>> }, Head / 64, Queries % 4, Head % 64],
+                >(device, product, &inv, own, block);
+            };
+            for span in 0..(blocks - 1).min(const { ROWS.div_ceil(WIDTH) - 1 }) {
+                decode_keys(device, &mut state.1, &landed);
+                decode_values(device, &mut state.2, &landed);
+                visit::<CFG>(
+                    device,
+                    &mut state,
+                    (span, span, DIAGONAL),
+                    false,
+                    |device, product, _| {
+                        finish(device, product, &mut out.0, span);
+                    },
+                );
+                share_heads::<CFG>(device, &out.0, &mut out.1, span);
+                for at in 0..(blocks - 1 - span).min(const { ROWS.div_ceil(WIDTH) - 1 }) {
+                    let block = span + 1 + at;
+                    if span == 0 {
+                        load_queries::<CFG>(device, &mut state.0, &chunk, block);
+                    }
+                    visit::<CFG>(
+                        device,
+                        &mut state,
+                        (span, block, NONE),
+                        true,
+                        |device, product, held| {
+                            keep_product(device, product, held, block);
+                        },
+                    );
+                }
+                landed = load_span::<CFG>(device, &chunk, span + 1);
+            }
+            let last = blocks - 1;
+            decode_keys(device, &mut state.1, &landed);
+            if partial == 0 {
+                decode_values(device, &mut state.2, &landed);
+            } else {
+                let at = WIDTH - partial;
+                let odd = at % 2;
+                let shifted =
+                    dma::<Spaced, _>(device, window::<CFG, Keys, WIDTH>(positions, at - odd));
+                let mut grid = alloc::<Spread>();
+                if odd == 0 {
+                    spread_dead::<LAST>(device, &shifted, &mut grid);
+                } else {
+                    spread_dead::<LAST_ODD>(device, &shifted, &mut grid);
+                }
+                let dead =
+                    map(
+                        device,
+                        Map::<VrfTensor<i4, Chips, Cluster, KeySlices, m![Keys % 4, Head]>>::tags(
+                            [Cmp::Greater(0i32), Cmp::False, Cmp::False, Cmp::False],
+                        ),
+                        grid.view(),
+                    );
+                zip_with(
+                    device,
+                    ZipWith::<DmTensor<bf16, _, _, _, m![Keys % 4, Head]>>::eights(|x, dead| {
+                        x.tagged(dead).and(tag::imm(HIDDEN, 0.0f32))
+                    }),
+                    (tokens(&landed, 1), &dead, channels(&mut state.2)),
+                );
+            }
+            visit::<CFG>(
+                device,
+                &mut state,
+                (last, last, DIAGONAL),
+                false,
+                |device, product, _| {
+                    finish(device, product, &mut out.0, last);
+                },
+            );
+            share_heads::<CFG>(device, &out.0, &mut out.2, last);
+            (out, beside)
+        }
+    }
+
+    mod resident {
+        use super::LocalKvHeads as KvHeads;
+        use super::*;
+
+        axes![Blocks = 2, Queries = 1024, Keys = 2048, Channels = 144];
+
+        const CEILING: f32 = 2.5e30;
+        const KEY_LEVELS: usize = 5;
+        const HIDDEN: Guard = Guard::set(0);
+        const CLEARED: Guard = Guard::clear(0);
+        const SECOND_CLEARED: Guard = Guard::clear(1);
+        const SPREAD: SwitchConfig = SwitchConfig::Broadcast01 {
+            slice1: Keys::SIZE / 64,
+            slice0: 1,
+            time0: 8,
+        };
+
+        type Cluster = m![KvHeads / 2];
+        type Slices = m![Queries / 128, Keys / 64];
+        type RowSlices<const CFG: Config> =
+            m![Queries / 128, Queries % 128 / 16, { Symbol<Groups<CFG>> }];
+
+        type Landed = DmTensor<
+            f8e4m3,
+            Chips,
+            Cluster,
+            m![8, Keys / 64],
+            m![Keys % 64 / Block, Block, KeyValue, KvHeads % 2, Head],
+        >;
+        type Key = DmTensor<bf16, Chips, Cluster, Slices, m![KvHeads % 2, Keys % 64, Head]>;
+        type Values = DmTensor<bf16, Chips, Cluster, Slices, m![KvHeads % 2, Channels, Keys % 64]>;
+        type KeyRegister = TrfTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![Keys % 8],
+            m![Keys % 64 / 16, Head / 16, Keys % 16 / 8, Head % 16],
+        >;
+        type ValueRegister = TrfTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![Channels % 8],
+            m![Channels / 16, Keys % 64 / 16, Channels % 16 / 8, Keys % 16],
+        >;
+        type Query<const CFG: Config> =
+            DmTensor<bf16, Chips, Cluster, RowSlices<CFG>, m![Queries % 16, Head]>;
+        type Scores<const CFG: Config> = DmTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![{ Symbol<Groups<CFG>> }, Queries % 128, Keys % 64],
+        >;
+        type Excess = DmTensor<i32, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>;
+        type Tags = VrfTensor<i4, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>;
+        type Peak<const CFG: Config> = DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices,
+            m![{ Symbol<Groups<CFG>> }, Queries % 128, 1 # 2],
+        >;
+        type Peaks<const CFG: Config> = DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices,
+            m![Blocks, KvHeads % 2, { Symbol<Groups<CFG>> }, Queries % 128, 1 # 2],
+        >;
+        type Base<const CFG: Config> = VrfTensor<
+            f32,
+            Chips,
+            Cluster,
+            Slices,
+            m![{ Symbol<Groups<CFG>> }, Queries % 128, 1 # 2],
+        >;
+        type Weights<const CFG: Config> = DmTensor<
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![KvHeads % 2, { Symbol<Groups<CFG>> }, Queries % 128, Keys % 64],
+        >;
+        type Product<const CFG: Config> =
+            DmTensor<f32, Chips, Cluster, RowSlices<CFG>, m![KvHeads % 2, Queries % 16, Channels]>;
+        type Products<const CFG: Config> = DmTensor<
+            f32,
+            Chips,
+            Cluster,
+            RowSlices<CFG>,
+            m![Blocks, KvHeads % 2, Queries % 16, Channels],
+        >;
+        type Span = (Key, Values);
+        type Running<const CFG: Config> = (Peaks<CFG>, Products<CFG>);
+        type Limits = (
+            DmTensor<i32, Chips, Cluster, Slices, m![Keys % 64]>,
+            DmTensor<i32, Chips, Cluster, Slices, m![Queries % 128]>,
+            (bool, bool),
+        );
+
+        type Stream<const CFG: Config> = m![
+            Queries % 16 / 2,
+            Keys % 64 / 16,
+            Queries % 128 / 16,
+            { Symbol<Groups<CFG>> },
+            Head / 16
+        ];
+        type Sums<const CFG: Config> = m![
+            Queries % 16 / 2,
+            Keys % 64 / 16,
+            Queries % 128 / 16,
+            { Symbol<Groups<CFG>> },
+            Keys % 16 / 8
+        ];
+        type Scoring<const CFG: Config, Dst> = Contract<
+            Dst,
+            { Transport::Switch(Tu::Main) },
+            Nest<
+                Routed<
+                    Stream<CFG>,
+                    Packets<
+                        m![{ Stream<CFG> }, Queries % 2],
+                        m![Head % 16],
+                        m![Head % 16],
+                        m![Queries % 16 / 2, Keys % 64 / 16, Head / 16],
+                        m![Queries % 2, Head % 16],
+                    >,
+                >,
+                Packets<m![{ Stream<CFG> }, Keys % 16 / 8], m![Queries % 2, Head % 16]>,
+                Packets<Sums<CFG>, m![Queries % 2]>,
+                Packets<m![{ Sums<CFG> }, Queries % 2], m![Keys % 8]>,
+            >,
+        >;
+
+        fn load_span<const CFG: Config>(
+            device: &mut Device,
+            chunk: &Chunk<'_, CFG>,
+            at: usize,
+            landed: &mut Landed,
+        ) {
+            let blocks = chunk_span::<CFG, Keys>(chunk.2, at);
+            flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+                device,
+                (Entry::from_layer(chunk.1), &*blocks, landed.view_mut()),
+            );
+        }
+
+        fn decode_span(device: &mut Device, span: &mut Span, landed: &Landed) {
+            let turned = contramap::<
+                DmTensor<f8e4m3, Chips, Cluster, Slices, m![KvHeads % 2, Head, Keys % 64]>,
+                { Transport::Te(Tu::Main) },
+                Columns<f8e4m3, m![KvHeads % 2], m![Head], m![Keys % 64]>,
+                _,
+            >(device, tokens(landed, 1));
+            map(
+                device,
+                Map::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Keys % 64, Head]>>::eights(|x| {
+                    x.compared([
+                        Cmp::Less(f32::INFINITY),
+                        Cmp::Greater(f32::NEG_INFINITY),
+                        Cmp::False,
+                        Cmp::False,
+                    ])
+                    .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
+                }),
+                (tokens(landed, 0), span.0.view_mut()),
+            );
+            let channels: DmTensorViewMut<
+                '_,
+                bf16,
+                Chips,
+                Cluster,
+                Slices,
+                m![KvHeads % 2, Head #{!} Channels, Keys % 64],
+            > = view::relabel(span.1.view_mut());
+            map(
+                device,
+                Map::<DmTensor<bf16, _, _, _, m![KvHeads % 2, Head, Keys % 64]>>::eights(|x| {
+                    x.compared([
+                        Cmp::Less(f32::INFINITY),
+                        Cmp::Greater(f32::NEG_INFINITY),
+                        Cmp::False,
+                        Cmp::False,
+                    ])
+                    .and(tag::two_imm((CLEARED, 0.0f32), (SECOND_CLEARED, 0.0f32)))
+                }),
+                (turned.view(), channels),
+            );
+        }
+
+        fn register_keys(device: &mut Device, span: &Span, head: usize) -> KeyRegister {
+            register(
+                device,
+                view::tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Keys % 64, Head], _>(
+                    span.0.view(),
+                    head,
+                ),
+            )
+        }
+
+        fn register_values(device: &mut Device, span: &Span, head: usize) -> ValueRegister {
+            register(
+                device,
+                view::tile::<m![KvHeads % 2], 1, m![KvHeads % 2 = 1 # 2, Channels, Keys % 64], _>(
+                    span.1.view(),
+                    head,
+                ),
+            )
+        }
+
+        fn keep_peak<const CFG: Config>(
+            device: &mut Device,
+            running: &mut Running<CFG>,
+            peak: &Peak<CFG>,
+            (block, head): (usize, usize),
+        ) {
+            let into = view::tile::<
+                m![Blocks],
+                1,
+                m![
+                    Blocks = 1 #{!} Blocks,
+                    KvHeads % 2,
+                    { Symbol<Groups<CFG>> },
+                    Queries % 128,
+                    1 # 2
+                ],
+                _,
+            >(running.0.view_mut(), block);
+            let into = view::tile::<
+                m![KvHeads % 2],
+                1,
+                m![
+                    Blocks = 1 #{!} Blocks,
+                    KvHeads % 2 = 1 #{!} 2,
+                    { Symbol<Groups<CFG>> },
+                    Queries % 128,
+                    1 # 2
+                ],
+                _,
+            >(into, head);
+            contramap::<
+                DmTensor<_, _, _, _, m![{ Symbol<Groups<CFG>> }, Queries % 128, 1 # 2]>,
+                { Transport::Direct(Tu::Main) },
+                (),
+                _,
+            >(device, (peak.view(), into));
+        }
+
+        fn load_base<const CFG: Config>(
+            device: &mut Device,
+            running: &Running<CFG>,
+            (block, head): (usize, usize),
+        ) -> Base<CFG> {
+            let from = view::tile::<
+                m![Blocks],
+                1,
+                m![
+                    Blocks = 1 # Blocks,
+                    KvHeads % 2,
+                    { Symbol<Groups<CFG>> },
+                    Queries % 128,
+                    1 # 2
+                ],
+                _,
+            >(running.0.view(), block);
+            let from = view::tile::<
+                m![KvHeads % 2],
+                1,
+                m![
+                    Blocks = 1 # Blocks,
+                    KvHeads % 2 = 1 # 2,
+                    { Symbol<Groups<CFG>> },
+                    Queries % 128,
+                    1 # 2
+                ],
+                _,
+            >(from, head);
+            register(device, from)
+        }
+
+        fn add_running<const CFG: Config>(
+            device: &mut Device,
+            running: &Running<CFG>,
+            block: usize,
+            product: &Product<CFG>,
+        ) -> Product<CFG> {
+            let before = contramap::<Product<CFG>, { Transport::Direct(Tu::Main) }, (), _>(
+                device,
+                view::tile::<
+                    m![Blocks],
+                    1,
+                    m![Blocks = 1 # Blocks, KvHeads % 2, Queries % 16, Channels],
+                    _,
+                >(running.1.view(), block),
+            );
+            add_products(device, &before, product)
+        }
+
+        #[inline]
+        fn land_limits<const CFG: Config>(
+            device: &mut Device,
+            pages: &AttnPages<CFG>,
+            (keys, rows): (usize, usize),
+        ) -> Limits {
+            let base = keys.min(rows);
+            let (keys, rows) = (keys - base, rows - base);
+            (
+                dma(
+                    device,
+                    window::<CFG, Keys, { Keys::SIZE }>(&pages.positions, keys - keys % 2),
+                ),
+                dma(
+                    device,
+                    window::<CFG, Queries, { Queries::SIZE }>(&pages.positions, rows - rows % 2),
+                ),
+                (keys % 2 == 1, rows % 2 == 1),
+            )
+        }
+
+        #[inline]
+        fn tag_limits(device: &mut Device, limits: &Limits, zeros: &Excess) -> Tags {
+            let (mut keys, mut rows) = (dm(), dm());
+            shift(device, &limits.0, limits.2.0, &mut keys);
+            let keys = register::<VrfTensor<i32, Chips, Cluster, Slices, m![Keys % 64]>, _>(
+                device,
+                keys.view(),
+            );
+            shift(device, &limits.1, limits.2.1, &mut rows);
+            let bound = register::<
+                VrfTensor<i32, Chips, Cluster, Slices, m![Queries % 128, 1 # 8]>,
+                _,
+            >(device, rows.view());
+            let grid = zip_with(
+                device,
+                ZipWith::<Excess>::words(|x, keys| x.add(keys)),
+                (zeros.view(), &keys),
+            );
+            let excess = zip_with(
+                device,
+                ZipWith::<Excess>::words(|x, rows| x.sub_sat(rows)),
+                (grid.view(), &bound),
+            );
+            map(
+                device,
+                Map::<Tags>::tags([Cmp::Greater(0i32), Cmp::False, Cmp::False, Cmp::False]),
+                excess.view(),
+            )
+        }
+
+        fn visit<const CFG: Config>(
+            device: &mut Device,
+            (span, queries, at, block, ends): (&Span, [Query<CFG>; 2], usize, usize, bool),
+            chunk: &Chunk<'_, CFG>,
+            running: &mut Running<CFG>,
+            mut settle: impl FnMut(&mut Device, &Product<CFG>, &mut Products<CFG>),
+        ) {
+            let start = chunk.4 + block * Queries::SIZE;
+            let keys = at * Keys::SIZE;
+            let whole = keys + Keys::SIZE <= start;
+            let scale = f32::from_bits(SCALE as u32);
+            if at == 0 {
+                if whole {
+                    type Sampled<const CFG: Config> = DmTensor<
+                        bf16,
+                        Chips,
+                        Cluster,
+                        Slices,
+                        m![{ Symbol<Groups<CFG>> }, Queries % 128, Keys % 16],
+                    >;
+                    type SampleStream<const CFG: Config> = m![Queries % 16 / 2, Queries % 128 / 16, { Symbol<Groups<CFG>> }, Head / 16];
+                    type SampleSums<const CFG: Config> = m![
+                        Queries % 16 / 2,
+                        Queries % 128 / 16,
+                        { Symbol<Groups<CFG>> },
+                        Keys % 16 / 8
+                    ];
+                    let mut weights = alloc::<Weights<CFG>>();
+                    let mut product = alloc::<Product<CFG>>();
+                    #[expect(
+                        clippy::needless_range_loop,
+                        reason = "device unrolling requires indexed loops"
+                    )]
+                    #[unroll]
+                    for head in 0..2 {
+                        let sample_keys = view::tile::<
+                            m![KvHeads % 2],
+                            1,
+                            m![KvHeads % 2 = 1 # 2, Keys % 64, Head],
+                            _,
+                        >(span.0.view(), head);
+                        let sample_keys = view::tile::<
+                            m![Keys % 64 / 16],
+                            1,
+                            m![KvHeads % 2 = 1 # 2, Keys % 64 / 16 = 1 # 4, Keys % 16, Head],
+                            _,
+                        >(sample_keys, 0);
+                        let sample = register::<
+                            TrfTensor<
+                                bf16,
+                                Chips,
+                                Cluster,
+                                Slices,
+                                m![Keys % 8],
+                                m![Head / 16, Keys % 16 / 8, Head % 16],
+                            >,
+                            _,
+                        >(device, sample_keys);
+                        let raw = contract(
+                            device,
+                            Contract::<
+                                Sampled<CFG>,
+                                { Transport::Switch(Tu::Main) },
+                                Nest<
+                                    Routed<
+                                        SampleStream<CFG>,
+                                        Packets<
+                                            m![{ SampleStream<CFG> }, Queries % 2],
+                                            m![Head % 16],
+                                            m![Head % 16],
+                                            m![Queries % 16 / 2, Head / 16],
+                                            m![Queries % 2, Head % 16],
+                                        >,
+                                    >,
+                                    Packets<
+                                        m![{ SampleStream<CFG> }, Keys % 16 / 8],
+                                        m![Queries % 2, Head % 16],
+                                    >,
+                                    Packets<SampleSums<CFG>, m![Queries % 2]>,
+                                    Packets<m![{ SampleSums<CFG> }, Queries % 2], m![Keys % 8]>,
+                                >,
+                            >::then(LaneMode::Interleaved, |x| {
+                                x.plain().fp(|x| x.mul(scale))
+                            }),
+                            ((queries[head].view(), SPREAD), &sample, ()),
+                        );
+                        let values = register_values(device, span, head);
+                        let key = register_keys(device, span, head);
+                        let peak = reduce(
+                            device,
+                            Reduce::<
+                                { ReduceOp::Max },
+                                Peak<CFG>,
+                                Along<
+                                    Keys,
+                                    Packets<
+                                        m![{ Symbol<Groups<CFG>> }, Queries % 128, Keys % 16 / 8],
+                                        m![Keys % 8],
+                                    >,
+                                    m![{ Symbol<Groups<CFG>> }, Queries % 128],
+                                    m![1 # 2],
+                                >,
+                            >::on(|x| x.fours(), |x| x.pad()),
+                            raw.view(),
+                        );
+                        let peak = span_peak::<CFG>(device, &peak);
+                        if !ends {
+                            keep_peak::<CFG>(device, running, &peak, (block, head));
+                        }
+                        let base = register::<Base<CFG>, _>(device, peak.view());
+                        let operands = (&queries[head], &key, &base);
+                        score_visible::<CFG>(device, scale, operands, (&mut weights, head));
+                        weigh::<CFG>(device, (&weights, head), values, &mut product);
+                    }
+                    settle(device, &product, &mut running.1);
+                } else {
+                    let limits = land_limits::<CFG>(device, chunk.2, (keys, start));
+                    let mut weights = alloc::<Weights<CFG>>();
+                    let mut product = alloc::<Product<CFG>>();
+                    let key = register_keys(device, span, 0);
+                    let values = register_values(device, span, 0);
+                    let zeros = register::<Excess, _>(device, Fill::<0>);
+                    let raw = score::<CFG>(device, scale, &queries[0], &key);
+                    let tags = tag_limits(device, &limits, &zeros);
+                    let key = register_keys(device, span, 1);
+                    let mut exponentiate =
+                        |device: &mut Device,
+                         raw: &Scores<CFG>,
+                         weights: &mut Weights<CFG>,
+                         head: usize| {
+                            let mut local = alloc::<Peak<CFG>>();
+                            #[unroll]
+                            for at in 0..4 {
+                                let into = view::tile::<
+                                    m![{ Symbol<Groups<CFG>> }],
+                                    1,
+                                    m![{ Symbol<Groups<CFG>> } = 1 #{!} 4, Queries % 128, 1 # 2],
+                                    _,
+                                >(local.view_mut(), at);
+                                reduce(
+                                    device,
+                                    Reduce::<
+                                        { ReduceOp::Max },
+                                        Peak<CFG>,
+                                        Along<
+                                            Keys,
+                                            Packets<m![Queries % 128, Keys % 64 / 8], m![Keys % 8]>,
+                                            m![Queries % 128],
+                                            m![1 # 2],
+                                        >,
+                                    >::untagged(
+                                        |x| {
+                                            x.tagged(&tags)
+                                                .select(HIDDEN.into(), f32::from_bits(LOWEST))
+                                                .fours()
+                                        },
+                                        |m| m.pad(),
+                                    ),
+                                    (group::<CFG>(raw, at), into),
+                                );
+                            }
+                            let peak = span_peak::<CFG>(device, &local);
+                            let top_of = |device: &mut Device, at: usize| {
+                                register::<
+                                    VrfTensor<
+                                        f32,
+                                        Chips,
+                                        Cluster,
+                                        Slices,
+                                        m![Queries % 128, 1 # 2],
+                                    >,
+                                    _,
+                                >(
+                                    device,
+                                    view::tile::<
+                                        m![{ Symbol<Groups<CFG>> }],
+                                        1,
+                                        m![{ Symbol<Groups<CFG>> } = 1 # 4, Queries % 128, 1 # 2],
+                                        _,
+                                    >(peak.view(), at),
+                                )
+                            };
+                            let tops = [
+                                top_of(device, 0),
+                                top_of(device, 1),
+                                top_of(device, 2),
+                                top_of(device, 3),
+                            ];
+                            #[expect(
+                                clippy::needless_range_loop,
+                                reason = "device unrolling requires indexed loops"
+                            )]
+                            #[unroll]
+                            for at in 0..4 {
+                                zip_with(
+                                    device,
+                                    ZipWith::<
+                                        DmTensor<
+                                            bf16,
+                                            Chips,
+                                            Cluster,
+                                            Slices,
+                                            m![Queries % 128, Keys % 64],
+                                        >,
+                                    >::eights(
+                                        |x, (tags, top)| {
+                                            x.tagged(tags)
+                                                .select(HIDDEN.into(), f32::from_bits(LOWEST))
+                                                .fp(|x| x.sub(top).exp())
+                                                .min(CEILING)
+                                        },
+                                    ),
+                                    (
+                                        group::<CFG>(raw, at),
+                                        (&tags, &tops[at]),
+                                        group_mut::<CFG>(weights, (head, at)),
+                                    ),
+                                );
+                            }
+                            if !ends {
+                                keep_peak::<CFG>(device, running, &peak, (block, head));
+                            }
+                        };
+                    exponentiate(device, &raw, &mut weights, 0);
+                    weigh::<CFG>(device, (&weights, 0), values, &mut product);
+                    let values = register_values(device, span, 1);
+                    let raw = score::<CFG>(device, scale, &queries[1], &key);
+                    exponentiate(device, &raw, &mut weights, 1);
+                    weigh::<CFG>(device, (&weights, 1), values, &mut product);
+                    settle(device, &product, &mut running.1);
+                }
+            } else if whole {
+                let mut weights = alloc::<Weights<CFG>>();
+                let mut product = alloc::<Product<CFG>>();
+                let key = register_keys(device, span, 0);
+                let base = load_base::<CFG>(device, running, (block, 0));
+                let values = register_values(device, span, 0);
+                score_visible::<CFG>(device, scale, (&queries[0], &key, &base), (&mut weights, 0));
+                let key = register_keys(device, span, 1);
+                weigh::<CFG>(device, (&weights, 0), values, &mut product);
+                let base = load_base::<CFG>(device, running, (block, 1));
+                let values = register_values(device, span, 1);
+                score_visible::<CFG>(device, scale, (&queries[1], &key, &base), (&mut weights, 1));
+                weigh::<CFG>(device, (&weights, 1), values, &mut product);
+                let sum = add_running::<CFG>(device, running, block, &product);
+                settle(device, &sum, &mut running.1);
+            } else {
+                let limits = land_limits::<CFG>(device, chunk.2, (keys, start));
+                let mut weights = alloc::<Weights<CFG>>();
+                let mut product = alloc::<Product<CFG>>();
+                let key = register_keys(device, span, 0);
+                let base = load_base::<CFG>(device, running, (block, 0));
+                let values = register_values(device, span, 0);
+                let zeros = register::<Excess, _>(device, Fill::<0>);
+                let raw = score_hidden::<CFG>(device, scale, (&queries[0], &key, &base));
+                let tags = tag_limits(device, &limits, &zeros);
+                let key = register_keys(device, span, 1);
+                clear_hidden::<CFG>(device, (&raw, &tags), (&mut weights, 0));
+                weigh::<CFG>(device, (&weights, 0), values, &mut product);
+                let base = load_base::<CFG>(device, running, (block, 1));
+                let values = register_values(device, span, 1);
+                let raw = score_hidden::<CFG>(device, scale, (&queries[1], &key, &base));
+                clear_hidden::<CFG>(device, (&raw, &tags), (&mut weights, 1));
+                weigh::<CFG>(device, (&weights, 1), values, &mut product);
+                let sum = add_running::<CFG>(device, running, block, &product);
+                settle(device, &sum, &mut running.1);
+            }
+        }
+
+        #[inline]
+        fn shift<E: M>(
+            device: &mut Device,
+            positions: &DmTensor<i32, Chips, Cluster, Slices, E>,
+            odd: bool,
+            moved: &mut DmTensor<i32, Chips, Cluster, Slices, E>,
+        ) {
+            if odd {
+                map(
+                    device,
+                    Map::<DmTensor<i32, _, _, _, E>>::words(|x| x.add(1)),
+                    (positions.view(), moved.view_mut()),
+                );
+            } else {
+                contramap::<DmTensor<_, _, _, _, E>, { Transport::Direct(Tu::Main) }, (), _>(
+                    device,
+                    (positions.view(), moved.view_mut()),
+                );
+            }
+        }
+
+        fn tokens(
+            landed: &Landed,
+            kv: usize,
+        ) -> DmTensorView<
+            '_,
+            f8e4m3,
+            Chips,
+            Cluster,
+            Slices,
+            m![Keys % 64, KeyValue = 1 # 2, KvHeads % 2, Head],
+        > {
+            let landed: DmTensorView<
+                '_,
+                f8e4m3,
+                Chips,
+                Cluster,
+                Slices,
+                m![Keys % 64, KeyValue, KvHeads % 2, Head],
+            > = view::relabel(landed.view());
+            view::tile::<m![KeyValue], 1, m![Keys % 64, KeyValue = 1 # 2, KvHeads % 2, Head], _>(
+                landed, kv,
+            )
+        }
+
+        fn score<const CFG: Config>(
+            device: &mut Device,
+            scale: f32,
+            query: &Query<CFG>,
+            key: &KeyRegister,
+        ) -> Scores<CFG> {
+            contract(
+                device,
+                Scoring::<CFG, Scores<CFG>>::then(LaneMode::Interleaved, |x| {
+                    x.plain().fp(|x| x.mul(scale))
+                }),
+                ((query.view(), SPREAD), key, ()),
+            )
+        }
+
+        fn score_visible<const CFG: Config>(
+            device: &mut Device,
+            scale: f32,
+            (query, key, base): (&Query<CFG>, &KeyRegister, &Base<CFG>),
+            (weights, head): (&mut Weights<CFG>, usize),
+        ) {
+            contract(
+                device,
+                Scoring::<CFG, Weights<CFG>>::then(LaneMode::Interleaved, |x| {
+                    let weights = x.plain().fp(|x| x.mul_add(-scale, base).neg_exp());
+                    weights.min(CEILING)
+                }),
+                ((query.view(), SPREAD), key, head_mut::<CFG>(weights, head)),
+            );
+        }
+
+        fn score_hidden<const CFG: Config>(
+            device: &mut Device,
+            scale: f32,
+            (query, key, base): (&Query<CFG>, &KeyRegister, &Base<CFG>),
+        ) -> Scores<CFG> {
+            contract(
+                device,
+                Scoring::<CFG, Scores<CFG>>::then(LaneMode::Interleaved, |x| {
+                    let weights = x.plain().fp(|x| x.mul_add(-scale, base).neg_exp());
+                    weights.min(CEILING)
+                }),
+                ((query.view(), SPREAD), key, ()),
+            )
+        }
+
+        fn span_peak<const CFG: Config>(device: &mut Device, local: &Peak<CFG>) -> Peak<CFG> {
+            reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    Peak<CFG>,
+                    reduce::Slices<
+                        Packets<
+                            m![{ Symbol<Groups<CFG>> }, Queries % 128 / 4],
+                            m![Queries % 4, 1 # 2],
+                        >,
+                    >,
+                >::new()
+                .within(KEY_LEVELS),
+                local.view(),
+            )
+        }
+
+        fn clear_hidden<const CFG: Config>(
+            device: &mut Device,
+            (raw, tags): (&Scores<CFG>, &Tags),
+            (weights, head): (&mut Weights<CFG>, usize),
+        ) {
+            #[unroll]
+            for at in 0..4 {
+                zip_with(
+                    device,
+                    ZipWith::<
+                        DmTensor<bf16, Chips, Cluster, Slices, m![Queries % 128, Keys % 64]>,
+                    >::eights(|x, tags| x.tagged(tags).select(HIDDEN.into(), 0.0f32)),
+                    (
+                        group::<CFG>(raw, at),
+                        tags,
+                        group_mut::<CFG>(weights, (head, at)),
+                    ),
+                );
+            }
+        }
+
+        fn weigh<const CFG: Config>(
+            device: &mut Device,
+            (weights, head): (&Weights<CFG>, usize),
+            values: ValueRegister,
+            product: &mut Product<CFG>,
+        ) {
+            type Fetch<const CFG: Config> = m![
+                Queries % 16,
+                Channels / 16,
+                Queries % 128 / 16,
+                { Symbol<Groups<CFG>> } / 2,
+                Keys % 64 / 16
+            ];
+            type Totals<const CFG: Config> = m![
+                Queries % 16,
+                Channels / 16,
+                Queries % 128 / 16,
+                { Symbol<Groups<CFG>> } / 2,
+                Channels % 16 / 8
+            ];
+            let weights = view::tile::<
+                m![KvHeads % 2],
+                1,
+                m![KvHeads % 2 = 1 # 2, { Symbol<Groups<CFG>> }, Queries % 128, Keys % 64],
+                _,
+            >(weights.view(), head);
+            let product = view::tile::<
+                m![KvHeads % 2],
+                1,
+                m![KvHeads % 2 = 1 #{!} 2, Queries % 16, Channels],
+                _,
+            >(product.view_mut(), head);
+            contract(
+                device,
+                Contract::<
+                    Product<CFG>,
+                    { Transport::Direct(Tu::Main) },
+                    Nest<
+                        Packets<
+                            m![{ Fetch<CFG> }, { Symbol<Groups<CFG>> } % 2],
+                            m![Keys % 16],
+                            m![Keys % 16],
+                            Fetch<CFG>,
+                            m![{ Symbol<Groups<CFG>> } % 2, Keys % 16],
+                        >,
+                        Packets<
+                            m![{ Fetch<CFG> }, Channels % 16 / 8],
+                            m![{ Symbol<Groups<CFG>> } % 2, Keys % 16],
+                        >,
+                        Packets<Totals<CFG>, m![{ Symbol<Groups<CFG>> } % 2]>,
+                        Packets<m![{ Totals<CFG> }, { Symbol<Groups<CFG>> } % 2], m![Channels % 8]>,
+                    >,
+                >::then(LaneMode::Interleaved, |x| {
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, m![Queries % 16, Channels / 8]>()
+                }),
+                (weights, &values, product),
+            );
+        }
+
+        fn head_mut<const CFG: Config>(
+            weights: &mut Weights<CFG>,
+            head: usize,
+        ) -> DmTensorViewMut<
+            '_,
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![KvHeads % 2 = 1 #{!} 2, { Symbol<Groups<CFG>> }, Queries % 128, Keys % 64],
+        > {
+            view::tile::<
+                m![KvHeads % 2],
+                1,
+                m![KvHeads % 2 = 1 #{!} 2, { Symbol<Groups<CFG>> }, Queries % 128, Keys % 64],
+                _,
+            >(weights.view_mut(), head)
+        }
+
+        fn group<const CFG: Config>(
+            scores: &Scores<CFG>,
+            at: usize,
+        ) -> DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![{ Symbol<Groups<CFG>> } = 1 # 4, Queries % 128, Keys % 64],
+        > {
+            view::tile::<
+                m![{ Symbol<Groups<CFG>> }],
+                1,
+                m![{ Symbol<Groups<CFG>> } = 1 # 4, Queries % 128, Keys % 64],
+                _,
+            >(scores.view(), at)
+        }
+
+        fn group_mut<const CFG: Config>(
+            weights: &mut Weights<CFG>,
+            (head, group): (usize, usize),
+        ) -> DmTensorViewMut<
+            '_,
+            bf16,
+            Chips,
+            Cluster,
+            Slices,
+            m![
+                KvHeads % 2 = 1 #{!} 2,
+                { Symbol<Groups<CFG>> } = 1 #{!} 4,
+                Queries % 128,
+                Keys % 64
+            ],
+        > {
+            view::tile::<
+                m![{ Symbol<Groups<CFG>> }],
+                1,
+                m![
+                    KvHeads % 2 = 1 #{!} 2,
+                    { Symbol<Groups<CFG>> } = 1 #{!} 4,
+                    Queries % 128,
+                    Keys % 64
+                ],
+                _,
+            >(head_mut::<CFG>(weights, head), group)
+        }
+
+        #[inline]
+        fn load_queries<const CFG: Config>(
+            device: &mut Device,
+            chunk: &Chunk<'_, CFG>,
+            block: usize,
+        ) -> [Query<CFG>; 2] {
+            let load = |device: &mut Device, head: usize| {
+                let rows = view::tile::<
+                    m![MaxRows],
+                    { Queries::SIZE },
+                    m![MaxRows = 1024 # MaxRows, KvHeads, { Symbol<Groups<CFG>> }, Head],
+                    _,
+                >(chunk.0.view(), block * Queries::SIZE);
+                let rows: HbmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    m![Queries # MaxRows, KvHeads, { Symbol<Groups<CFG>> }, Head],
+                > = view::relabel(rows);
+                let rows = view::tile::<
+                    m![KvHeads % 2],
+                    1,
+                    m![
+                        Queries # MaxRows,
+                        KvHeads / 2,
+                        KvHeads % 2 = 1 # 2,
+                        { Symbol<Groups<CFG>> },
+                        Head
+                    ],
+                    _,
+                >(rows, head);
+                dma::<Query<CFG>, _>(device, rows)
+            };
+            [load(device, 0), load(device, 1)]
+        }
+
+        pub(super) fn attend<const CFG: Config, const ROWS: usize>(
+            device: &mut Device,
+            chunk: Chunk<'_, CFG>,
+            inv: &HbmTensor<f32, Chips, ScaleScalar>,
+        ) -> Attended<CFG> {
+            const SPAN: usize = Keys::SIZE;
+            const BLOCK: usize = Queries::SIZE;
+            let (_, _, _, rows, history) = chunk;
+            let pairs = rows.div_ceil(2 * Wide::SIZE);
+            let blocks = rows.div_ceil(BLOCK).min(const { ROWS.div_ceil(BLOCK) });
+            let spans = (history + rows)
+                .div_ceil(SPAN)
+                .min(CausalReach::<CFG>::SIZE / SPAN);
+            let ahead = history.div_ceil(BLOCK);
+            let mut out: Attended<CFG> = (hbm(), hbm(), hbm());
+
+            let inv =
+                dma::<DmTensor<f32, Chips, Cluster, RowSlices<CFG>, ScaleScalar>, _>(device, inv);
+            let mut landed = alloc::<Landed>();
+            load_span::<CFG>(device, &chunk, 0, &mut landed);
+            let mut loaded: Span = (
+                alloc::<Key>(),
+                register(device, Fill::<{ ONE.to_bits() as u32 }>),
+            );
+            let mut running: Running<CFG> = (dm(), dm());
+
+            let finish = |device: &mut Device,
+                          product: &Product<CFG>,
+                          own: &mut HeadSpill<CFG>,
+                          block: usize| {
+                store_heads::<
+                    CFG,
+                    Blocks,
+                    Queries,
+                    Channels,
+                    _,
+                    _,
+                    _,
+                    _,
+                    m![KvHeads % 2, Head / 64, Queries % 16, Head % 64],
+                >(device, product, &inv, own, block);
+            };
+            let ends = |block: usize| ((block + ahead) / (SPAN / BLOCK)).min(spans - 1);
+            let from = |span: usize| {
+                let reach = span * (SPAN / BLOCK);
+                reach - reach.min(ahead)
+            };
+
+            for span in 0..spans - 1 {
+                for at in 0..(blocks - from(span)).min(const { ROWS.div_ceil(BLOCK) }) {
+                    let block = from(span) + at;
+                    if at == 0 {
+                        decode_span(device, &mut loaded, &landed);
+                    }
+                    let queries = load_queries::<CFG>(device, &chunk, block);
+                    if at == 0 {
+                        load_span::<CFG>(device, &chunk, span + 1, &mut landed);
+                    }
+                    visit::<CFG>(
+                        device,
+                        (&loaded, queries, span, block, ends(block) == span),
+                        &chunk,
+                        &mut running,
+                        |device, product, held| {
+                            if ends(block) == span {
+                                finish(device, product, &mut out.0, block);
+                            } else {
+                                keep_product(device, product, held, block);
+                            }
+                        },
+                    );
+                }
+            }
+            let span = spans - 1;
+            let ended = from(span);
+            for block in 0..ended.min(const { ROWS.div_ceil(BLOCK) - 1 }) {
+                share_heads::<CFG>(device, &out.0, &mut out.1, 2 * block);
+                share_heads::<CFG>(device, &out.0, &mut out.1, 2 * block + 1);
+            }
+            let mut last =
+                |device: &mut Device, block: usize, first: bool, out: &mut Attended<CFG>| {
+                    if first {
+                        decode_span(device, &mut loaded, &landed);
+                    }
+                    let queries = load_queries::<CFG>(device, &chunk, block);
+                    visit::<CFG>(
+                        device,
+                        (&loaded, queries, span, block, true),
+                        &chunk,
+                        &mut running,
+                        |device, product, _| {
+                            finish(device, product, &mut out.0, block);
+                        },
+                    );
+                };
+            for at in 0..(blocks - 1 - ended).min(const { ROWS.div_ceil(BLOCK) - 1 }) {
+                let block = ended + at;
+                last(device, block, at == 0, &mut out);
+                share_heads::<CFG>(device, &out.0, &mut out.1, 2 * block);
+                share_heads::<CFG>(device, &out.0, &mut out.1, 2 * block + 1);
+            }
+            let block = blocks - 1;
+            last(device, block, block == ended, &mut out);
+            if const { ROWS > 2 * Wide::SIZE } {
+                share_heads::<CFG>(device, &out.0, &mut out.1, 2 * block);
+            }
+            share_heads::<CFG>(device, &out.0, &mut out.2, pairs - 1);
+            out
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tile<'c, const CFG: Config, T: AxisName, const L: usize, const EPSILON: usize>(
+        device: &mut Device,
+        rows: usize,
+        causal_rows: usize,
+        stack: &Layers<CFG, (Depth<L>, Dram)>,
+        input: HalfRows<CFG>,
+        rot_low: &RotRows,
+        rot_high: &RotRows,
+        cache: CachePool<'c>,
+        slots: &SlotTable,
+        items: &DecodeItems<CFG>,
+        shape: &DecodeShape,
+        pages: &AttnPages<CFG>,
+    ) -> (HalfRows<CFG>, CachePool<'c>) {
+        let history = pages.history.extent::<m![{ Symbol<CausalReach<CFG>> }]>();
+        let mut res = dma::<NormDm<CFG, bf16, T>, _>(device, (&input, 0usize));
+        let norm0 = Depth::layer(&stack.input_norm, 0);
+        let inv0 = Depth::layer(&stack.qkv_inv, 0);
+        let mut coded = rms_norm_encode::<CFG, T, EPSILON>(device, &res, &norm0, &inv0);
+        let mut cache = cache;
+        for l in 0..L {
+            let qkv_w_hbm = Depth::layer(&stack.qkv_codes, l);
+            let qkv_sc_hbm = Depth::layer(&stack.qkv_scale, l);
+            let qkv_spill = gather::<HiddenSpillTile<CFG, T>, _>(device, &coded);
+            let qkv_sc_dm = dma::<QkvScaleDm<CFG, T>, _>(device, &*qkv_sc_hbm);
+            let qkv_w = dma::<QkvWeightDm<CFG>, _>(device, &*qkv_w_hbm);
+            let qkv_rep = dma::<QkvRepDm<CFG, T>, _>(device, &qkv_spill);
+            let qkv_sc = register::<QkvScaleVrf<CFG, T>, _>(device, &qkv_sc_dm);
+            let qkv_trf = register::<QkvTrf<CFG, T>, _>(device, &qkv_rep);
+            let qkv_dm = contract(
+                device,
+                Contract::<QkvProjDm<CFG, T>, { Transport::Direct(Tu::Main) }>::new(),
+                (&qkv_trf, &qkv_w, &qkv_sc),
+            );
+            let turns = |device: &mut Device, rows: &RotRows| {
+                type All<T> = Symbol<Tiles<MaxRows, T>>;
+                let rows: HbmTensorView<'_, bf16, Chips, m![{ All<T> }, T, Head]> =
+                    view::relabel(rows.view());
+                let row =
+                    view::tile::<All<T>, 1, m![{ All<T> } = 1 # ({ All<T> }), T, Head], _>(rows, 0);
+                let row: HbmTensorView<'_, bf16, Chips, m![OneFill # ({ All<T> }), T, Head]> =
+                    view::relabel(row);
+                dma::<Turns<Chips, QkvCluster<CFG>, QkvRed<CFG, T>, Symbol<OneFill>, T, Head>, _>(
+                    device, row,
+                )
+            };
+            let low = turns(device, rot_low);
+            let high = turns(device, rot_high);
+            let o_sc_dm = dma::<OScaleDm<CFG, T>, _>(device, &*Depth::layer(&stack.o_scale, l));
+            let o_w = dma::<OWeightDm<CFG>, _>(device, &*Depth::layer(&stack.o_codes, l));
+            let turned = rotate(device, (&qkv_dm, (&low, &high), 0));
+            let heads = store_heads_row::<CFG, MaxRows, T>(
+                device,
+                (hbm(), hbm(), hbm()),
+                0,
+                (&turned, &qkv_dm),
+            );
+            cache = Scatter.forward(device, (cache, slots, (&heads.1, &heads.2), (l, 0..rows)));
+
+            let o_rep = if causal_rows == 0 {
+                let first = view::alias_tile::<
+                    m![Fills],
+                    1,
+                    m![{ Symbol<Wide> }, { Symbol<LocalQHeads<CFG>> }, Head],
+                    m![{ Symbol<Wide> }, { Symbol<LocalQHeads<CFG>> }, Head],
+                    _,
+                    _,
+                    _,
+                >(&heads.0, 0);
+                let out = attend_sharded::<CFG>(device, &*first, &cache, items, shape, l);
+                let attn_dm = dma::<AttnOutDm<CFG, bf16, T>, _>(device, (&out, 0usize));
+                let o_inv_dm = dma::<AttnInvDm<CFG, T>, _>(device, &*Depth::layer(&stack.o_inv, l));
+                let o_inv_vrf = register::<AttnInvVrf<CFG, T>, _>(device, &o_inv_dm);
+                let attn_fp8 = map(
+                    device,
+                    Map::<
+                        AttnOutDm<CFG, f8e4m3, T>,
+                        Packets<
+                            m![{ RowElem<T> }, Head % 64 / 8],
+                            m![Head % 8],
+                            m![Head % 8],
+                            m![{ RowElem<T> }, Head % 64 / 16],
+                            m![Head % 16],
+                        >,
+                    >::on(|x| x.fp(|x| x.mul(&o_inv_vrf))),
+                    attn_dm.view(),
+                );
+                let o_spill = gather::<OSpillTile<CFG, T>, _>(device, &attn_fp8);
+                dma::<ORepDm<CFG, T>, _>(device, &o_spill)
+            } else {
+                let q_by_head = by_head::<CFG>(&heads.0);
+                let chunk: Chunk<'_, CFG> = (
+                    &*q_by_head,
+                    Layer {
+                        blocks: &*cache.blocks,
+                        entry: l * cache.stride,
+                    },
+                    pages,
+                    causal_rows,
+                    history,
+                );
+                let inv = Depth::layer(&stack.o_inv, l);
+                let attended = if history == 0 {
+                    streamed::attend::<CFG, { Wide::SIZE }, _>(device, chunk, &inv, |_| ()).0
+                } else {
+                    resident::attend::<CFG, { Wide::SIZE }>(device, chunk, &inv)
+                };
+                load_heads::<CFG, T>(device, &attended.2, 0)
+            };
+            let o_sc = register::<OScaleVrf<CFG, T>, _>(device, &o_sc_dm);
+            let o_trf = register::<OTrf<CFG, T>, _>(device, &o_rep);
+            let o_dm = contract(
+                device,
+                Contract::<OProjDm<CFG, T>, { Transport::Direct(Tu::Main) }>::new(),
+                (&o_trf, &o_w, &o_sc),
+            );
+            let o_hbm = dma::<OHbm<CFG, T>, _>(device, &o_dm);
+            let o_res_dm = dma::<NormDm<CFG, bf16, T>, _>(device, &o_hbm);
+            let res1 = add(device, (res.view(), o_res_dm.view()));
+            let post_w = Depth::layer(&stack.post_norm, l);
+            let mlp_inv = Depth::layer(&stack.mlp_inv, l);
+            let mlp_coded = rms_norm_encode::<CFG, T, EPSILON>(device, &res1, &post_w, &mlp_inv);
+
+            let gate_sc_hbm = Depth::layer(&stack.gate_scale, l);
+            let up_sc_hbm = Depth::layer(&stack.up_scale, l);
+            let down_inv_hbm = Depth::layer(&stack.down_inv, l);
+            let down_sc_hbm = Depth::layer(&stack.down_scale, l);
+            let gate_hbm = Depth::layer(&stack.gate_codes, l);
+            let up_hbm = Depth::layer(&stack.up_codes, l);
+            let down_hbm = Depth::layer(&stack.down_codes, l);
+
+            let mlp_spill = gather::<HiddenSpillTile<CFG, T>, _>(device, &mlp_coded);
+            let gate_sc_dm = dma::<MlpScaleDm<CFG, T>, _>(device, &*gate_sc_hbm);
+            let up_sc_dm = dma::<MlpScaleDm<CFG, T>, _>(device, &*up_sc_hbm);
+            let down_inv_dm = dma::<MlpScaleDm<CFG, T>, _>(device, &*down_inv_hbm);
+            let gate_w = dma::<MlpWeightDm<CFG>, _>(device, &*gate_hbm);
+            let mlp_rep = dma::<MlpRepDm<CFG, T>, _>(device, &mlp_spill);
+            let gate_sc = register::<MlpScaleVrf<CFG, T>, _>(device, &gate_sc_dm);
+            let mlp_trf = register::<MlpTrf<CFG, T>, _>(device, &mlp_rep);
+
+            let g = contract(
+                device,
+                Contract::<MlpOutDm<CFG, T>, { Transport::Direct(Tu::Main) }>::new(),
+                (&mlp_trf, &gate_w, &gate_sc),
+            );
+            let up_w = dma::<MlpWeightDm<CFG>, _>(device, &*up_hbm);
+            let up_sc = register::<MlpScaleVrf<CFG, T>, _>(device, &up_sc_dm);
+            let down_sc_dm = dma::<DownScaleDm<CFG, T>, _>(device, &*down_sc_hbm);
+            let u = contract(
+                device,
+                Contract::<MlpOutDm<CFG, T>, { Transport::Direct(Tu::Main) }>::new(),
+                (&mlp_trf, &up_w, &up_sc),
+            );
+            let down_w = dma::<DownWeightDm<CFG>, _>(device, &*down_hbm);
+            let sw = swiglu(device, (&g, &u));
+            let down_inv_vrf = register::<MlpScaleVrf<CFG, T>, _>(device, &down_inv_dm);
+            let q: MlpProdDm<CFG, T> =
+                encode_product::<CFG, { Tu::Main }, T>(device, &sw, &down_inv_vrf);
+            let down_spill = dma::<MlpDownSpillTile<CFG, T>, _>(device, &q);
+
+            let down_rep = dma::<DownRepDm<CFG, T>, _>(device, &down_spill);
+            let down_sc = register::<DownScaleVrf<CFG, T>, _>(device, &down_sc_dm);
+            let down_trf = register::<DownTrf<CFG, T>, _>(device, &down_rep);
+            let d = contract(
+                device,
+                Contract::<DownOutDm<CFG, T>, { Transport::Direct(Tu::Main) }>::new(),
+                (&down_trf, &down_w, &down_sc),
+            );
+            let down_own: DownOwnTile<CFG, T> = {
+                let mut own = hbm();
+                let mut copy = |chip: usize| {
+                    let from = d
+                        .view()
+                        .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                        .cluster_tile::<DownOwner<CFG>, 1, FromTwo<DownOwner<CFG>>>(chip);
+                    let into = own.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                    contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(
+                        device,
+                        (from, into),
+                    );
+                };
+                copy(0);
+                copy(1);
+                own
+            };
+            let down_peer = {
+                let mut sent: DmTensor<
+                    bf16,
+                    Chips,
+                    m![1 # 2],
+                    DownRed<CFG, T>,
+                    m![T % 8, { H<CFG> } % ({ DStride<CFG> })],
+                > = dm();
+                let mut copy = |chip: usize| {
+                    let from = d
+                        .view()
+                        .chip_tile::<Chips, 1, FromTwo<Chips>>(chip)
+                        .cluster_tile::<DownOwner<CFG>, 1, FromTwo<DownOwner<CFG>>>(1 - chip);
+                    let into = sent.view_mut().chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                    contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                        device,
+                        (from, into),
+                    );
+                };
+                copy(0);
+                copy(1);
+                let mut slots = alloc::<DownPeerTile<CFG, T>>();
+                let every: HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    Broadcast<2>,
+                    m![
+                        { DownOwner<CFG> },
+                        { DownBlocks<CFG> },
+                        T / 8,
+                        T % 8,
+                        { H<CFG> } % ({ DStride<CFG> })
+                    ],
+                > = view::relabel(slots.view_mut());
+                let every: HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    Broadcast<2>,
+                    m![
+                        { Chips },
+                        { DownBlocks<CFG> },
+                        T / 8,
+                        T % 8,
+                        { H<CFG> } % ({ DStride<CFG> })
+                    ],
+                > = view::relabel(every);
+                contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    (sent.view(), every),
+                );
+                slots
+            };
+
+            let s0 = dma::<NormDm<CFG, bf16, T>, _>(device, &down_own);
+            let s1 = {
+                let mut landed = alloc::<NormDm<CFG, bf16, T>>();
+                let mut copy = |chip: usize| {
+                    let from = view::tile::<
+                        DownOwner<CFG>,
+                        1,
+                        m![
+                            { DownOwner<CFG> } = 1 # 2,
+                            { DownBlocks<CFG> },
+                            T / 8,
+                            T % 8,
+                            { H<CFG> } % ({ DStride<CFG> })
+                        ],
+                        _,
+                    >(down_peer.view(), 1 - chip)
+                    .chip_tile::<Chips, 1, FromTwo<Chips>>(chip);
+                    let into = landed
+                        .view_mut()
+                        .chip_tile::<Chips, 1, IntoTwo<Chips>>(chip);
+                    contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                        device,
+                        (from, into),
+                    );
+                };
+                copy(0);
+                copy(1);
+                landed
+            };
+            let prev_vrf = register::<NormVrf<CFG, T>, _>(device, &res1);
+            let res2 = zip_with(
+                device,
+                ZipWith::<
+                    NormDm<CFG, bf16, T>,
+                    Interleave<m![{ RowElem<T> }, { H<CFG> } % ({ HPart<CFG> }) / 8]>,
+                >::eights(|pair| pair.fp(|pair| pair.zip_add()).plus(&prev_vrf)),
+                (s0.view(), s1.view()),
+            );
+
+            if l + 1 < L {
+                let nw = Depth::layer(&stack.input_norm, l + 1);
+                let ninv = Depth::layer(&stack.qkv_inv, l + 1);
+                coded = rms_norm_encode::<CFG, T, EPSILON>(device, &res2, &nw, &ninv);
+                res = res2;
+            } else {
+                res = res2;
+                coded = alloc::<NormDm<CFG, f8e4m3, T>>();
+            }
+        }
+
+        let out_init = alloc::<HalfRows<CFG>>();
+        let out = dma::<HalfRows<CFG>, _>(device, (out_init, 0usize, &res));
+        let _ = input;
+        (out, cache)
+    }
+
+    fn store_heads_row<const CFG: Config, R: AxisName, T: AxisName>(
+        device: &mut Device,
+        mut heads: HeadRows<CFG, R>,
+        at: usize,
+        (turned, plain): (&QkvProjDm<CFG, T>, &QkvProjDm<CFG, T>),
+    ) -> HeadRows<CFG, R> {
+        type All<R, T> = Symbol<Tiles<R, T>>;
+        #[unroll]
+        for q in 0..2 {
+            let q_view: HbmTensorViewMut<
+                '_,
+                bf16,
+                Chips,
+                m![{ All<R, T> }, T, { QkvCluster<CFG> }, { QkvBlocks<CFG> }, SliceQueries, Head],
+            > = view::relabel(heads.0.view_mut());
+            let into = view::tile::<
+                All<R, T>,
+                1,
+                m![
+                    { All<R, T> } = 1 #{!} ({ All<R, T> }),
+                    T,
+                    { QkvCluster<CFG> },
+                    { QkvBlocks<CFG> },
+                    SliceQueries,
+                    Head
+                ],
+                _,
+            >(q_view, at);
+            let into = view::tile::<
+                m![SliceQueries],
+                1,
+                m![
+                    { All<R, T> } = 1 #{!} ({ All<R, T> }),
+                    T,
+                    { QkvCluster<CFG> },
+                    { QkvBlocks<CFG> },
+                    SliceQueries = 1 #{!} 2,
+                    Head
+                ],
+                _,
+            >(into, q);
+            let from = view::tile::<
+                m![{ Qh<CFG> } % ({ QhThird<CFG> })],
+                1,
+                m![T % 8, { Qh<CFG> } % ({ QhThird<CFG> }) = 1 # 3, Head],
+                _,
+            >(turned.view(), q);
+            contramap::<_, { Transport::Tdma }, (), _>(device, (from, into));
+        }
+        let last =
+            |device: &mut Device, from: &QkvProjDm<CFG, T>, to: &mut KvHbm<R>, cluster: usize| {
+                let to_view: HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    Chips,
+                    m![{ All<R, T> }, T, { QkvBlocks<CFG> }, Head],
+                > = view::relabel(to.view_mut());
+                let into = view::tile::<
+                    All<R, T>,
+                    1,
+                    m![{ All<R, T> } = 1 #{!} ({ All<R, T> }), T, { QkvBlocks<CFG> }, Head],
+                    _,
+                >(to_view, at);
+                let from = view::tile::<
+                    m![{ Qh<CFG> } % ({ QhThird<CFG> })],
+                    1,
+                    m![T % 8, { Qh<CFG> } % ({ QhThird<CFG> }) = 1 # 3, Head],
+                    _,
+                >(
+                    from.view()
+                        .cluster_tile::<QkvCluster<CFG>, 1, FromTwo<QkvCluster<CFG>>>(cluster),
+                    2,
+                );
+                contramap::<_, { Transport::Tdma }, (), _>(device, (from, into));
+            };
+        last(device, turned, &mut heads.1, 0);
+        last(device, plain, &mut heads.2, 1);
+        heads
+    }
+
+    fn chunk_span<'a, const CFG: Config, Keys: AxisName>(
+        pages: &'a AttnPages<CFG>,
+        at: usize,
+    ) -> Alias<'a, HbmTensor<i32, Chips, m![{ Symbol<Keys> } / Block]>> {
+        type Spans<const CFG: Config, Keys> = m![{ Symbol<Pieces<CausalReach<CFG>, Keys>> }];
+        view::alias_tile::<
+            Spans<CFG, Keys>,
+            1,
+            m![{ Symbol<Keys> } / Block],
+            m![{ Symbol<Keys> } / Block],
+            _,
+            _,
+            _,
+        >(&pages.blocks, at)
+    }
+
+    fn window<const CFG: Config, A: AxisName, const N: usize>(
+        table: &PositionTable<CFG>,
+        at: usize,
+    ) -> HbmTensorView<'_, i32, Chips, m![{ Symbol<A> } # ({ Symbol<CausalReach<CFG>> })]> {
+        type All<const CFG: Config> = m![{ Symbol<CausalReach<CFG>> }];
+        view::relabel(view::tile::<
+            All<CFG>,
+            N,
+            m![{ All<CFG> } = { N } # ({ All<CFG> })],
+            _,
+        >(table.view(), at))
+    }
+
+    fn add_products<C: M, S: M, R1: M + 'static, R2: M + 'static, Channels: AxisName>(
+        device: &mut Device,
+        earlier: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+        product: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+    ) -> DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]> {
+        zip_with(
+            device,
+            ZipWith::<
+                DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+                Interleave<m![{ R1 }, { R2 }], m![Channels / 8]>,
+            >::eights(|pair| pair.zip_add()),
+            (earlier.view(), product.view()),
+        )
+    }
+
+    fn keep_product<C: M, S: M, Blocks: AxisName, R1: M, R2: M, Channels: AxisName>(
+        device: &mut Device,
+        product: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+        sums: &mut DmTensor<f32, Chips, C, S, m![Blocks, { R1 }, { R2 }, Channels]>,
+        block: usize,
+    ) {
+        let into =
+            view::tile::<m![Blocks], 1, m![Blocks = 1 #{!} Blocks, { R1 }, { R2 }, Channels], _>(
+                sums.view_mut(),
+                block,
+            );
+        contramap::<
+            DmTensor<_, _, _, _, m![{ R1 }, { R2 }, Channels]>,
+            { Transport::Direct(Tu::Main) },
+            (),
+            _,
+        >(device, (product.view(), into));
+    }
+
+    fn store_heads<
+        const CFG: Config,
+        Blocks: AxisName,
+        Queries: AxisName,
+        Channels: AxisName,
+        C: M,
+        S: Cells,
+        R1: Cells,
+        R2: Cells,
+        Grouped: M,
+    >(
+        device: &mut Device,
+        product: &DmTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, Channels]>,
+        inv: &DmTensor<f32, Chips, C, S, ScaleScalar>,
+        own: &mut HeadSpill<CFG>,
+        block: usize,
+    ) {
+        let ones = view::tile::<m![Channels], 8, m![{ R1 }, { R2 }, Channels = 8 # Channels], _>(
+            product.view(),
+            Head::SIZE,
+        );
+        let mass: DmTensorView<'_, f32, Chips, C, S, m![{ R1 }, { R2 }, [1 # 8] # Channels]> =
+            view::relabel(ones);
+        let mass =
+            register::<VrfTensor<f32, Chips, C, S, m![{ R1 }, { R2 }, 1 # 8]>, _>(device, mass);
+        let inv = register::<VrfTensor<f32, Chips, C, S, ScaleScalar>, _>(device, inv);
+        let values: DmTensorView<'_, f32, Chips, C, S, m![{ R1 }, { R2 }, Head # Channels]> =
+            view::relabel(product.view());
+        let coded = zip_with(
+            device,
+            ZipWith::<DmTensor<f8e4m3, Chips, C, S, m![{ R1 }, { R2 }, Head]>>::on(
+                |x, (inv, mass)| x.mul(inv).div(mass),
+            ),
+            (values, (&inv, &mass)),
+        );
+        let grouped = contramap::<
+            DmTensor<f8e4m3, Chips, C, S, Grouped>,
+            { Transport::Direct(Tu::Main) },
+            (),
+            _,
+        >(device, coded.view());
+        let own_view: HbmTensorViewMut<
+            '_,
+            f8e4m3,
+            Chips,
+            m![
+                Blocks,
+                Queries / 256,
+                { Symbol<LocalKvHeads> },
+                { Symbol<Groups<CFG>> },
+                Head / 64,
+                Queries % 256,
+                Head % 64
+            ],
+        > = view::relabel(own.view_mut());
+        let into = view::tile::<
+            m![Blocks],
+            1,
+            m![
+                Blocks = 1 #{!} Blocks,
+                Queries / 256,
+                { Symbol<LocalKvHeads> },
+                { Symbol<Groups<CFG>> },
+                Head / 64,
+                Queries % 256,
+                Head % 64
+            ],
+            _,
+        >(own_view, block);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (grouped.view(), into));
+    }
+
+    fn share_heads<const CFG: Config>(
+        device: &mut Device,
+        own: &HeadSpill<CFG>,
+        all: &mut SharedSpill<CFG>,
+        at: usize,
+    ) {
+        type Pairs = m![MaxRows / 512];
+        let into: HbmTensorViewMut<
+            '_,
+            f8e4m3,
+            Broadcast<2>,
+            m![{ Pairs }, { Q<CFG> } / ({ QHalf<CFG> }), { PairHeads<CFG> }],
+        > = view::relabel(all.view_mut());
+        let into: HbmTensorViewMut<
+            '_,
+            f8e4m3,
+            Broadcast<2>,
+            m![{ Pairs }, { Chips }, { PairHeads<CFG> }],
+        > = view::relabel(into);
+        let into = view::tile::<
+            Pairs,
+            1,
+            m![{ Pairs } = 1 #{!} ({ Pairs }), { Chips }, { PairHeads<CFG> }],
+            _,
+        >(into, at);
+        let from: HbmTensorView<'_, f8e4m3, Chips, m![{ Pairs }, { PairHeads<CFG> }]> =
+            view::relabel(own.view());
+        let from = view::tile::<Pairs, 1, m![{ Pairs } = 1 # ({ Pairs }), { PairHeads<CFG> }], _>(
+            from, at,
+        );
+        contramap::<_, { Transport::Pdma }, (), _>(device, (from, into));
+    }
+
+    fn load_heads<const CFG: Config, T: AxisName>(
+        device: &mut Device,
+        all: &SharedSpill<CFG>,
+        fill: usize,
+    ) -> ORepDm<CFG, T> {
+        type Pairs = m![MaxRows / 512];
+        type Part<T> = Symbol<Tiles<Wide, T>>;
+        type RowSlice<const CFG: Config, T> =
+            m![{ Q<CFG> } % ({ QHalf<CFG> }), Head / 64, { Part<T> }, T, Head % 64];
+        let pairs: HbmTensorView<
+            '_,
+            f8e4m3,
+            Chips,
+            m![{ Pairs }, { Q<CFG> } / ({ QHalf<CFG> }), FillPair, { RowSlice<CFG, T> }],
+        > = view::relabel(all.view());
+        let pair = view::tile::<
+            Pairs,
+            1,
+            m![
+                { Pairs } = 1 # ({ Pairs }),
+                { Q<CFG> } / ({ QHalf<CFG> }),
+                FillPair,
+                { RowSlice<CFG, T> }
+            ],
+            _,
+        >(pairs, fill / 2);
+        let half = view::tile::<
+            m![FillPair],
+            1,
+            m![
+                { Pairs } = 1 # ({ Pairs }),
+                { Q<CFG> } / ({ QHalf<CFG> }),
+                FillPair = 1 # 2,
+                { RowSlice<CFG, T> }
+            ],
+            _,
+        >(pair, fill % 2);
+        let part = view::tile::<
+            Part<T>,
+            1,
+            m![
+                { Pairs } = 1 # ({ Pairs }),
+                { Q<CFG> } / ({ QHalf<CFG> }),
+                FillPair = 1 # 2,
+                { Q<CFG> } % ({ QHalf<CFG> }),
+                Head / 64,
+                { Part<T> } = 1 # ({ Part<T> }),
+                T,
+                Head % 64
+            ],
+            _,
+        >(half, 0);
+        dma(device, part)
+    }
+
+    fn dma<Dst, Args>(device: &mut Device, args: Args) -> Dst
+    where
+        Contramap<Dst, { Transport::Tdma }>: Command<Args, Output = Dst>,
+    {
+        contramap::<Dst, { Transport::Tdma }, (), _>(device, args)
+    }
+
+    fn gather<Dst, Args>(device: &mut Device, args: Args) -> Dst
+    where
+        Contramap<Dst, { Transport::Tdma }, AllGather>: Command<Args, Output = Dst>,
+    {
+        contramap::<Dst, { Transport::Tdma }, AllGather, _>(device, args)
+    }
+
+    fn fill_of<D: MaterializableScalar, C: M, S: M, E: M>(
+        rows: &DmTensor<D, Chips, C, S, m![Fills, { E }]>,
+        f: usize,
+    ) -> DmTensorView<'_, D, Chips, C, S, m![Fills = 1 # Fills, { E }]> {
+        view::tile::<m![Fills], 1, m![Fills = 1 # Fills, { E }], _>(rows.view(), f)
+    }
+
+    fn fill_mut<D: MaterializableScalar, C: M, S: M, E: M>(
+        rows: &mut DmTensor<D, Chips, C, S, m![Fills, { E }]>,
+        f: usize,
+    ) -> DmTensorViewMut<'_, D, Chips, C, S, m![Fills = 1 #{!} Fills, { E }]> {
+        view::tile::<m![Fills], 1, m![Fills = 1 #{!} Fills, { E }], _>(rows.view_mut(), f)
+    }
+
+    fn register_fill<const CFG: Config>(
+        device: &mut Device,
+        residual: &RowsAllDm<CFG, bf16, Wide>,
+        f: usize,
+    ) -> NormVrf<CFG, Wide> {
+        contramap::<NormVrf<CFG, Wide>, { Transport::Direct(Tu::Sub) }, FillPackets<CFG>, _>(
+            device,
+            fill_of(residual, f),
+        )
+    }
+
+    fn add_fill<const CFG: Config>(
+        device: &mut Device,
+        residual: &mut RowsAllDm<CFG, bf16, Wide>,
+        f: usize,
+        x: &RowsAllDm<CFG, bf16, Wide>,
+    ) {
+        let before = register_fill::<CFG>(device, residual, f);
+        map(
+            device,
+            Map::<
+                DmTensor<
+                    bf16,
+                    _,
+                    _,
+                    _,
+                    m![Fills = 1 #{!} Fills, { RowElem<Wide> }, { H<CFG> } % ({ HPart<CFG> })],
+                >,
+                FillPackets<CFG>,
+            >::on(|x| x.plus(&before)),
+            (fill_of(x, f), fill_mut(residual, f)),
+        );
+    }
+
+    fn add_fills<const CFG: Config>(
+        device: &mut Device,
+        residual: &mut RowsAllDm<CFG, bf16, Wide>,
+        f: usize,
+        (x, y): (&RowsAllDm<CFG, bf16, Wide>, &RowsAllDm<CFG, bf16, Wide>),
+    ) {
+        let before = register_fill::<CFG>(device, residual, f);
+        zip_with(
+            device,
+            ZipWith::<
+                DmTensor<
+                    bf16,
+                    _,
+                    _,
+                    _,
+                    m![Fills = 1 #{!} Fills, { RowElem<Wide> }, { H<CFG> } % ({ HPart<CFG> })],
+                >,
+                Interleave<m![{ RowElem<Wide> }, { H<CFG> } % ({ HPart<CFG> }) / 8]>,
+            >::eights(|pair| pair.fp(|pair| pair.zip_add()).plus(&before)),
+            (fill_of(x, f), fill_of(y, f), fill_mut(residual, f)),
+        );
+    }
+
+    fn register<Dst, Args>(device: &mut Device, args: Args) -> Dst
+    where
+        Contramap<Dst, { Transport::Direct(Tu::Sub) }>: Command<Args, Output = Dst>,
+    {
+        contramap::<Dst, { Transport::Direct(Tu::Sub) }, (), _>(device, args)
+    }
+
+    fn rms_norm_encode<const CFG: Config, T: AxisName, const EPSILON: usize>(
+        device: &mut Device,
+        res: &NormDm<CFG, bf16, T>,
+        gain_hbm: &WideGainHbm<CFG>,
+        inv_hbm: &HbmTensor<f32, Chips, ScaleScalar>,
+    ) -> NormDm<CFG, f8e4m3, T> {
+        let gain_dm = dma::<GainDm<CFG, T>, _>(device, gain_hbm);
+        let inv_dm = dma::<RedScaleDm<T>, _>(device, inv_hbm);
+        let local_sq = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                RedDm<T>,
+                Along<
+                    Hidden<CFG>,
+                    Packets<
+                        m![{ RowElem<T> }, { H<CFG> } % ({ HPart<CFG> }) / 8],
+                        m![{ H<CFG> } % 8],
+                    >,
+                    RowElem<T>,
+                    m![1 # 8],
+                    true,
+                >,
+            >::on(|x| x.fours().square(), |sum| sum.pad()),
+            res.view(),
+        );
+        let peer_sq =
+            contramap::<RedDm<T>, { Transport::Tdma }, Permute<PEER>, _>(device, &local_sq);
+        let inv_vrf = register::<RedScaleVrf<T>, _>(device, &inv_dm);
+        let total_sq = add(device, (local_sq.view(), peer_sq.view()));
+        type Sums<T> = m![{ Symbol<Flat<m![{ RowElem<T> }, 1 # 8]>> }];
+        let sums = view::flatten(total_sq.view());
+        let inv_rms = reduce(
+            device,
+            Reduce::<
+                { ReduceOp::Sum },
+                DmTensor<f32, Chips, RowCluster<T>, m![{ RowSlices<T> }, 32], Sums<T>>,
+                reduce::Slices<Packets<m![{ Sums<T> } / 8], m![{ Sums<T> } % 8]>>,
+            >::before(|x| {
+                x.fp(|x| {
+                    x.mul(const { 1.0 / Hidden::<CFG>::SIZE as f32 })
+                        .add(f32::from_bits(EPSILON as u32))
+                        .sqrt()
+                        .rdiv(&inv_vrf)
+                })
+            }),
+            sums,
+        );
+        let inv_bcast: BcastDm<T> = view::unflatten(inv_rms);
+        let gain_vrf = register::<GainVrf<CFG, T>, _>(device, &gain_dm);
+        let inv_rms_vrf = register::<InvRmsVrf<CFG, T>, _>(device, &inv_bcast);
+        zip_with(
+            device,
+            ZipWith::<NormDm<CFG, f8e4m3, T>>::on(|x, (inv_rms, gain)| x.mul(inv_rms).mul1(gain)),
+            (res.view(), (&inv_rms_vrf, &gain_vrf)),
+        )
+    }
+
+    fn encode_product<const CFG: Config, const UNIT: Tu, T: AxisName>(
+        device: &mut Device,
+        product: &MlpOutDm<CFG, T>,
+        inv: &MlpScaleVrf<CFG, T>,
+    ) -> MlpProdDm<CFG, T>
+    where
+        Device: AsMut<TuContext<UNIT>>,
+    {
+        let product: DmTensorView<
+            '_,
+            f32,
+            Chips,
+            MlpCluster<CFG>,
+            MlpRed<CFG, T>,
+            m![
+                T % 8,
+                { I<CFG> } % ({ IBlock<CFG> }) / ({ IPart<CFG> }),
+                { I<CFG> } % ({ IPart<CFG> })
+            ],
+        > = view::relabel(product.view());
+        map(
+            device,
+            Map::<
+                MlpProdDm<CFG, T>,
+                Packets<
+                    m![
+                        { I<CFG> } % ({ IBlock<CFG> }) / ({ IPart<CFG> }),
+                        T % 8,
+                        { I<CFG> } % ({ IPart<CFG> }) / 8
+                    ],
+                    m![{ I<CFG> } % ({ IPart<CFG> }) % 8],
+                >,
+                UNIT,
+            >::fours(|x| x.mul(inv)),
+            product,
+        )
+    }
+
+    fn encode_all<const CFG: Config, T: AxisName, const EPSILON: usize>(
+        device: &mut Device,
+        all: RowsAllDm<CFG, bf16, Wide>,
+        gain: &WideGainHbm<CFG>,
+        inv: &HbmTensor<f32, Chips, ScaleScalar>,
+    ) -> (RowsAllDm<CFG, bf16, Wide>, RowsAllDm<CFG, f8e4m3, Wide>) {
+        let rows: NormDm<CFG, bf16, T> = view::relabel(all);
+        let coded = rms_norm_encode::<CFG, T, EPSILON>(device, &rows, gain, inv);
+        (view::relabel(rows), view::relabel(coded))
+    }
+
+    fn by_head<const CFG: Config>(
+        rows: &QHbm<CFG, MaxRows>,
+    ) -> Alias<
+        '_,
+        HbmTensor<
+            bf16,
+            Chips,
+            m![MaxRows, { Symbol<LocalKvHeads> }, { Symbol<Groups<CFG>> }, Head],
+        >,
+    > {
+        view::alias::<m![MaxRows, { Symbol<LocalKvHeads> }, { Symbol<Groups<CFG>> }, Head], _, _, _>(
+            rows,
+        )
+    }
+
+    fn land<const CFG: Config>(
+        device: &mut Device,
+        sums: &DownOwnTile<CFG, Wide>,
+        rows: &mut RowsAllDm<CFG, bf16, Wide>,
+        f: usize,
+    ) {
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            (sums.view(), fill_mut(rows, f)),
+        );
+    }
+
+    #[inline]
+    fn send_coded<const CFG: Config>(
+        device: &mut Device,
+        coded: &RowsAllDm<CFG, f8e4m3, Wide>,
+        fill: usize,
+    ) -> Coded<CFG> {
+        let mut own = hbm();
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            (fill_of(coded, fill), own.view_mut()),
+        );
+        let peer =
+            contramap::<HbmTensor<_, _, _>, { Transport::Pdma }, Permute<PEER>, _>(device, &own);
+        (own, peer)
+    }
+
+    fn land_hidden<const CFG: Config, C: M, B: Cells>(
+        device: &mut Device,
+        x: &Coded<CFG>,
+    ) -> DmTensor<
+        f8e4m3,
+        Chips,
+        C,
+        m![{ B }, { H<CFG> } / ({ HPart<CFG> })],
+        m![{ Symbol<Wide> }, { H<CFG> } % ({ HPart<CFG> })],
+    > {
+        let mut out: DmTensor<
+            f8e4m3,
+            Chips,
+            C,
+            m![{ B }, { H<CFG> } / ({ HalfH<CFG> }), { HalfParts<CFG> }],
+            m![{ Symbol<Wide> }, { H<CFG> } % ({ HPart<CFG> })],
+        > = dm();
+        #[unroll]
+        for chip in 0..2 {
+            #[unroll]
+            for other in 0..2 {
+                let half = if other == 0 { &x.0 } else { &x.1 };
+                let from = half.view().chip_tile::<Chips, 1, FromTwo<Chips>>(chip);
+                let into = out
+                    .view_mut()
+                    .chip_tile::<Chips, 1, IntoTwo<Chips>>(chip)
+                    .slice_tile::<m![{ H<CFG> } / ({ HalfH<CFG> })], 1, m![
+                        { B },
+                        { H<CFG> } / ({ HalfH<CFG> }) = 1 #{!} 2,
+                        { HalfParts<CFG> }
+                    ]>((chip + other) % 2);
+                contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                    device,
+                    (from, into),
+                );
+            }
+        }
+        view::relabel(out)
+    }
+
+    #[inline]
+    fn project_heads<const CFG: Config>(
+        device: &mut Device,
+        attended: &Attended<CFG>,
+        (weight, scale): (&OWeightDm<CFG>, &HbmTensor<f32, Chips, ScaleScalar>),
+        pairs: usize,
+        mut residual: RowsAllDm<CFG, bf16, Wide>,
+    ) -> RowsAllDm<CFG, bf16, Wide> {
+        let last = 2 * pairs - 1;
+        let scale = dma::<OScaleDm<CFG, Wide>, _>(device, scale);
+        let scale = register::<OScaleVrf<CFG, Wide>, _>(device, &scale);
+        let mut stored = alloc::<AttendedAllHbm<CFG, Wide>>();
+        let mut landed = alloc::<RowsAllDm<CFG, bf16, Wide>>();
+        let mut step = |device: &mut Device,
+                        f: usize,
+                        heads: &ORepDm<CFG, Wide>,
+                        coming: Option<(&SharedSpill<CFG>, usize)>|
+         -> Option<ORepDm<CFG, Wide>> {
+            let trf = register::<OTrf<CFG, Wide>, _>(device, heads);
+            if f >= 2 {
+                add_fill::<CFG>(device, &mut residual, f - 2, &landed);
+            }
+            let y = contract(
+                device,
+                Contract::<OProjDm<CFG, Wide>>::new(),
+                (&trf, weight, &scale),
+            );
+            let next = coming.map(|(from, at)| load_heads::<CFG, Wide>(device, from, at));
+            let into = view::tile::<
+                m![Fills],
+                1,
+                m![
+                    Fills = 1 #{!} Fills,
+                    { OCluster<CFG> },
+                    { OBlocks<CFG> },
+                    { Symbol<Wide> } / 8,
+                    { Symbol<Wide> } % 8,
+                    { H<CFG> } % ({ OStride<CFG> })
+                ],
+                _,
+            >(stored.view_mut(), f);
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, (y.view(), into));
+            let from = view::tile::<
+                m![Fills],
+                1,
+                m![
+                    Fills = 1 # Fills,
+                    { OCluster<CFG> },
+                    { OBlocks<CFG> },
+                    { Symbol<Wide> } / 8,
+                    { Symbol<Wide> } % 8,
+                    { H<CFG> } % ({ OStride<CFG> })
+                ],
+                _,
+            >(stored.view(), f);
+            contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+                device,
+                (from, fill_mut(&mut landed, f)),
+            );
+            next
+        };
+        if pairs > 1 {
+            let all = &attended.1;
+            let mut next = load_heads::<CFG, Wide>(device, all, 0);
+            for p in 0..pairs - 1 {
+                #[unroll]
+                for h in 0..2 {
+                    let f = 2 * p + h;
+                    if let Some(x) = step(device, f, &next, Some((all, (f + 1).min(last - 2)))) {
+                        next = x;
+                    }
+                }
+            }
+        }
+        let tail = &attended.2;
+        let next = load_heads::<CFG, Wide>(device, tail, last - 1);
+        if let Some(next) = step(device, last - 1, &next, Some((tail, last))) {
+            let _ = step(device, last, &next, None);
+        }
+        add_fill::<CFG>(device, &mut residual, last - 1, &landed);
+        add_fill::<CFG>(device, &mut residual, last, &landed);
+        residual
+    }
+
+    fn walk<Carry, Begun, Fill>(
+        device: &mut Device,
+        pairs: usize,
+        mut carry: Carry,
+        begin: impl Fn(&mut Device, usize, &Carry) -> Begun,
+        send: impl Fn(&mut Device, usize) -> Fill,
+        finish: impl Fn(&mut Device, usize, Carry, Begun, Option<&Fill>) -> Carry,
+    ) -> Carry {
+        if pairs > 1 {
+            let begun = begin(device, 1, &carry);
+            let mut even = send(device, 2);
+            let mut odd = send(device, 3);
+            carry = finish(device, 1, carry, begun, Some(&even));
+            for p in 1..pairs - 1 {
+                let begun = begin(device, 2 * p, &carry);
+                even = send(device, 2 * p + 2);
+                carry = finish(device, 2 * p, carry, begun, Some(&odd));
+                let begun = begin(device, 2 * p + 1, &carry);
+                odd = send(device, 2 * p + 3);
+                carry = finish(device, 2 * p + 1, carry, begun, Some(&even));
+            }
+            let begun = begin(device, 2 * pairs - 2, &carry);
+            carry = finish(device, 2 * pairs - 2, carry, begun, Some(&odd));
+        }
+        let begun = begin(device, 2 * pairs - 1, &carry);
+        finish(device, 2 * pairs - 1, carry, begun, None)
+    }
+
+    fn activate<const CFG: Config, T: AxisName>(
+        device: &mut Device,
+        products: MlpDownSpillFull<CFG>,
+        fill: usize,
+        (gate, up): (&MlpOutDm<CFG, T>, &MlpOutDm<CFG, T>),
+        inv: &MlpScaleVrf<CFG, T>,
+    ) -> MlpDownSpillFull<CFG> {
+        let product = swiglu(device, (gate, up));
+        let coded: MlpProdDm<CFG, T> =
+            encode_product::<CFG, { Tu::Main }, T>(device, &product, inv);
+        dma::<MlpDownSpillFull<CFG>, _>(device, (products, fill, &coded))
+    }
+
+    fn lookup<const CFG: Config, Table: AxisName>(
+        device: &mut Device,
+        table: &HbmTensor<bf16, Chips, m![Table, { Symbol<LocalHidden<CFG>> }]>,
+        ids: &Ids<MaxRows, Chips>,
+        at: usize,
+    ) -> Spread<LocalHidden<CFG>, Window, Chips> {
+        type T = Symbol<Window>;
+        let mut window: HbmTensor<i32, Chips, m![MaxRows % ({ T })]> = hbm();
+        let named: HbmTensorView<'_, i32, Chips, m![MaxRows]> = view::relabel(ids.view());
+        let named = view::tile::<
+            m![MaxRows / ({ T })],
+            1,
+            m![MaxRows / ({ T }) = 1 # (MaxRows / ({ T })), MaxRows % ({ T })],
+            _,
+        >(named, at);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (named, window.view_mut()));
+        let window = view::relabel(window);
+        let rows = Embedding::<Table, LocalHidden<CFG>, Chips, _> {
+            weight: table,
+            features: PhantomData,
+        }
+        .forward(device, (&window, Live::<(), Window>::all()));
+        rows.into_value()
     }
 }
 
