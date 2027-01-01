@@ -1,6 +1,6 @@
 # furiosa-opt-serve
 
-`furiosa-opt-serve` provides the HTTP server, OpenAI-compatible request and response handling, media codecs, and CLI for [`furiosa-opt-engine`](../furiosa-opt-engine). Applications can use the typed `ServingEngine` API directly or run the bundled `serve` function. The repository's vLLM and SGLang plugins connect those engines to their Python APIs.
+`furiosa-opt-serve` provides the HTTP server, OpenAI-compatible request and response handling, media codecs, and CLI for [`furiosa-opt-engine`](../furiosa-opt-engine/src/lib.rs). Applications can use the typed `ServingEngine` API directly or run the bundled `serve` function. The repository's vLLM and SGLang plugins connect those engines to their Python APIs.
 
 ## Current support
 

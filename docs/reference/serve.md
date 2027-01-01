@@ -24,7 +24,7 @@ The [crate README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.
 
 ## OpenAI-compatible protocol
 
-`POST /v1/responses` exposes stateless text generation with non-streaming and SSE responses through the engine's typed generation API. Its [supported fields and wire contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md#responses-api) require explicit `store: false` and reject unsupported protocol features before model admission. The adapter is in [protocol/responses](https://github.com/furiosa-ai/furiosa-opt-models/tree/{{ git.commit }}/crates/furiosa-opt-serve/src/protocol/responses).
+`POST /v1/responses` exposes stateless text generation with non-streaming and SSE responses through the engine's typed generation API. Its [supported fields and wire contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md#responses-api) require explicit `store: false` and reject unsupported protocol features before model admission. The adapter is in [protocol/responses](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/protocol/responses/mod.rs).
 
 ## HTTP server
 
@@ -35,6 +35,6 @@ The [crate README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.
 | `HttpServerConfig`, including `bind`, `api_key_env`, and `max_request_bytes` | [http/config.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/http/config.rs) |
 | `serve` | [http/server.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/http/server.rs) |
 | HTTP routes | [http/routes.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/http/routes.rs) |
-| Completions, Chat Completions, Responses, and task DTOs | [protocol](https://github.com/furiosa-ai/furiosa-opt-models/tree/{{ git.commit }}/crates/furiosa-opt-serve/src/protocol) |
+| Completions, Chat Completions, Responses, and task DTOs | [protocol/mod.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/protocol/mod.rs) |
 
 A serving request can span several opt-models calls, and one call can batch several requests. opt-models defines model-call input, cache-table, and metadata contracts; `ServingEngine` owns request progress across calls. Pending calls retain input, metadata, and cache leases until accepted device work completes. Cancellation stops further scheduling; `ServingEngine::shutdown` closes admission and drains accepted work. See [the model API](models.md) for native model, device, metadata, and tensor lifetimes.
