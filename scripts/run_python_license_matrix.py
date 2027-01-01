@@ -13,7 +13,7 @@ from pathlib import Path
 
 from audit_python_license_matrix import ROOT, matrix_rows
 
-MAX_PROFILE_WORKERS = 3
+MAX_PROFILE_WORKERS = 4
 
 
 def profile_key(row: dict[str, object]) -> str:
