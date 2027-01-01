@@ -4205,7 +4205,7 @@ mod attention {
                 >(&chunks.lanes, sequence);
 
                 const { assert!(field_words(&chunk_shape::<Windows<C>>()) == 1) };
-                let row = sequence * chunk_row::<Windows<C>>();
+                let row = sequence * const { chunk_row::<Windows<C>>() };
                 let shape_word = work_word::<Windows<C>, m![{ Symbol<ShapeBound<Windows<C>>> }], _>(
                     &chunks.work,
                     row,
