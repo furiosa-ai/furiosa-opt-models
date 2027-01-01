@@ -458,9 +458,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                     with self._staging_lifecycle_lock:
                         previous = self._receive_staging.get(request_id)
                         if previous is not None:
-                            originals[request_id] = _mutable_pages(
-                                previous.device_pages_by_group
-                            )
+                            originals[request_id] = _mutable_pages(previous.device_pages_by_group)
                             frozen_blocks = _immutable_pages(blocks)
                             if frozen_blocks == previous.staging_pages_by_group:
                                 reserved.add(request_id)
@@ -480,9 +478,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                         staged = staging.try_receive(blocks)
                         if staged is not None:
                             self._receive_staging[request_id] = staged
-                            request.local_block_ids = _mutable_pages(
-                                staged.staging_pages_by_group
-                            )
+                            request.local_block_ids = _mutable_pages(staged.staging_pages_by_group)
                             reserved.add(request_id)
                             break
 
@@ -1126,9 +1122,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
                             raise RuntimeError(
                                 f"Mooncake has overlapping receives for request {request_id}"
                             )
-                        request.local_block_ids = _mutable_pages(
-                            previous.staging_pages_by_group
-                        )
+                        request.local_block_ids = _mutable_pages(previous.staging_pages_by_group)
                         continue
                     original_receives[request_id] = blocks
 

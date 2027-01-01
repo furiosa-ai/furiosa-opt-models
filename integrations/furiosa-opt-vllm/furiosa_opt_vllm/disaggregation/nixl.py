@@ -137,10 +137,7 @@ class _StagedRequest:
         return cls(
             reservation,
             source,
-            [
-                _GroupPages({}, [], deque(reservation.pages))
-                for _ in range(groups)
-            ],
+            [_GroupPages({}, [], deque(reservation.pages)) for _ in range(groups)],
         )
 
     @property
@@ -155,10 +152,7 @@ class _StagedRequest:
             previous_ids = group.device_order
             append = len(ids) >= len(previous_ids) and (
                 append_only
-                or all(
-                    page == existing
-                    for page, existing in zip(ids, previous_ids, strict=False)
-                )
+                or all(page == existing for page, existing in zip(ids, previous_ids, strict=False))
             )
             if append:
                 # The decode allocation path guarantees unchanged or appended block tables;
@@ -500,9 +494,7 @@ class _BoundedNixlWorker:
         scratch_bytes = torch.frombuffer(views._transform_scratch, dtype=torch.uint8)
         source_bytes = scratch_bytes[: views._transform_buffer_bytes]
         target_bytes = scratch_bytes[views._transform_buffer_bytes :]
-        batches_by_group: dict[
-            int, list[tuple[tuple[int, ...], torch.Tensor | None]]
-        ] = {}
+        batches_by_group: dict[int, list[tuple[tuple[int, ...], torch.Tensor | None]]] = {}
         for group, pages in enumerate(pages_by_group):
             unique_pages = tuple(dict.fromkeys(pages))
             batches: list[tuple[tuple[int, ...], torch.Tensor | None]] = []

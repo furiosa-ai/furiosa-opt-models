@@ -135,12 +135,11 @@ def test_nixl_page_conversion_matches_coordinate_encoded_layout() -> None:
         for head in range(heads):
             for token in range(tokens):
                 for column in range(width):
-                    assert nixl[page, head, token, column] == engine[
-                        page, token, 0, head, column
-                    ]
-                    assert nixl[page, head, token, width + column] == engine[
-                        page, token, 1, head, column
-                    ]
+                    assert nixl[page, head, token, column] == engine[page, token, 0, head, column]
+                    assert (
+                        nixl[page, head, token, width + column]
+                        == engine[page, token, 1, head, column]
+                    )
 
     restored = torch.empty_like(engine)
     _nixl_pages_to_engine(nixl, restored)
