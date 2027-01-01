@@ -186,6 +186,10 @@ class PagePool:
     def buffers(
         self, indices: typing.Sequence[builtins.int]
     ) -> list[furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]]: ...
+    def region(self, index: builtins.int) -> tuple[builtins.int, builtins.int]:
+        r"""
+        Return the address and byte size of one pinned page.
+        """
     def regions(self) -> builtins.list[tuple[builtins.int, builtins.int]]: ...
 
 @typing.final

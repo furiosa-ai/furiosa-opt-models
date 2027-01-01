@@ -1124,8 +1124,18 @@ def test_host_page_metadata_uses_pinned_regions_in_page_order() -> None:
     from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class HostBufferPool:
+        def __init__(self):
+            self.pages = []
+
+        def __len__(self):
+            return 3
+
+        def region(self, page):
+            self.pages.append(page)
+            return [(0x1000, 32), (0x2000, 32), (0x3000, 32)][page]
+
         def regions(self):
-            return [(0x1000, 32), (0x2000, 32), (0x3000, 32)]
+            pytest.fail("page metadata should not enumerate the host pool")
 
     host = Host.__new__(Host)
     host.page_size = 4
@@ -1136,6 +1146,7 @@ def test_host_page_metadata_uses_pinned_regions_in_page_order() -> None:
         [0x3000, 0x1000],
         [32, 32],
     )
+    assert host.host_cache.pages == [2, 0]
 
 
 def test_host_page_metadata_rejects_partial_or_invalid_pages() -> None:

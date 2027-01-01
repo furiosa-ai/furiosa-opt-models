@@ -608,14 +608,14 @@ class Host(HostKVCache):
     def get_page_buffer_meta(self, indices: torch.Tensor) -> tuple[list[int], list[int]]:
         """Return one address and byte extent for each opaque engine cache page."""
         page_indices = pages(indices, self.page_size)
-        regions = self.host_cache.regions()
-        if len(regions) != self.page_num:
+        if len(self.host_cache) != self.page_num:
             raise RuntimeError(
                 "engine host pool region count differs from its configured page count"
             )
+        regions = [self.host_cache.region(page) for page in page_indices]
         return (
-            [regions[page][0] for page in page_indices],
-            [regions[page][1] for page in page_indices],
+            [address for address, _ in regions],
+            [size for _, size in regions],
         )
 
     @override

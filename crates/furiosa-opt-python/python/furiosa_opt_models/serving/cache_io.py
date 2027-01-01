@@ -99,6 +99,10 @@ class PagePool:
         """Create several native page slices with one binding call."""
         return [_Page(self, tensor) for tensor in self._allocation.buffers(list(indices))]
 
+    def region(self, index: int) -> tuple[int, int]:
+        """Return one page's stable address and byte size without listing the whole pool."""
+        return self._allocation.region(index)
+
     @contextmanager
     def storage_access(self) -> Iterator[None]:
         """Serialize native storage exports with new submissions across this allocation."""

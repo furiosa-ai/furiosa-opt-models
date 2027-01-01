@@ -180,6 +180,15 @@ impl PagePool {
             .map(|range| host_tensor(self.view.slice(range)))
             .collect())
     }
+    /// Return the address and byte size of one pinned page.
+    fn region(&self, index: usize) -> Result<(usize, usize), Error> {
+        let range = self.geometry.range(index)?;
+        let address = self
+            .address
+            .checked_add(range.start)
+            .ok_or_else(|| Error::InvalidInput("host page address overflows usize".into()))?;
+        Ok((address, range.len()))
+    }
     fn regions(&self) -> Vec<(usize, usize)> {
         (0..self.geometry.count())
             .map(|page| {

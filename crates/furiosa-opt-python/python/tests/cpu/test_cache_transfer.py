@@ -182,6 +182,30 @@ def test_page_storage_uses_one_native_buffer_batch_and_caches_regions(monkeypatc
     assert calls == [("buffers", [1, 0]), ("regions",)]
 
 
+def test_page_storage_reads_one_native_region_without_listing_the_pool(monkeypatch):
+    from furiosa_opt_models.serving import cache_io
+
+    calls = []
+
+    class Allocation:
+        tensor = object()
+
+        def __init__(self, *_args):
+            pass
+
+        def region(self, index):
+            calls.append(index)
+            return (100 + index * 16, 16)
+
+        def regions(self):
+            pytest.fail("indexed page metadata should not enumerate the pool")
+
+    monkeypatch.setattr(cache_io, "_NativePagePool", Allocation)
+    host = bridge.PagePool(16, 4)
+    assert host.region(2) == (132, 16)
+    assert calls == [2]
+
+
 @pytest.mark.parametrize("operation", ["copy_in", "copy_out"])
 def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypatch, operation):
     calls = []
