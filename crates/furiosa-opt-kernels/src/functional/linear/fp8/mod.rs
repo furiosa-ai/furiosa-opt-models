@@ -2,8 +2,7 @@
 
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
-use crate::functional::elementwise::cast;
-use crate::functional::elementwise::cast::CastTo;
+use crate::functional::elementwise::{Cast, cast};
 use crate::functional::linear::Linear;
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
@@ -53,7 +52,8 @@ impl<I: AxisName, Out: AxisName, D: Float + Code> Linear
         &(),
     )
 where
-    bf16: CastTo<D>,
+    DmTensor<bf16, Chip, Cluster, m![1 # 256], m![Out]>:
+        Cast<DmTensor<D, Chip, Cluster, m![1 # 256], m![Out]>>,
 {
     type Output = Vector<Out, D>;
 
@@ -243,7 +243,8 @@ mod tests {
         input: &Vector<I>,
     ) -> Vector<O, D>
     where
-        bf16: CastTo<D>,
+        DmTensor<bf16, Chip, Cluster, m![1 # 256], m![O]>:
+            Cast<DmTensor<D, Chip, Cluster, m![1 # 256], m![O]>>,
     {
         linear.forward(device, input)
     }

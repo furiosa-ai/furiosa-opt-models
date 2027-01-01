@@ -3,8 +3,7 @@
 use super::Rotary;
 use crate::Module;
 use crate::functional::attention::full::heads::tiles;
-use crate::functional::elementwise::cast::CastTo;
-use crate::functional::rotary::{Rotation, rotate};
+use crate::functional::rotary::{Rotate, Rotation, rotate};
 use crate::tensor::{hbm, live::Live, prelude::*, scalar::Float};
 
 impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
@@ -185,7 +184,10 @@ impl<Head: AxisName, Rotated: AxisName, Q: Cells, K: Cells, D: Float, Chip: M>
         &Rotation<Rotated, Chip>,
     )> for Rotary<Head, Rotated, D, Chip>
 where
-    bf16: CastTo<D>,
+    for<'r> (
+        HbmTensor<bf16, Chip, m![{ K }, Head]>,
+        &'r Rotation<Rotated, Chip>,
+    ): Rotate<HbmTensor<D, Chip, m![{ K }, Head]>>,
 {
     type Output = (
         HbmTensor<bf16, Chip, m![{ Q }, Head]>,

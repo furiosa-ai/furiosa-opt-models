@@ -5,8 +5,7 @@ use crate::functional::attention;
 use crate::functional::attention::Strategy;
 use crate::functional::attention::gqa::paged::{Pages, Query, Read};
 use crate::functional::attention::gqa::{Attended, History, Paged, Window};
-use crate::functional::attention::scaled_dot_product_attention;
-use crate::functional::elementwise::cast::CastTo;
+use crate::functional::attention::{ScaledDotProductAttention, scaled_dot_product_attention};
 use crate::modules::attention::dot_product::DotProduct;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks};
@@ -55,7 +54,13 @@ impl<
         &Read<Windows, Chip>,
     )> for DotProduct<PhantomData<(Heads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>
 where
-    D: CastTo<bf16>,
+    for<'r> (
+        &'r Query<Queries, Head, Chip>,
+        &'r Blocks<Heads, Head, Block, D, Chip>,
+        &'r Read<Windows, Chip>,
+        PhantomData<Groups>,
+        F32<SCALE>,
+    ): ScaledDotProductAttention<Output = Query<Queries, Head, Chip>>,
 {
     type Output = Query<Queries, Head, Chip>;
 

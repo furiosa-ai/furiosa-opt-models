@@ -1,8 +1,7 @@
 use super::{Cache, partition, shard};
 use crate::functional::attention::ScaledDotProductAttention;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
-use crate::functional::elementwise::cast;
-use crate::functional::elementwise::cast::CastTo;
+use crate::functional::elementwise::{Cast, cast};
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::scalar::{F32, Index, Readable};
@@ -72,7 +71,7 @@ impl<
     Windows: AxisName,
     Queries: AxisName,
     const SCALE: usize,
-    D: Readable + CastTo<bf16>,
+    D: Readable,
     Chip: M,
 > ScaledDotProductAttention
     for (
@@ -82,6 +81,8 @@ impl<
         PhantomData<Groups>,
         F32<SCALE>,
     )
+where
+    CacheTile<Heads, Head, D, Chip>: Cast<CacheTile<Heads, Head, bf16, Chip>>,
 {
     type Output = Query<Queries, Head, Chip>;
 

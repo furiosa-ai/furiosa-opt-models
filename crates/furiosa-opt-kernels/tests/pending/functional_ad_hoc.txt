@@ -81,7 +81,6 @@ src/functional/attention/strategy.rs: enum Flash
 src/functional/attention/strategy.rs: enum Strategy
 src/functional/attention/table/mod.rs: struct Pitch
 src/functional/attention/table/mod.rs: struct Read
-src/functional/elementwise/cast.rs: trait CastTo
 src/functional/embedding/gather.rs: struct Prefix
 src/functional/embedding/gather.rs: struct Read
 src/functional/embedding/gather.rs: struct Rows

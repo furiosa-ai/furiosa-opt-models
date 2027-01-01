@@ -3,8 +3,7 @@
 
 use crate::functional::On;
 use crate::functional::attention::full::heads::tiles;
-use crate::functional::elementwise::cast;
-use crate::functional::elementwise::cast::CastTo;
+use crate::functional::elementwise::{Cast, cast};
 use crate::primitives::contramap::SwitchConfig;
 use crate::primitives::order::{Interleaved, Packets};
 use crate::primitives::zip_with::{Interleave, Unzip};
@@ -343,7 +342,7 @@ impl<Head: AxisName, Rotated: AxisName, Chip: M, Heads: Cells, Out: Float>
         &Rotation<Rotated, Chip>,
     )
 where
-    bf16: CastTo<Out>,
+    HeadTile<Heads, Head, bf16, Chip>: Cast<HeadTile<Heads, Head, Out, Chip>>,
 {
     #[inline(always)]
     fn execute(self, device: &mut Device) -> HbmTensor<Out, Chip, m![{ Heads }, Head]> {

@@ -2,8 +2,7 @@
 
 use crate::Module;
 use crate::functional::convolution::image::Vector;
-use crate::functional::elementwise::cast::CastTo;
-use crate::functional::elementwise::{Rows, add, addcmul, cast, mul};
+use crate::functional::elementwise::{Cast, Rows, add, addcmul, cast, mul};
 use crate::functional::normalization::Spread;
 use crate::tensor::scalar::{F32, Float, Repeated};
 use crate::tensor::{layout::Single, live::Live, memory::Transfer, prelude::*};
@@ -195,8 +194,10 @@ impl<In: Scalar, Out: Scalar, Width: AxisName, Rows: AxisName>
     }
 }
 
-impl<In: CastTo<Out>, Out: Scalar, Chips: M, K: M, S: M, E: M + 'static>
-    Module<DmTensor<In, Chips, K, S, E>> for Convert<Out>
+impl<In: Scalar, Out: Scalar, Chips: M, K: M, S: M, E: M> Module<DmTensor<In, Chips, K, S, E>>
+    for Convert<Out>
+where
+    DmTensor<In, Chips, K, S, E>: Cast<DmTensor<Out, Chips, K, S, E>>,
 {
     type Output = DmTensor<Out, Chips, K, S, E>;
 

@@ -14,36 +14,26 @@ type Order<D, E> = Packets<
     m![{ Symbol<Flat<E>> } % ({ Symbol<layout::Packet<D>> })],
 >;
 
-/// A scalar a data-memory tile converts to `Out`; converting to itself moves nothing.
-pub trait CastTo<Out: Scalar>: Scalar {
-    fn convert<Chips: M, K: M, S: M, E: M + 'static>(
-        device: &mut Device,
-        input: DmTensor<Self, Chips, K, S, E>,
-    ) -> DmTensor<Out, Chips, K, S, E>;
-}
-
-impl<D: Scalar> CastTo<D> for D {
+/// A tile that holds `D` is itself.
+impl<D: Scalar, X: M, C: M, S: M, E: M> Cast<DmTensor<D, X, C, S, E>> for DmTensor<D, X, C, S, E> {
     #[inline(always)]
-    fn convert<Chips: M, K: M, S: M, E: M + 'static>(
-        _: &mut Device,
-        input: DmTensor<D, Chips, K, S, E>,
-    ) -> DmTensor<D, Chips, K, S, E> {
-        input
+    fn execute(self, _: &mut Device) -> DmTensor<D, X, C, S, E> {
+        self
     }
 }
 
 macro_rules! rounds {
     ($($In:ty => $Out:ty),*) => {$(
-        impl CastTo<$Out> for $In {
+        /// Every element of a tile converted.
+        impl<X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<$Out, X, C, S, E>>
+            for DmTensor<$In, X, C, S, E>
+        {
             #[inline(always)]
-            fn convert<Chips: M, K: M, S: M, E: M + 'static>(
-                device: &mut Device,
-                input: DmTensor<$In, Chips, K, S, E>,
-            ) -> DmTensor<$Out, Chips, K, S, E> {
-                let input = view::flatten(input.view());
+            fn execute(self, device: &mut Device) -> DmTensor<$Out, X, C, S, E> {
+                let input = view::flatten(self.view());
                 let output = map(
                     device,
-                    Map::<DmTensor<$Out, Chips, K, S, m![{ Symbol<Flat<E>> }]>, Order<$In, E>>::cast(),
+                    Map::<DmTensor<$Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<$In, E>>::cast(),
                     input,
                 );
                 view::unflatten(output)
@@ -69,15 +59,5 @@ impl<In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out,
             input,
         );
         view::unflatten(output)
-    }
-}
-
-/// Every element of a tile converted to `Out`; the tile itself where it holds `Out`.
-impl<In: CastTo<Out>, Out: Scalar, X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out, X, C, S, E>>
-    for DmTensor<In, X, C, S, E>
-{
-    #[inline(always)]
-    fn execute(self, device: &mut Device) -> DmTensor<Out, X, C, S, E> {
-        In::convert(device, self)
     }
 }
