@@ -324,10 +324,7 @@ mod tests {
 
     #[test]
     fn identifies_the_short_cache_table() {
-        let sequences = [
-            sequence(1, 0, &[&[0], &[0]]),
-            sequence(1, 0, &[&[1], &[]]),
-        ];
+        let sequences = [sequence(1, 0, &[&[0], &[0]]), sequence(1, 0, &[&[1], &[]])];
         assert!(matches!(
             spec(8, None, &[paged(4), paged(4)]).partition(&sequences),
             Err(Error::InvalidInput(reason))
