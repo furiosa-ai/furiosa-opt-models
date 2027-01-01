@@ -151,10 +151,35 @@ pub struct Spec {
     pub adapters: Option<AdapterLimits>,
     /// Labels each kept row is scored on; none for a model that returns no scores.
     pub num_labels: Option<usize>,
+    /// Tokens the checkpoint's config declares, whose IDs count from 0.
+    pub vocabulary: usize,
+}
+
+impl Spec {
+    /// `ids` in host memory as the I32 `[tokens]` an [`Input`] takes on a device; refuses one
+    /// outside the vocabulary, as a launch reads other device memory for one past its table.
+    pub fn tokens(&self, ids: impl IntoIterator<Item = i64>) -> Result<Tensor<host::Dram>, Error> {
+        let ids = (ids.into_iter())
+            .map(|id| {
+                i32::try_from(id)
+                    .ok()
+                    .filter(|_| usize::try_from(id).is_ok_and(|id| id < self.vocabulary))
+                    .ok_or_else(|| {
+                        let tokens = self.vocabulary;
+                        Error::invalid(format!(
+                            "token ID {id} is outside the vocabulary of {tokens} tokens"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        Tensor::<host::Dram>::from_bytes(&bytes, vec![ids.len()], Dtype::I32)
+    }
 }
 
 /// The input of a call's rows, those of each sequence in turn: I32 token IDs `[tokens]`, token IDs
-/// of which some rows take embeddings instead, or BF16 embeddings `[tokens, hidden]`.
+/// of which some rows take embeddings instead, or BF16 embeddings `[tokens, hidden]`. No call
+/// checks the range of an ID on the device; [`Spec::tokens`] does before the upload.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -340,6 +365,7 @@ mod tests {
             cache: Vec::new(),
             adapters: Some(AdapterLimits { slots: 2, rank: 8 }),
             num_labels: None,
+            vocabulary: 8,
         };
         let quantized = Spec {
             precision: Dtype::F8E4M3,

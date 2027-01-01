@@ -70,6 +70,8 @@ impl<const K: Kind> Model<K, host::Storage> {
             cache,
             adapters,
         } = (listed.ops.limits)(options.batch_invariant);
+        let source = checkpoint.clone().unnest_language()?;
+        let declared = source.config().get("vocab_size");
         let spec = Spec {
             architecture: listed.architecture,
             size: listed.size,
@@ -88,6 +90,12 @@ impl<const K: Kind> Model<K, host::Storage> {
                 Kind::Hidden | Kind::Tokens => None,
                 Kind::Scores => Some(Decoding::<K>::labels(checkpoint, listed.scope)?),
             },
+            vocabulary: (declared.and_then(|tokens| tokens.as_u64()))
+                .and_then(|tokens| usize::try_from(tokens).ok())
+                .ok_or_else(|| Error::InvalidData {
+                    name: "config.json:vocab_size".into(),
+                    reason: "expected a token count".into(),
+                })?,
         };
         if let Some(refusal) = options.refusal(&spec) {
             return Err(refusal);
@@ -97,11 +105,8 @@ impl<const K: Kind> Model<K, host::Storage> {
             listed,
             batch_invariant: options.batch_invariant,
         };
-        let parameters = Parameters::new(
-            checkpoint.clone().unnest_language()?,
-            (listed.scope, quantization),
-            listed.ops.parameters,
-        );
+        let parameters =
+            Parameters::new(source, (listed.scope, quantization), listed.ops.parameters);
         let updated = (K == Kind::Scores).then_some(Decoding::updated as _);
         Ok(Self::from_kind(decoding, parameters, updated))
     }
@@ -480,6 +485,34 @@ mod tests {
         ));
     }
 
+    /// Token IDs are those the config's vocabulary counts, though the compiled table has more rows.
+    #[test]
+    fn takes_token_ids_of_the_vocabulary_alone() {
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
+            ..Default::default()
+        };
+        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
+        let spec = decoder.spec();
+        assert_eq!(spec.vocabulary, 151936);
+
+        let tokens = spec.tokens([0, 151935]).unwrap();
+        assert_eq!((tokens.dtype(), tokens.shape()), (Dtype::I32, &[2][..]));
+        let bytes: Vec<u8> = [0i32, 151935].map(i32::to_le_bytes).concat();
+        assert_eq!(tokens.bytes().unwrap(), bytes);
+
+        let wrapped = (1 << 32) + 1;
+        for id in [-1, 151936, i32::MAX.into(), wrapped, i64::MIN, i64::MAX] {
+            assert!(
+                matches!(
+                    spec.tokens([0, id]),
+                    Err(Error::InvalidInput(reason)) if reason.contains(&format!("token ID {id} "))
+                ),
+                "{id}"
+            );
+        }
+    }
+
     /// A delta whose label count no head compiles is refused before a parameter changes.
     #[test]
     fn refuses_a_bad_label_count_before_overwriting() {
@@ -502,6 +535,7 @@ mod tests {
                 cache: Vec::new(),
                 adapters: None,
                 num_labels: Some(2),
+                vocabulary: 8,
             },
         };
         // Parameters of no decoder's type, which a delta that reached them would fail to write.

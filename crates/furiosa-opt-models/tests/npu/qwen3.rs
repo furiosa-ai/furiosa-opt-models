@@ -292,8 +292,8 @@ fn empty_prefill_finishes_before_cached_decode() {
     });
 }
 
-/// One step with a fresh shared-prefix conflict partitions into sequential launches and assembles
-/// kept outputs from both launches in step order.
+/// One step whose second request reads a block its first writes returns the tokens that the two
+/// requests give as steps of their own, in step order.
 #[test]
 fn multi_launch_step_assembles_kept_rows_across_cache_conflict() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
@@ -302,14 +302,11 @@ fn multi_launch_step_assembles_kept_rows_across_cache_conflict() {
     runtime().block_on(async {
         let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
         let split = 16;
-        let step = batch(
-            &mut device,
-            &[
-                (&[0], (0, &QWEN[..split]), Keep::Last),
-                (&[0, 1], (split, &QWEN[split..]), Keep::Last),
-            ],
-        )
-        .await;
+        let requests: [(&[u32], _, _); 2] = [
+            (&[0], (0, &QWEN[..split]), Keep::Last),
+            (&[0, 1], (split, &QWEN[split..]), Keep::Last),
+        ];
+        let step = batch(&mut device, &requests).await;
         let joined = run!(&model, &mut device, &mut cache, &step);
         assert_eq!(joined.shape(), [2]);
         let host = joined.to_host(&mut device).await.unwrap();
@@ -323,11 +320,14 @@ fn multi_launch_step_assembles_kept_rows_across_cache_conflict() {
             .collect();
         assert_eq!(tokens[1], QWEN3_0_6B.continuation[0]);
 
-        let mut single = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
-        let first = batch(&mut device, &[(&[0], (0, &QWEN[..split]), Keep::Last)]).await;
-        let first_out = run!(&model, &mut device, &mut single, &first);
-        let expected_first = token(&mut device, first_out).await;
-        assert_eq!(tokens[0], expected_first);
+        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let mut alone = Vec::new();
+        for request in requests {
+            let step = batch(&mut device, &[request]).await;
+            let row = run!(&model, &mut device, &mut cache, &step);
+            alone.push(token(&mut device, row).await);
+        }
+        assert_eq!(tokens, alone);
     });
 }
 
