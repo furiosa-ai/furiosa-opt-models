@@ -1,5 +1,5 @@
 {
-  "sweep": {"minimum_prompts": 4, "waves": 2, "warmup_waves": 1},
+  "sweep": {"minimum_prompts": 4, "waves": 2, "warmup_waves": 1, "single_wave_from": 64},
   "budgets": {"kernel": 1, "forward": 3},
   "cycles_per_ms": 2000000,
   "tasks": {
@@ -7,15 +7,19 @@
       "serve": ["--dtype", "bfloat16", "--generation-config", "vllm"],
       "bench": [
         "--dataset-name", "random", "--temperature", "0", "--ignore-eos",
-        "--percentile-metrics", "ttft,tpot,e2el"
+        "--percentile-metrics", "ttft,tpot,itl,e2el", "--metric-percentiles", "50,90,99"
       ],
       "serving": {
         "pr": [{"input": 128, "output": 128, "widths": [16]}],
         "nightly": [
           {"input": 128, "output": 128, "widths": [16]},
-          {"input": 1024, "output": 1024, "widths": [1, 4, 16, 64]},
-          {"input": 1024, "output": 8192, "widths": [16]},
-          {"input": 8192, "output": 1024, "widths": [1, 4, 16]}
+          {"input": 1024, "output": 1024, "widths": [1, 4, 8, 16, 32, 64, 128, 256, 512]},
+          {"input": 1024, "output": 8192, "widths": [16], "warmup_waves": 0},
+          {"input": 8192, "output": 1024, "widths": [1, 4, 16, 64]},
+          {
+            "dataset": "prefix_repetition", "prefix": 4096, "suffix": 512, "output": 256, "num_prefixes": 4,
+            "widths": [1, 16, 64, 128, 256, 512], "minimum_prompts": 16, "warmup_waves": 0
+          }
         ]
       }
     },
@@ -24,7 +28,10 @@
         "--runner", "pooling", "--dtype", "bfloat16", "--hf-overrides",
         "{\"is_matryoshka\":true}"
       ],
-      "bench": ["--backend", "openai-embeddings", "--endpoint", "/v1/embeddings", "--dataset-name", "random"],
+      "bench": [
+        "--backend", "openai-embeddings", "--endpoint", "/v1/embeddings", "--dataset-name", "random",
+        "--metric-percentiles", "50,90,99"
+      ],
       "serving": {
         "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]
       }
@@ -37,7 +44,7 @@
       ],
       "bench": [
         "--backend", "vllm-rerank", "--endpoint", "/v1/rerank", "--dataset-name", "random-rerank",
-        "--random-batch-size", "1"
+        "--random-batch-size", "1", "--metric-percentiles", "50,90,99"
       ],
       "serving": {
         "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]
@@ -47,7 +54,7 @@
       "serve": ["--runner", "pooling", "--convert", "classify", "--dtype", "bfloat16"],
       "bench": [
         "--backend", "vllm-rerank", "--endpoint", "/v1/rerank", "--dataset-name", "random-rerank",
-        "--random-batch-size", "1"
+        "--random-batch-size", "1", "--metric-percentiles", "50,90,99"
       ],
       "serving": {
         "nightly": [{"input": 512, "widths": [1, 4, 16, 64]}]

@@ -4,12 +4,18 @@
 #     .github/actions/metrics/dashboard/{dashboards,trend,capacity}.json
 . as [$inventory, $dashboards, $trend, $capacity]
 
-# A workload's sweep directory and `scenario` tag: its input length, then its output length if any.
-| def scenario: [.input, .output | values] | map(tostring) | join("-");
+# A workload's sweep directory and `scenario` tag: its dataset unless random, then its lengths.
+| def scenario: [.dataset, .input, .prefix, .suffix, .output | values] | map(tostring) | join("-");
 
 # A workload as its legend reads, such as `1K in / 8K out`.
 def name: def k: if . % 1024 == 0 then "\(. / 1024)K" else tostring end;
-    "\(.input | k) in" + if .output then " / \(.output | k) out" else "" end;
+    if .dataset == "prefix_repetition"
+    then "\(.prefix | k)+\(.suffix | k) in / \(.output | k) out · AgentMAX"
+    else "\(.input | k) in" + if .output then " / \(.output | k) out" else "" end end;
+
+# Gives a trend's series the name of their workload, which their tag spells only in lengths.
+def named: ([$inventory.tasks[].serving.nightly[] | {key: scenario, value: name}] | from_entries | tojson) as $names
+    | .transform |= [{calculate: "\($names)[datum.scenario]", as: "workload"}] + .;
 
 # Widgets one under another, each a [definition, height] pair.
 def stack: [foreach .[] as [$definition, $height] (0; . + $height;
@@ -46,7 +52,7 @@ def dashboard($tasks):
         | if .chart == "capacity" then
             .metric as $metric | $capacity | legend("Nightly · \($nightly | name) · latest commits") | axes($metric)
           else
-            (.legend // "Workload") as $legend | $trend | legend($legend)
+            (.legend // "Workload") as $legend | $trend | named | legend($legend)
             | if $budget then .layer += [
                 level($budget; {color: "#c41200", strokeDash: [4, 4]}),
                 level($budget; {type: "text", text: "budget +\($budget)%", color: "#c41200",

@@ -1,10 +1,19 @@
 {% from "commands.md" import kv_cache, precision with context %}
 {%- macro k(n) %}{{ (n // 1024) ~ "K" if n % 1024 == 0 else n }}{% endmacro -%}
-{%- macro sweep(w) %}{{ k(w.input) }} in{% if w.output is defined %} / {{ k(w.output) }} out{% endif %} at concurrency {{ w.widths | join(", ") }}{% endmacro -%}
+{%- macro prompt(w) %}{% if w.prefix is defined %}{{ k(w.prefix) }}+{{ k(w.suffix) }}{% else %}{{ k(w.input) }}{% endif %} in{% endmacro -%}
+{%- macro sweep(w) %}{{ prompt(w) }}{% if w.output is defined %} / {{ k(w.output) }} out{% endif %} at concurrency {{ w.widths | join(", ") }}{% endmacro -%}
+{#- The `scenario` tag the bench workflow names a workload's sweep by. -#}
+{%- macro scenario(w) %}{{ [w.dataset, w.input, w.prefix, w.suffix, w.output] | select("defined") | join("-") }}{% endmacro -%}
+{%- set shared_prefix = inventory.tasks.text.serving.nightly | selectattr("dataset", "defined") | first -%}
 {#- A level's cell: measured on the row itself, on the checkpoint whose layers it shares, or not at all. -#}
 {%- macro anchor(m) %}{{ m.doc }}.md#{{ m.id | lower | replace("/", "--") | replace(".", "-") }}{% endmacro -%}
 {%- macro cell(model, measured, own) -%}
 {%- if not own %}—{% elif measured is sameas model %}✓{% else %}as [{{ measured.id.split("/")[1] }}]({{ anchor(measured) }}){% endif -%}
+{%- endmacro -%}
+{#- The run that measured a checkpoint: its own, or the summary's when it lists none. -#}
+{%- macro source(run) %}[{{ run.date }}]({{ run.run }}) at [`{{ run.commit[:9] }}`](https://github.com/furiosa-ai/furiosa-opt-models/commit/{{ run.commit }}){% endmacro -%}
+{%- macro origin(model) -%}
+{%- for id, run in (nightly_run.measured | default({})).items() if id | lower == model %}{{ source(run) }}{% else %}{{ source(nightly_run) }}{% endfor -%}
 {%- endmacro -%}
 # Models
 
@@ -51,13 +60,13 @@ The [model inventory](inventory.json) feeds these tables, the checkpoints CI dow
 
 From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ nightly_run.commit[:9] }}`](https://github.com/furiosa-ai/furiosa-opt-models/commit/{{ nightly_run.commit }}):
 {% for w in inventory.tasks.text.serving.nightly %}
-{%- set measured = nightly_run.serving | selectattr("scenario", "equalto", w.input ~ "-" ~ w.output) | list %}
+{%- set measured = nightly_run.serving | selectattr("scenario", "equalto", scenario(w)) | list %}
 {%- if measured %}
 
-| {{ k(w.input) }} in, {{ k(w.output) }} out | Concurrency | TTFT (ms) | TPOT (ms) | Output tokens/s |
-| --- | --- | --- | --- | --- |
+| {{ prompt(w) }}, {{ k(w.output) }} out | Concurrency | TTFT (ms) | TPOT (ms) | Output tokens/s | Measured |
+| --- | --- | --- | --- | --- | --- |
 {% for r in measured | sort(attribute="concurrency") | sort(attribute="model") -%}
-| {% for m in inventory.models if m.id | lower == r.model %}[{{ m.id }}]({{ m.doc }}.md){% endfor %} | {{ r.concurrency }} | {{ "%.0f" | format(r.ttft_ms) }} | {{ "%.1f" | format(r.tpot_ms) }} | {{ "%.0f" | format(r.output_tokens_per_s) if r.output_tokens_per_s is not none else "—" }} |
+| {% for m in inventory.models if m.id | lower == r.model %}[{{ m.id }}]({{ m.doc }}.md){% endfor %} | {{ r.concurrency }} | {{ "%.0f" | format(r.ttft_ms) }} | {{ "%.1f" | format(r.tpot_ms) }} | {{ "%.0f" | format(r.output_tokens_per_s) if r.output_tokens_per_s is not none else "—" }} | {{ origin(r.model) }} |
 {% endfor %}
 {%- endif %}
 {%- endfor %}
@@ -82,6 +91,7 @@ The performance comparison fails when a measurement rises above the same measure
 A kernel slowdown of more than {{ inventory.budgets.kernel }}% fails the comparison even when the forward time stays within its {{ inventory.budgets.forward }}% budget.
 A measurement that neither the base commit nor a nightly run recorded has nothing to compare against; the comment names what each run was compared with.
 Serving measurements are recorded without a budget: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave furiosa-opt-models unchanged.
+A tail percentile would take a budget of its own, such as `serving_p99`; none is set.
 The pull request's comment lists each measurement over its budget.
 
 ## What is measured
@@ -94,10 +104,12 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 | Forward | Wall-clock time of one model call, the runtime between kernels included | Milliseconds |
 | Serving | Requests through vLLM, by the family's metrics | Milliseconds |
 
-- **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ inventory.sweep.warmup_waves }} warm-up wave and {{ inventory.sweep.waves }} measured waves of at least {{ inventory.sweep.minimum_prompts }} requests. Prompts are random tokens and outputs run to full length, so every run does the same work. CI records medians and skips a workload longer than the checkpoint's context.
-  - Text generation: {% for w in inventory.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT) and time per output token (TPOT).
+- **Serving.** `vllm bench serve` sweeps each workload; a concurrency runs {{ inventory.sweep.warmup_waves }} warm-up wave and {{ inventory.sweep.waves }} measured waves of at least {{ inventory.sweep.minimum_prompts }} requests, unless its workload in the inventory sets its own. From concurrency {{ inventory.sweep.single_wave_from }} up, one wave without warm-up runs instead. Every checkpoint runs the same concurrencies; requests beyond what its server runs at once wait, and their time to first token includes the wait. Prompts are random tokens and outputs run to full length, so every run does the same work. One server measures every workload of a checkpoint, and its prefix cache is emptied between concurrencies. CI records the median, p90 and p99 and skips a workload longer than the checkpoint's context.
+  - Text generation: {% for w in inventory.tasks.text.serving.nightly %}{{ sweep(w) }}{{ "; " if not loop.last }}{% endfor %}. Time to first token (TTFT), time per output token (TPOT), inter-token latency (ITL) and request latency.
+  - Shared prefix, the shape of agent and tool-use turns: {{ shared_prefix.num_prefixes }} prefixes of {{ k(shared_prefix.prefix) }} tokens are shared by all requests, each adding {{ shared_prefix.suffix }} tokens of its own. No warm-up runs, so every prefix starts uncached: at concurrency 1 the median TTFT is a cache hit's and the slowest ones are the misses'. A checkpoint served without prefix caching computes every prompt in full.
   - Embedding: {{ sweep(inventory.tasks.embedding.serving.nightly[0]) }}, one input a request. Request latency.
-- **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at the concurrencies shared by every nightly text workload.
+- **Tails.** TTFT, TPOT and request latency have one sample a request, so below 100 requests their p99 is close to the slowest request. ITL has one sample a token.
+- **Phase.** A text checkpoint's forward test times the prompt's last chunk and the decode step halfway through the output, at one request and at each concurrency of the workload whose rows fit one launch and whose history fits the device's memory.
 - **Shared layers.** A checkpoint sharing another's layers takes that checkpoint's kernel and forward measurements, and within its task its serving ones too.
 
 [Measurement implementation](../develop/testing.md#measurement-implementation) describes how each level is recorded, and [Reproduce a benchmark](../develop/testing.md#reproduce-a-benchmark) how to run one.
@@ -106,8 +118,8 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 
 | Family | Serving | Phase |
 | --- | --- | --- |
-| Text generation | Throughput against interactivity; TTFT and TPOT | Prefill and decode calls, by total time and device time |
-| Embedding & reranking | Throughput against request latency; request latency | — |
+| Text generation | Throughput against interactivity; TTFT, TPOT and ITL, and the p99 of each | Prefill and decode calls, by total time and device time |
+| Embedding & reranking | Throughput against request latency; request latency and its p99 | — |
 
 - **Trend charts** plot each measurement as its change from the commit measured before it, so one commit's effect reads the same at every scale. A level's budget is a dashed line. Hover a point for both values in milliseconds and the CI run; select it to open the commit. A commit on main shows its pull request's measurement of the same tree, so a pull request merged while behind main leaves no point; the nightly run adds points of main itself.
 - **Throughput charts** draw the latest four nightly commits, the newest in color, each a curve over the nightly concurrencies. Throughput is concurrency × 1000 / the median TPOT or request latency, a decode or request rate of the chip; for text it leaves out prompt processing. Interactivity is 1000 / median TPOT, the token rate one request sees. A point that moves down at the same concurrency is slower; a curve that flattens shows throughput stopped growing, not where the bottleneck is.
