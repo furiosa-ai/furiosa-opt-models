@@ -183,10 +183,9 @@ impl PagePool {
     /// Return the address and byte size of one pinned page.
     fn region(&self, index: usize) -> Result<(usize, usize), Error> {
         let range = self.geometry.range(index)?;
-        let address = self
-            .address
-            .checked_add(range.start)
-            .ok_or_else(|| Error::from(std::io::Error::other("host page address overflows usize")))?;
+        let address = self.address.checked_add(range.start).ok_or_else(|| {
+            Error::from(std::io::Error::other("host page address overflows usize"))
+        })?;
         Ok((address, range.len()))
     }
     fn regions(&self) -> Vec<(usize, usize)> {
