@@ -312,22 +312,26 @@ def test_partitions_a_step_into_calls(spec: engine.decoder.Spec) -> None:
     ]
 
 
-def test_partitions_shared_prefix_dependencies(spec: engine.decoder.Spec) -> None:
-    """A request reading a prefix written in this step follows its writer's call."""
+def test_serializes_conflicting_page_accesses_in_framework_order(
+    spec: engine.decoder.Spec,
+) -> None:
+    """Conflicting page accesses use separate calls without reordering scheduled rows."""
     (cache,) = spec.cache
     count = cache.block_size
     assert list(
         partition_calls(
-            {"writer": range(count), "reader": range(count, count + 1)},
+            {"first": range(count), "second": range(count, count + 1)},
             spec,
-            {"writer": [[0]], "reader": [[0, 1]]},
+            {"first": [[0]], "second": [[0, 1]]},
         )
-    ) == [Rows(["writer"] * count, list(range(count))), Rows(["reader"], [count])]
+    ) == [Rows(["first"] * count, list(range(count))), Rows(["second"], [count])]
 
 
 def test_passes_a_step_to_one_primitive_batch_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Partitioning constructs no native sequences or tables; the bridge receives the full step."""
-    spec = object()
+    """Partitioning uses only cache pages through each request's scheduled end."""
+    spec = SimpleNamespace(
+        cache=[SimpleNamespace(block_size=4), SimpleNamespace(block_size=2)]
+    )
     calls = []
 
     def partition(given, sequences):
@@ -345,7 +349,7 @@ def test_passes_a_step_to_one_primitive_batch_bridge(monkeypatch: pytest.MonkeyP
         partition_calls(
             {"empty": range(0), "a": range(4, 6), "b": range(2, 3)},
             spec,
-            {"a": [[7, 9], [3, 4, 5]], "b": [[1], [6, 8]]},
+            {"a": [[7, 9, 10], [3, 4, 5, 6]], "b": [[1, 2], [6, 8, 10]]},
         )
     ) == [Rows(["a", "a"], [4, 5]), Rows(["b"], [2])]
     assert calls == [[(2, 4, [[7, 9], [3, 4, 5]]), (1, 2, [[1], [6, 8]])]]
@@ -355,8 +359,8 @@ def test_prepares_one_call_from_primitive_sequences(monkeypatch: pytest.MonkeyPa
     """One preparation bridge preserves rows, cache groups, Keep ranges and adapters."""
     device, adapter, metadata, operand, output = (object() for _ in range(5))
     requests = {
-        "a": SimpleNamespace(block_ids=[[7, 9], [3, 4]], num_computed_tokens=4),
-        "b": SimpleNamespace(block_ids=[[1], [6, 8]], num_computed_tokens=2),
+        "a": SimpleNamespace(block_ids=[[7, 9, 10], [3, 4, 5, 6]], num_computed_tokens=4),
+        "b": SimpleNamespace(block_ids=[[1, 2], [6, 8, 10]], num_computed_tokens=2),
     }
     calls = []
 
@@ -371,7 +375,15 @@ def test_prepares_one_call_from_primitive_sequences(monkeypatch: pytest.MonkeyPa
 
     model, cache = SimpleNamespace(forward=forward), object()
     step = Step(
-        SimpleNamespace(active=model, device=device),
+        SimpleNamespace(
+            active=model,
+            device=device,
+            model=SimpleNamespace(
+                spec=SimpleNamespace(
+                    cache=[SimpleNamespace(block_size=4), SimpleNamespace(block_size=2)]
+                )
+            ),
+        ),
         [cache],
         {"a": adapter},
         SimpleNamespace(requests=requests),
@@ -385,8 +397,8 @@ def test_prepares_one_call_from_primitive_sequences(monkeypatch: pytest.MonkeyPa
     assert step.run(Rows(["a", "a", "b"], [4, 5, 2]), [False, True, True]) is output
     assert calls == [
         [
-            (2, 4, requests["a"].block_ids, engine.decoder.Keep.Range(1, 2), adapter),
-            (1, 2, requests["b"].block_ids, engine.decoder.Keep.Range(0, 1), None),
+            (2, 4, [[7, 9], [3, 4, 5]], engine.decoder.Keep.Range(1, 2), adapter),
+            (1, 2, [[1], [6, 8]], engine.decoder.Keep.Range(0, 1), None),
         ]
     ]
     assert [request.num_computed_tokens for request in requests.values()] == [6, 3]

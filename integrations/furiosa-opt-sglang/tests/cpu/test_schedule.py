@@ -96,7 +96,7 @@ def test_partitions_one_primitive_batch_before_building_calls(
         [(1, 2), (1, 2)],
     ]
     assert [[row[2] for row in call] for call in packed] == [
-        [[[0, 1]]],
+        [[[0]]],
         [[[0, 1]], [[0, 2]]],
     ]
     assert all(row[4] is None for call in packed for row in call)
@@ -109,8 +109,8 @@ def test_partitions_one_primitive_batch_before_building_calls(
         assert all(row[3] == engine.decoder.Keep.Last() for row in packed[1])
 
 
-def test_partitions_shared_prefix_dependencies_in_batch_order() -> None:
-    """SGLang's scheduled request order reaches Rust unchanged: the prefix writer runs first."""
+def test_partitions_shared_committed_prefixes_from_the_scheduled_batch() -> None:
+    """A batch reads committed shared pages and writes each request's distinct next page."""
     from integrations.conftest import INVENTORY
     from transformers import AutoConfig
 
@@ -118,10 +118,27 @@ def test_partitions_shared_prefix_dependencies_in_batch_order() -> None:
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ).to_dict()
     spec = engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
-    writer = (1, 0, [[0]])
-    reader = (1, 1, [[0, 1]])
+    block = spec.cache[0].block_size
+    batch = ScheduleBatch(
+        reqs=[
+            Req("first", "", array("q", [1, 2]), SamplingParams()),
+            Req("second", "", array("q", [3, 4]), SamplingParams()),
+        ],
+        forward_mode=ForwardMode.DECODE,
+        input_ids=torch.tensor([5, 6]),
+        seq_lens=torch.tensor([block + 1, block + 1]),
+        extend_lens=None,
+    )
+    snapshot = Inputs.scheduled(batch)
+    assert snapshot.cached == (block, block)
+    sequences = [
+        (len(tokens), past, [table])
+        for tokens, past, table in zip(
+            snapshot.tokens, snapshot.cached, ([0, 1], [0, 2]), strict=True
+        )
+    ]
 
-    assert inputs.partition_paged(spec, [writer, reader]) == [range(0, 1), range(1, 2)]
+    assert inputs.partition_paged(spec, sequences) == [range(0, 2)]
 
 
 def test_uses_pool_pages_for_decoding_requests() -> None:

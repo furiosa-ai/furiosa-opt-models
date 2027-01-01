@@ -169,7 +169,7 @@ pub enum Mask {
 pub struct Sequence {
     /// Tokens the call appends.
     pub len: NonZeroUsize,
-    /// Positions the sequence already holds in the caches.
+    /// Positions already committed to the caches before this call.
     pub past: usize,
     /// The entries it reads and writes of each cache of the call, in order.
     pub cache: Vec<cache::Table>,

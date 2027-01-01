@@ -255,9 +255,9 @@ class Sequence:
         adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
     ) -> Sequence:
         r"""
-        Append `len` tokens after `past` cached ones, on the entries `cache` names, a `Table` for
-        each cache of the call. `position` follows the cached ones, `mask` is causal and `keep` the
-        last row unless given.
+        Append `len` tokens after `past` positions committed before this call, on the entries
+        `cache` names, a `Table` for each cache. `position` follows the cached ones, `mask` is
+        causal and `keep` the last row unless given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.
@@ -331,8 +331,9 @@ class Spec:
         prompt-slot limits, using its cache geometry.
         A call separates sequences whose physical cache blocks have a read/write or write/write
         conflict, including partial blocks. Shared committed prefixes remain in one call.
-        The ranges preserve input order; the framework must order a prefix writer before a reader
-        that needs its new history.
+        The ranges preserve framework order; this method separates physical accesses but does not
+        reorder requests to infer dependencies. In these step-level inputs, `past` counts positions
+        committed to the cache before the current step.
 
         Raises:
             ValueError: A row limit or cache table is invalid.

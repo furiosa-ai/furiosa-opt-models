@@ -21,7 +21,8 @@ def partition_paged(
 ) -> list[range]:
     r"""
     Partition an ordered paged batch through `spec`, without Python `Sequence` or `Table` objects.
-    Each tuple holds the appended token count, cached token count and block IDs of each cache.
+    Each tuple holds the appended token count, prefix cached before this step and block IDs of each
+    cache.
     This Python composition bridge delegates every partition rule to Rust `Spec.partition`.
 
     Raises:
@@ -47,9 +48,10 @@ def prepare_paged(
 ) -> decoder.Metadata[furiosa_opt_models.device.Dram]:
     r"""
     Pack and place a paged call in one binding call, ready for the existing `model.forward`.
-    Each tuple holds token count, cached count, each cache's block IDs, kept rows and an optional
-    adapter. The caller supplies their order and Keep choices; host packing runs without the GIL,
-    and placement submits the existing metadata transfer without waiting for its completion.
+    Each tuple holds token count, prefix cached before this call, each cache's block IDs, kept rows
+    and an optional adapter. The caller supplies their order and Keep choices; host packing runs
+    without the GIL, and placement submits the existing metadata transfer without waiting for its
+    completion.
 
     Raises:
         TypeError: The model or an adapter is not in device.Dram.

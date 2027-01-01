@@ -23,13 +23,12 @@ impl Spec {
     ///
     /// A call separates sequences whenever one reads or writes a physical cache block another
     /// writes, including partially cached blocks. Shared committed prefixes remain in one call.
-    /// The ranges preserve input order; callers build each call's sequences from their rows.
-    /// The framework must order a prefix writer before a reader that needs its new history.
+    /// The ranges preserve framework order; this method separates physical accesses but does not
+    /// reorder requests to infer scheduling dependencies. In these step-level inputs, `past` is
+    /// the prefix already committed before the step, so readers depend only on that cache data.
     ///
-    /// For a block size of four, sequences at `past=1` and `past=2` that both target block zero
-    /// split because they access the same partial block. Two sequences at `past=4` with tables
-    /// `[0, 1]` and `[0, 2]` can share a call: they both read committed block zero and write
-    /// different blocks.
+    /// For a block size of four, two sequences at `past=4` with tables `[0, 1]` and `[0, 2]` can
+    /// share a call: they both read committed block zero and write different blocks.
     pub fn partition(&self, sequences: &[Sequence]) -> Result<Vec<Range<usize>>, Error> {
         let (rows, prompt_slots, cache) = (self.rows, self.prompt_slots, &self.cache);
         if sequences.is_empty() {
@@ -120,9 +119,13 @@ impl Spec {
                     // A zero prompt budget still permits one-row work items.
                     len = 1;
                 }
-                // A lone sequence cannot conflict with another sequence, so avoid rebuilding its
-                // entire committed-prefix read set at every row-limited call.
-                let added = if sequences.len() == 1 {
+                // Calls containing only this sequence cannot conflict. Avoid rebuilding its full
+                // committed-prefix read set when it fills the call or continues in the next call.
+                let only_sequence = end == start
+                    && (len == rows
+                        || offset + len < sequence.len.get()
+                        || sequence_index + 1 == sequences.len());
+                let added = if only_sequence {
                     Accesses::default()
                 } else {
                     accesses(sequence, offset, len)
@@ -240,6 +243,15 @@ mod tests {
     }
 
     #[test]
+    fn splits_a_long_prefill_from_a_conflicting_peer() {
+        let sequences = [sequence(9, 0, &[&[0, 1, 2]]), sequence(1, 0, &[&[2]])];
+        assert_eq!(
+            spec(4, None, &[paged(4)]).partition(&sequences).unwrap(),
+            [0..4, 4..8, 8..9, 9..10]
+        );
+    }
+
+    #[test]
     fn refuses_overflowing_row_counts_and_positions() {
         let rows = [sequence(usize::MAX, 0, &[]), sequence(1, 0, &[])];
         assert!(matches!(
@@ -254,17 +266,21 @@ mod tests {
     }
 
     #[test]
-    fn separates_fresh_shared_prefixes_but_keeps_committed_ones() {
-        let fresh = [sequence(4, 0, &[&[0]]), sequence(1, 4, &[&[0, 1]])];
+    fn separates_conflicting_page_accesses_and_keeps_committed_prefixes() {
+        // Raw alias case: a write and a read of the same page cannot share a launch. The
+        // partitioner serializes the rows in the order the framework supplied them.
+        let alias = [sequence(4, 0, &[&[0]]), sequence(1, 4, &[&[0, 1]])];
         assert_eq!(
-            spec(8, None, &[paged(4)]).partition(&fresh).unwrap(),
+            spec(8, None, &[paged(4)]).partition(&alias).unwrap(),
             [0..4, 4..5]
         );
-        let reversed = [fresh[1].clone(), fresh[0].clone()];
+        let reversed = [alias[1].clone(), alias[0].clone()];
         assert_eq!(
             spec(8, None, &[paged(4)]).partition(&reversed).unwrap(),
             [0..1, 1..5]
         );
+        // Real shared-prefix state: both requests have block zero committed and write distinct
+        // pages, so they need neither serialization nor reordering.
         let committed = [sequence(1, 4, &[&[0, 1]]), sequence(1, 4, &[&[0, 2]])];
         assert_eq!(
             spec(8, None, &[paged(4)]).partition(&committed).unwrap(),
@@ -303,6 +319,19 @@ mod tests {
         assert!(matches!(
             spec(8, None, &[paged(1)]).partition(&partial),
             Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn identifies_the_short_cache_table() {
+        let sequences = [
+            sequence(1, 0, &[&[0], &[0]]),
+            sequence(1, 0, &[&[1], &[]]),
+        ];
+        assert!(matches!(
+            spec(8, None, &[paged(4), paged(4)]).partition(&sequences),
+            Err(Error::InvalidInput(reason))
+                if reason == "sequence 1 cache 1 has 0 blocks; needs 1"
         ));
     }
 }

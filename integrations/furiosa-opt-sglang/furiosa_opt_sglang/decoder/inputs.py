@@ -96,8 +96,8 @@ class Inputs:
 
     @classmethod
     def parse(cls, tokens: Sequence[int], lengths: Sequence[int], totals: Sequence[int]) -> Self:
-        """Split the flat `tokens` by each request's `lengths`, whose sequences then hold `totals`
-        positions, refusing counts that do not partition them."""
+        """Split scheduled `tokens` by request; `total - length` is each committed prefix before
+        this step. Refuse counts that do not partition the token buffer."""
         if (
             sum(lengths) != len(tokens)
             or len(lengths) != len(totals)
@@ -180,6 +180,7 @@ def forward(
         for i, run in groupby(rows, key=itemgetter(0)):
             offsets = [offset for _, offset in run]
             past = snapshot.cached[i] + offsets[0]
+            pages = -(-(past + len(offsets)) // block)
             if every:
                 keep = engine.decoder.Keep.All()
                 kept.extend((i, offset) for offset in offsets)
@@ -188,7 +189,7 @@ def forward(
                 kept.append((i, offsets[-1]))
             else:
                 keep = engine.decoder.Keep.Nothing()
-            sequences.append((len(offsets), past, [blocks[i]], keep, None))
+            sequences.append((len(offsets), past, [blocks[i][:pages]], keep, None))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):
             tokens = gather([token for _, token in fed], device)

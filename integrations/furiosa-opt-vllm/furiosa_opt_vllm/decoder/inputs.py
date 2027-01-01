@@ -292,16 +292,37 @@ def partition_calls(
     blocks: Mapping[str, Sequence[Sequence[int]]],
 ) -> Iterator[Rows]:
     """The calls that run each request's `positions` in order, each within a decoder's
-    limits, separating dependent physical cache blocks."""
+    limits, separating conflicting physical cache accesses."""
     pending = [(req_id, at) for req_id, rows in positions.items() for at in rows]
     sequences = [
-        (len(rows), rows.start, blocks[req_id]) for req_id, rows in positions.items() if rows
+        (
+            len(rows),
+            rows.start,
+            _pages_through(blocks[req_id], spec.cache, rows.stop),
+        )
+        for req_id, rows in positions.items()
+        if rows
     ]
     for call in partition_paged(spec, sequences):
         yield Rows(
             [req_id for req_id, _ in pending[call.start : call.stop]],
             [position for _, position in pending[call.start : call.stop]],
         )
+
+
+def _pages_through(
+    tables: Sequence[Sequence[int]], caches: Sequence[engine.decoder.cache.Spec], end: int
+) -> list[Sequence[int]]:
+    """Each table through the last position a call uses.
+
+    Non-paged tables remain intact for Rust validation.
+    """
+    return [
+        table
+        if not hasattr(cache, "block_size")
+        else table[: -(-end // cache.block_size)]
+        for table, cache in zip(tables, caches, strict=True)
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,18 +363,21 @@ class Step:
         """The decoder's output of the `kept` ones of `rows`, which end each request's, appended to
         the caches in one engine call, past which the requests' computed tokens then advance."""
         model, device, requests = self.decoder.active, self.decoder.device, self.state.requests
+        cache_specs = self.decoder.model.spec.cache
         if not self.caches:
             raise RuntimeError("initialize_kv_cache must precede paged execution")
         sequences = []
         start = 0
         for req_id, run in groupby(rows.ids):
             count = sum(1 for _ in run)
+            end = rows.positions[start] + count
+            cache_pages = _pages_through(requests[req_id].block_ids, cache_specs, end)
             keep = engine.decoder.Keep.Range(count - sum(kept[start : start + count]), count)
             sequences.append(
                 (
                     count,
                     rows.positions[start],
-                    requests[req_id].block_ids,
+                    cache_pages,
                     keep,
                     self.adapters.get(req_id),
                 )

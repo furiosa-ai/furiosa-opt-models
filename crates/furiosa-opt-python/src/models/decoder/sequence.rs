@@ -19,7 +19,7 @@ pub(crate) struct Sequence {
     /// Number of appended tokens for this sequence.
     #[pyo3(get)]
     len: usize,
-    /// Positions the sequence already holds in the caches.
+    /// Positions already committed to the caches before this call.
     #[pyo3(get)]
     past: usize,
     /// The entries the sequence reads and writes of each cache of the call, in order.
@@ -42,9 +42,9 @@ pub(crate) struct Sequence {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Sequence {
-    /// Append `len` tokens after `past` cached ones, on the entries `cache` names, a `Table` for
-    /// each cache of the call. `position` follows the cached ones, `mask` is causal and `keep` the
-    /// last row unless given.
+    /// Append `len` tokens after the `past` positions committed before this call, on the entries
+    /// `cache` names, a `Table` for each cache of the call. `position` follows the cached ones,
+    /// `mask` is causal and `keep` the last row unless given.
     ///
     /// Raises:
     ///     TypeError: `adapter` is not in `device.Dram`.
