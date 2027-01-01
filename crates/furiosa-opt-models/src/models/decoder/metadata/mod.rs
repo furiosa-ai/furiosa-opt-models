@@ -14,7 +14,7 @@ use super::cache::{Spec, Table};
 use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
 use crate::models::arrays::{Array, Arrays, Place, ToDevice};
-use crate::tensor::{Dtype, Memory, Rows, Running, Tensor, block_on, copy_buffers, device, host};
+use crate::tensor::{Dtype, Memory, Rows, Running, Tensor, accepted, block_on, device, host};
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_std::prelude::{self, *};
 use furiosa_opt_std::runtime::Prepared;
@@ -192,7 +192,8 @@ impl Metadata {
             tokens.push(own.alias(..)?);
         }
         if !sources.is_empty() {
-            copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+            let copy = device.pdma.copy(sources.iter().zip(&mut targets)).submit();
+            drop(accepted(Box::pin(copy))?);
         }
         Ok(tokens)
     }
@@ -238,7 +239,8 @@ impl Batch {
             }
         }
         if !sources.is_empty() {
-            copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+            let copy = device.pdma.copy(sources.iter().zip(&mut targets)).submit();
+            drop(accepted(Box::pin(copy))?);
         }
         Rows::<T, Row>::new(&output, 0..kept)?.into_tensor::<m![1]>()
     }

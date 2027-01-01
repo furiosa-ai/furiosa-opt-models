@@ -340,7 +340,7 @@ pub fn copy<'a>(
         vec![pairs]
     };
     let copies = (batches.into_iter())
-        .map(|pairs| copy_buffers(device, pairs))
+        .map(|pairs| accepted(Box::pin(device.pdma.copy(pairs).submit())))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Submitted::new(Box::pin(async move {
         for copy in copies {
@@ -350,18 +350,9 @@ pub fn copy<'a>(
     })))
 }
 
-/// Copies each `(source, target)` pair of independent buffers on every chip in one batch and returns
-/// once submitted: a copy the device refuses fails here, and its future reports a later failure.
+/// `copy` once the device accepted it, or the error it refused it with.
 ///
 /// A copy that failed later also fails every later launch and transfer, so a caller may drop it.
-pub(crate) fn copy_buffers<'a>(
-    device: &'a mut Device,
-    pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
-) -> Result<Running<()>, prelude::Error> {
-    accepted(Box::pin(device.pdma.copy(pairs).submit()))
-}
-
-/// `copy` once the device accepted it, or the error it refused it with.
 pub(crate) fn accepted(mut copy: Running<()>) -> Result<Running<()>, prelude::Error> {
     match copy.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(ended) => ended.map(|()| -> Running<()> { Box::pin(future::ready(Ok(()))) }),

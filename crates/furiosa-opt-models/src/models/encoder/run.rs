@@ -6,7 +6,7 @@ use crate::Error;
 use crate::checkpoint::{Load, Transfer, transfer};
 use crate::models::arrays::Arrays;
 use crate::models::{parameters, submit, typed};
-use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
+use crate::tensor::{Rows, Tensor, accepted, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::vision_language::gemma4::{
     Frames, LargeRows, Offsets, Patch, Patches, Samples, SmallRows, Text,
@@ -182,7 +182,8 @@ fn embed<Input: M, Text: M>(
             )?);
             targets.push(input.alias(at * row..(at + rows.len()) * row)?);
         }
-        copy_buffers(device, sources.iter().map(Rows::buffer).zip(&mut targets)).map(drop)?;
+        let filled = sources.iter().map(Rows::buffer).zip(&mut targets);
+        drop(accepted(Box::pin(device.pdma.copy(filled).submit()))?);
         let output = HbmBuffer::alloc(device, envelope * text)?;
         run(device, envelope, [&input, &output])?;
 
@@ -198,7 +199,8 @@ fn embed<Input: M, Text: M>(
             }
         }
         if !sources.is_empty() {
-            copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+            let copy = device.pdma.copy(sources.iter().zip(&mut targets)).submit();
+            drop(accepted(Box::pin(copy))?);
         }
     }
     (outputs.into_iter().zip(media))
@@ -273,7 +275,9 @@ mod tests {
         let run = |device: &mut Device, envelope, [input, output]: [&HbmBuffer; 2]| {
             taken.push(envelope);
             let mut output = output.alias(..)?;
-            Ok(copy_buffers(device, [(input, &mut output)]).map(drop)?)
+            let copy = device.pdma.copy([(input, &mut output)]).submit();
+            drop(accepted(Box::pin(copy))?);
+            Ok(())
         };
         let outputs = embed::<_, m![Width]>(&mut device, &media, &batches, envelopes, run)?;
         assert_eq!(taken, [4, 4, 4, 2]);
