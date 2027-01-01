@@ -792,7 +792,7 @@ pub(crate) mod tests {
         use super::super::conv1d;
         use super::*;
         use crate::tests::DEVICE;
-        type Rows = Span<4000, 16, 3990>;
+        type Rows = Span<4000, 16, 4000>;
         axes![In = 8, Out = 8, Tap = 11];
 
         #[device(chip = 1)]
@@ -803,7 +803,7 @@ pub(crate) mod tests {
             bias: &HbmTensor<f32, Chip, m![Out]>,
         ) -> Frames<f32, Out, Rows> {
             let mut output = conv1d(&mut *device, (input, 5, weight, bias));
-            Rows::zero(&mut *device, &mut output, 4000);
+            Rows::zero(&mut *device, &mut output);
             output
         }
 
@@ -842,7 +842,7 @@ pub(crate) mod tests {
             bias: &HbmTensor<f32, Chip, m![Out]>,
         ) -> Frames<f32, Out, Rows> {
             let mut output = conv1d(&mut *device, (input, 5, weight, bias));
-            Rows::zero(&mut *device, &mut output, 1035);
+            Rows::zero(&mut *device, &mut output);
             output
         }
 

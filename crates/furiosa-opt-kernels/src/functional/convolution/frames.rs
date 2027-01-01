@@ -70,11 +70,10 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Span<ROWS, BLOCK,
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), Self::interior(frames)));
     }
 
-    /// Writes zeros on each side of the `samples` live samples, for a convolution.
+    /// Writes zeros on each side of the live samples, for a convolution.
     pub(crate) fn zero<D: MaterializableScalar, C: AxisName, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, Self, X>,
-        samples: usize,
     ) {
         let zeros = contramap::<PadRows<D, C, X>, { Transport::Direct(Tu::Sub) }, (), _>(
             &mut *device,
@@ -86,15 +85,14 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Span<ROWS, BLOCK,
         );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
-            (zeros.view(), Self::padding(frames, LEAD + samples)),
+            (zeros.view(), Self::padding(frames, LEAD + LIVE)),
         );
     }
 
-    /// Repeats the edge sample on each side of the `samples` live samples, for a resampling filter.
+    /// Repeats the edge sample on each side of the live samples, for a resampling filter.
     pub(crate) fn replicate<D: MaterializableScalar, C: AxisName, X: M>(
         device: &mut Device,
         frames: &mut Frames<D, C, Self, X>,
-        samples: usize,
     ) {
         let first = contramap::<
             DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, C]>,
@@ -107,7 +105,7 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Span<ROWS, BLOCK,
             { Transport::Tdma },
             (),
             _,
-        >(device, Self::edge(frames, LEAD + samples - 1));
+        >(device, Self::edge(frames, LEAD + LIVE - 1));
         let mut head: PadRows<D, C, X> = dm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (first.view(), head.view_mut()));
         let mut tail: PadRows<D, C, X> = dm();
@@ -115,7 +113,7 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> Span<ROWS, BLOCK,
         contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), Self::padding(frames, 0)));
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
-            (tail.view(), Self::padding(frames, LEAD + samples)),
+            (tail.view(), Self::padding(frames, LEAD + LIVE)),
         );
     }
 

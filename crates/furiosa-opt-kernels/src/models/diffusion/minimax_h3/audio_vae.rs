@@ -284,7 +284,7 @@ pub mod input {
                 (input, 1, self.weight.tensor(), self.bias.borrow()),
             );
             let mut output: Self::Output = view::relabel(output);
-            Span::zero(device, &mut output, LIVE);
+            Span::zero(device, &mut output);
             output
         }
     }
@@ -592,14 +592,14 @@ where
             unsafe { activated.reshape() };
         let mut upsampled = alloc::<Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>>();
         Span::store(&mut *device, &activated, &mut upsampled);
-        Span::replicate(&mut *device, &mut upsampled, WIDE_LIVE);
+        Span::replicate(&mut *device, &mut upsampled);
         let filtered = self.down.forward(
             &mut *device,
             (&upsampled, PhantomData::<Span<ROWS, BLOCK, LIVE>>),
         );
         let mut output = alloc::<Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>>();
         Span::store(&mut *device, &filtered, &mut output);
-        Span::zero(&mut *device, &mut output, LIVE);
+        Span::zero(&mut *device, &mut output);
         output
     }
 }
@@ -690,7 +690,7 @@ where
             &mut *device,
             (input, self.weight.tensor(), self.bias.borrow()),
         );
-        Span::replicate(device, &mut output, LIVE);
+        Span::replicate(device, &mut output);
         output
     }
 }
@@ -829,7 +829,7 @@ impl<'x, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
                 ),
             );
         }
-        Span::zero(&mut *device, &mut lifted, LIVE);
+        Span::zero(&mut *device, &mut lifted);
         lifted
     }
 }
@@ -1020,7 +1020,7 @@ impl<'x, 'y, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usi
         let rows = self.forward(&mut *device, (x, y, ()));
         let mut output = alloc::<Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>>();
         Span::store(&mut *device, &rows, &mut output);
-        Span::replicate(device, &mut output, LIVE);
+        Span::replicate(device, &mut output);
         output
     }
 }
@@ -1084,9 +1084,9 @@ impl<
         let mut output = alloc::<Frames<f32, C, Span<ROWS, BLOCK, LIVE>, X>>();
         Span::store(&mut *device, &rows, &mut output);
         if REPLICATE {
-            Span::replicate(device, &mut output, LIVE);
+            Span::replicate(device, &mut output);
         } else {
-            Span::zero(device, &mut output, LIVE);
+            Span::zero(device, &mut output);
         }
         output
     }
@@ -1096,9 +1096,13 @@ impl<
 mod tests {
     use super::*;
     use crate::functional::convolution::frames::{FrameRows, LEAD, Span};
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 
+    type DoubledSamples = Span<416, 8, 414>;
     type Samples = Span<208, 8, 207>;
+
+    axes![Channels8 = 8];
 
     #[device(chip = 1)]
     fn lift(device: &mut Device, latent: &Channels<Samples>) -> Frames<f32, Lifted, Samples> {
@@ -1138,6 +1142,87 @@ mod tests {
                 _ => 0.0,
             };
             assert_eq!(got, expected, "side {side}, row {row}, lane {lane}");
+        }
+    }
+
+    #[device(chip = 1)]
+    fn upsample(
+        device: &mut Device,
+        input: &Frames<f32, Channels8, Samples>,
+        weight: &HbmTensor<bf16, Chip, m![{ Symbol<Phased<Channels8, 2>> }, Three, Channels8]>,
+        bias: &Bias<Channels8, 2, Chip>,
+    ) -> Frames<f32, Channels8, DoubledSamples> {
+        ConvolutionTranspose::<Coefficients<Channels8, Channels8, 2, Chip, _>, _, 2, DoubledSamples> {
+            weight: Parameter::new(weight),
+            bias,
+            samples: PhantomData,
+        }
+        .forward(device, input)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upsample_pads_around_output_live_samples() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        let mut device = crate::tests::open(upsample.topology());
+        let (in_rows, out_rows, ch) = (LEAD + 208 + LEAD, LEAD + 416 + LEAD, Channels8::SIZE);
+        let mut input_vec = vec![0.0f32; 2 * in_rows * ch];
+        for side in 0..2 {
+            for s in 0..Samples::SAMPLES {
+                for c in 0..ch {
+                    input_vec[(side * in_rows + LEAD + s) * ch + c] =
+                        (s + 1) as f32 + (side * 16 + c) as f32 * 0.25;
+                }
+            }
+        }
+        let mut weight_vec = vec![bf16::from_f32(0.0); 2 * ch * 3 * ch];
+        for phase in 0..2 {
+            for o in 0..ch {
+                weight_vec[((phase * ch + o) * 3 + 1) * ch + o] = bf16::from_f32(1.0);
+            }
+        }
+        let mut bias_vec = vec![0.0f32; 2 * ch];
+        for phase in 0..2 {
+            for o in 0..ch {
+                bias_vec[phase * ch + o] = (phase * 512) as f32;
+            }
+        }
+        let input =
+            HostTensor::<f32, m![Stereo, { FrameRows<Samples> }, Channels8]>::from_vec(input_vec)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let weight =
+            HostTensor::<bf16, m![{ Symbol<Phased<Channels8, 2>> }, Three, Channels8]>::from_vec(
+                weight_vec,
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let bias = HostTensor::<f32, m![{ Symbol<Phased<Channels8, 2>> }]>::from_vec(bias_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let output = launch(upsample, (&mut device, &input, &weight, &bias))
+            .await
+            .unwrap()
+            .to_host::<m![Stereo, { FrameRows<DoubledSamples> }, Channels8]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let expected_sample = |side: usize, t: usize, c: usize| {
+            let (s, phase) = (t / 2, t % 2);
+            bf16::from_f32((s + 1) as f32 + (side * 16 + c) as f32 * 0.25).to_f32()
+                + (phase * 512) as f32
+        };
+        for side in 0..2 {
+            for row in 0..LEAD + DoubledSamples::SAMPLES + LEAD {
+                let t = row.saturating_sub(LEAD).min(DoubledSamples::SAMPLES - 1);
+                for c in 0..ch {
+                    let got = output[(side * out_rows + row) * ch + c];
+                    let want = expected_sample(side, t, c);
+                    assert_eq!(got, want, "side {side}, row {row}, ch {c}");
+                }
+            }
         }
     }
 }

@@ -61,7 +61,7 @@ where
             (input, DILATION, self.weight.tensor(), self.bias.borrow()),
         );
         let mut output: Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X> = view::relabel(output);
-        Span::replicate(device, &mut output, LIVE);
+        Span::replicate(device, &mut output);
         output
     }
 }
