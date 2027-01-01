@@ -17,6 +17,8 @@ from typing_extensions import override
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sglang.srt.layers.radix_attention import RadixAttention
 
     from furiosa_opt_sglang.decoder.inputs import Token
@@ -33,7 +35,14 @@ class Cache(KVCache):
     """Keep engine storage alive for the runner, independently of request eviction; SGLang's memory
     saver drops the storage and allocates it again."""
 
-    def __init__(self, device: engine.Device, pages: Pages, size: int) -> None:
+    def __init__(
+        self,
+        device: engine.Device,
+        pages: Pages,
+        size: int,
+        recurrent: Sequence[engine.decoder.cache.Spec.Recurrent] = (),
+        states: int = 0,
+    ) -> None:
         block, layers = pages.spec.block_size, pages.spec.layers
         super().__init__(
             size,
@@ -48,15 +57,35 @@ class Cache(KVCache):
         self.pages = pages
         # SGLang's own `device` names the CPU its bookkeeping lies on.
         self.accelerator = device
+        # The recurrent caches beside the pages, of `states` entries each.
+        self.recurrent = recurrent
+        self.states = states
         # None while released.
         self.storage: engine.decoder.Cache | None = None
+        self.recurrent_storage: list[engine.decoder.Cache] = []
         self.allocate()
 
     def allocate(self) -> None:
-        """Hold the token pool's pages, rounded up, and its dummy page on the device."""
+        """Hold the token pool's pages, rounded up, its dummy page and the recurrent entries on the
+        device."""
         block = self.page_size
         blocks = (self.size + 2 * block - 1) // block
         self.storage = engine.decoder.Cache(self.pages.spec, self.accelerator, blocks)
+        self.recurrent_storage = [
+            engine.decoder.Cache(spec, self.accelerator, self.states) for spec in self.recurrent
+        ]
+
+    def release(self) -> None:
+        """Drop the storage of every cache."""
+        self.storage = None
+        self.recurrent_storage = []
+
+    @property
+    def held(self) -> list[engine.decoder.Cache]:
+        """The storage of each cache in the decoder's order, which a released pool refuses."""
+        if self.storage is None:
+            raise RuntimeError(RELEASED)
+        return [self.storage, *self.recurrent_storage]
 
     @override
     def get_kv_buffer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -142,6 +171,9 @@ class Cache(KVCache):
     ]:
         """The `layer` blocks that hold the token slots `indices`: each on the device, their bytes a
         token's row on the host, and where among those each slot's row lies."""
+        if self.pages.index:
+            # The storage holds every page's keys, then every page's values, so no window is a page.
+            raise NotImplementedError("indexed attention pages do not move to host memory")
         if self.storage is None:
             raise RuntimeError(RELEASED)
         blocks, inverse = torch.unique(indices // self.page_size, return_inverse=True)
@@ -162,23 +194,25 @@ class Cache(KVCache):
 class Pages:
     """A decoder's paged keys and values as the token pool keeps them: the blocks of `spec`, a part
     of each block on every one of `chips` chips, where a token's row holds `heads` keys, then as
-    many values, of `width` elements of `dtype` each, which the engine does not report."""
+    many values, of `width` elements of `dtype` each, which the engine does not report. Indexed
+    attention also keeps an `index` key of that many elements for each token."""
 
     spec: engine.decoder.cache.Spec.Paged
     chips: int
     dtype: torch.dtype
     heads: int
     width: int
+    index: int = 0
 
     @classmethod
-    def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
+    def parse(cls, decoder: Decoder, heads: int, width: int, index: int = 0) -> Self:
         """Refuse a row format whose blocks the engine sizes otherwise."""
         dtype: torch.dtype = getattr(torch, decoder.model.spec.kv_cache)
         spec = decoder.cache
-        size = spec.block_size * 2 * heads * width * dtype.itemsize
+        size = spec.block_size * (2 * heads * width + index) * dtype.itemsize
         if size != spec.block_bytes:
             raise ValueError(f"the engine pages {spec.block_bytes} bytes a block, SGLang {size}")
-        return cls(spec, decoder.model.spec.chips, dtype, heads, width)
+        return cls(spec, decoder.model.spec.chips, dtype, heads, width, index)
 
 
 @final

@@ -24,19 +24,22 @@ if TYPE_CHECKING:
     import furiosa_opt_models as engine
 
 
-def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> None:
-    """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
-    decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
-    decides, so a refused checkpoint downloads no weight."""
+def verify_checkpoint(
+    model_config: ModelConfig, loads: Options, option: str
+) -> engine.decoder.Spec:
+    """What the decoder of `model_config`'s checkpoint runs with `loads`. Refuses under `option` a
+    checkpoint the engine cannot construct a decoder of, or would load as BF16 what SGLang found
+    quantized. The config alone decides, so a refused checkpoint downloads no weight."""
     from furiosa_opt_sglang.checkpoint import Source
 
     with refusing(option):
-        _ = root(model_config)(Source.of(model_config).config(), **loads)
+        spec = root(model_config)(Source.of(model_config).config(), **loads).spec
     method = model_config.quantization
     if method is not None and getattr(model_config.hf_config, "quantization_config", None) is None:
         raise Refused(
             option, f"reads a quantization only from config.json, which declares no {method}"
         )
+    return spec
 
 
 def verify_draft(server_args: ServerArgs, tensor: int) -> None:
@@ -60,7 +63,7 @@ def verify_draft(server_args: ServerArgs, tensor: int) -> None:
             f"{method} is not the draft checkpoint's own quantization, {stored}; "
             "the engine quantizes no draft at load, so omit it or pass unquant",
         )
-    verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
+    _ = verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
 
 
 def verify_prefixes(server_args: ServerArgs, model_config: ModelConfig) -> None:

@@ -20,11 +20,23 @@ RECURRENT: Final = {
     "bamba": "BambaForCausalLM",
 }
 
+# The model types that alternate gated-delta recurrence and attention, whose state the plugin keeps
+# outside SGLang's pools.
+GATED_DELTA: Final = (
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+)
+
 # The architecture and model type whose media processor gives each patch row its position.
 POSITIONED: Final = "Gemma4UnifiedForConditionalGeneration"
 POSITIONED_TYPE: Final = "gemma4_unified"
 
 __all__ = [
+    "GATED_DELTA",
     "POSITIONED",
     "POSITIONED_TYPE",
     "RECURRENT",

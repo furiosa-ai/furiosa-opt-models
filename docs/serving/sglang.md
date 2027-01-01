@@ -52,11 +52,12 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Model | Page size | Overlap schedule | Mixed chunks |
 | --- | --- | --- | --- |
 | Non-recurrent generation | 16 | On, unless you disable it | On |
-| Recurrent-state generation | 1 | Off | Off |
+| Mamba generation | 1 | Off | Off |
+| Gated-delta generation | Compiled block size (16, or 1,024 with indexed attention) | On, unless you disable it | Off |
 | Embedding | 16 | Off | Off |
 | Speculative decoding | 16 | Off | Off |
 
-A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
+A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` (`bfloat16` for a gated-delta one, which also needs `--disable-radix-cache`) and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
 [Integrating frameworks](../develop/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Sequence score head

@@ -55,11 +55,15 @@ def serving(host: Any) -> tuple[Any, Any, Model]:
     and the runner's model."""
     model = Model()
     decoder = SimpleNamespace(
-        active=model, device=host, vocabulary=90, cache=SimpleNamespace(block_size=BLOCK)
+        active=model,
+        device=host,
+        vocabulary=90,
+        cache=SimpleNamespace(block_size=BLOCK),
+        recurrent=(),
     )
     slots = torch.stack([torch.arange(block * BLOCK, (block + 1) * BLOCK) for block in (3, 0, 1)])
     runner = SimpleNamespace(
-        model=SimpleNamespace(decoder=decoder, pool=SimpleNamespace(storage={})),
+        model=SimpleNamespace(decoder=decoder, pool=SimpleNamespace(held=[{}])),
         req_to_token_pool=SimpleNamespace(req_to_token=slots),
     )
     requests = [SimpleNamespace(kv=SimpleNamespace(req_pool_idx=row)) for row in (2, 0)]

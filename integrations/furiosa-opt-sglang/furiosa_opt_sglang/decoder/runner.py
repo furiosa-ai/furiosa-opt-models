@@ -13,7 +13,6 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import ModelL
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
-    get_parallel,
     get_schedule,
     get_server_args,
     get_spec,
@@ -73,8 +72,9 @@ class Runner(ModelRunner):
         config, settings, execution = self.model_config, get_model(), get_exec()
         if envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.get() is not None:
             raise Refused("SGLANG_EMBEDDINGS_SPARSE_HEAD", "serves no sparse embedding head")
-        # The operator's options keep the tensor degree the platform resolved to one scheduler.
-        tensor = get_parallel().tp_size
+        # The operator's options keep the tensor degree, which the platform resolves to one
+        # scheduler.
+        tensor = get_server_args().tp_size
         source = Source.of(config, settings.download_dir)
         loads = options(
             config,
@@ -135,7 +135,9 @@ class Runner(ModelRunner):
         # Engine block IDs are request-table page starts divided by the page size.
         if schedule.page_size != block:
             raise ValueError(f"the compiled cache pages hold {block} tokens")
-        pages = Pages.parse(decoder, config.get_num_kv_heads(1), config.head_dim)
+        heads = config.get_num_kv_heads(decoder.model.spec.chips)
+        index: int = getattr(config.hf_text_config, "indexer_head_dim", 0)
+        pages = Pages.parse(decoder, heads, config.head_dim, index)
         self.dtype = torch.bfloat16
         self.sliding_window_size = None
         self.is_hybrid_swa = False
@@ -150,6 +152,15 @@ class Runner(ModelRunner):
         self.kv_cache_dtype_str = "fp8_e4m3" if pages.dtype == torch.float8_e4m3fn else "auto"
         fraction = self.mem_fraction_static
         free = budget(decoder.device, fraction)
+        # Unless the operator bounds the running requests, their recurrent state leaves half of the
+        # memory to attention pages.
+        most = decoder.rows
+        if decoder.recurrent:
+            most = min(most, free // 2 // decoder.state_bytes - 1)
+        self.max_running_requests = schedule.max_running_requests or most
+        # A request's row of the request table numbers its entry; both number from 1.
+        states = self.max_running_requests + 1
+        free = max(0, free - states * decoder.state_bytes)
         count = (
             decoder.blocks(free) if drafter is None else drafter.capacity(decoder, free, fraction)
         )
@@ -159,8 +170,7 @@ class Runner(ModelRunner):
         if limit is not None and not 0 < limit <= capacity:
             raise ValueError(f"max_total_tokens must be in 1..{capacity}")
         self.max_total_num_tokens = (limit or capacity) // block * block
-        self.max_running_requests = schedule.max_running_requests or decoder.rows
-        pool = Cache(decoder.device, pages, self.max_total_num_tokens)
+        pool = Cache(decoder.device, pages, self.max_total_num_tokens, decoder.recurrent, states)
         if drafter is not None:
             assert pool.storage is not None, "a new token pool holds its storage"
             # The draft caches each request in the blocks the target's table names.

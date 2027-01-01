@@ -45,8 +45,8 @@ HIERARCHICAL: Final = (
     ),
 )
 
-# A model that keeps recurrent state.
-RECURRENT: Final = (
+# A model that keeps recurrent state in SGLang's pools or the plugin's.
+STATEFUL: Final = (
     Contract.off(
         "enable_hierarchical_cache", "keeps attention pages in host memory, not recurrent state"
     ),
@@ -58,9 +58,25 @@ RECURRENT: Final = (
         Contract.one_of("auto", "no_buffer"),
         "requires mamba_radix_cache_strategy in ('auto', 'no_buffer')",
     ),
+)
+RECURRENT: Final = (
+    *STATEFUL,
     Contract(
         "mamba_ssm_dtype",
         Contract.one_of(None, "float32"),
         "requires mamba_ssm_dtype in (None, 'float32')",
+    ),
+)
+GATED_DELTA: Final = (
+    *STATEFUL,
+    Contract(
+        "mamba_ssm_dtype",
+        Contract.one_of(None, "bfloat16"),
+        "requires mamba_ssm_dtype in (None, 'bfloat16')",
+    ),
+    Contract(
+        "disable_radix_cache",
+        Contract.one_of(True),
+        "requires --disable-radix-cache: cached pages restore no recurrent state",
     ),
 )

@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class Decoder:
     """The engine root on a checkpoint's files, the options and source it opens from, the
-    device it runs on, the vocabulary its token IDs index, the spec of its one paged cache, and its
-    weights off the files."""
+    device it runs on, the vocabulary its token IDs index, the specs of its one paged cache and of
+    the recurrent ones after it, and its weights off the files."""
 
     model: Root[engine.host.Storage]
     options: Options
@@ -31,6 +31,7 @@ class Decoder:
     device: engine.Device
     vocabulary: int
     cache: engine.decoder.cache.Spec.Paged
+    recurrent: tuple[engine.decoder.cache.Spec.Recurrent, ...] = ()
     # The weights host memory keeps, whatever later happens to the files.
     staged: Root[engine.host.Dram] | None = None
     placed: Root[engine.device.Dram] | None = None
@@ -49,13 +50,16 @@ class Decoder:
         """`source` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         by way of host memory that keeps the weights if `staged`. `options` are those `model` was
         opened with, which waking and a reload open it again with. Refuses caches other than one
-        paged full-history one."""
+        paged full-history one, then recurrent ones."""
         match model.spec.cache:
             case [
-                engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
-            ]:
+                engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache,
+                *others,
+            ] if all(isinstance(spec, engine.decoder.cache.Spec.Recurrent) for spec in others):
                 host = model.to_host() if staged else None
-                decoder = cls(model, options, source, device, vocabulary, cache, host)
+                decoder = cls(
+                    model, options, source, device, vocabulary, cache, tuple(others), host
+                )
                 return decoder.wake() if staged else decoder.reload(model)
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
@@ -88,6 +92,11 @@ class Decoder:
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
         return type(self.model)(self.source.open(), **self.options)
+
+    @property
+    def state_bytes(self) -> int:
+        """Bytes per chip that one entry of every recurrent cache takes together."""
+        return sum(spec.total_entry_bytes for spec in self.recurrent)
 
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number

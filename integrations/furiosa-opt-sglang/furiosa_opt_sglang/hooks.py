@@ -7,7 +7,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, assert_never
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.entrypoints.openai.protocol import RerankContent
+    from transformers import PretrainedConfig
 
 
 def register() -> None:
@@ -16,6 +18,10 @@ def register() -> None:
 
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
+    from sglang.srt.arg_groups.model_override_base import (
+        register_model_override_predicate,
+        resolving_view,
+    )
     from sglang.srt.configs.linear_attn_model_registry import (
         LinearAttnModelSpec,
         register_linear_attn_model,
@@ -30,7 +36,7 @@ def register() -> None:
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 
-    from furiosa_opt_sglang.bindings import RECURRENT
+    from furiosa_opt_sglang.bindings import GATED_DELTA, RECURRENT
     from furiosa_opt_sglang.decoder import speculative
     from furiosa_opt_sglang.decoder.cache import Requests
     from furiosa_opt_sglang.decoder.cache.offload import Strategy
@@ -70,6 +76,16 @@ def register() -> None:
         # `Controls` moves the engine's memory; SGLang's adapter would move torch's.
         del enable
         return create(False)
+
+    def pools_state(uses: Callable[[ModelConfig], bool], model_config: ModelConfig) -> bool:
+        return model_config.hf_config.model_type not in GATED_DELTA and uses(model_config)
+
+    def paged(arguments: ServerArgs, _config: PretrainedConfig) -> dict[str, object]:
+        return {"page_size": resolving_view(arguments).page_size}
+
+    # SGLang's model overrides size pages for its own kernels, after the platform sized the
+    # engine's; this one runs last and keeps those.
+    register_model_override_predicate(lambda _architecture: True)(paged)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = torch.Tensor.tolist
@@ -134,6 +150,9 @@ def register() -> None:
             HookType.REPLACE,
             Requests.assign,
         ),
+        # SGLang pools gated-delta state beside attention pages in host tensors; the engine holds it
+        # by each request's row of the request table, so SGLang schedules attention pages alone.
+        ("sglang.srt.mem_cache.kv_cache_builder.uses_ssm_state", HookType.AROUND, pools_state),
         # A request with inputs the plugin does not serve is refused before tokenization.
         (
             "sglang.srt.managers.tokenizer_manager.TokenizerManager._validate_one_request",
