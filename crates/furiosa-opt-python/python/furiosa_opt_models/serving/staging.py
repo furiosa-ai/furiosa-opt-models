@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from threading import Lock
 from typing import final
+from weakref import ReferenceType, ref
 
 from furiosa_opt_models import Device, decoder
 
@@ -186,6 +187,7 @@ class PageStaging:
         self.host: PagePool = host or PagePool(self.layout.buffer_bytes, capacity_pages)
         if len(self.host) != capacity_pages or self.host.buffer_bytes != self.layout.buffer_bytes:
             raise ValueError("host pool geometry differs from the cache page layout")
+        self._region: tuple[ReferenceType[PagePool], tuple[int, int]] | None = None
         self._owns_copies: bool = copies is None
         self._binding: _CacheCopyBinding | None = _CacheCopyBinding(
             caches,
@@ -213,7 +215,11 @@ class PageStaging:
 
     def region(self) -> tuple[int, int]:
         """Return the complete contiguous allocation described by native per-page regions."""
-        regions = self.regions()
+        host = self.host
+        cached = self._region
+        if cached is not None and cached[0]() is host:
+            return cached[1]
+        regions = tuple(host.regions())
         if len(regions) != self.capacity_pages:
             raise RuntimeError("native page pool did not expose every allocated page")
         base, first_size = regions[0]
@@ -222,7 +228,9 @@ class PageStaging:
         for page, (address, size) in enumerate(regions):
             if size != self.page_bytes or address != base + page * self.page_bytes:
                 raise RuntimeError("native page pool pages are not one adjacent allocation")
-        return base, self.capacity_pages * self.page_bytes
+        region = (base, self.capacity_pages * self.page_bytes)
+        self._region = (ref(host), region)
+        return region
 
     def copy_pages(
         self,

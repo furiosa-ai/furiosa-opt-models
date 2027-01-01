@@ -346,6 +346,60 @@ def test_page_staging_rebinds_cache_without_replacing_registered_host_pool(monke
     assert pages.copies is not original_copies
 
 
+def test_page_staging_caches_region_validation_per_host_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from furiosa_opt_models.serving import staging
+
+    class Layout:
+        fingerprint = "same-pages"
+        buffer_bytes = 16
+        layer_ranges = (((0, 16),),)
+
+        @staticmethod
+        def of(_caches, _chips):
+            return Layout()
+
+        @staticmethod
+        def from_specs(_specs, _counts, _chips):
+            return Layout()
+
+    class HostPool:
+        buffer_bytes = 16
+
+        def __init__(self, base: int) -> None:
+            self.base = base
+            self.region_calls = 0
+
+        def __len__(self) -> int:
+            return 2
+
+        def regions(self) -> tuple[tuple[int, int], ...]:
+            self.region_calls += 1
+            return ((self.base, 16), (self.base + 16, 16))
+
+    class Copies:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+    first_host = HostPool(0x1000)
+    monkeypatch.setattr(staging, "PageLayout", Layout)
+    monkeypatch.setattr(staging, "PagePool", lambda *_args: first_host)
+    monkeypatch.setattr(staging, "PageCopies", Copies)
+    cache = SimpleNamespace(spec=SimpleNamespace(layers=[0]), count=4)
+    device = SimpleNamespace(placement=SimpleNamespace(chips=(0,)))
+    pages = staging.PageStaging([cache], device, 2)
+
+    assert pages.region() == (0x1000, 32)
+    assert pages.region() == (0x1000, 32)
+    assert first_host.region_calls == 1
+
+    replacement_host = HostPool(0x2000)
+    pages.host = replacement_host
+    assert pages.region() == (0x2000, 32)
+    assert replacement_host.region_calls == 1
+
+
 @pytest.mark.parametrize("operation", ["copy_in", "copy_out"])
 def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypatch, operation):
     calls = []
