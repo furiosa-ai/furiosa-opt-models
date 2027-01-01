@@ -6,10 +6,12 @@ in framework memory; the engine runs stateless device-tensor stages with no call
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import cast, final
 
 import torch
 from torch import nn
+from torch.utils.dlpack import from_dlpack
 from typing_extensions import override
 from vllm_omni.diffusion.cache.teacache.config import TeaCacheConfig
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
@@ -81,7 +83,7 @@ class Hook(TeaCacheHook):
         if not isinstance(module, Transformer):
             raise TypeError("engine TeaCache requires a Transformer")
         denoiser, device = module.denoiser, module.npu
-        step = Step.parse(**kwargs)
+        step = cast("Callable[..., Step]", Step.parse)(**kwargs)
         metadata = module.conditioning(step)
 
         self.state_manager.set_context(_CONTEXT)
@@ -89,13 +91,13 @@ class Hook(TeaCacheHook):
         hidden, time = denoiser.embed().forward(device, step.to_engine(device), metadata)
         first, *rest = denoiser.blocks()
         hidden = first.forward(device, hidden, time, metadata)
-        probe = torch.from_dlpack(hidden.to_host(device)).clone()
+        probe = from_dlpack(hidden.to_host(device)).clone()
         if self._should_compute_full_transformer(state, probe) or self._residual is None:
             # Without an anchor, a failure below makes the next step compute in full.
             state.previous_modulated_input = self._residual = None
             for layer in rest:
                 hidden = layer.forward(device, hidden, time, metadata)
-            residual = torch.from_dlpack(hidden.to_host(device)) - probe
+            residual = from_dlpack(hidden.to_host(device)) - probe
         else:
             residual = self._residual
             reused = engine.Tensor.from_dlpack((probe + residual).contiguous())

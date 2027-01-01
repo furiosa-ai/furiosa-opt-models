@@ -1,4 +1,5 @@
-"""The caches of a decoder as vLLM pages them: the spec vLLM keeps of each layer, the memory the
+# pyright: reportImportCycles=false
+"""The caches of a decoder as vLLM pages them: the config vLLM keeps of each layer, the memory the
 caches may take and the blocks that fit it, and the recurrent state layout of a hybrid
 checkpoint."""
 
@@ -18,7 +19,8 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     SupportsMambaPrefixCaching,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import furiosa_opt_models as engine
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from furiosa_opt_vllm.decoder.model import Decoder
 
@@ -39,17 +41,19 @@ LAYOUTS: Final = tuple(
 )
 
 
-def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
-    """vLLM's spec of each layer `decoder` caches, whose blocks take the bytes the engine pages."""
+def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheLayerConfig]:
+    """vLLM's config of each layer `decoder` caches, whose blocks take the bytes the engine
+    pages."""
     model, limits = config.model_config, decoder.model.spec
     dtype: torch.dtype = getattr(torch, limits.kv_cache)
-    specs: dict[str, KVCacheSpec] = {}
+    manager = ManagerConfig(FullAttentionManager, FullAttentionManager.Params())
+    configs: dict[str, KVCacheLayerConfig] = {}
     for cache in limits.cache:
         match cache:
             case engine.decoder.cache.Spec.Paged(
                 layers, block_size, page, engine.decoder.cache.Window.Full()
             ):
-                spec = FullAttentionSpec(
+                spec = AttentionSpec(
                     block_size=block_size,
                     num_kv_heads=model.get_num_kv_heads(config.parallel_config),
                     head_size=model.get_head_size(),
@@ -59,15 +63,16 @@ def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
                 raise NotImplementedError("the plugin pages only full-history attention caches")
         if spec.page_size_bytes != page:
             raise ValueError(f"the engine pages {page} bytes a block, vLLM {spec.page_size_bytes}")
-        specs |= {f"layers.{index}": spec for index in layers}
-    return specs
+        layer = KVCacheLayerConfig(manager_config=manager, spec=spec)
+        configs |= {f"layers.{index}": layer for index in layers}
+    return configs
 
 
 def allocate(
     config: VllmConfig, decoder: Decoder, assigned: KVCacheConfig
 ) -> list[engine.decoder.Cache]:
-    """The caches of `decoder` in the blocks vLLM `assigned`, once its groups hold the specs
-    `describe` gave it."""
+    """The caches of `decoder` in the blocks vLLM `assigned`, once its groups hold the
+    configs `describe` gave it."""
     expected, caches = describe(config, decoder), decoder.model.spec.cache
     groups = assigned.kv_cache_groups
     # A request names its blocks cache by cache, as vLLM's block tables list its groups.
@@ -77,11 +82,13 @@ def allocate(
         raise ValueError("vLLM's cache groups differ from the loaded model's")
     if assigned.num_blocks <= 0:
         raise ValueError("the scheduler must allocate at least one cache block")
-    for group in groups:
-        spec = group.kv_cache_spec
-        layers = spec.kv_cache_specs if isinstance(spec, UniformTypeKVCacheSpecs) else {}
-        if any(layers.get(name, spec) != expected[name] for name in group.layer_names):
-            raise ValueError("vLLM's cache spec differs from the loaded model's")
+    if any(
+        group.kv_cache_specs[name] != expected[name].spec
+        or group.manager_config != expected[name].manager_config
+        for group in groups
+        for name in group.layer_names
+    ):
+        raise ValueError("vLLM's cache spec differs from the loaded model's")
     return [engine.decoder.Cache(cache, decoder.device, assigned.num_blocks) for cache in caches]
 
 
@@ -143,6 +150,7 @@ class Hybrid(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCachin
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, torch.dtype]:
+        del vllm_config
         # The platform pinned both cache dtypes to float32 at startup.
         return torch.float32, torch.float32
 

@@ -13,12 +13,15 @@ encoder cache connector, which another instance's language model reads.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, NoReturn, cast, final
+from dataclasses import replace
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast, final
 
 import torch
+from torch.utils.dlpack import from_dlpack
+from vllm.distributed.ec_transfer import has_ec_transfer
 from vllm.platforms import current_platform
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
-from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
+from vllm.v1.worker.cpu.ec_connector import NO_OP_EC_CONNECTOR, ActiveECConnector, ECConnector
 from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 import furiosa_opt_models as engine
@@ -29,23 +32,55 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.outputs import ModelRunnerOutput
+
+
+# The encoder that embeds each processor field holding an item's patches or frames.
+FIELDS: Final[Mapping[str, Literal["vision", "audio"]]] = {
+    "pixel_values": "vision",
+    "pixel_values_videos": "vision",
+    "input_features_padded": "audio",
+}
 
 
 @final
 class Encoder:
-    """The runner of an encoder-only instance, which holds no cache and samples nothing."""
+    """The runner of an encoder-only instance, which holds no cache and samples nothing. It is the
+    model vLLM asks for the width of its rows, too."""
+
+    # Where vLLM makes the processor inputs it asks the width of.
+    device: ClassVar[torch.device] = torch.device("cpu")
 
     def __init__(self, config: VllmConfig) -> None:
         self.vllm_config = config
-        self.device: engine.Device | None = None
+        # The device the encoders lie on, once loaded.
+        self.npu: engine.Device | None = None
         self.vision: engine.Vision[engine.device.Dram] | None = None
         self.audio: engine.Audio[engine.device.Dram] | None = None
         # Host rows by hash are both the processed-hash set and the connector's source.
         self.transfers: dict[str, torch.Tensor] = {}
+        # Saves the rows a step adds to `transfers`.
+        self.connector: ECConnector = NO_OP_EC_CONNECTOR
         # req_id -> its media items, which vLLM schedules by index.
         self.features: dict[str, Sequence[MultiModalFeatureSpec]] = {}
+
+    @property
+    def supports_mm_inputs(self) -> bool:
+        """Whether vLLM may ask the loaded encoders for the width of their rows."""
+        return self.npu is not None
+
+    def get_model(self) -> Encoder:
+        return self
+
+    def embed_multimodal(self, **inputs: object) -> list[torch.Tensor]:
+        """Rows without data for a dummy item's processor `inputs`, from which vLLM reads the
+        encoder's output width; the engine states it, so the device runs nothing."""
+        towers = {"vision": self.vision, "audio": self.audio}
+        for name, tower in FIELDS.items():
+            if name in inputs and (encoder := towers[tower]) is not None:
+                return [torch.empty((1, encoder.spec.output), dtype=torch.bfloat16, device="meta")]
+        raise NotImplementedError(f"the media encoder embeds no inputs named {sorted(inputs)}")
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if load_dummy_weights:
@@ -57,13 +92,15 @@ class Encoder:
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
         # Together, so that a failed load keeps no encoder on the device.
-        self.vision, self.audio, self.device = (
+        self.vision, self.audio, self.npu = (
             None if vision is None else vision.to_device(device),
             None if audio is None else audio.to_device(device),
             device,
         )
+        if has_ec_transfer():
+            self.connector = ActiveECConnector(config, self.transfers)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return {}
 
     def available_memory(self) -> int:
@@ -74,25 +111,23 @@ class Encoder:
             raise ValueError("the encoder has no persistent cache")
 
     def execute_model(self, scheduler: SchedulerOutput) -> ModelRunnerOutput:
-        """Embed the scheduled items and save each through the connector, then return vLLM's output
-        of a step that samples nothing, which finishes a request once embedded."""
-        if self.device is None:
+        """Embed the scheduled items and save their rows through the connector, then return vLLM's
+        output of a step that samples nothing, which finishes a request once embedded."""
+        if self.npu is None:
             raise RuntimeError("load_model must precede execution")
         for req_id in scheduler.finished_req_ids:
             _ = self.features.pop(req_id, None)
         self.features |= {new.req_id: new.mm_features for new in scheduler.scheduled_new_reqs}
         for identifier in scheduler.free_encoder_mm_hashes:
             _ = self.transfers.pop(identifier, None)
-        with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
-            scheduler, encoder_cache=self.transfers
-        ):
-            # vLLM 0.31's _try_schedule_encoder_inputs omits cached and duplicate hashes, and its
-            # _batch_mm_inputs_from_scheduler skips data-less specs, which this path mirrors.
+        with self.connector.maybe_get_output(scheduler) as transferred:
+            # As vLLM's encoder runner does, an item without data or with kept rows is skipped.
             scheduled = [
                 feature
                 for req_id, indices in scheduler.scheduled_encoder_inputs.items()
                 for index in indices
                 if (feature := self.features[req_id][index]).data is not None
+                and feature.identifier not in self.transfers
             ]
             audio = [feature for feature in scheduled if feature.modality == "audio"]
             vision = [feature for feature in scheduled if feature.modality in ("image", "video")]
@@ -104,16 +139,14 @@ class Encoder:
             for items, embed in ((vision, self.embed_vision), (audio, self.embed_audio)):
                 if not items:
                     continue
-                host_rows = self.download(embed(items, self.device), items, self.device)
+                host_rows = self.download(embed(items, self.npu), items, self.npu)
                 # vLLM's helper requires torch tensors, so run it after the required host transfer.
                 sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
                 # The upstream check above establishes one 2D output per feature.
                 for feature, rows in zip(items, host_rows, strict=True):
                     self.transfers[feature.identifier] = rows
-                    ECConnectorModelRunnerMixin.maybe_save_ec_to_connector(
-                        self.transfers, feature.identifier
-                    )
-            return make_empty_encoder_model_runner_output(scheduler)
+        output = make_empty_encoder_model_runner_output(scheduler)
+        return output if transferred is None else replace(output, ec_connector_output=transferred)
 
     def embed_vision(
         self, features: Sequence[MultiModalFeatureSpec], device: engine.Device
@@ -177,7 +210,12 @@ class Encoder:
         for transfer in transfers:
             transfer.wait()
         # PyTorch shares each host tensor's memory while the encoder cache connector consumes it.
-        return [torch.from_dlpack(host) for host in hosts]
+        return [from_dlpack(host) for host in hosts]
+
+    def reset(self) -> None:
+        """Forget the rows kept for the connector, and what it knows of them."""
+        self.transfers.clear()
+        self.connector.reset()
 
     def sample_tokens(self, _grammar: GrammarOutput | None) -> NoReturn:
         raise RuntimeError("an encoder-only step samples nothing")

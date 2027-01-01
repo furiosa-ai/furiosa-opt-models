@@ -19,11 +19,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenize
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder.causal import Causal
-from furiosa_opt_vllm.decoder.inputs import State
+from furiosa_opt_vllm.decoder.inputs import CachedRequestState, InputBatch, State
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
@@ -61,7 +59,6 @@ def config() -> VllmConfig:
             "model": DRAFT,
             "revision": INVENTORY.revisions[DRAFT],
             "num_speculative_tokens": 4,
-            "parallel_drafting": True,
         },
     ).create_engine_config()
 
@@ -114,22 +111,8 @@ def _propose_parallel_drafts(
     _ = gc.collect()
     target = Decoder.load(config)
     assert target.model.spec.architecture == "Qwen3ForCausalLM"
-    (cache,) = target.model.spec.cache
-    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
-    block = cache.block_size
     # The requests and batch of a runner, which a proposal reads and its sampled tokens extend.
-    state = State(
-        InputBatch(
-            max_num_reqs=2,
-            max_model_len=2048,
-            max_num_batched_tokens=32,
-            device=torch.device("cpu"),
-            vocab_size=VOCABULARY,
-            block_sizes=[block],
-            kernel_block_sizes=[block],
-            max_num_blocks_per_req=[128],
-        )
-    )
+    state = State(InputBatch(max_num_reqs=2, max_model_len=2048, vocab_size=VOCABULARY))
     drafter = Drafter.load(draft, target, config.model_config)
     assert drafter.decoder.placed is not None
     drafter.allocate(256, state.requests)
@@ -152,7 +135,6 @@ def _propose_parallel_drafts(
             prompt_token_ids=prompt,
             mm_features=[],
             sampling_params=SamplingParams(temperature=0),
-            generator=None,
             block_ids=(tables[req_id],),
             num_computed_tokens=0,
             output_token_ids=[],
@@ -223,7 +205,6 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
                 "model": DRAFT,
                 "revision": INVENTORY.revisions[DRAFT],
                 "num_speculative_tokens": 4,
-                "parallel_drafting": True,
             },
         )
         try:
@@ -297,7 +278,6 @@ def llm(request: pytest.FixtureRequest, _baseline: list[list[int]]) -> Generator
                 "model": DRAFT,
                 "revision": INVENTORY.revisions[DRAFT],
                 "num_speculative_tokens": request.param,
-                "parallel_drafting": True,
             },
         ) as llm:
             yield llm

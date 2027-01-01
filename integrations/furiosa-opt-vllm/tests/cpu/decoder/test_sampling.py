@@ -1,29 +1,27 @@
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal, assert_never
+from typing import Literal, assert_never, cast
 
 import numpy as np
 import pytest
 import torch
 from support.batches import admitted, batch, scheduled
 from vllm import SamplingParams
+from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
-from vllm.v1.sample.ops.topk_topp_sampler import random_sample
-from vllm.v1.sample.rejection_sampler import RejectionSampler
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 from vllm.v1.watermarking import create_watermarker
-from vllm.v1.watermarking.watermarker import RandomSampler
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
+from vllm.v1.worker.cpu.gumbel import gumbel_sample
+from vllm.v1.worker.cpu.sampler import CPURandomSampler
 
 from furiosa_opt_vllm.decoder.config.request import greedy
+from furiosa_opt_vllm.decoder.inputs import CachedRequestState
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
+from furiosa_opt_vllm.decoder.speculative.drafter import NgramProposer, SuffixDecodingProposer
 
 
 @pytest.mark.parametrize(
@@ -37,7 +35,10 @@ from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
         (SamplingParams(temperature=0, allowed_token_ids=[1, 2]), False),
         (SamplingParams(temperature=0, logit_bias={1: 1}), False),
         (SamplingParams(temperature=0, trace_decode_token_ids=[1]), False),
-        (SamplingParams(temperature=0, prompt_logprob_token_ids=[1]), False),
+        (
+            SamplingParams(temperature=0, prompt_logprob_token_ids=np.array([[1]], dtype=np.int32)),
+            False,
+        ),
     ],
 )
 def test_requires_unmodified(params: SamplingParams, expected: bool) -> None:
@@ -54,7 +55,7 @@ def certain(tokens: Sequence[int]) -> torch.Tensor:
 
 @pytest.fixture
 def speculation(served: Path) -> Speculation:
-    """vLLM's rejection sampler, beside an ngram proposer that these tests leave idle."""
+    """The host's rejection, beside an ngram proposer that these tests leave idle."""
     config = EngineArgs(
         model=str(served),
         dtype="bfloat16",
@@ -62,7 +63,7 @@ def speculation(served: Path) -> Speculation:
         max_model_len=16,
         speculative_config={"method": "ngram", "num_speculative_tokens": 2},
     ).create_engine_config()
-    return Speculation(RejectionSampler(Sampler()), NgramProposer(config))
+    return Speculation(NgramProposer(config))
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -113,13 +114,11 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
         config.watermark_config = WatermarkConfig(
             key=7, algorithm="dual_key_gumbel", alpha=0.4419158997424826
         )
-    params = SamplingParams(temperature=1, seed=0 if variant == "plain" else 1)
+    seed = 0 if variant == "plain" else 1
+    params = SamplingParams(temperature=1, seed=seed)
     requests = [admitted("a", [1], params, generated=[0])]
-    selection = (
-        Speculation.over(NgramProposer(config), config)
-        if variant == "rejection"
-        else Sampling.parse(config)
-    )
+    drafted = batch(requests, {}, config=config)
+    selection = Speculation(NgramProposer(config)) if variant == "rejection" else Sampling()
     logits = (
         torch.empty(8, dtype=torch.float64)
         .exponential_(generator=torch.Generator().manual_seed(0))
@@ -128,20 +127,18 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
     )
     if variant == "dual-key":
         logits = torch.arange(8, dtype=torch.float32)[None] / 8
-    generator = torch.Generator().manual_seed(params.seed)
-    reference = random_sample(logits.softmax(-1), {0: generator}, True)
+    idx = torch.tensor([0], dtype=torch.int64)
+    temp = torch.ones(1, dtype=torch.float32)
+    seeds = torch.tensor([seed], dtype=torch.int64)
+    pos = torch.tensor([1], dtype=torch.int64)
+    reference = gumbel_sample(logits, idx, temp, seeds, pos, False, False, use_fp64=True)
     if config.watermark_config is not None:
-
-        class Reference(RandomSampler):
-            def __call__(self, logits: torch.Tensor) -> torch.Tensor:
-                return random_sample(logits.softmax(-1), {0: generator}, True)
-
         reference = (
             create_watermarker(config.watermark_config)
             .sample(
                 logits,
                 torch.tensor([[-1, -1, -1, 0]]),
-                Reference(torch.tensor([0]), torch.ones(1), torch.zeros(1), torch.zeros(1), True),
+                CPURandomSampler(idx, temp, seeds, pos, use_fp64=True),
             )
             .token_ids
         )
@@ -160,25 +157,20 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
                     -math.inf,
                 ]
             ).repeat(2, 1)
-            drafted = batch(requests, {"a": [7]})
-            reference = (
-                RejectionSampler(Sampler(use_fp64_gumbel=True))
-                .forward(
-                    SpecDecodeMetadata.make_dummy([[7]], torch.device("cpu")),
-                    None,
-                    logits.clone(),
-                    batch([admitted("a", [1], params)], {"a": [7]}).sampling_metadata,
-                )
-                .sampled_token_ids
+            drafted = batch(requests, {"a": [7]}, config=config)
+            reference = gumbel_sample(
+                logits[:1], idx, temp, seeds, pos, False, False, use_fp64=True
             )
-            assert reference[0, 0] != 7 and reference[0, 1] == -1
-            reference = reference[:, 0]
+            assert int(reference[0]) != 7
             tokens, _ = selection.sample(logits.clone(), [2], drafted)
         case Sampling():
-            tokens, _, _ = selection.sample(logits.clone(), scheduled(requests), {0})
-        case unreachable:
-            assert_never(unreachable)
-    assert tokens == reference[:, None].tolist(), (tokens, reference.tolist())
+            tokens, _, _ = selection.sample(logits.clone(), drafted)
+        case _:
+            assert_never(selection)
+    assert tokens == cast("list[list[int]]", reference[:, None].tolist()), (
+        tokens,
+        reference.tolist(),
+    )
 
 
 def test_tokens_match_logits() -> None:
@@ -194,19 +186,30 @@ def test_tokens_match_logits() -> None:
     ]
 
 
-def drawn_by(
-    checkpoint: Path, requests: Sequence[CachedRequestState], mode: LogprobsMode, masks: bool
-) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
-    """What a step that scores only its first request draws, with optional V2 sampling masks."""
-    config = EngineArgs(
+def configured(
+    checkpoint: Path,
+    *,
+    mode: LogprobsMode = "raw_logprobs",
+    masks: bool = False,
+    trace: bool = False,
+) -> VllmConfig:
+    """vLLM's configuration of the checkpoint in `checkpoint` under the sampling options."""
+    return EngineArgs(
         model=str(checkpoint),
         dtype="bfloat16",
         skip_tokenizer_init=True,
         logprobs_mode=mode,
         return_sampling_mask=masks,
+        enable_trace_replay=trace,
     ).create_engine_config()
-    scores = {requests[0].req_id: torch.arange(8, dtype=torch.float32)}
-    return Sampling.parse(config).draw(scores, scheduled(requests))
+
+
+def drawn_by(
+    config: VllmConfig, requests: Sequence[CachedRequestState], *, scored: int | None = None
+) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
+    """What a step draws whose first `scored` requests, or all, have scores rising by token ID."""
+    values = {request.req_id: torch.arange(8.0) for request in requests[:scored]}
+    return Sampling().draw(values, batch(requests, config=config))
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -215,7 +218,7 @@ def test_scores_trace(served: Path) -> None:
     params = SamplingParams(temperature=0, logprobs=1, trace_decode_token_ids=[5, 6])
     traced = admitted("traced", [1], params, generated=[5])
 
-    drawn, logprobs, _ = drawn_by(served, [traced], "raw_logprobs", masks=False)
+    drawn, logprobs, _ = drawn_by(configured(served, trace=True), [traced])
 
     assert logprobs is not None
     distribution = torch.arange(8, dtype=torch.float32).log_softmax(0)
@@ -226,12 +229,88 @@ def test_scores_trace(served: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_reports_support(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reports_support(served: Path) -> None:
     """Sampling masks report top-k support for sampled requests and nothing for idle requests."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     params = SamplingParams(temperature=1, top_k=3, seed=1)
     drawing, waiting = admitted("drawing", [1], params), admitted("waiting", [1], params)
+    config = configured(served, mode="processed_logprobs", masks=True)
 
-    _, _, masks = drawn_by(served, [drawing, waiting], "processed_logprobs", masks=True)
+    drawn, _, masks = drawn_by(config, [drawing, waiting], scored=1)
 
+    assert drawn.keys() == {"drawing"}
     assert masks is not None and masks.to_nested_list() == [[5, 6, 7], []]
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_greedy_ignores_top_k(served: Path) -> None:
+    """A greedy request keeps its full support and scores, alone or beside a sampled one."""
+    config = configured(served, mode="processed_logprobs", masks=True)
+    greedy = admitted("greedy", [1], SamplingParams(temperature=0, top_k=2, logprobs=0))
+    sampled = admitted("sampled", [1], SamplingParams(temperature=1, top_k=2, seed=1))
+    every = list(range(8))
+    for requests, supports in (([greedy], [every]), ([greedy, sampled], [every, [6, 7]])):
+        _, logprobs, masks = drawn_by(config, requests)
+        assert masks is not None and masks.to_nested_list() == supports
+        assert logprobs is not None
+        best = torch.arange(8.0).log_softmax(0)[7]
+        assert logprobs.logprobs[0][0] == pytest.approx(float(best))
+
+
+def looked_up(checkpoint: Path, settings: Mapping[str, object]) -> VllmConfig:
+    """vLLM's configuration that drafts 3 tokens with the speculative `settings`."""
+    return EngineArgs(
+        model=str(checkpoint),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        speculative_config={"num_speculative_tokens": 3, **settings},
+    ).create_engine_config()
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("history", "drafts"),
+    [
+        ([1, 2, 3, 4, 5, 1, 2, 3], [4, 5, 1]),
+        ([7] * 8, [7, 7, 7]),
+        ([1, 2, 3, 3, 3, 1, 2, 4, 4, 4, 1, 2], [4, 4, 4]),
+        ([7] * 3, [7]),
+    ],
+    ids=["longest", "repeated", "latest", "short"],
+)
+def test_proposes_ngram(history: list[int], drafts: list[int], served: Path) -> None:
+    """The longest matched suffix drafts what followed its latest occurrence that fills the count,
+    or else the longest continuation."""
+    settings = {"method": "ngram", "prompt_lookup_min": 2, "prompt_lookup_max": 4}
+    params = SamplingParams(temperature=0)
+    request = admitted("a", history[:-1], params, generated=history[-1:])
+    proposer = NgramProposer(looked_up(served, settings))
+    assert proposer.propose(3, batch([request]), [history[-1:]]) == [drafts]
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_proposes_suffix_until_retired(served: Path) -> None:
+    """The suffix tree keeps a request it skips a step, and what a retired one generated."""
+    params = SamplingParams(temperature=0)
+    proposer = SuffixDecodingProposer(looked_up(served, {"method": "suffix"}))
+    first = admitted("first", [10, 20, 30, 40, 50, 10, 20], params, generated=[30])
+    assert proposer.propose(2, batch([first]), [[30]]) == [[40, 50]]
+    first.output_token_ids.extend([40, 50, 60, 70])
+    _ = proposer.propose(3, batch([first]), [[40, 50, 60, 70]])
+    second = admitted("second", [99, 30], params, generated=[40])
+    _ = proposer.propose(3, batch([second]), [[40]])
+    assert "first" in proposer.cache.active_requests
+    proposer.retire("first")
+    assert "first" not in proposer.cache.active_requests
+    assert proposer.propose(3, batch([second]), [[40]]) == [[50, 60]]
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    "params", [SamplingParams(temperature=0), SamplingParams(temperature=0.7, seed=42)]
+)
+def test_rejection_keeps_global_stream(speculation: Speculation, params: SamplingParams) -> None:
+    """Greedy and seeded rejection leave PyTorch's own random stream where it was."""
+    before = torch.get_rng_state()
+    drafted = batch([admitted("a", [1, 2], params)], {"a": [1, 7]})
+    _ = speculation.sample(certain([1, 2, 3]), [3], drafted)
+    assert torch.equal(torch.get_rng_state(), before)

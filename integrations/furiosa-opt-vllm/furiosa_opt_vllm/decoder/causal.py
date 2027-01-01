@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 @final
 class Causal(Runner):
-    """Generate with the device argmax, whose tokens a draft model or vLLM's proposers extend."""
+    """Generate with the device argmax, whose tokens a proposer or a draft model extends."""
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__(vllm_config)
@@ -113,6 +113,10 @@ class Collected(AsyncModelRunnerOutput):
     # The KV connector's report of the step's transfers.
     transferred: KVConnectorOutput | None
     output: ModelRunnerOutput | None = field(default=None, init=False)
+
+    @override
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.transferred
 
     @override
     def get_output(self) -> ModelRunnerOutput:

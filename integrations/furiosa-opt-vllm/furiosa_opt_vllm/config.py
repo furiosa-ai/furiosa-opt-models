@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import entry_points
-from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Generic, Self, TypeVar
+from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Generic, Self, TypeVar, cast
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -172,7 +172,6 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         "prefix_match_unit",
         lambda c: (
             c.cache_config.prefix_match_unit is None
-            or c.cache_config.mamba_cache_mode != "align"
             or not (c.model_config and c.model_config.is_hybrid)
         ),
         "copies no cache blocks, so hybrid prefix caching takes no --prefix-match-unit",
@@ -181,9 +180,10 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         "enable_prefix_caching",
         lambda c: (
             not (c.model_config and c.cache_config.enable_prefix_caching)
-            or (c.model_config.hf_text_config.to_dict().get("quantization_config") or {}).get(
-                "format"
-            )
+            or cast(
+                "dict[str, object]",
+                c.model_config.hf_text_config.to_dict().get("quantization_config") or {},
+            ).get("format")
             != PER_TOKEN
         ),
         f"requires --no-enable-prefix-caching for a {PER_TOKEN} checkpoint",

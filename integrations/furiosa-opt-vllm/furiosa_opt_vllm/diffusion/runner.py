@@ -1,3 +1,4 @@
+# pyright: reportImportCycles=false
 """Compose a framework pipeline whose architecture modules compute through engine components."""
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from contextlib import AbstractContextManager, ExitStack
 from copy import copy
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, TypeAlias, final
+from typing import TYPE_CHECKING, Final, TypeAlias, cast, final
 from unittest.mock import patch
 
 import safetensors
@@ -18,6 +19,7 @@ import safetensors.torch
 import torch
 from safetensors.torch import load_file
 from torch import nn
+from torch.utils.dlpack import from_dlpack
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from typing_extensions import override
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -50,12 +52,18 @@ class Runner(DiffusionModelRunner):
         memory_pool_context_fn: Callable[..., AbstractContextManager[object]] | None = None,
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
+        initialize_lora: Callable[[], None] | None = None,
     ) -> None:
         if load_format != "default" or custom_pipeline_name is not None:
             raise ValueError(
                 "a pipeline loads through the engine, without a load format or custom pipeline"
             )
-        super().load_model(memory_pool_context_fn, "custom_pipeline", f"{__name__}.build")
+        super().load_model(
+            memory_pool_context_fn,
+            "custom_pipeline",
+            f"{__name__}.build",
+            initialize_lora=initialize_lora,
+        )
         if self.od_config.cache_backend == "tea_cache":
             from furiosa_opt_vllm.diffusion.teacache import adopt
 
@@ -177,7 +185,7 @@ class Adapter(nn.Module):
         """The component's one output of `operand`, back on the host."""
         assert not isinstance(self.component, engine.diffusion.Denoiser)
         values = engine.Tensor.from_dlpack(operand).to_device(self.npu)
-        return torch.from_dlpack(self.component.forward(self.npu, values).to_host(self.npu))
+        return from_dlpack(self.component.forward(self.npu, values).to_host(self.npu))
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -204,7 +212,7 @@ class Transformer(Adapter):
 
     @override
     def forward(self, **call: object) -> tuple[torch.Tensor, torch.Tensor]:
-        step = Step.parse(**call)
+        step = cast("Callable[..., Step]", Step.parse)(**call)
         output = self.denoiser.forward(self.npu, step.to_engine(self.npu), self.conditioning(step))
         return self.velocities(output, step)
 
@@ -229,8 +237,8 @@ class Transformer(Adapter):
         self, output: engine.diffusion.Output, step: Step
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert output.audio is not None, "an audio and video step returns both velocities"
-        video = torch.from_dlpack(output.video.to_host(self.npu))[step.selected]
-        audio = torch.from_dlpack(output.audio.to_host(self.npu))
+        video = from_dlpack(output.video.to_host(self.npu))[step.selected]
+        audio = from_dlpack(output.audio.to_host(self.npu))
         return torch.where(step.video_mask[:, None], video, 0.0), torch.where(
             step.audio_mask[:, None], audio, 0.0
         )
@@ -282,7 +290,8 @@ class ChunkedVideoVae(Adapter):
         self, z: torch.Tensor, *, on_chunk: Callable[[torch.Tensor], None]
     ) -> None:
         # The wrapper reaches the inner engine adapter; views chunk its frames without a copy.
-        frames: torch.Tensor = self.skeleton.decode_latent(z)
+        inner = cast("nn.Module", self.skeleton)
+        frames = cast("Callable[[torch.Tensor], torch.Tensor]", inner.decode_latent)(z)
         if frames.numel():
             for chunk in frames.split(CHUNK_FRAMES, dim=2):
                 on_chunk(chunk)

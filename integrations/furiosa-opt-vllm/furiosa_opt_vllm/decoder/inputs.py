@@ -1,32 +1,44 @@
+# pyright: reportImportCycles=false
 """What a step of the decoder takes from vLLM: the scheduled requests as the host knows them, and
 the token operands and calls the engine runs them in.
 
 - `Step` runs a scheduled step in one engine call, letting the engine partition its launches. A
   step's rows take their tokens from one operand on the device, except that a decoding run's last
   row may take the `Token` an uncollected call selects there.
-- `State` holds vLLM's batch, and what each request has generated, drawn and asked to score.
+- `State` holds vLLM's batch, and what each request has generated and asked to score.
+- `InputBatch` gives each live request a slot of the state vLLM's CPU sampler reads, and lists the
+  slots of those a step schedules.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, TypeVar, assert_never
+from functools import partial
+from typing import TYPE_CHECKING, Final, TypeVar, assert_never, final
 
 import numpy as np
 import torch
+from typing_extensions import override
+from vllm.config import VllmConfig
 from vllm.v1.outputs import LogprobsTensors, ModelRunnerOutput
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+from vllm.v1.pool.metadata import PoolingStates
+from vllm.v1.watermarking import create_watermarker
+from vllm.v1.worker.cpu.logprob import compute_token_logprobs, compute_topk_scores
+from vllm.v1.worker.cpu.sampler import CPUSampler, CPUWatermarkSampler
+from vllm.v1.worker.cpu.states import CPURequestState
 
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
-    from vllm.config import VllmConfig
+    from numpy.typing import NDArray
     from vllm.config.model import LogprobsMode
+    from vllm.lora.request import LoRARequest
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
+    from vllm.pooling_params import PoolingParams
+    from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from furiosa_opt_vllm.decoder.model import Decoder
 
@@ -114,28 +126,19 @@ class State:
     requests: dict[str, CachedRequestState] = field(default_factory=dict)
     # The logprobs of fixed token IDs a request asks for at its prompt rows.
     prompt_scores: dict[str, TokenScores] = field(default_factory=dict)
-    # A seeded request's generator state before the draw at each output position.
-    draws: dict[str, dict[int, torch.Tensor]] = field(default_factory=dict)
     # The uncollected call output that selects a request's next token.
     selecting: dict[str, Token] = field(default_factory=dict)
 
     @classmethod
-    def allocate(cls, config: VllmConfig, assigned: KVCacheConfig) -> State:
-        """No requests, in a batch sized for `config` over the cache groups vLLM `assigned`."""
-        model, scheduler = config.model_config, config.scheduler_config
-        blocks = [group.kv_cache_spec.block_size for group in assigned.kv_cache_groups]
+    def allocate(cls, config: VllmConfig) -> State:
+        """No requests, in a batch sized for `config`."""
+        model = config.model_config
         batch = InputBatch(
-            max_num_reqs=scheduler.max_num_seqs,
+            max_num_reqs=config.scheduler_config.max_num_seqs,
             max_model_len=model.max_model_len,
-            max_num_batched_tokens=scheduler.max_num_batched_tokens,
-            device=torch.device("cpu"),
             vocab_size=model.get_vocab_size(),
-            block_sizes=blocks,
-            kernel_block_sizes=blocks,
-            max_num_blocks_per_req=[-(-model.max_model_len // block) for block in blocks],
+            vllm_config=config,
             is_pooling_model=model.runner_type == "pooling",
-            reasoning_config=config.reasoning_config,
-            num_spec_tokens=config.num_speculative_tokens,
         )
         return cls(batch)
 
@@ -144,30 +147,23 @@ class State:
         ended or whose tokens or blocks changed owner, which caches keyed by request ID forget."""
         if scheduler.kv_cache_block_copies:
             raise RuntimeError("startup refuses every configuration that copies cache blocks")
-        cached, scheduled = scheduler.scheduled_cached_reqs, scheduler.num_scheduled_tokens
-        resent = self.resent(scheduler)
-        for req_id in scheduler.finished_req_ids:
-            for state in (self.draws, self.requests, self.selecting):
-                _ = state.pop(req_id, None)
+        ended = scheduler.finished_req_ids | (scheduler.preempted_req_ids or set())
+        for req_id in ended:
+            _ = self.requests.pop(req_id, None)
+            _ = self.selecting.pop(req_id, None)
+        # A set orders strings by a per-process hash, and slots are taken in the order they free.
+        retired = ended | self.resent(scheduler)
+        for req_id in sorted(retired):
             _ = self.batch.remove_request(req_id)
-        for req_id in tuple(self.batch.req_id_to_index):
-            if req_id not in scheduled or req_id in resent:
-                _ = self.batch.remove_request(req_id)
-        retired = scheduler.finished_req_ids | resent
-        for req_id in retired:
             _ = self.prompt_scores.pop(req_id, None)
         for new in scheduler.scheduled_new_reqs:
             self._admit(new)
+        cached = scheduler.scheduled_cached_reqs
         for index, req_id in enumerate(cached.req_ids):
-            request, known = self.requests[req_id], cached.num_output_tokens[index]
-            self._confirm(request, known)
+            request = self.requests[req_id]
             request.num_computed_tokens = cached.num_computed_tokens[index]
-            del request.output_token_ids[known:]
-            if (blocks := cached.new_block_ids[index]) is None:
-                continue
-            if req_id in cached.resumed_req_ids:
-                request.block_ids = tuple(map(list, blocks))
-            else:
+            del request.output_token_ids[cached.num_output_tokens[index] :]
+            if (blocks := cached.new_block_ids[index]) is not None:
                 for existing, added in zip(request.block_ids, blocks, strict=True):
                     existing.extend(added)
         self._fill(scheduler)
@@ -175,14 +171,13 @@ class State:
 
     @staticmethod
     def resent(scheduler: SchedulerOutput) -> set[str]:
-        """The requests a step gives a new history or block table: Model Runner V2's scheduler sends
-        a resumed one as new, V1's names it."""
-        new = {request.req_id for request in scheduler.scheduled_new_reqs}
-        return new | scheduler.scheduled_cached_reqs.resumed_req_ids
+        """The requests a step gives a new history or block table: vLLM sends a resumed one as
+        new."""
+        return {request.req_id for request in scheduler.scheduled_new_reqs}
 
     def extend(self, request: CachedRequestState, tokens: Sequence[int]) -> None:
-        """Append `tokens` to `request`'s output and to its batch row, if it has one; the batch
-        copies earlier tokens when it admits a request."""
+        """Append `tokens` to `request`'s output and to its batch row; the batch copies earlier
+        tokens when it admits a request."""
         if (index := self.batch.req_id_to_index.get(request.req_id)) is not None:
             start = request.num_tokens
             self.batch.token_ids_cpu[index, start : start + len(tokens)] = tokens
@@ -205,7 +200,6 @@ class State:
                 token_scores[req_id] = scores.values
         return ModelRunnerOutput(
             req_ids=list(sampled),
-            req_id_to_index={req_id: index for index, req_id in enumerate(sampled)},
             sampled_token_ids=list(sampled.values()),
             prompt_logprobs_dict=prompt_logprobs,
             prompt_token_id_logprobs_dict=token_scores,
@@ -219,14 +213,15 @@ class State:
         # Prompt rows skip the sampler's processing, so a processed mode reports a raw one's scores.
         match mode:
             case "raw_logits" | "processed_logits":
-                values = scores.float()
+                logits = True
             case "raw_logprobs" | "processed_logprobs":
-                values = Sampler.compute_logprobs(scores)
+                logits = False
             case _:
                 assert_never(mode)
         if (prompt := request.in_progress_prompt_logprobs_cpu) is not None:
             target = torch.tensor([request.get_token_id(position + 1)], dtype=torch.long)
-            part = Sampler.gather_logprobs(values, prompt.logprobs.shape[1] - 1, target)
+            count = prompt.logprobs.shape[1] - 1
+            part = compute_topk_scores(scores, count, target, logits_mode=logits)
             for kept, row in (
                 (prompt.logprob_token_ids, part.logprob_token_ids),
                 (prompt.logprobs, part.logprobs),
@@ -234,29 +229,22 @@ class State:
             ):
                 _ = kept[position : position + 1].copy_(row)
         if (asked := self.prompt_scores.get(request.req_id)) is not None:
-            asked.record(position, values[0])
+            asked.record(position, scores, logits=logits)
 
     def _admit(self, new: NewRequestData) -> None:
-        """Take a request vLLM sends in full, keeping the random stream of one it resends."""
+        """Take a request vLLM sends in full, a new one or one it resends."""
         if new.mm_features:
             raise ValueError("media features require a multimodal model")
         if new.prompt_embeds is not None:
             raise ValueError("a decoder requires token IDs, not embedding rows")
-        # Only Model Runner V2's scheduler sends tokens past the prompt, those of a resumed request.
+        # Past the prompt, vLLM sends the tokens a resumed request generated.
         outputs, params = (new.prefill_token_ids or [])[new.prompt_len :], new.sampling_params
-        generator = None
-        if (earlier := self.requests.get(new.req_id)) is not None:
-            self._confirm(earlier, len(outputs))
-            generator = earlier.generator
-        elif params is not None and params.seed is not None:
-            generator = torch.Generator(device="cpu").manual_seed(params.seed)
         request = CachedRequestState(
             req_id=new.req_id,
             prompt_token_ids=None if new.prompt_token_ids is None else list(new.prompt_token_ids),
             mm_features=[],
             sampling_params=params,
             pooling_params=new.pooling_params,
-            generator=generator,
             block_ids=tuple(map(list, new.block_ids)),
             num_computed_tokens=new.num_computed_tokens,
             output_token_ids=outputs,
@@ -265,38 +253,182 @@ class State:
         asked = None if params is None else params.prompt_logprobs
         # A resumed request reported its prompt logprobs with its first token.
         if new.prompt_token_ids is not None and asked is not None and not outputs:
-            count = self.batch.vocab_size if asked == -1 else asked
+            count = self.batch.req_states.vocab_size if asked == -1 else asked
             request.in_progress_prompt_logprobs_cpu = LogprobsTensors.empty_cpu(
                 request.num_prompt_tokens - 1, count + 1
             )
         self.requests[new.req_id] = request
         if (scores := TokenScores.requested(request)) is not None:
             self.prompt_scores[new.req_id] = scores
-
-    def _confirm(self, request: CachedRequestState, count: int) -> None:
-        """Rewind `request`'s random stream to its `count` confirmed outputs, and drop the generator
-        states before them."""
-        states = self.draws.pop(request.req_id, {})
-        if count < len(request.output_token_ids) and request.generator is not None:
-            if (state := states.get(count)) is not None:
-                _ = request.generator.set_state(state)
-        if remaining := {at: state for at, state in states.items() if at >= count}:
-            self.draws[request.req_id] = remaining
+        _ = self.batch.add_request(request)
 
     def _fill(self, scheduler: SchedulerOutput) -> None:
-        """Give each scheduled request a batch row with its known tokens and this step's drafts."""
+        """Give each scheduled request's batch row its known tokens and this step's drafts."""
         batch, scheduled = self.batch, scheduler.num_scheduled_tokens
-        for req_id in scheduled:
-            if req_id not in batch.req_id_to_index:
-                _ = batch.add_request(self.requests[req_id])
-        # Adding first fills removed indices; condensing an emptied batch keeps stale ones.
-        batch.condense()
+        batch.set_scheduled(scheduled)
         for req_id in scheduled:
             request, index = self.requests[req_id], batch.req_id_to_index[req_id]
             batch.num_tokens_no_spec[index] = request.num_tokens
             batch.num_computed_tokens_cpu[index] = request.num_computed_tokens
             batch.update_req_spec_token_ids(request, scheduler.scheduled_spec_decode_tokens)
-        batch.refresh_metadata()
+
+
+@final
+class InputBatch:
+    """The live requests in persistent slots of the state vLLM's CPU sampler reads, and those a step
+    schedules."""
+
+    def __init__(
+        self,
+        max_num_reqs: int,
+        max_model_len: int,
+        vocab_size: int,
+        *,
+        vllm_config: VllmConfig | None = None,
+        is_pooling_model: bool = False,
+        logprobs_mode: LogprobsMode | None = None,
+    ) -> None:
+        device, config = torch.device("cpu"), vllm_config or VllmConfig()
+        rs = self.req_states = CPURequestState(
+            max_num_reqs, max_model_len, max_model_len, vocab_size, device
+        )
+        self.req_id_to_index: dict[str, int] = rs.req_id_to_index
+        self.req_ids: list[str] = []
+        self.token_ids_cpu: NDArray[np.int32] = rs.all_token_ids.numpy()
+        self.num_tokens_no_spec: NDArray[np.int32] = rs.total_len.numpy()
+        self.num_prompt_tokens: NDArray[np.int32] = rs.prompt_len_np
+        self.num_computed_tokens_cpu: NDArray[np.int32] = rs.num_computed_tokens_np
+        self.req_output_token_ids: list[list[int] | None] = [None] * max_num_reqs
+        self.spec_token_ids: list[list[int]] = [[] for _ in range(max_num_reqs)]
+        self.pooling_params: dict[int, PoolingParams] = {}
+        self.pooling_states: dict[int, PoolingStates] = {}
+
+        model = vllm_config.model_config if vllm_config is not None else None
+        mode: LogprobsMode = logprobs_mode or (model.logprobs_mode if model else "raw_logprobs")
+        wm = vllm_config.watermark_config if vllm_config is not None else None
+        make = (
+            partial(
+                WatermarkSampler,
+                create_watermarker(wm),
+                deduplicate_contexts=wm.deduplicate_contexts,
+                deduplicate_contexts_max_history=wm.deduplicate_contexts_max_history,
+            )
+            if wm is not None
+            else CPUSampler
+        )
+        self.sampler: CPUSampler = make(
+            config,
+            max_num_reqs,
+            vocab_size,
+            device,
+            rs,
+            logprobs_mode=mode,
+            use_fp64_gumbel=model.use_fp64_gumbel if model else False,
+            enable_trace_replay=model.enable_trace_replay if model else False,
+            return_sampling_mask=model.return_sampling_mask if model else False,
+        )
+
+    def add_request(self, request: CachedRequestState) -> int:
+        if not self.req_states.free_indices:
+            raise RuntimeError(f"batch capacity {self.req_states.max_num_reqs} exceeded")
+        n_prompt, params = request.num_prompt_tokens, request.sampling_params
+        prompt = request.prompt_token_ids or [0] * n_prompt
+        max_tok = (params.max_tokens or 0) if params is not None else 0
+        self.req_states.add_request(
+            request.req_id,
+            n_prompt,
+            [*prompt, *request.output_token_ids],
+            request.num_computed_tokens,
+            max_tok,
+        )
+        slot = self.req_id_to_index[request.req_id]
+        self.req_ids.append(request.req_id)
+        self.req_output_token_ids[slot], self.spec_token_ids[slot] = request.output_token_ids, []
+        if params is not None:
+            self.sampler.add_request(slot, params)
+        if request.pooling_params is not None:
+            self.pooling_params[slot] = request.pooling_params
+            self.pooling_states[slot] = PoolingStates()
+        else:
+            _ = self.pooling_params.pop(slot, None)
+            _ = self.pooling_states.pop(slot, None)
+        return slot
+
+    def remove_request(self, req_id: str) -> int | None:
+        if (slot := self.req_states.remove_request(req_id)) is None:
+            return None
+        self.req_ids = [rid for rid in self.req_ids if rid != req_id]
+        self.req_output_token_ids[slot], self.spec_token_ids[slot] = None, []
+        _ = self.pooling_params.pop(slot, None)
+        if (state := self.pooling_states.pop(slot, None)) is not None:
+            state.clean()
+        return slot
+
+    def set_scheduled(self, req_ids: Iterable[str]) -> None:
+        self.req_ids = list(req_ids)
+
+    def update_req_spec_token_ids(
+        self, request: CachedRequestState, drafts: Mapping[str, list[int]]
+    ) -> None:
+        slot = self.req_id_to_index[request.req_id]
+        tokens = list(drafts.get(request.req_id, ()))
+        self.spec_token_ids[slot], request.prev_num_draft_len = tokens, len(tokens)
+        if tokens:
+            start = int(self.num_tokens_no_spec[slot])
+            self.token_ids_cpu[slot, start : start + len(tokens)] = tokens
+
+    def step_context(self, rows: Sequence[int] | None = None) -> StepContext:
+        idx_np = np.fromiter(
+            (self.req_id_to_index[r] for r in self.req_ids), np.intp, len(self.req_ids)
+        )
+        idx = torch.from_numpy(idx_np)
+        exp = idx if rows is None else idx.repeat_interleave(torch.tensor(rows, dtype=torch.int64))
+        local_pos = (
+            torch.zeros(len(idx_np), dtype=torch.int32)
+            if rows is None
+            else torch.cat([torch.arange(c, dtype=torch.int32) for c in rows])
+        )
+        rs = self.req_states
+        pos = (rs.total_len[exp].to(torch.int64) + local_pos.to(torch.int64) - 1).clamp(min=0)
+        input_ids = rs.all_token_ids[exp, pos.clamp(max=rs.max_model_len - 1)]
+        return StepContext(
+            idx_np, idx, exp, local_pos, pos, input_ids, self.num_tokens_no_spec[idx_np]
+        )
+
+
+@dataclass(slots=True)
+class CachedRequestState:
+    """Per-request host state kept across steps while the request is live."""
+
+    req_id: str
+    prompt_token_ids: list[int] | None
+    mm_features: list[MultiModalFeatureSpec]
+    sampling_params: SamplingParams | None
+    block_ids: tuple[list[int], ...]
+    num_computed_tokens: int
+    output_token_ids: list[int]
+    prompt_embeds: torch.Tensor | None = None
+    prompt_is_token_ids: list[bool] | None = None
+    pooling_params: PoolingParams | None = None
+    lora_request: LoRARequest | None = None
+    in_progress_prompt_logprobs_cpu: LogprobsTensors | None = None
+    prev_num_draft_len: int = 0
+
+    @property
+    def num_prompt_tokens(self) -> int:
+        if self.prompt_token_ids is not None:
+            return len(self.prompt_token_ids)
+        return self.prompt_embeds.shape[0] if self.prompt_embeds is not None else 0
+
+    @property
+    def num_tokens(self) -> int:
+        return self.num_prompt_tokens + len(self.output_token_ids)
+
+    def get_token_id(self, idx: int) -> int:
+        if idx < (n_prompt := self.num_prompt_tokens):
+            return self.prompt_token_ids[idx] if self.prompt_token_ids is not None else -1
+        offset = idx - n_prompt
+        return self.output_token_ids[offset] if 0 <= offset < len(self.output_token_ids) else -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,7 +483,9 @@ class Token:
 class TokenScores:
     """Requested token scores from prompt row `start` on, reported with the first output token."""
 
+    # The IDs each row scores, one row a position, and where `pad` fills a shorter one.
     token_ids: torch.Tensor
+    pad: torch.Tensor
     start: int
     values: torch.Tensor
 
@@ -365,10 +499,49 @@ class TokenScores:
         start = params.prompt_logprob_start or 0
         if request.num_computed_tokens > start:
             return None
-        ids = torch.tensor(params.prompt_logprob_token_ids, dtype=torch.long)
-        rows = max(request.num_prompt_tokens - 1 - start, 0)
-        return cls(ids, start, torch.empty((rows, len(ids)), dtype=torch.float32))
+        asked = params.prompt_logprob_token_ids
+        # PyTorch warns of memory it could not write.
+        ids = torch.tensor(asked if asked.flags.writeable else asked.copy(), dtype=torch.int64)
+        if ids.ndim != 2:
+            raise ValueError(f"prompt_logprob_token_ids must be 2D, got shape {tuple(ids.shape)}")
+        return cls(ids.clamp_min(0), ids < 0, start, torch.empty_like(ids, dtype=torch.float32))
 
-    def record(self, position: int, scores: torch.Tensor) -> None:
-        if position >= self.start:
-            _ = self.values[position - self.start].copy_(scores[self.token_ids])
+    def record(self, position: int, scores: torch.Tensor, *, logits: bool) -> None:
+        """Keep what row `position` asks of its vocabulary `scores`, `[1, vocab]`, as they are for
+        `logits` or else as logprobs."""
+        row = position - self.start
+        if not 0 <= row < len(self.token_ids):
+            return
+        ids, pad = self.token_ids[row : row + 1], self.pad[row : row + 1]
+        values = scores.float().gather(-1, ids) if logits else compute_token_logprobs(scores, ids)
+        _ = self.values[row : row + 1].copy_(values.masked_fill(pad, -torch.inf))
+
+
+@dataclass(frozen=True, slots=True)
+class StepContext:
+    """Per-step indexing views into `CPURequestState` for sampling and rejection."""
+
+    idx_np: NDArray[np.intp]
+    idx: torch.Tensor
+    expanded_idx: torch.Tensor
+    local_pos: torch.Tensor
+    pos: torch.Tensor
+    input_ids: torch.Tensor
+    seq_lens_ub: NDArray[np.int32]
+
+
+class WatermarkSampler(CPUWatermarkSampler):
+    """`CPUWatermarkSampler` treating unset `watermarking=None` as enabled."""
+
+    @override
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+        super().add_request(req_idx, sampling_params)
+        self.watermarking_np[req_idx] = (
+            sampling_params.watermarking is not False
+            and sampling_params.trace_decode_token_ids is None
+        )
+
+    def draw(self, processed: torch.Tensor, ctx: StepContext) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._sample_random(
+            processed, ctx.expanded_idx, ctx.idx_np, ctx.pos, None, None, False, False
+        )

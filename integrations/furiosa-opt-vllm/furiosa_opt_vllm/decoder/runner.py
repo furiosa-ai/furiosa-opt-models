@@ -1,3 +1,4 @@
+# pyright: reportImportCycles=false
 """What generating and pooling share: a decoder once `Loaded`, its caches once `Ready`, and the
 memory vLLM's sleep mode takes from both.
 
@@ -14,9 +15,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
 
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
-from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
-from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, get_kv_connector
+from vllm.v1.worker.cpu.kv_connector import NO_OP_KV_CONNECTOR, get_kv_connector
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
@@ -27,15 +26,19 @@ from furiosa_opt_vllm.decoder.lora import Adapters
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Draft, Method, Speculation, speculative
-from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
+from furiosa_opt_vllm.decoder.speculative.drafter import (
+    Drafter,
+    NgramProposer,
+    SuffixDecodingProposer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
 
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-    from vllm.v1.worker.gpu.kv_connector import KVConnector
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
+    from vllm.v1.worker.cpu.kv_connector import KVConnector
 
 # The device memory vLLM's sleep mode releases, by the tag vLLM names it with.
 Tag: TypeAlias = Literal["weights", "kv_cache"]
@@ -85,21 +88,20 @@ class Runner(ABC):
             adapters = Adapters(config.lora_config, decoder.model, decoder.device, positions)
         match speculative(config):
             case None:
-                selection = Sampling.parse(config)
+                selection = Sampling()
             case Method.NGRAM:
-                selection = Speculation.over(NgramProposer(config), config)
+                selection = Speculation(NgramProposer(config))
             case Method.SUFFIX:
-                selection = Speculation.over(SuffixDecodingProposer(config), config)
+                selection = Speculation(SuffixDecodingProposer(config))
             case Draft() as draft:
-                drafter = Drafter.load(draft, decoder, config.model_config)
-                selection = Speculation.over(drafter, config)
+                selection = Speculation(Drafter.load(draft, decoder, config.model_config))
         self.stage = Loaded(decoder, selection, adapters)
 
     @abstractmethod
     def check(self, decoder: Decoder) -> None:
         """Refuse a `decoder` whose calls do not return what this runner reads."""
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return cache.describe(self.vllm_config, self.loaded.decoder)
 
     def available_memory(self) -> int:
@@ -108,7 +110,7 @@ class Runner(ABC):
         # A call allocates its buffers as it runs, from the memory the caches leave free.
         memory = config.kv_cache_memory_bytes
         if memory is None:
-            memory = cache.budget(device, config.gpu_memory_utilization)
+            memory = cache.budget(device, config.resolved_gpu_memory_utilization)
         elif memory > device.available:
             raise ValueError("requested KV memory exceeds available memory")
         caches = loaded.decoder.model.spec.cache
@@ -120,7 +122,7 @@ class Runner(ABC):
         return blocks * size
 
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
-        loaded, state = self.loaded, State.allocate(self.vllm_config, config)
+        loaded, state = self.loaded, State.allocate(self.vllm_config)
         caches = cache.allocate(self.vllm_config, loaded.decoder, config)
         if loaded.drafter is not None:
             loaded.drafter.allocate(config.num_blocks, state.requests)
@@ -140,9 +142,9 @@ class Runner(ABC):
         ready = self.ready
         loaded, state, connector = ready.loaded, ready.state, ready.connector
         retired = state.update(scheduler)
-        if loaded.drafter is not None:
+        if isinstance(loaded.selection, Speculation):
             for req_id in retired:
-                loaded.drafter.retire(req_id)
+                loaded.selection.retire(req_id)
         if not (scheduled := scheduler.num_scheduled_tokens):
             return connector.no_forward(scheduler)
         connector.pre_forward(scheduler)

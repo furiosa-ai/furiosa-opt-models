@@ -17,18 +17,20 @@ from transformers import (
     WhisperConfig,
     XLMRobertaConfig,
 )
-from vllm.config import DeviceConfig, ECTransferConfig, KVTransferConfig, VllmConfig, speculative
+from typing_extensions import override
+from vllm.config import DeviceConfig, ECTransferConfig, KVTransferConfig, VllmConfig
 from vllm.config.speculative import DraftSampleMethod, SpeculativeMethod
 from vllm.engine.arg_utils import EngineArgs
 from vllm.inputs import EngineInput, embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
-from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.config import LOGITSPROCS_GROUP
+from furiosa_opt_vllm.decoder import speculative
 from furiosa_opt_vllm.decoder.speculative import Method
 from furiosa_opt_vllm.platform import Platform
 
@@ -113,10 +115,19 @@ def test_names_missing_package(served: Path, monkeypatch: pytest.MonkeyPatch) ->
         skip_tokenizer_init=True,
         speculative_config={"method": "suffix", "num_speculative_tokens": 3},
     )
-    # vLLM refuses before the platform sees the configuration, so the plugin does not check.
-    monkeypatch.setattr(speculative, "has_arctic_inference", lambda: False)
+    monkeypatch.setattr(speculative, "find_spec", lambda _: None)
     with pytest.raises(ImportError, match="arctic-inference"):
         _ = arguments.create_engine_config()
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(("given", "taken"), [(None, 16), (32, 32)], ids=["unset", "given"])
+def test_defaults_block_size(given: int | None, taken: int, served: Path) -> None:
+    """Without --block-size, vLLM pages the blocks of the engine's caches."""
+    config = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, block_size=given
+    ).create_engine_config()
+    assert config.cache_config.block_size == taken
 
 
 class Ignored(TypedDict, total=False):
@@ -258,17 +269,22 @@ def test_refuses_families(config: PretrainedConfig, tmp_path: Path) -> None:
     )
 
 
+class Identity(LogitsProcessor):
+    @override
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        del ctx
+        return logits
+
+
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.parametrize("runner", ["0", "1"], ids=["v1", "v2"])
 @pytest.mark.feature(name="Custom logits processors", when="unsupported")
-def test_refuses_processors(served: Path, monkeypatch: pytest.MonkeyPatch, runner: str) -> None:
-    """A processor reads scores a decoder call does not return, under either model runner."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
+def test_refuses_processors(served: Path) -> None:
+    """A processor reads scores a decoder call does not return."""
     arguments = EngineArgs(
         model=str(served),
         dtype="bfloat16",
         skip_tokenizer_init=True,
-        logits_processors=[MinPLogitsProcessor],
+        logits_processors=[Identity],
     )
     assert refusal(arguments) == "logits_processors"
 
@@ -301,11 +317,8 @@ def test_refuses_a_watermark(served: Path) -> None:
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("method", list(Method))
 @pytest.mark.parametrize("drafting", ["greedy", "probabilistic"])
-def test_refuses_watermarked(
-    method: Method, drafting: DraftSampleMethod, served: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_refuses_watermarked(method: Method, drafting: DraftSampleMethod, served: Path) -> None:
     """Watermarked speculation preserves upstream refusal reasons for each draft policy."""
-    monkeypatch.setattr(speculative, "has_arctic_inference", lambda: True)
     arguments = EngineArgs(
         model=str(served),
         dtype="bfloat16",
@@ -325,7 +338,8 @@ def test_refuses_watermarked(
     reason = (
         "Speculative decoding with watermarking requires draft_sample_method='probabilistic'."
         if drafting == "greedy"
-        else "Watermarking supports only autoregressive model-based speculative decoding."
+        else "Watermarking supports only dflash, dspark, eagle, eagle3 and mtp speculative "
+        + "decoding, and not DFlash2 and LiLiCorr candidate-head drafters yet."
     )
     assert str(refused) == reason
     arguments.watermark_config = None
