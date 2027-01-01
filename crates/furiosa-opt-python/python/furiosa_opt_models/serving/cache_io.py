@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import RLock
-from typing import Protocol, TypeAlias, TypeVar, cast
+from typing import Protocol, TypeAlias, TypeVar, cast, final
 
 from typing_extensions import Buffer
 
@@ -55,9 +55,10 @@ def settle(transfers: Iterable[PendingTransfer]) -> BaseException | None:
 def _host_view(tensor: models.Tensor[models.host.Dram]) -> memoryview:
     # Native Tensor.__getbuffer__ is omitted from the generic generated stub. Restrict this
     # boundary to host tensors; memoryview still enforces the native export and ownership checks.
-    return memoryview(cast(Buffer, tensor))
+    return memoryview(cast(Buffer, cast(object, tensor)))
 
 
+@final
 class PagePool:
     """Python storage orchestration over native host-page geometry and slices.
 
@@ -67,11 +68,11 @@ class PagePool:
     """
 
     def __init__(self, buffer_bytes: int, buffer_count: int) -> None:
-        self._allocation = _NativePagePool(buffer_bytes, buffer_count)
-        self._buffer_bytes = buffer_bytes
-        self._count = buffer_count
-        self._guard = RLock()
-        self._storage = self._allocation.tensor
+        self._allocation: _NativePagePool = _NativePagePool(buffer_bytes, buffer_count)
+        self._buffer_bytes: int = buffer_bytes
+        self._count: int = buffer_count
+        self._guard: RLock = RLock()
+        self._storage: models.Tensor[models.host.Dram] = self._allocation.tensor
         self._regions: tuple[tuple[int, int], ...] | None = None
 
     @staticmethod
@@ -104,10 +105,10 @@ class PagePool:
         return self._allocation.region(index)
 
     @contextmanager
-    def storage_access(self) -> Iterator[None]:
-        """Serialize native storage exports with new submissions across this allocation."""
+    def storage_access(self) -> Generator[models.Tensor[models.host.Dram], None, None]:
+        """Yield the allocation during a scoped operation, serialized with new submissions."""
         with self._guard:
-            yield
+            yield self._storage
 
     def regions(self) -> tuple[tuple[int, int], ...]:
         """Fixed page addresses, valid while this pool retains its allocation."""
@@ -122,14 +123,14 @@ class _Page:
     tensor: models.Tensor[models.host.Dram]
 
     @contextmanager
-    def access(self) -> Iterator[memoryview]:
+    def access(self) -> Generator[memoryview, None, None]:
         """Export page bytes only for the duration of a storage operation."""
         with self.pool.storage_access(), _host_view(self.tensor) as view:
             yield view
 
 
 @contextmanager
-def _access_pages(pages: Iterable[tuple[PagePool, int]]) -> Iterator[None]:
+def _access_pages(pages: Iterable[tuple[PagePool, int]]) -> Generator[None, None, None]:
     selected: dict[int, tuple[PagePool, set[int]]] = {}
     for pool, page in pages:
         selected.setdefault(id(pool), (pool, set()))[1].add(page)

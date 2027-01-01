@@ -4,6 +4,7 @@ or precedes, beside the reason."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, assert_never
 
 if TYPE_CHECKING:
@@ -45,10 +46,53 @@ def render(
     )
 
 
+def select_transfer_manager(
+    original: Callable[..., object], transfer_backend: object, class_type: object
+) -> object:
+    """Select the engine's cache adapter while leaving SGLang's sender/control code intact."""
+    result = original(transfer_backend, class_type)
+    backend = getattr(transfer_backend, "value", None)
+    kind = getattr(class_type, "value", None)
+    if backend == "nixl":
+        from furiosa_opt_sglang.disaggregation.nixl import (
+            FuriosaNixlKVManager,
+            FuriosaNixlKVReceiver,
+        )
+
+        return {"manager": FuriosaNixlKVManager, "receiver": FuriosaNixlKVReceiver}.get(
+            kind, result
+        )
+    if backend == "mooncake":
+        from furiosa_opt_sglang.disaggregation.mooncake import (
+            FuriosaMooncakeKVManager,
+            FuriosaMooncakeKVReceiver,
+        )
+
+        return {"manager": FuriosaMooncakeKVManager, "receiver": FuriosaMooncakeKVReceiver}.get(
+            kind, result
+        )
+    return result
+
+
+def attach_transfer_manager(
+    original: Callable[..., object], owner: object, *args: object, **kwargs: object
+) -> object:
+    """Bind the manager to the engine cache after SGLang constructs its native manager."""
+    manager = original(owner, *args, **kwargs)
+    from furiosa_opt_sglang.decoder.cache import Cache
+    from furiosa_opt_sglang.disaggregation.mooncake import FuriosaMooncakeKVManager
+    from furiosa_opt_sglang.disaggregation.nixl import FuriosaNixlKVManager
+
+    if isinstance(manager, (FuriosaNixlKVManager, FuriosaMooncakeKVManager)):
+        cache = getattr(owner, "token_to_kv_pool", None)
+        if not isinstance(cache, Cache):
+            raise TypeError("SGLang transfer adapter requires the engine-owned token cache")
+        manager.attach_cache(cache)
+    return manager
+
+
 def register() -> None:
     """Install the plugin before SGLang starts its workers."""
-    from collections.abc import Callable
-
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
     from sglang.srt.configs.linear_attn_model_registry import (
@@ -71,6 +115,7 @@ def register() -> None:
     from furiosa_opt_sglang.decoder.config import validate_request
     from furiosa_opt_sglang.decoder.inputs import Sampled
     from furiosa_opt_sglang.decoder.runner import Controls, Saver
+    from furiosa_opt_sglang.disaggregation.staging import EngineDecodeStagingHandler
     from furiosa_opt_sglang.encoder import config as encoder
     from furiosa_opt_sglang.encoder import runner
     from furiosa_opt_sglang.worker import Worker
@@ -134,6 +179,32 @@ def register() -> None:
     register_stack_strategy(Strategy())
 
     for target, kind, function in (
+        # SGLang owns the prefill/decode protocol; the adapter replaces only its cache manager.
+        (
+            "sglang.srt.disaggregation.decode.get_kv_class",
+            HookType.AROUND,
+            select_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.prefill.get_kv_class",
+            HookType.AROUND,
+            select_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager",
+            HookType.AROUND,
+            attach_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue._init_kv_manager",
+            HookType.AROUND,
+            attach_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.common.staging_handler.DecodeStagingHandler",
+            HookType.REPLACE,
+            EngineDecodeStagingHandler,
+        ),
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
         # SGLang's EPD service keeps preprocessing, caching and transport; the engine runs a

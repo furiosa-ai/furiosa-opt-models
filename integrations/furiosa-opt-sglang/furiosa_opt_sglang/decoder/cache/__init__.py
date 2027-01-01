@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, ClassVar, Final, Self, final
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol, Self, final
 
 import torch
 from sglang.srt.configs.mamba_utils import (
@@ -36,6 +36,15 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.decoder.cache.offload.transfer import _TransferOperation
     from furiosa_opt_sglang.decoder.inputs import Token
     from furiosa_opt_sglang.decoder.runner import Decoder
+
+
+class _CacheTransferLifecycle(Protocol):
+    """A remote transfer manager whose native copy bridge follows cache storage lifetime."""
+
+    def attach_cache(self, cache: Cache) -> None: ...
+
+    def release_cache(self, cache: Cache) -> None: ...
+
 
 RELEASED: Final = (
     "the device memory this call reads is released: resume it, or reload the weights after a "
@@ -140,6 +149,7 @@ class Cache(KVCache):
         self._storages: list[engine.decoder.Cache] = []
         self._layer_indices = {layer: index for index, layer in enumerate(pages.spec.layers)}
         self._layers: tuple[engine.Tensor[engine.device.Dram], ...] = ()
+        self._transfer_manager: _CacheTransferLifecycle | None = None
         self.allocate()
 
     def allocate(self) -> None:
@@ -149,6 +159,13 @@ class Cache(KVCache):
         specs = self.pages.specs or (self.pages.spec,)
         self._storages = [engine.decoder.Cache(spec, self.accelerator, blocks) for spec in specs]
         self._index_layers()
+        if self._transfer_manager is not None:
+            try:
+                self._transfer_manager.attach_cache(self)
+            except BaseException:
+                self._storages = []
+                self._index_layers()
+                raise
 
     @property
     def storage(self) -> engine.decoder.Cache | None:
@@ -158,6 +175,8 @@ class Cache(KVCache):
     @storage.setter
     def storage(self, value: engine.decoder.Cache | None) -> None:
         if value is None:
+            if self._transfer_manager is not None:
+                self._transfer_manager.release_cache(self)
             self._storages = []
         elif getattr(self, "_storages", []):
             primary = self._storages[0]
@@ -173,6 +192,14 @@ class Cache(KVCache):
                 raise ValueError("replacement primary cache must preserve its spec and entry count")
             self._storages = [value]
         self._index_layers()
+        if value is not None and self._transfer_manager is not None:
+            self._transfer_manager.attach_cache(self)
+
+    def bind_transfer_manager(self, manager: _CacheTransferLifecycle) -> None:
+        """Keep the cache's local-copy bridge aligned with its allocated storage generation."""
+        if self._transfer_manager is not None and self._transfer_manager is not manager:
+            raise RuntimeError("a cache can have only one SGLang transfer manager")
+        self._transfer_manager = manager
 
     @property
     def storages(self) -> tuple[engine.decoder.Cache, ...]:

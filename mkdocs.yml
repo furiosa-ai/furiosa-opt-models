@@ -134,6 +134,7 @@ nav:
   - User guide:
       - serving/index.md
       - serving/cache-storage.md
+      - serving/disaggregated-kv-transfer.md
       - serving/diffusion.md
       - serving/python.md
       - concepts.md

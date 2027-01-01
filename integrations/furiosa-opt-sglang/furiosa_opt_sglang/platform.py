@@ -48,6 +48,34 @@ class Platform(SRTPlatform):
         from furiosa_opt_sglang.encoder import config as encoder
 
         decoder.refuse_unserved(server_args)
+        disaggregation_mode = getattr(
+            server_args.disaggregation_mode, "value", server_args.disaggregation_mode
+        )
+        disaggregation = disaggregation_mode != "null"
+        if disaggregation:
+            decoder.refuse(decoder.DISAGGREGATION, server_args)
+            backend = getattr(
+                server_args.disaggregation_transfer_backend,
+                "value",
+                server_args.disaggregation_transfer_backend,
+            )
+            if backend == "nixl" and server_args.enable_pd_role_switch:
+                raise Refused(
+                    "enable_pd_role_switch",
+                    "requires Mooncake because SGLang NIXL has no role-switch teardown hook",
+                )
+            if backend == "mooncake" and os.environ.get("MC_FORCE_TCP") != "1":
+                raise Refused(
+                    "disaggregation_transfer_backend",
+                    "requires SGLang Mooncake TCP: RNGD-pinned staging is not Mooncake RDMA memory",
+                )
+            from sglang.srt.environ import envs
+
+            if not envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+                raise Refused(
+                    "SGLANG_DISAGG_STAGING_BUFFER",
+                    "requires bounded engine cache staging for prefill/decode transfers",
+                )
         speculation = decoder.speculation(server_args)
         speculative = speculation is not None
         raw: dict[str, Any] = server_args._raw_input
@@ -93,6 +121,11 @@ class Platform(SRTPlatform):
                 "requires --disable-radix-cache for Llama 3.1 FP8 dynamic",
             )
         state = model_type in ("mamba", "mamba2", "bamba")
+        if disaggregation and state:
+            raise Refused(
+                "disaggregation_mode",
+                "requires a full-history attention cache without recurrent state",
+            )
         if state:
             refuse(decoder.RECURRENT, server_args)
         if server_args.enable_hierarchical_cache:
@@ -105,6 +138,8 @@ class Platform(SRTPlatform):
             or speculative
             or state
             or not model_config.is_generation
+            or disaggregation_mode == "prefill"
+            or (disaggregation and server_args.enable_pd_role_switch)
         )
         # Prompt chunks share a step with decode rows, so long prompts neither stall them nor wait
         # for a prefill wave; a speculative step verifies decode rows only.

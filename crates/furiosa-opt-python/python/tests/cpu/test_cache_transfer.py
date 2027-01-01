@@ -281,6 +281,71 @@ def test_page_storage_reads_one_native_region_without_listing_the_pool(monkeypat
     assert calls == [2]
 
 
+def test_page_staging_rebinds_cache_without_replacing_registered_host_pool(monkeypatch):
+    from furiosa_opt_models.serving import staging
+
+    class Layout:
+        fingerprint = "same-pages"
+        buffer_bytes = 16
+        layer_ranges = (((0, 16),),)
+
+        @staticmethod
+        def of(_caches, _chips):
+            return Layout()
+
+        @staticmethod
+        def from_specs(_specs, _counts, _chips):
+            return Layout()
+
+    class HostPool:
+        buffer_bytes = 16
+
+        def __len__(self):
+            return 2
+
+        def regions(self):
+            return ((0x1000, 32),)
+
+    class Copies:
+        created = []
+
+        def __init__(self, caches, _device, *, layout):
+            self.caches = tuple(caches)
+            self.layout = layout
+            self.closed = False
+            self.created.append(self)
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(staging, "PageLayout", Layout)
+    monkeypatch.setattr(staging, "PagePool", lambda *_args: HostPool())
+    monkeypatch.setattr(staging, "PageCopies", Copies)
+
+    cache = SimpleNamespace(spec=SimpleNamespace(layers=[0]), count=4)
+    replacement = SimpleNamespace(spec=cache.spec, count=4)
+    device = SimpleNamespace(placement=SimpleNamespace(chips=(0,)))
+    pages = staging.PageStaging([cache], device, 2)
+    host_pool = pages.host
+    original_copies = pages.copies
+
+    pages.release_caches([cache])
+
+    assert original_copies.closed
+    assert pages.host is host_pool
+    assert pages.caches == ()
+    assert pages.copies is None
+    with pytest.raises(RuntimeError, match="cache staging is released"):
+        pages.copy_pages({}, to_host=True)
+
+    pages.restore_caches([replacement])
+
+    assert pages.host is host_pool
+    assert pages.caches == (replacement,)
+    assert pages.copies is Copies.created[-1]
+    assert pages.copies is not original_copies
+
+
 @pytest.mark.parametrize("operation", ["copy_in", "copy_out"])
 def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypatch, operation):
     calls = []
@@ -307,7 +372,7 @@ def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypat
             return copied
 
     class Host:
-        _storage = object()
+        storage = object()
 
         def __len__(self):
             return 2
@@ -317,7 +382,7 @@ def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypat
             nonlocal active
             active = True
             try:
-                yield
+                yield self.storage
             finally:
                 active = False
 
@@ -327,7 +392,7 @@ def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypat
     pages = [(1, [(0, 2), (1, 3)]), (0, [(0, 1)])]
     assert getattr(copies, operation)(pages, host, layer_id=3) is copied
     assert copies.layout is held
-    assert calls == [(operation, (device, host._storage, 2, pages, host), 3)]
+    assert calls == [(operation, (device, host.storage, 2, pages, host), 3)]
     assert not active
 
 

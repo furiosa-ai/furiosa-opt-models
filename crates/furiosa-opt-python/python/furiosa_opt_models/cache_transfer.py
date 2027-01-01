@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from threading import RLock
+from typing import final
 
 import furiosa_opt_models as models
 from furiosa_opt_models.decoder.cache import PageCopies as _NativePageCopies
@@ -33,6 +34,7 @@ __all__ = [
 ]
 
 
+@final
 class PageCopies:
     """Serialize framework I/O scopes around the native cache batch interface."""
 
@@ -43,10 +45,12 @@ class PageCopies:
         *,
         layout: PageLayout | None = None,
     ) -> None:
-        self._copies = _NativePageCopies(list(caches), device, layout=layout)
-        self.layout = self._copies.layout
-        self.device = device
-        self._guard = RLock()
+        self._copies: _NativePageCopies | None = _NativePageCopies(
+            list(caches), device, layout=layout
+        )
+        self.layout: PageLayout = self._copies.layout
+        self.device: models.Device = device
+        self._guard: RLock = RLock()
 
     def copy_in(
         self,
@@ -69,12 +73,17 @@ class PageCopies:
     def _submit(
         self, pages: PageRoutes, host: PagePool, layer_id: int | None, loading: bool
     ) -> PageTransfer:
-        operation = self._copies.copy_in if loading else self._copies.copy_out
-        with self._guard, host.storage_access():
-            return operation(
-                self.device, host._storage, len(host), list(pages), host, layer_id=layer_id
-            )
+        with self._guard, host.storage_access() as storage:
+            copies = self._copies
+            if copies is None:
+                raise RuntimeError("cache page copies are shut down")
+            operation = copies.copy_in if loading else copies.copy_out
+            return operation(self.device, storage, len(host), list(pages), host, layer_id=layer_id)
 
     def shutdown(self) -> None:
         with self._guard:
-            self._copies.shutdown()
+            copies = self._copies
+            if copies is None:
+                return
+            copies.shutdown()
+            self._copies = None

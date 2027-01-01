@@ -161,13 +161,54 @@ SERVED: Final = (
     # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of
     # its own model, and its backend and directory options take effect only with it.
     Contract.off("ple_offload_embedding"),
-    Contract.equal("disaggregation_mode", "null"),
+    Contract(
+        "disaggregation_mode",
+        one_of("null", "prefill", "decode"),
+        "serves SGLang prefill/decode disaggregation only through bounded NIXL or Mooncake staging",
+    ),
     Contract.equal("startup_weight_load_mode", "serial"),
     Contract(
         "kv_cache_dtype",
         one_of(*CACHE_DTYPES),
         "names the engine a cache dtype only for --kv-cache-dtype auto, bf16, bfloat16, fp8 or "
         + "fp8_e4m3",
+    ),
+)
+
+DISAGGREGATION: Final = (
+    Contract(
+        "disaggregation_transfer_backend",
+        one_of("nixl", "mooncake"),
+        "uses NIXL or Mooncake TCP for bounded engine-cache staging",
+    ),
+    Contract(
+        "disaggregation_decode_host_receive_threshold",
+        lambda value: isinstance(value, (int, float)) and value >= 1,
+        "receives cache pages into bounded host staging",
+    ),
+    Contract(
+        "disaggregation_decode_retraction_backup",
+        one_of(None, "cpu_tensor", "none"),
+        "backs retracted requests up through SGLang's CPU tensor staging path",
+    ),
+    Contract.off(
+        "disaggregation_decode_enable_offload_kvcache",
+        "does not separately offload the decode cache",
+    ),
+    Contract.off(
+        "disaggregation_enable_kv_checksum",
+        "does not run SGLang's CUDA KV checksum kernel over host staging",
+    ),
+    Contract(
+        "speculative_algorithm",
+        one_of(None, "STANDALONE"),
+        "refuses NGRAM disaggregation because SGLang's decode-side token relay is not an NGRAM "
+        + "draft",
+    ),
+    Contract(
+        "tp_size",
+        one_of(1),
+        "requires tp_size=1 for disaggregation so both servers share page layout",
     ),
 )
 

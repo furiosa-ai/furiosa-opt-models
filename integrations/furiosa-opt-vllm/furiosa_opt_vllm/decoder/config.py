@@ -12,7 +12,7 @@ the options a decoder loads with.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -35,10 +35,14 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.offloading import (
     CONNECTOR,
-    CONNECTOR_MODULE,
     supported_spec,
 )
-from furiosa_opt_vllm.decoder.offloading import offloading_extra as offloading_options
+from furiosa_opt_vllm.disaggregation.transfer import (
+    connector_leaves,
+    has_connector,
+    is_offloading,
+    supports_transfer,
+)
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -422,17 +426,8 @@ CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
     ),
     Contract(
         "kv_transfer_config",
-        lambda c: not (t := c.kv_transfer_config) or t.kv_connector != "OffloadingConnector",
-        f"offloads through {CONNECTOR}, which --kv-offloading-size selects: vLLM's "
-        + "OffloadingConnector copies through CUDA streams",
-    ),
-    Contract(
-        "kv_transfer_config",
-        lambda c: (
-            not (t := c.kv_transfer_config)
-            or (t.kv_connector, t.kv_connector_module_path) == (CONNECTOR, CONNECTOR_MODULE)
-        ),
-        f"serves no KV connector but {CONNECTOR}, which --kv-offloading-size selects",
+        lambda c: supports_transfer(c.kv_transfer_config),
+        "serves staged NIXL or Mooncake transfer, optionally beside RNGD host offloading",
     ),
 )
 
@@ -446,7 +441,11 @@ def supported_offloading_spec(transfer: KVTransferConfig) -> bool:
 TRANSFER: Final[tuple[Contract[KVTransferConfig], ...]] = (
     Contract(
         "kv_connector_extra_config",
-        lambda t: supported_offloading_spec(t),
+        lambda t: all(
+            supported_offloading_spec(leaf.kv_connector_extra_config)
+            for leaf in connector_leaves(t)
+            if is_offloading(leaf)
+        ),
         (
             "uses CPUOffloadingSpec for host memory or TieringOffloadingSpec for "
             "adapted secondary tiers"
@@ -519,7 +518,8 @@ def refuse_unserved(config: VllmConfig) -> None:
     refuse(CONNECTORS, config)
     if (transfer := config.kv_transfer_config) is not None:
         refuse(TRANSFER, transfer)
-        refuse(OFFLOADING, config)
+        if has_connector(transfer, {CONNECTOR}):
+            refuse(OFFLOADING, config)
 
 
 class Options(TypedDict, total=False):
@@ -655,25 +655,14 @@ def verify(config: VllmConfig) -> None:
 
 
 def offloading_transfer(config: VllmConfig) -> KVTransferConfig | None:
-    """The transfer config `--kv-offloading-size` asks for, as vLLM derives one for its own
-    connector but naming `CONNECTOR`, or none without that size or for another connector."""
-    # The platform imports this module while vLLM's config package still loads.
-    from vllm.config import KVTransferConfig
-
+    """Select staged remote adapters and add RNGD host offload when its size is configured."""
     size = config.cache_config.kv_offloading_size
-    backend = config.cache_config.kv_offloading_backend
-    if size is None or backend != "native" or envs.VLLM_USE_SIMPLE_KV_OFFLOAD:
-        return None
-    transfer = config.kv_transfer_config or KVTransferConfig()
-    return replace(
-        transfer,
-        kv_connector=CONNECTOR,
-        kv_connector_module_path=CONNECTOR_MODULE,
-        kv_role="kv_both",
-        kv_connector_extra_config=offloading_options(
-            transfer.kv_connector_extra_config, size * (1 << 30)
-        ),
-    )
+    from furiosa_opt_vllm.disaggregation.transfer import prepare
+
+    prepare(config)
+    if size is not None and config.cache_config.kv_offloading_size is None:
+        return config.kv_transfer_config
+    return None
 
 
 def greedy(params: SamplingParams) -> bool:
