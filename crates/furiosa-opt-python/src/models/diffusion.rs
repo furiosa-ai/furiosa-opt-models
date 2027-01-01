@@ -6,56 +6,22 @@
 //!   the host alone, `to_device(device)` copies it, and every `Step` runs beside it. The first step
 //!   refines the prompt, once for all of them.
 
-use super::{InMemory, ModelMemory};
+use super::InMemory;
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::tensor::{Context, Device, Tensor};
-use furiosa_opt_models::{self as root, diffusion};
+use crate::tensor::{Device, Tensor};
+use furiosa_opt_models::{self as models, diffusion, host};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
-/// The view `$class` of a component, with its own `$methods` and `forward`.
-macro_rules! view {
-    ($(#[$meta:meta])* $class:ident { $($methods:tt)* } $($forward:tt)+) => {
-        $(#[$meta])*
-        #[gen_stub_pyclass]
-        #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
-        pub(super) struct $class(
-            InMemory<
-                diffusion::$class<root::host::Storage>,
-                diffusion::$class<root::host::Dram>,
-                diffusion::$class,
-            >,
-        );
-
-        callable! { $class { $($methods)* } $($forward)+ }
-    };
-}
-
-pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Spec>()?;
-    module.add_class::<Latent>()?;
-    module.add_class::<Input>()?;
-    module.add_class::<Step>()?;
-    module.add_class::<Output>()?;
-    module.add_class::<Metadata>()?;
-    module.add_class::<Denoiser>()?;
-    module.add_class::<Embedder>()?;
-    module.add_class::<Layer>()?;
-    module.add_class::<Head>()?;
-    module.add_class::<Text>()?;
-    module.add_class::<Vae>()?;
-    Ok(())
-}
-
 root! {
     /// Diffusion pipeline root in the memory its type names, which lends each of its components as a
     /// view in that memory.
-    Diffusion {
+    Diffusion: "diffusion pipeline" {
         /// Select and validate a diffusion pipeline from `checkpoint`'s component documents and options,
-        /// reading no weights and opening no device.
+        /// reading no parameters and opening no device.
         ///
         /// Raises:
         ///     ValueError: The checkpoint names no architecture, a document is missing or
@@ -76,14 +42,7 @@ root! {
             if let Some(architecture) = architecture {
                 options = options.architecture(architecture);
             }
-            let model = root::Diffusion::<root::host::Storage>::new(&checkpoint.0, options)?;
-            Ok(Self(ModelMemory::stored("diffusion pipeline", model)))
-        }
-
-        /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
-        #[getter]
-        fn spec(&self, py: Python<'_>) -> Spec {
-            match_memory!(self.0.read(py), model => Spec(*model.spec()))
+            Ok(Self(InMemory::Storage(models::Diffusion::new(&checkpoint.0, options)?)))
         }
 
         /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
@@ -93,7 +52,7 @@ root! {
         ///     ValueError: The pipeline refuses an operand of `input`.
         #[gen_stub(override_return_type(type_repr = "diffusion.Metadata[host.Dram]"))]
         fn metadata(&self, py: Python<'_>, input: &Input) -> Result<Metadata, Error> {
-            let model = self.0.placed()?;
+            let model = self.0.placed("diffusion pipeline")?;
             let packed = py.detach(|| model.read().metadata(&input.0))?;
             Ok(Metadata(InMemory::Host(packed)))
         }
@@ -125,57 +84,380 @@ root! {
         fn audio(&self, py: Python<'_>) -> Option<Vae> {
             match_memory!(self.0.read(py), Held(model) => model.audio().map(|audio| Vae(Held(audio))))
         }
+
+        /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
+        #[getter]
+        fn spec(&self, py: Python<'_>) -> Spec {
+            match_memory!(self.0.read(py), model => Spec(*model.spec()))
+        }
     }
 }
 
-/// Capabilities, topology, concurrency, and optional noise-schedule boundary of a `Diffusion`.
+/// Stateless denoiser expert view in memory `_M`, with composable `embed`, `blocks`, and `head`
+/// stages.
 #[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "furiosa_opt_models.diffusion")]
-#[derive(PartialEq)]
-pub(super) struct Spec(diffusion::Spec);
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Denoiser(
+    InMemory<
+        diffusion::Denoiser<host::Storage>,
+        diffusion::Denoiser<host::Dram>,
+        diffusion::Denoiser,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Spec {
-    /// The upstream architecture name the pipeline implements.
-    #[getter]
-    fn architecture(&self) -> &'static str {
-        self.0.architecture
+impl Denoiser {
+    /// Evaluate `step` of the request of `metadata` on `device`, computing every block.
+    ///
+    /// Raises:
+    ///     TypeError: This denoiser is not in `device.Dram`, or `metadata` is not.
+    ///     ValueError: The pipeline refuses an operand of `step`, did not pack `metadata`, or
+    ///         lies on another device.
+    ///     NotImplementedError: The pipeline does not serve `step.latent`.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        step: &Step,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<Output, Error> {
+        let denoiser = self.0.placed("denoiser")?;
+        let metadata = metadata.0.placed("metadata")?;
+        let output = device.block_on(py, async |device| {
+            denoiser.forward(device, &step.0, metadata).await
+        })?;
+        Ok(Output(output))
     }
 
-    /// The checkpoint's size, as the hub spells it, such as `FL2VA`.
-    #[getter]
-    fn size(&self) -> &'static str {
-        self.0.size
+    /// Alias for `forward`.
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        step: &Step,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<Output, Error> {
+        self.forward(py, device, step, metadata)
     }
 
-    /// The chips the diffusion pipeline runs on.
-    #[getter]
-    fn chips(&self) -> usize {
-        self.0.chips
+    /// Embedding stage view retaining this pipeline.
+    #[gen_stub(override_return_type(type_repr = "Embedder[_M]"))]
+    fn embed(&self) -> Embedder {
+        Embedder(match_memory!(&self.0, Held(model) => Held(model.embed())))
     }
 
-    /// Concurrent sequences the pipeline serves at most.
-    #[getter]
-    fn max_num_seqs(&self) -> usize {
-        self.0.max_num_seqs
+    /// Ordered transformer block views retaining this pipeline.
+    #[gen_stub(override_return_type(type_repr = "builtins.list[Layer[_M]]", imports = ("builtins",)))]
+    fn blocks(&self) -> Vec<Layer> {
+        match_memory!(&self.0, Held(model) => model
+            .blocks()
+            .iter()
+            .cloned()
+            .map(|layer| Layer(Held(layer)))
+            .collect())
     }
 
-    /// Optional noise-schedule boundary separating denoiser experts.
-    #[getter]
-    fn boundary(&self) -> Option<f32> {
-        self.0.boundary
+    /// Output head stage view retaining this pipeline.
+    #[gen_stub(override_return_type(type_repr = "Head[_M]"))]
+    fn head(&self) -> Head {
+        Head(match_memory!(&self.0, Held(model) => Held(model.head())))
     }
 
-    fn __repr__(&self) -> String {
-        let boundary = match self.0.boundary {
-            Some(boundary) => boundary.to_string(),
-            None => "None".to_owned(),
-        };
-        format!(
-            "Spec(architecture='{}', size='{}', chips={}, max_num_seqs={}, boundary={boundary})",
-            self.0.architecture, self.0.size, self.0.chips, self.0.max_num_seqs
-        )
+    /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
+    ///
+    /// Raises:
+    ///     TypeError: This denoiser is not in `device.Dram`.
+    ///     ValueError: The pipeline refuses an operand of `input`.
+    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
+    fn metadata(&self, py: Python<'_>, input: &Input) -> Result<Metadata, Error> {
+        let model = self.0.placed("denoiser")?;
+        let packed = py.detach(|| model.metadata(&input.0))?;
+        Ok(Metadata(InMemory::Host(packed)))
+    }
+}
+
+/// Embedding stage view of a `Denoiser` in memory `_M`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Embedder(
+    InMemory<
+        diffusion::Embedder<host::Storage>,
+        diffusion::Embedder<host::Dram>,
+        diffusion::Embedder,
+    >,
+);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Embedder {
+    /// Run the denoiser's embedding stage on `device`, returning the joint hidden rows and the
+    /// embedded timesteps, `(hidden, time)`.
+    ///
+    /// Raises:
+    ///     TypeError: This embedder is not in `device.Dram`, or `metadata` is not.
+    ///     ValueError: The pipeline refuses an operand of `step`, did not pack `metadata`, or
+    ///         lies on another device.
+    ///     NotImplementedError: The pipeline does not serve `step.latent`.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("furiosa_opt_models",)))]
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        step: &Step,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let embedder = self.0.placed("denoiser embedder")?;
+        let metadata = metadata.0.placed("metadata")?;
+        let (hidden, time) = device.block_on(py, async |device| {
+            embedder.forward(device, &step.0, metadata).await
+        })?;
+        Ok((Tensor::from_device(hidden), Tensor::from_device(time)))
+    }
+
+    /// Alias for `forward`.
+    #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("furiosa_opt_models",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        step: &Step,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<(Tensor, Tensor), Error> {
+        self.forward(py, device, step, metadata)
+    }
+}
+
+/// One transformer block view of a `Denoiser` in memory `_M`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Layer(
+    InMemory<diffusion::Layer<host::Storage>, diffusion::Layer<host::Dram>, diffusion::Layer>,
+);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Layer {
+    /// Run this transformer block on `device` over `hidden` and the step's embedded `time`.
+    ///
+    /// Raises:
+    ///     TypeError: This layer or an argument is not in `device.Dram`.
+    ///     ValueError: `hidden` or `time` is no output of an earlier stage, another pipeline packed
+    ///         `metadata`, or an argument lies on another device.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        hidden: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        time: &Tensor,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<Tensor, Error> {
+        let layer = self.0.placed("denoiser layer")?;
+        let (hidden, time) = (hidden.as_device()?, time.as_device()?);
+        let metadata = metadata.0.placed("metadata")?;
+        let rows = device.block_on(py, async |device| {
+            layer.forward(device, hidden, time, metadata).await
+        })?;
+        Ok(Tensor::from_device(rows))
+    }
+
+    /// Alias for `forward`.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        hidden: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        time: &Tensor,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, hidden, time, metadata)
+    }
+}
+
+/// Output head stage view of a `Denoiser` in memory `_M`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Head(
+    InMemory<diffusion::Head<host::Storage>, diffusion::Head<host::Dram>, diffusion::Head>,
+);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Head {
+    /// Project final `hidden` rows with the step's embedded `time` into velocity outputs on
+    /// `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This head or an argument is not in `device.Dram`.
+    ///     ValueError: `hidden` or `time` is no output of an earlier stage, another pipeline packed
+    ///         `metadata`, or an argument lies on another device.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        hidden: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        time: &Tensor,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<Output, Error> {
+        let head = self.0.placed("denoiser head")?;
+        let (hidden, time) = (hidden.as_device()?, time.as_device()?);
+        let metadata = metadata.0.placed("metadata")?;
+        let output = device.block_on(py, async |device| {
+            head.forward(device, hidden, time, metadata).await
+        })?;
+        Ok(Output(output))
+    }
+
+    /// Alias for `forward`.
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        hidden: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        time: &Tensor,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<Output, Error> {
+        self.forward(py, device, hidden, time, metadata)
+    }
+}
+
+/// Text encoder layers of the pipeline.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Text(
+    InMemory<diffusion::Text<host::Storage>, diffusion::Text<host::Dram>, diffusion::Text>,
+);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Text {
+    /// Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` in
+    /// `device.Dram`, one for each token in order.
+    ///
+    /// Raises:
+    ///     TypeError: This text encoder is not in `device.Dram`, or `tokens` not in `device.Dram`.
+    ///     ValueError: The pipeline refuses `tokens`, or lies on another device.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        tokens: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let text = self.0.placed("text encoder")?;
+        let tokens = tokens.as_device()?;
+        let rows = device.block_on(py, async |device| text.forward(device, tokens).await)?;
+        Ok(Tensor::from_device(rows))
+    }
+
+    /// Alias for `forward`.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        tokens: &Tensor,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, tokens)
+    }
+}
+
+/// VAE decoder view in memory `_M`, returning decoded media samples in `device.Dram`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Vae(
+    InMemory<diffusion::Vae<host::Storage>, diffusion::Vae<host::Dram>, diffusion::Vae>,
+);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Vae {
+    /// Decode FP32 `latents` on `device` into FP32 media samples in `device.Dram`.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is not in `device.Dram`, or `latents` not in `device.Dram`.
+    ///     ValueError: The pipeline refuses `latents`, or lies on another device.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        latents: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let vae = self.0.placed("vae decoder")?;
+        let latents = latents.as_device()?;
+        let samples = device.block_on(py, async |device| vae.forward(device, latents).await)?;
+        Ok(Tensor::from_device(samples))
+    }
+
+    /// Alias for `forward`.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        latents: &Tensor,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, latents)
+    }
+}
+
+/// The metadata of one request in the memory its type names, which `metadata` of the pipeline packs
+/// and every denoising step of the request reads. It retains the pipeline.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
+pub(super) struct Metadata(
+    InMemory<Infallible, diffusion::Metadata<host::Dram>, diffusion::Metadata>,
+);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Metadata {
+    /// Copy this metadata to `device`; the first step that reads it there refines its prompt, once
+    /// for all of the request's. The pipeline reserves device memory for one request's, so drop
+    /// another's first.
+    ///
+    /// Raises:
+    ///     TypeError: This metadata is already in `device.Dram`.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
+    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn to_device(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+        device: &Device,
+    ) -> Result<Self, Error> {
+        let packed = self.0.staged("metadata")?;
+        let placed = device.block_on(py, async |device| packed.to_device(device).await)?;
+        Ok(Self(InMemory::Device(placed)))
     }
 }
 
@@ -385,247 +667,70 @@ impl Output {
     }
 }
 
-/// The metadata of one request in the memory its type names, which `metadata` of the pipeline packs
-/// and every denoising step of the request reads. It retains the pipeline.
+/// Capabilities, topology, concurrency, and optional noise-schedule boundary of a `Diffusion`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
-pub(super) struct Metadata(
-    InMemory<Infallible, diffusion::Metadata<root::host::Dram>, diffusion::Metadata>,
-);
+#[pyclass(frozen, eq, module = "furiosa_opt_models.diffusion")]
+#[derive(PartialEq)]
+pub(super) struct Spec(diffusion::Spec);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Metadata {
-    /// Copy this metadata to `device`; the first step that reads it there refines its prompt, once
-    /// for all of the request's. The pipeline reserves device memory for one request's, so drop
-    /// another's first.
-    ///
-    /// Raises:
-    ///     TypeError: This metadata is already in `device.Dram`.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-    fn to_device(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
-        device: &Device,
-    ) -> Result<Self, Error> {
-        let packed = self.0.staged("metadata")?;
-        let placed = device.run(py, |Context { device, runtime }| {
-            runtime.block_on(packed.to_device(device))
-        })?;
-        Ok(Self(InMemory::Device(placed)))
+impl Spec {
+    /// The upstream architecture name the pipeline implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.0.architecture
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `FL2VA`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.0.size
+    }
+
+    /// The chips the diffusion pipeline runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        self.0.chips
+    }
+
+    /// Concurrent sequences the pipeline serves at most.
+    #[getter]
+    fn max_num_seqs(&self) -> usize {
+        self.0.max_num_seqs
+    }
+
+    /// Optional noise-schedule boundary separating denoiser experts.
+    #[getter]
+    fn boundary(&self) -> Option<f32> {
+        self.0.boundary
+    }
+
+    fn __repr__(&self) -> String {
+        let boundary = match self.0.boundary {
+            Some(boundary) => boundary.to_string(),
+            None => "None".to_owned(),
+        };
+        format!(
+            "Spec(architecture='{}', size='{}', chips={}, max_num_seqs={}, boundary={boundary})",
+            self.0.architecture, self.0.size, self.0.chips, self.0.max_num_seqs
+        )
     }
 }
 
-view! {
-    /// Stateless denoiser expert view in memory `_M`, with composable `embed`, `blocks`, and `head`
-    /// stages.
-    Denoiser {
-        /// Embedding stage view retaining this pipeline.
-        #[gen_stub(override_return_type(type_repr = "Embedder[_M]"))]
-        fn embed(&self) -> Embedder {
-            Embedder(match_memory!(&self.0, Held(model) => Held(model.embed())))
-        }
-
-        /// Ordered transformer block views retaining this pipeline.
-        #[gen_stub(override_return_type(type_repr = "builtins.list[Layer[_M]]", imports = ("builtins",)))]
-        fn blocks(&self) -> Vec<Layer> {
-            match_memory!(&self.0, Held(model) => model
-                .blocks()
-                .iter()
-                .cloned()
-                .map(|layer| Layer(Held(layer)))
-                .collect())
-        }
-
-        /// Output head stage view retaining this pipeline.
-        #[gen_stub(override_return_type(type_repr = "Head[_M]"))]
-        fn head(&self) -> Head {
-            Head(match_memory!(&self.0, Held(model) => Held(model.head())))
-        }
-
-        /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
-        ///
-        /// Raises:
-        ///     TypeError: This denoiser is not in `device.Dram`.
-        ///     ValueError: The pipeline refuses an operand of `input`.
-        #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
-        fn metadata(&self, py: Python<'_>, input: &Input) -> Result<Metadata, Error> {
-            let model = self.0.placed("denoiser")?;
-            let packed = py.detach(|| model.metadata(&input.0))?;
-            Ok(Metadata(InMemory::Host(packed)))
-        }
-    }
-    /// Evaluate `step` of the request of `metadata` on `device`, computing every block.
-    ///
-    /// Raises:
-    ///     TypeError: This denoiser is not in `device.Dram`, or `metadata` is not.
-    ///     ValueError: The pipeline refuses an operand of `step`, did not pack `metadata`, or
-    ///         lies on another device.
-    ///     NotImplementedError: The pipeline does not serve `step.latent`.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    fn forward(
-        self, py, device, step, metadata;
-        step: &Step,
-        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        metadata: &Metadata,
-    ) -> { Result<Output, Error> } {
-        let denoiser = self.0.placed("denoiser")?;
-        let metadata = metadata.0.placed("metadata")?;
-        let step = step.0.clone();
-        device
-            .run(py, |Context { device, runtime }| {
-                runtime.block_on(denoiser.forward(device, &step, metadata))
-            })
-            .map(Output)
-    }
-}
-
-view! {
-    /// Embedding stage view of a `Denoiser` in memory `_M`.
-    Embedder {}
-    /// Run the denoiser's embedding stage on `device`, returning the joint hidden rows and the
-    /// embedded timesteps, `(hidden, time)`.
-    ///
-    /// Raises:
-    ///     TypeError: This embedder is not in `device.Dram`, or `metadata` is not.
-    ///     ValueError: The pipeline refuses an operand of `step`, did not pack `metadata`, or
-    ///         lies on another device.
-    ///     NotImplementedError: The pipeline does not serve `step.latent`.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    fn forward(
-        self, py, device, step, metadata;
-        step: &Step,
-        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        metadata: &Metadata,
-    ) -> { Result<(Tensor, Tensor), Error> }
-        as [type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("furiosa_opt_models",)]
-    {
-        let embedder = self.0.placed("denoiser embedder")?;
-        let metadata = metadata.0.placed("metadata")?;
-        let step = step.0.clone();
-        let (hidden, time) = device.run(py, |Context { device, runtime }| {
-            runtime.block_on(embedder.forward(device, &step, metadata))
-        })?;
-        Ok((Tensor::from_device(hidden), Tensor::from_device(time)))
-    }
-}
-
-view! {
-    /// One transformer block view of a `Denoiser` in memory `_M`.
-    Layer {}
-    /// Run this transformer block on `device` over `hidden` and the step's embedded `time`.
-    ///
-    /// Raises:
-    ///     TypeError: This layer or an argument is not in `device.Dram`.
-    ///     ValueError: `hidden` or `time` is no output of an earlier stage, another pipeline packed
-    ///         `metadata`, or an argument lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    fn forward(
-        self, py, device, hidden, time, metadata;
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        hidden: &Tensor,
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        time: &Tensor,
-        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        metadata: &Metadata,
-    ) -> { Result<Tensor, Error> }
-        as [type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)]
-    {
-        let layer = self.0.placed("denoiser layer")?;
-        let hidden = hidden.as_device()?.clone();
-        let time = time.as_device()?.clone();
-        let metadata = metadata.0.placed("metadata")?;
-        device
-            .run(py, |Context { device, runtime }| {
-                runtime.block_on(layer.forward(device, &hidden, &time, metadata))
-            })
-            .map(Tensor::from_device)
-    }
-}
-
-view! {
-    /// Output head stage view of a `Denoiser` in memory `_M`.
-    Head {}
-    /// Project final `hidden` rows with the step's embedded `time` into velocity outputs on
-    /// `device`.
-    ///
-    /// Raises:
-    ///     TypeError: This head or an argument is not in `device.Dram`.
-    ///     ValueError: `hidden` or `time` is no output of an earlier stage, another pipeline packed
-    ///         `metadata`, or an argument lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    fn forward(
-        self, py, device, hidden, time, metadata;
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        hidden: &Tensor,
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        time: &Tensor,
-        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        metadata: &Metadata,
-    ) -> { Result<Output, Error> } {
-        let head = self.0.placed("denoiser head")?;
-        let hidden = hidden.as_device()?.clone();
-        let time = time.as_device()?.clone();
-        let metadata = metadata.0.placed("metadata")?;
-        device
-            .run(py, |Context { device, runtime }| {
-                runtime.block_on(head.forward(device, &hidden, &time, metadata))
-            })
-            .map(Output)
-    }
-}
-
-view! {
-    /// Text encoder layers of the pipeline.
-    Text {}
-    /// Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` in
-    /// `device.Dram`, one for each token in order.
-    ///
-    /// Raises:
-    ///     TypeError: This text encoder is not in `device.Dram`, or `tokens` not in `device.Dram`.
-    ///     ValueError: The pipeline refuses `tokens`, or lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    fn forward(
-        self, py, device, tokens;
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        tokens: &Tensor,
-    ) -> { Result<Tensor, Error> }
-        as [type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)]
-    {
-        let text = self.0.placed("text encoder")?;
-        let tokens = tokens.as_device()?.clone();
-        device
-            .run(py, |Context { device, runtime }| {
-                runtime.block_on(text.forward(device, &tokens))
-            })
-            .map(Tensor::from_device)
-    }
-}
-
-view! {
-    /// VAE decoder view in memory `_M`, returning decoded media samples in `device.Dram`.
-    Vae {}
-    /// Decode FP32 `latents` on `device` into FP32 media samples in `device.Dram`.
-    ///
-    /// Raises:
-    ///     TypeError: This decoder is not in `device.Dram`, or `latents` not in `device.Dram`.
-    ///     ValueError: The pipeline refuses `latents`, or lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a call on it.
-    fn forward(
-        self, py, device, latents;
-        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
-        latents: &Tensor,
-    ) -> { Result<Tensor, Error> }
-        as [type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)]
-    {
-        let vae = self.0.placed("vae decoder")?;
-        let latents = latents.as_device()?.clone();
-        device
-            .run(py, |Context { device, runtime }| {
-                runtime.block_on(vae.forward(device, &latents))
-            })
-            .map(Tensor::from_device)
-    }
+/// Adds the pipeline's spec, operands and component views to `module`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Spec>()?;
+    module.add_class::<Latent>()?;
+    module.add_class::<Input>()?;
+    module.add_class::<Step>()?;
+    module.add_class::<Output>()?;
+    module.add_class::<Metadata>()?;
+    module.add_class::<Denoiser>()?;
+    module.add_class::<Embedder>()?;
+    module.add_class::<Layer>()?;
+    module.add_class::<Head>()?;
+    module.add_class::<Text>()?;
+    module.add_class::<Vae>()?;
+    Ok(())
 }

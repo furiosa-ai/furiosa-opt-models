@@ -33,28 +33,6 @@ class Denoiser(typing.Generic[_M]):
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
-    def embed(self) -> Embedder[_M]:
-        r"""
-        Embedding stage view retaining this pipeline.
-        """
-    def blocks(self) -> builtins.list[Layer[_M]]:
-        r"""
-        Ordered transformer block views retaining this pipeline.
-        """
-    def head(self) -> Head[_M]:
-        r"""
-        Output head stage view retaining this pipeline.
-        """
-    def metadata(
-        self: Denoiser[furiosa_opt_models.device.Dram], input: Input
-    ) -> Metadata[furiosa_opt_models.host.Dram]:
-        r"""
-        Check `input`, what every denoising step of a request shares, and pack it on the host alone.
-
-        Raises:
-            TypeError: This denoiser is not in `device.Dram`.
-            ValueError: The pipeline refuses an operand of `input`.
-        """
     def forward(
         self: Denoiser[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
@@ -79,6 +57,28 @@ class Denoiser(typing.Generic[_M]):
     ) -> Output:
         r"""
         Alias for `forward`.
+        """
+    def embed(self) -> Embedder[_M]:
+        r"""
+        Embedding stage view retaining this pipeline.
+        """
+    def blocks(self) -> builtins.list[Layer[_M]]:
+        r"""
+        Ordered transformer block views retaining this pipeline.
+        """
+    def head(self) -> Head[_M]:
+        r"""
+        Output head stage view retaining this pipeline.
+        """
+    def metadata(
+        self: Denoiser[furiosa_opt_models.device.Dram], input: Input
+    ) -> Metadata[furiosa_opt_models.host.Dram]:
+        r"""
+        Check `input`, what every denoising step of a request shares, and pack it on the host alone.
+
+        Raises:
+            TypeError: This denoiser is not in `device.Dram`.
+            ValueError: The pipeline refuses an operand of `input`.
         """
 
 @typing.final

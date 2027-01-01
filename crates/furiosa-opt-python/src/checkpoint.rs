@@ -11,12 +11,6 @@ use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(configs, module)?)?;
-    module.add_function(wrap_pyfunction!(tensors, module)?)?;
-    Ok(())
-}
-
 /// A Python `Checkpoint`: its `configs`, and its `tensors` in `host.Storage`.
 pub(crate) struct Checkpoint(pub(crate) models::Checkpoint);
 
@@ -55,7 +49,7 @@ impl PyStubType for Checkpoint {
 }
 
 /// The JSON documents of a model's or a pipeline's `directory` by their paths in it, such as
-/// `config.json`, `tokenizer.json` or `transformer/config.json`; opens no weight file.
+/// `config.json`, `tokenizer.json` or `transformer/config.json`; opens no file of tensors.
 ///
 /// Raises:
 ///     ValueError: A document is malformed.
@@ -102,6 +96,13 @@ pub(crate) fn named_tensors<T>(
             Ok((name.extract::<String>()?, tensor))
         })
         .collect()
+}
+
+/// Adds the functions that read a directory to `module`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(configs, module)?)?;
+    module.add_function(wrap_pyfunction!(tensors, module)?)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -163,7 +164,7 @@ def Checkpoint(configs, tensors=None):
         });
     }
 
-    /// Documents open without a weight file, and tensors without a document.
+    /// Documents open without a file of tensors, and tensors without a document.
     #[test]
     fn maps_a_directory() {
         Python::initialize();

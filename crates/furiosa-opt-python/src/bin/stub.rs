@@ -14,7 +14,7 @@ use pyo3_stub_gen::pyproject::PyProject;
 use pyo3_stub_gen::type_info::ParameterKind;
 use std::{env, fs, io, path::Path, process::Command};
 
-/// The model roots whose weights `replace` and `overwrite` update.
+/// The model roots whose parameters `replace` and `overwrite` update.
 const ROOTS: [&str; 6] = [
     "Audio",
     "CausalLM",
@@ -301,7 +301,7 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
                 receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
             }
         }
-        // A vision encoder packs a call wherever its weights lie, and an audio encoder packs none.
+        // A vision encoder packs a call in any memory, and an audio encoder packs none.
         if !["Audio", "Vision"].contains(&name) {
             receivers.push(Receivers::new(name, "metadata", &[&[DEVICE]]));
         }

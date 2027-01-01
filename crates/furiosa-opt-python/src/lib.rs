@@ -8,7 +8,7 @@
 //!   takes it as its first argument, and refuses memory of another device with `ValueError`. Any
 //!   thread may use it; its transfers and calls run one at a time.
 //! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
-//!   weights in host memory, and `to_device(device)` loads them onto a device.
+//!   parameters in host memory, and `to_device(device)` loads them onto a device.
 //! - A call of a root takes `Metadata` of its submodule beside its input: `metadata` packs it on
 //!   the host alone, its `to_device(device)` places it, and `forward` runs on it.
 //! - The submodule `decoder` holds what a decoder's calls take, and `decoder.cache` the caches they

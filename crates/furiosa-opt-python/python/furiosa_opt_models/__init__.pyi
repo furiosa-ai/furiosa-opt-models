@@ -59,6 +59,18 @@ class Adapter(typing.Generic[_M]):
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def to_device(
+        self: Adapter[host.Storage] | Adapter[host.Dram], device: Device
+    ) -> Adapter[device.Dram]:
+        r"""
+        Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
+
+        Raises:
+            TypeError: This adapter is already in `device.Dram`.
+            ValueError: A factor is missing, malformed or of another shape, or the checkpoint
+                holds a tensor no adapted module reads.
+            RuntimeError: The device fails.
+        """
     @typing.overload
     def to_host(self: Adapter[host.Storage], device: None = None) -> Adapter[host.Dram]: ...
     @typing.overload
@@ -70,18 +82,6 @@ class Adapter(typing.Generic[_M]):
         Raises:
             TypeError: This adapter is already in `host.Dram`, or `device` is given without an
                 adapter in `device.Dram` or missing with one.
-            ValueError: A factor is missing, malformed or of another shape, or the checkpoint
-                holds a tensor no adapted module reads.
-            RuntimeError: The device fails.
-        """
-    def to_device(
-        self: Adapter[host.Storage] | Adapter[host.Dram], device: Device
-    ) -> Adapter[device.Dram]:
-        r"""
-        Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
-
-        Raises:
-            TypeError: This adapter is already in `device.Dram`.
             ValueError: A factor is missing, malformed or of another shape, or the checkpoint
                 holds a tensor no adapted module reads.
             RuntimeError: The device fails.
@@ -107,40 +107,59 @@ class Audio(typing.Generic[_M]):
         architecture: builtins.str | None = None,
     ) -> Audio[host.Storage]:
         r"""
-        Select and validate an encoder from `checkpoint`'s config and options, reading no
-        weights and opening no device.
+        Select and validate an encoder from `checkpoint`'s config and options, reading no parameters
+        and opening no device.
 
         Raises:
-            ValueError: The config names no architecture, no listed encoder serves the
-                checkpoint, or an option value is invalid.
-            NotImplementedError: The registry refuses the architecture, the checkpoint has
-                no encoder of this kind, or a requested option is unsupported.
+            ValueError: The config names no architecture, no listed encoder serves the checkpoint,
+                or an option value is invalid.
+            NotImplementedError: The registry refuses the architecture, the checkpoint has no
+                encoder of this kind, or a requested option is unsupported.
         """
-    @typing.overload
-    def to_host(self: Audio[host.Storage], device: None = None) -> Audio[host.Dram]: ...
-    @typing.overload
-    def to_host(self: Audio[device.Dram], device: Device) -> Audio[host.Dram]:
+    def forward(
+        self: Audio[device.Dram], device: Device, clips: collections.abc.Sequence[encoder.Clip]
+    ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Stage this model's weights from its checkpoint, or download them from `device`,
-        which holds them, into host memory.
+        Embed `clips` into `[frames, width]` BF16 rows, a tensor each in order, returned once the
+        device accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This model is already in `host.Dram`, or `device` is given without
-                one in `device.Dram` or missing with one.
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+            TypeError: This model is not in `device.Dram`.
+            ValueError: A frame is not of the model's samples, or the model or a tensor lies on
+                another device.
+            RuntimeError: The device refuses the call.
+        """
+    def __call__(
+        self: Audio[device.Dram], device: Device, clips: collections.abc.Sequence[encoder.Clip]
+    ) -> builtins.list[Tensor[device.Dram]]:
+        r"""
+        Alias for `forward`.
         """
     def to_device(
         self: Audio[host.Storage] | Audio[host.Dram], device: Device
     ) -> Audio[device.Dram]:
         r"""
-        Load this model's weights from its checkpoint or host memory into the memory of
+        Load this model's parameters from its checkpoint or host memory into the memory of
         `device`.
 
         Raises:
             TypeError: This model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: The model does not run on the chips of `device`.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_host(self: Audio[host.Storage], device: None = None) -> Audio[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Audio[device.Dram], device: Device) -> Audio[host.Dram]:
+        r"""
+        Stage this model's parameters from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
+
+        Raises:
+            TypeError: This model is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
     @typing.overload
@@ -190,7 +209,7 @@ class Audio(typing.Generic[_M]):
         device: Device,
     ) -> None:
         r"""
-        Overwrite this model's weights in place with the tensors of `updates`, by their
+        Overwrite this model's parameters in place with the tensors of `updates`, by their
         checkpoint names.
 
         Raises:
@@ -198,25 +217,6 @@ class Audio(typing.Generic[_M]):
                 `device.Dram` or missing with one.
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
-        """
-    def forward(
-        self: Audio[device.Dram], device: Device, clips: collections.abc.Sequence[encoder.Clip]
-    ) -> builtins.list[Tensor[device.Dram]]:
-        r"""
-        Embed `clips` into `[frames, width]` BF16 rows, a tensor each in order, returned once the
-        device accepted the call; reading them waits for it.
-
-        Raises:
-            TypeError: This model is not in `device.Dram`.
-            ValueError: A frame is not of the model's samples, or the model or a tensor lies on
-                another device.
-            RuntimeError: The device refuses the call.
-        """
-    def __call__(
-        self: Audio[device.Dram], device: Device, clips: collections.abc.Sequence[encoder.Clip]
-    ) -> builtins.list[Tensor[device.Dram]]:
-        r"""
-        Alias for `forward`.
         """
 
 @typing.final
@@ -243,25 +243,14 @@ class CausalLM(typing.Generic[_M]):
         adapters: builtins.bool = False,
     ) -> CausalLM[host.Storage]:
         r"""
-        Select and validate a model from `checkpoint`'s config and options, reading no
-        weights and opening no device.
+        Select and validate a model from `checkpoint`'s config and options, reading no parameters
+        and opening no device.
 
         Raises:
-            ValueError: The config names no architecture, no listed model serves the
-                checkpoint, or an option value is invalid.
-            NotImplementedError: The checkpoint serves another root, or the registry
-                refuses the architecture or a requested option.
-        """
-    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
-        r"""
-        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its
-        `adapter_config.json`, as an adapter this model's calls run with.
-
-        Raises:
-            ValueError: The configuration is malformed.
-            NotImplementedError: This model runs no adapters, or the configuration asks for
-                an update no term holds, such as DoRA, a bias or a rank past
-                `spec.adapters.rank`.
+            ValueError: The config names no architecture, no listed model serves the checkpoint, or
+                an option value is invalid.
+            NotImplementedError: The checkpoint serves another root, or the registry refuses the
+                architecture or a requested option.
         """
     def metadata(
         self: CausalLM[device.Dram],
@@ -269,39 +258,82 @@ class CausalLM(typing.Generic[_M]):
         caches: collections.abc.Sequence[decoder.Cache],
     ) -> decoder.Metadata[host.Dram]:
         r"""
-        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on
-        the host alone: another call may run on the device meanwhile.
+        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the
+        host alone: another call may run on the device meanwhile.
+
+        The sequences may hold more rows, multi-row requests and adapters than `spec` lists, and
+        read what the ones before them write: the call then runs in several parts, in their order.
 
         Raises:
             TypeError: This model is not in `device.Dram`.
-            ValueError: The sequences break a rule of the call or exceed the model's limits.
+            ValueError: The sequences break a rule of the call, or one reaches past `spec.window`.
             NotImplementedError: A sequence asks for what the model does not serve.
         """
-    @typing.overload
-    def to_host(self: CausalLM[host.Storage], device: None = None) -> CausalLM[host.Dram]: ...
-    @typing.overload
-    def to_host(self: CausalLM[device.Dram], device: Device) -> CausalLM[host.Dram]:
+    def forward(
+        self: CausalLM[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
         r"""
-        Stage this model's weights from its checkpoint, or download them from `device`,
-        which holds them, into host memory.
+        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and on
+        the `caches` it was packed on, returning the kept rows' greedy token IDs, one-dimensional I32
+        in sequence order and then position order, once the device accepted every part of the call;
+        reading them waits for it. A last part that returns no row ends before this returns.
 
         Raises:
-            TypeError: This model is already in `host.Dram`, or `device` is given without
-                one in `device.Dram` or missing with one.
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+            TypeError: This model is not in `device.Dram`, or `metadata` is not.
+            ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+                tensor lies on another device.
+            NotImplementedError: The input is one the model does not serve.
+            RuntimeError: The device refuses the call.
+        """
+    def __call__(
+        self: CausalLM[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
+        r"""
+        Alias for `forward`.
+        """
+    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
+        r"""
+        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+        an adapter this model's calls run with.
+
+        Raises:
+            ValueError: The configuration is malformed.
+            NotImplementedError: This model runs no adapters, or the configuration asks for an
+                update no term holds, such as DoRA, a bias or a rank past `spec.adapters.rank`.
         """
     def to_device(
         self: CausalLM[host.Storage] | CausalLM[host.Dram], device: Device
     ) -> CausalLM[device.Dram]:
         r"""
-        Load this model's weights from its checkpoint or host memory into the memory of
+        Load this model's parameters from its checkpoint or host memory into the memory of
         `device`.
 
         Raises:
             TypeError: This model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: The model does not run on the chips of `device`.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_host(self: CausalLM[host.Storage], device: None = None) -> CausalLM[host.Dram]: ...
+    @typing.overload
+    def to_host(self: CausalLM[device.Dram], device: Device) -> CausalLM[host.Dram]:
+        r"""
+        Stage this model's parameters from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
+
+        Raises:
+            TypeError: This model is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
     @typing.overload
@@ -351,7 +383,7 @@ class CausalLM(typing.Generic[_M]):
         device: Device,
     ) -> None:
         r"""
-        Overwrite this model's weights in place with the tensors of `updates`, by their
+        Overwrite this model's parameters in place with the tensors of `updates`, by their
         checkpoint names.
 
         Raises:
@@ -359,36 +391,6 @@ class CausalLM(typing.Generic[_M]):
                 `device.Dram` or missing with one.
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
-        """
-    def forward(
-        self: CausalLM[device.Dram],
-        device: Device,
-        input: decoder.Input,
-        metadata: decoder.Metadata[device.Dram],
-        caches: collections.abc.Sequence[decoder.Cache],
-    ) -> Tensor[device.Dram]:
-        r"""
-        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
-        on the `caches` it was packed on, returning the kept rows' greedy token IDs, one-dimensional
-        I32 in sequence order and then position order, once the device accepted the call; reading
-        them waits for it.
-
-        Raises:
-            TypeError: This model is not in `device.Dram`, or `metadata` is not.
-            ValueError: The input or the caches do not fit the metadata, or the model, a cache
-                or a tensor lies on another device.
-            NotImplementedError: The input is one the model does not serve.
-            RuntimeError: The device refuses the call.
-        """
-    def __call__(
-        self: CausalLM[device.Dram],
-        device: Device,
-        input: decoder.Input,
-        metadata: decoder.Metadata[device.Dram],
-        caches: collections.abc.Sequence[decoder.Cache],
-    ) -> Tensor[device.Dram]:
-        r"""
-        Alias for `forward`.
         """
 
 @typing.final
@@ -415,25 +417,14 @@ class Classifier(typing.Generic[_M]):
         adapters: builtins.bool = False,
     ) -> Classifier[host.Storage]:
         r"""
-        Select and validate a model from `checkpoint`'s config and options, reading no
-        weights and opening no device.
+        Select and validate a model from `checkpoint`'s config and options, reading no parameters
+        and opening no device.
 
         Raises:
-            ValueError: The config names no architecture, no listed model serves the
-                checkpoint, or an option value is invalid.
-            NotImplementedError: The checkpoint serves another root, or the registry
-                refuses the architecture or a requested option.
-        """
-    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
-        r"""
-        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its
-        `adapter_config.json`, as an adapter this model's calls run with.
-
-        Raises:
-            ValueError: The configuration is malformed.
-            NotImplementedError: This model runs no adapters, or the configuration asks for
-                an update no term holds, such as DoRA, a bias or a rank past
-                `spec.adapters.rank`.
+            ValueError: The config names no architecture, no listed model serves the checkpoint, or
+                an option value is invalid.
+            NotImplementedError: The checkpoint serves another root, or the registry refuses the
+                architecture or a requested option.
         """
     def metadata(
         self: Classifier[device.Dram],
@@ -441,39 +432,82 @@ class Classifier(typing.Generic[_M]):
         caches: collections.abc.Sequence[decoder.Cache],
     ) -> decoder.Metadata[host.Dram]:
         r"""
-        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on
-        the host alone: another call may run on the device meanwhile.
+        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the
+        host alone: another call may run on the device meanwhile.
+
+        The sequences may hold more rows, multi-row requests and adapters than `spec` lists, and
+        read what the ones before them write: the call then runs in several parts, in their order.
 
         Raises:
             TypeError: This model is not in `device.Dram`.
-            ValueError: The sequences break a rule of the call or exceed the model's limits.
+            ValueError: The sequences break a rule of the call, or one reaches past `spec.window`.
             NotImplementedError: A sequence asks for what the model does not serve.
         """
-    @typing.overload
-    def to_host(self: Classifier[host.Storage], device: None = None) -> Classifier[host.Dram]: ...
-    @typing.overload
-    def to_host(self: Classifier[device.Dram], device: Device) -> Classifier[host.Dram]:
+    def forward(
+        self: Classifier[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
         r"""
-        Stage this model's weights from its checkpoint, or download them from `device`,
-        which holds them, into host memory.
+        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and on
+        the `caches` it was packed on, returning `[rows, columns]` FP32 scores of the kept rows with
+        the label columns first once the device accepted every part of the call; reading them waits
+        for it. A last part that returns no row ends before this returns.
 
         Raises:
-            TypeError: This model is already in `host.Dram`, or `device` is given without
-                one in `device.Dram` or missing with one.
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+            TypeError: This model is not in `device.Dram`, or `metadata` is not.
+            ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+                tensor lies on another device.
+            NotImplementedError: The input is one the model does not serve.
+            RuntimeError: The device refuses the call.
+        """
+    def __call__(
+        self: Classifier[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
+        r"""
+        Alias for `forward`.
+        """
+    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
+        r"""
+        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+        an adapter this model's calls run with.
+
+        Raises:
+            ValueError: The configuration is malformed.
+            NotImplementedError: This model runs no adapters, or the configuration asks for an
+                update no term holds, such as DoRA, a bias or a rank past `spec.adapters.rank`.
         """
     def to_device(
         self: Classifier[host.Storage] | Classifier[host.Dram], device: Device
     ) -> Classifier[device.Dram]:
         r"""
-        Load this model's weights from its checkpoint or host memory into the memory of
+        Load this model's parameters from its checkpoint or host memory into the memory of
         `device`.
 
         Raises:
             TypeError: This model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: The model does not run on the chips of `device`.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_host(self: Classifier[host.Storage], device: None = None) -> Classifier[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Classifier[device.Dram], device: Device) -> Classifier[host.Dram]:
+        r"""
+        Stage this model's parameters from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
+
+        Raises:
+            TypeError: This model is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
     @typing.overload
@@ -523,7 +557,7 @@ class Classifier(typing.Generic[_M]):
         device: Device,
     ) -> None:
         r"""
-        Overwrite this model's weights in place with the tensors of `updates`, by their
+        Overwrite this model's parameters in place with the tensors of `updates`, by their
         checkpoint names.
 
         Raises:
@@ -531,35 +565,6 @@ class Classifier(typing.Generic[_M]):
                 `device.Dram` or missing with one.
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
-        """
-    def forward(
-        self: Classifier[device.Dram],
-        device: Device,
-        input: decoder.Input,
-        metadata: decoder.Metadata[device.Dram],
-        caches: collections.abc.Sequence[decoder.Cache],
-    ) -> Tensor[device.Dram]:
-        r"""
-        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
-        on the `caches` it was packed on, returning `[rows, columns]` FP32 scores of the kept rows
-        with the label columns first once the device accepted the call; reading them waits for it.
-
-        Raises:
-            TypeError: This model is not in `device.Dram`, or `metadata` is not.
-            ValueError: The input or the caches do not fit the metadata, or the model, a cache
-                or a tensor lies on another device.
-            NotImplementedError: The input is one the model does not serve.
-            RuntimeError: The device refuses the call.
-        """
-    def __call__(
-        self: Classifier[device.Dram],
-        device: Device,
-        input: decoder.Input,
-        metadata: decoder.Metadata[device.Dram],
-        caches: collections.abc.Sequence[decoder.Cache],
-    ) -> Tensor[device.Dram]:
-        r"""
-        Alias for `forward`.
         """
 
 @typing.final
@@ -586,25 +591,14 @@ class Decoder(typing.Generic[_M]):
         adapters: builtins.bool = False,
     ) -> Decoder[host.Storage]:
         r"""
-        Select and validate a model from `checkpoint`'s config and options, reading no
-        weights and opening no device.
+        Select and validate a model from `checkpoint`'s config and options, reading no parameters
+        and opening no device.
 
         Raises:
-            ValueError: The config names no architecture, no listed model serves the
-                checkpoint, or an option value is invalid.
-            NotImplementedError: The checkpoint serves another root, or the registry
-                refuses the architecture or a requested option.
-        """
-    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
-        r"""
-        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its
-        `adapter_config.json`, as an adapter this model's calls run with.
-
-        Raises:
-            ValueError: The configuration is malformed.
-            NotImplementedError: This model runs no adapters, or the configuration asks for
-                an update no term holds, such as DoRA, a bias or a rank past
-                `spec.adapters.rank`.
+            ValueError: The config names no architecture, no listed model serves the checkpoint, or
+                an option value is invalid.
+            NotImplementedError: The checkpoint serves another root, or the registry refuses the
+                architecture or a requested option.
         """
     def metadata(
         self: Decoder[device.Dram],
@@ -612,39 +606,82 @@ class Decoder(typing.Generic[_M]):
         caches: collections.abc.Sequence[decoder.Cache],
     ) -> decoder.Metadata[host.Dram]:
         r"""
-        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on
-        the host alone: another call may run on the device meanwhile.
+        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the
+        host alone: another call may run on the device meanwhile.
+
+        The sequences may hold more rows, multi-row requests and adapters than `spec` lists, and
+        read what the ones before them write: the call then runs in several parts, in their order.
 
         Raises:
             TypeError: This model is not in `device.Dram`.
-            ValueError: The sequences break a rule of the call or exceed the model's limits.
+            ValueError: The sequences break a rule of the call, or one reaches past `spec.window`.
             NotImplementedError: A sequence asks for what the model does not serve.
         """
-    @typing.overload
-    def to_host(self: Decoder[host.Storage], device: None = None) -> Decoder[host.Dram]: ...
-    @typing.overload
-    def to_host(self: Decoder[device.Dram], device: Device) -> Decoder[host.Dram]:
+    def forward(
+        self: Decoder[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
         r"""
-        Stage this model's weights from its checkpoint, or download them from `device`,
-        which holds them, into host memory.
+        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and on
+        the `caches` it was packed on, returning the kept rows' hidden values, `[rows, hidden]` BF16
+        in sequence order and then position order, once the device accepted every part of the call;
+        reading them waits for it. A last part that returns no row ends before this returns.
 
         Raises:
-            TypeError: This model is already in `host.Dram`, or `device` is given without
-                one in `device.Dram` or missing with one.
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+            TypeError: This model is not in `device.Dram`, or `metadata` is not.
+            ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+                tensor lies on another device.
+            NotImplementedError: The input is one the model does not serve.
+            RuntimeError: The device refuses the call.
+        """
+    def __call__(
+        self: Decoder[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
+        r"""
+        Alias for `forward`.
+        """
+    def adapter(self, checkpoint: Checkpoint) -> Adapter[host.Storage]:
+        r"""
+        Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+        an adapter this model's calls run with.
+
+        Raises:
+            ValueError: The configuration is malformed.
+            NotImplementedError: This model runs no adapters, or the configuration asks for an
+                update no term holds, such as DoRA, a bias or a rank past `spec.adapters.rank`.
         """
     def to_device(
         self: Decoder[host.Storage] | Decoder[host.Dram], device: Device
     ) -> Decoder[device.Dram]:
         r"""
-        Load this model's weights from its checkpoint or host memory into the memory of
+        Load this model's parameters from its checkpoint or host memory into the memory of
         `device`.
 
         Raises:
             TypeError: This model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: The model does not run on the chips of `device`.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_host(self: Decoder[host.Storage], device: None = None) -> Decoder[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Decoder[device.Dram], device: Device) -> Decoder[host.Dram]:
+        r"""
+        Stage this model's parameters from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
+
+        Raises:
+            TypeError: This model is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
     @typing.overload
@@ -694,7 +731,7 @@ class Decoder(typing.Generic[_M]):
         device: Device,
     ) -> None:
         r"""
-        Overwrite this model's weights in place with the tensors of `updates`, by their
+        Overwrite this model's parameters in place with the tensors of `updates`, by their
         checkpoint names.
 
         Raises:
@@ -702,36 +739,6 @@ class Decoder(typing.Generic[_M]):
                 `device.Dram` or missing with one.
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
-        """
-    def forward(
-        self: Decoder[device.Dram],
-        device: Device,
-        input: decoder.Input,
-        metadata: decoder.Metadata[device.Dram],
-        caches: collections.abc.Sequence[decoder.Cache],
-    ) -> Tensor[device.Dram]:
-        r"""
-        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
-        on the `caches` it was packed on, returning the kept rows' hidden values, `[rows, hidden]`
-        BF16 in sequence order and then position order, once the device accepted the call; reading
-        them waits for it.
-
-        Raises:
-            TypeError: This model is not in `device.Dram`, or `metadata` is not.
-            ValueError: The input or the caches do not fit the metadata, or the model, a cache
-                or a tensor lies on another device.
-            NotImplementedError: The input is one the model does not serve.
-            RuntimeError: The device refuses the call.
-        """
-    def __call__(
-        self: Decoder[device.Dram],
-        device: Device,
-        input: decoder.Input,
-        metadata: decoder.Metadata[device.Dram],
-        caches: collections.abc.Sequence[decoder.Cache],
-    ) -> Tensor[device.Dram]:
-        r"""
-        Alias for `forward`.
         """
 
 @typing.final
@@ -765,12 +772,20 @@ class Device:
         Raises:
             RuntimeError: The chips are taken or fail to open.
         """
-    def synchronize(self) -> None:
+    def to_device(
+        self, pairs: collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]
+    ) -> Submitted:
         r"""
-        Wait until every call submitted on the device before this one has ended.
+        Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
+        holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
+        count.
 
         Raises:
-            RuntimeError: The device failed.
+            TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
+            BufferError: A `memoryview` or another export of a host tensor's memory is held.
+            ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
+            RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
+                later failure.
         """
     def to_host(
         self, pairs: collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]
@@ -788,21 +803,6 @@ class Device:
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
                 the `Submitted` handle raises a later failure.
         """
-    def to_device(
-        self, pairs: collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]
-    ) -> Submitted:
-        r"""
-        Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
-        holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
-        count.
-
-        Raises:
-            TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
-            BufferError: A `memoryview` or another export of a host tensor's memory is held.
-            ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
-            RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
-                later failure.
-        """
     def copy(
         self, pairs: collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]
     ) -> Submitted:
@@ -816,6 +816,13 @@ class Device:
                 overlaps its own source.
             RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
                 failure.
+        """
+    def synchronize(self) -> None:
+        r"""
+        Wait until every call submitted on the device before this one has ended.
+
+        Raises:
+            RuntimeError: The device failed.
         """
 
 @typing.final
@@ -840,7 +847,7 @@ class Diffusion(typing.Generic[_M]):
     ) -> Diffusion[host.Storage]:
         r"""
         Select and validate a diffusion pipeline from `checkpoint`'s component documents and options,
-        reading no weights and opening no device.
+        reading no parameters and opening no device.
 
         Raises:
             ValueError: The checkpoint names no architecture, a document is missing or
@@ -874,31 +881,31 @@ class Diffusion(typing.Generic[_M]):
         r"""
         Optional audio VAE decoder view retaining this pipeline.
         """
-    @typing.overload
-    def to_host(self: Diffusion[host.Storage], device: None = None) -> Diffusion[host.Dram]: ...
-    @typing.overload
-    def to_host(self: Diffusion[device.Dram], device: Device) -> Diffusion[host.Dram]:
-        r"""
-        Stage this model's weights from its checkpoint, or download them from `device`,
-        which holds them, into host memory.
-
-        Raises:
-            TypeError: This model is already in `host.Dram`, or `device` is given without
-                one in `device.Dram` or missing with one.
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
-        """
     def to_device(
         self: Diffusion[host.Storage] | Diffusion[host.Dram], device: Device
     ) -> Diffusion[device.Dram]:
         r"""
-        Load this model's weights from its checkpoint or host memory into the memory of
+        Load this model's parameters from its checkpoint or host memory into the memory of
         `device`.
 
         Raises:
             TypeError: This model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: The model does not run on the chips of `device`.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_host(self: Diffusion[host.Storage], device: None = None) -> Diffusion[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Diffusion[device.Dram], device: Device) -> Diffusion[host.Dram]:
+        r"""
+        Stage this model's parameters from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
+
+        Raises:
+            TypeError: This model is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
     @typing.overload
@@ -948,7 +955,7 @@ class Diffusion(typing.Generic[_M]):
         device: Device,
     ) -> None:
         r"""
-        Overwrite this model's weights in place with the tensors of `updates`, by their
+        Overwrite this model's parameters in place with the tensors of `updates`, by their
         checkpoint names.
 
         Raises:
@@ -1020,16 +1027,16 @@ class Submitted:
     A submitted copy between host and device memory, or within device memory. It runs to its end
     whether or not anyone keeps this handle or asks it.
     """
-    def done(self) -> builtins.bool:
+    def wait(self) -> None:
         r"""
-        Whether the copy ended, without waiting for it.
+        Wait until the copy ended.
 
         Raises:
             RuntimeError: The copy failed.
         """
-    def wait(self) -> None:
+    def done(self) -> builtins.bool:
         r"""
-        Wait until the copy ended.
+        Whether the copy ended, without waiting for it.
 
         Raises:
             RuntimeError: The copy failed.
@@ -1119,33 +1126,6 @@ class Tensor(typing.Generic[_M]):
         Raises:
             ValueError: The tensor is not on the host or its dtype is unsupported.
         """
-    def __dlpack_device__(self: Tensor[host.Dram]) -> tuple[builtins.int, builtins.int]:
-        r"""
-        The DLPack device of the values: `(1, 0)`, the host's memory.
-
-        Raises:
-            TypeError: This tensor is not in `host.Dram`.
-        """
-    def __dlpack__(
-        self: Tensor[host.Dram],
-        *,
-        stream: object | None = None,
-        max_version: tuple[builtins.int, builtins.int] | None = None,
-        dl_device: tuple[builtins.int, builtins.int] | None = None,
-        copy: builtins.bool | None = None,
-    ) -> typing_extensions.CapsuleType:
-        r"""
-        Export the values as a DLPack capsule, for example to `torch.from_dlpack`, once the copies
-        on them ended. The consumer shares and may write this memory unless `copy` is `True`.
-
-        A transfer of the memory is refused with `BufferError` until the consumer's tensor, or a
-        capsule nobody consumed, is freed. `max_version` of 1.0 or later gives a versioned capsule.
-
-        Raises:
-            TypeError: This tensor is not in `host.Dram`.
-            BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
-            RuntimeError: A copy that wrote the values failed.
-        """
     @staticmethod
     def from_bytes(
         dtype: builtins.str, shape: list[int], data: typing_extensions.Buffer
@@ -1159,36 +1139,25 @@ class Tensor(typing.Generic[_M]):
             ValueError: `dtype` is unsupported or the byte length does not match `dtype` and
                 `shape`.
         """
-    def detach(self: Tensor[host.Storage]) -> Tensor[host.Storage]:
+    @typing.overload
+    def to_device(
+        self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: None = None
+    ) -> Tensor[device.Dram]: ...
+    @typing.overload
+    def to_device(
+        self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: Tensor[device.Dram]
+    ) -> Submitted:
         r"""
-        This tensor with its bytes copied into host memory, apart from its checkpoint file.
+        Copy to the memory of `device`, replicated on each chip: allocate and return a new
+        `Tensor[device.Dram]` when `out` is `None`, or return a `Submitted` handle once submitted
+        into `out`.
 
         Raises:
-            TypeError: This tensor is not in `host.Storage`.
-        """
-    def numpy(self: Tensor[host.Dram]) -> numpy.typing.NDArray[numpy.generic]:
-        r"""
-        Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
-
-        Raises:
-            TypeError: This tensor is not in `host.Dram`.
-        """
-    def wait(self: Tensor[host.Dram] | Tensor[device.Dram]) -> None:
-        r"""
-        Wait, without copying the tensor, for the calls and copies submitted before this one that
-        write a device tensor, or for the copies that read or write a host tensor.
-
-        Raises:
-            TypeError: This tensor is in `host.Storage`.
-            RuntimeError: One of them failed.
-        """
-    def done(self: Tensor[host.Dram] | Tensor[device.Dram]) -> builtins.bool:
-        r"""
-        Whether the calls and copies that `wait` waits for ended, without waiting for them.
-
-        Raises:
-            TypeError: This tensor is in `host.Storage`.
-            RuntimeError: One of them failed.
+            TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
+            BufferError: A `memoryview` or another export of a host tensor's memory is held.
+            ValueError: `out` lies on another device, or has another shape or dtype.
+            OSError: Reading a stored tensor fails.
+            RuntimeError: The transfer fails.
         """
     @typing.overload
     def to_host(
@@ -1214,26 +1183,6 @@ class Tensor(typing.Generic[_M]):
             OSError: Reading a stored tensor fails.
             RuntimeError: The transfer fails, or a call that writes a device tensor failed.
         """
-    @typing.overload
-    def to_device(
-        self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: None = None
-    ) -> Tensor[device.Dram]: ...
-    @typing.overload
-    def to_device(
-        self: Tensor[host.Storage] | Tensor[host.Dram], device: Device, out: Tensor[device.Dram]
-    ) -> Submitted:
-        r"""
-        Copy to the memory of `device`, replicated on each chip: allocate and return a new
-        `Tensor[device.Dram]` when `out` is `None`, or return a `Submitted` handle once submitted
-        into `out`.
-
-        Raises:
-            TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
-            BufferError: A `memoryview` or another export of a host tensor's memory is held.
-            ValueError: `out` lies on another device, or has another shape or dtype.
-            OSError: Reading a stored tensor fails.
-            RuntimeError: The transfer fails.
-        """
     def __getitem__(self: Tensor[host.Dram] | Tensor[device.Dram], rows: slice, /) -> Tensor[_M]:
         r"""
         The rows `start:stop` of the leading axis, sharing this tensor's memory.
@@ -1241,6 +1190,64 @@ class Tensor(typing.Generic[_M]):
         Raises:
             TypeError: This tensor is in `host.Storage`.
             ValueError: The tensor has no axes, or the slice steps by other than one row.
+        """
+    def wait(self: Tensor[host.Dram] | Tensor[device.Dram]) -> None:
+        r"""
+        Wait, without copying the tensor, for the calls and copies submitted before this one that
+        write a device tensor, or for the copies that read or write a host tensor.
+
+        Raises:
+            TypeError: This tensor is in `host.Storage`.
+            RuntimeError: One of them failed.
+        """
+    def done(self: Tensor[host.Dram] | Tensor[device.Dram]) -> builtins.bool:
+        r"""
+        Whether the calls and copies that `wait` waits for ended, without waiting for them.
+
+        Raises:
+            TypeError: This tensor is in `host.Storage`.
+            RuntimeError: One of them failed.
+        """
+    def numpy(self: Tensor[host.Dram]) -> numpy.typing.NDArray[numpy.generic]:
+        r"""
+        Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+        """
+    def detach(self: Tensor[host.Storage]) -> Tensor[host.Storage]:
+        r"""
+        This tensor with its bytes copied into host memory, apart from its checkpoint file.
+
+        Raises:
+            TypeError: This tensor is not in `host.Storage`.
+        """
+    def __dlpack__(
+        self: Tensor[host.Dram],
+        *,
+        stream: object | None = None,
+        max_version: tuple[builtins.int, builtins.int] | None = None,
+        dl_device: tuple[builtins.int, builtins.int] | None = None,
+        copy: builtins.bool | None = None,
+    ) -> typing_extensions.CapsuleType:
+        r"""
+        Export the values as a DLPack capsule, for example to `torch.from_dlpack`, once the copies
+        on them ended. The consumer shares and may write this memory unless `copy` is `True`.
+
+        A transfer of the memory is refused with `BufferError` until the consumer's tensor, or a
+        capsule nobody consumed, is freed. `max_version` of 1.0 or later gives a versioned capsule.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+            BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+            RuntimeError: A copy that wrote the values failed.
+        """
+    def __dlpack_device__(self: Tensor[host.Dram]) -> tuple[builtins.int, builtins.int]:
+        r"""
+        The DLPack device of the values: `(1, 0)`, the host's memory.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
         """
 
 @typing.final
@@ -1263,14 +1270,14 @@ class Vision(typing.Generic[_M]):
         architecture: builtins.str | None = None,
     ) -> Vision[host.Storage]:
         r"""
-        Select and validate an encoder from `checkpoint`'s config and options, reading no
-        weights and opening no device.
+        Select and validate an encoder from `checkpoint`'s config and options, reading no parameters
+        and opening no device.
 
         Raises:
-            ValueError: The config names no architecture, no listed encoder serves the
-                checkpoint, or an option value is invalid.
-            NotImplementedError: The registry refuses the architecture, the checkpoint has
-                no encoder of this kind, or a requested option is unsupported.
+            ValueError: The config names no architecture, no listed encoder serves the checkpoint,
+                or an option value is invalid.
+            NotImplementedError: The registry refuses the architecture, the checkpoint has no
+                encoder of this kind, or a requested option is unsupported.
         """
     def metadata(
         self, images: collections.abc.Sequence[encoder.Image]
@@ -1283,31 +1290,56 @@ class Vision(typing.Generic[_M]):
             ValueError: A patch is not of the model's features, or a position is outside those
                 the model places.
         """
-    @typing.overload
-    def to_host(self: Vision[host.Storage], device: None = None) -> Vision[host.Dram]: ...
-    @typing.overload
-    def to_host(self: Vision[device.Dram], device: Device) -> Vision[host.Dram]:
+    def forward(
+        self: Vision[device.Dram],
+        device: Device,
+        images: collections.abc.Sequence[encoder.Image],
+        metadata: encoder.Metadata[device.Dram],
+    ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Stage this model's weights from its checkpoint, or download them from `device`,
-        which holds them, into host memory.
+        Embed `images`, which `metadata` was packed for, into `[patches, width]` BF16 rows, a tensor
+        each in order, returned once the device accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This model is already in `host.Dram`, or `device` is given without
-                one in `device.Dram` or missing with one.
-            ValueError: A tensor is missing, unexpected or malformed.
-            RuntimeError: The device fails.
+            TypeError: This model is not in `device.Dram`, or `metadata` is not.
+            ValueError: `metadata` was packed for other images, or the model or a tensor lies on
+                another device.
+            RuntimeError: The device refuses the call.
+        """
+    def __call__(
+        self: Vision[device.Dram],
+        device: Device,
+        images: collections.abc.Sequence[encoder.Image],
+        metadata: encoder.Metadata[device.Dram],
+    ) -> builtins.list[Tensor[device.Dram]]:
+        r"""
+        Alias for `forward`.
         """
     def to_device(
         self: Vision[host.Storage] | Vision[host.Dram], device: Device
     ) -> Vision[device.Dram]:
         r"""
-        Load this model's weights from its checkpoint or host memory into the memory of
+        Load this model's parameters from its checkpoint or host memory into the memory of
         `device`.
 
         Raises:
             TypeError: This model is already in `device.Dram`.
             ValueError: A tensor is missing, unexpected or malformed.
             NotImplementedError: The model does not run on the chips of `device`.
+            RuntimeError: The device fails.
+        """
+    @typing.overload
+    def to_host(self: Vision[host.Storage], device: None = None) -> Vision[host.Dram]: ...
+    @typing.overload
+    def to_host(self: Vision[device.Dram], device: Device) -> Vision[host.Dram]:
+        r"""
+        Stage this model's parameters from its checkpoint, or download them from `device`,
+        which holds them, into host memory.
+
+        Raises:
+            TypeError: This model is already in `host.Dram`, or `device` is given without
+                one in `device.Dram` or missing with one.
+            ValueError: A tensor is missing, unexpected or malformed.
             RuntimeError: The device fails.
         """
     @typing.overload
@@ -1357,7 +1389,7 @@ class Vision(typing.Generic[_M]):
         device: Device,
     ) -> None:
         r"""
-        Overwrite this model's weights in place with the tensors of `updates`, by their
+        Overwrite this model's parameters in place with the tensors of `updates`, by their
         checkpoint names.
 
         Raises:
@@ -1365,29 +1397,4 @@ class Vision(typing.Generic[_M]):
                 `device.Dram` or missing with one.
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
-        """
-    def forward(
-        self: Vision[device.Dram],
-        device: Device,
-        images: collections.abc.Sequence[encoder.Image],
-        metadata: encoder.Metadata[device.Dram],
-    ) -> builtins.list[Tensor[device.Dram]]:
-        r"""
-        Embed `images`, which `metadata` was packed for, into `[patches, width]` BF16 rows, a tensor
-        each in order, returned once the device accepted the call; reading them waits for it.
-
-        Raises:
-            TypeError: This model is not in `device.Dram`, or `metadata` is not.
-            ValueError: `metadata` was packed for other images, or the model or a tensor lies on
-                another device.
-            RuntimeError: The device refuses the call.
-        """
-    def __call__(
-        self: Vision[device.Dram],
-        device: Device,
-        images: collections.abc.Sequence[encoder.Image],
-        metadata: encoder.Metadata[device.Dram],
-    ) -> builtins.list[Tensor[device.Dram]]:
-        r"""
-        Alias for `forward`.
         """

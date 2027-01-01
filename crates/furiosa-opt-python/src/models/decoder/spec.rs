@@ -27,7 +27,7 @@ impl Spec {
         self.0.size
     }
 
-    /// The dtype of the projection weights.
+    /// The dtype of the projections' parameters.
     #[getter]
     fn precision(&self) -> Element {
         Element(self.0.precision)
@@ -51,13 +51,13 @@ impl Spec {
         self.0.window
     }
 
-    /// Rows of one call at most, across its requests.
+    /// Rows one part of a call runs at most, across its requests; a call of more runs in parts.
     #[getter]
     fn rows(&self) -> usize {
         self.0.rows
     }
 
-    /// Multi-row requests per call, or `None` when only the row budget applies.
+    /// Multi-row requests one part of a call runs at most, or `None` when only `rows` bounds them.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
         self.0.prompt_slots
@@ -69,7 +69,7 @@ impl Spec {
         self.0.cache.iter().cloned().map(Into::into).collect()
     }
 
-    /// What LoRA adapters one call may run, or `None` for a model that runs none.
+    /// What LoRA adapters a call may run, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterLimits> {
         self.0.adapters.map(AdapterLimits)
@@ -101,7 +101,7 @@ impl Spec {
     }
 }
 
-/// What LoRA adapters one call of a decoder may run.
+/// What LoRA adapters a call of a decoder may run.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
 #[derive(PartialEq)]
@@ -110,7 +110,7 @@ pub(crate) struct AdapterLimits(decoder::AdapterLimits);
 #[gen_stub_pymethods]
 #[pymethods]
 impl AdapterLimits {
-    /// Distinct adapters one call runs at most.
+    /// Distinct adapters one part of a call runs at most.
     #[getter]
     fn slots(&self) -> usize {
         self.0.slots

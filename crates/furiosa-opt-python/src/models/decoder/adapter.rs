@@ -1,9 +1,10 @@
 //! The LoRA `Adapter` a decoder root opens and its calls bind to their sequences.
 
 use crate::Error;
-use crate::models::ModelMemory;
+use crate::models::InMemory;
 use crate::tensor::Device;
-use furiosa_opt_models as models;
+use furiosa_opt_models::{self as models, host};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
@@ -13,27 +14,31 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Adapter(
-    ModelMemory<
-        models::Adapter<models::host::Storage>,
-        models::Adapter<models::host::Dram>,
-        models::Adapter<models::device::Dram>,
-    >,
+    InMemory<models::Adapter<host::Storage>, models::Adapter<host::Dram>, models::Adapter>,
 );
-
-impl Adapter {
-    pub(super) fn stored(adapter: models::Adapter<models::host::Storage>) -> Self {
-        Self(ModelMemory::stored("adapter", adapter))
-    }
-
-    /// The adapter a call binds, refused unless it lies on a device.
-    pub(super) fn as_device(&self) -> PyResult<models::Adapter> {
-        Ok(self.0.placed()?.read().clone())
-    }
-}
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Adapter {
+    /// Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This adapter is already in `device.Dram`.
+    ///     ValueError: A factor is missing, malformed or of another shape, or the checkpoint
+    ///         holds a tensor no adapted module reads.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Adapter[device.Dram]"))]
+    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        let placed = match &self.0 {
+            InMemory::Storage(adapter) => device.with(py, |device| adapter.to_device(device))?,
+            InMemory::Host(adapter) => device.with(py, |device| adapter.to_device(device))?,
+            InMemory::Device(_) => {
+                return Err(PyTypeError::new_err("adapter is already in device.Dram").into());
+            }
+        };
+        Ok(Self(InMemory::Device(placed)))
+    }
+
     /// Stage this adapter's terms from its checkpoint, or download them from `device`, which holds
     /// them, into host memory.
     ///
@@ -50,30 +55,29 @@ impl Adapter {
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        let staged = self.0.move_to_host(
-            py,
-            device,
-            |adapter| adapter.to_host(),
-            |adapter, device| adapter.to_host(device),
-        );
-        staged.map(Self)
+        let staged = match (&self.0, device) {
+            (InMemory::Storage(adapter), None) => py.detach(|| adapter.to_host())?,
+            (InMemory::Device(adapter), Some(device)) => {
+                device.with(py, |device| adapter.to_host(device))?
+            }
+            (InMemory::Host(_), _) => {
+                return Err(PyTypeError::new_err("adapter is already in host.Dram").into());
+            }
+            (InMemory::Storage(_), Some(_)) | (InMemory::Device(_), None) => {
+                return Err(Device::refusal(device, "adapter").into());
+            }
+        };
+        Ok(Self(InMemory::Host(staged)))
+    }
+}
+
+impl Adapter {
+    pub(super) fn stored(adapter: models::Adapter<host::Storage>) -> Self {
+        Self(InMemory::Storage(adapter))
     }
 
-    /// Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
-    ///
-    /// Raises:
-    ///     TypeError: This adapter is already in `device.Dram`.
-    ///     ValueError: A factor is missing, malformed or of another shape, or the checkpoint
-    ///         holds a tensor no adapted module reads.
-    ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Adapter[device.Dram]"))]
-    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        let placed = self.0.move_to_device(
-            py,
-            device,
-            |adapter, device| adapter.to_device(device),
-            |adapter, device| adapter.to_device(device),
-        );
-        placed.map(Self)
+    /// The adapter a call binds, refused unless it lies on a device.
+    pub(super) fn as_device(&self) -> PyResult<models::Adapter> {
+        self.0.placed("adapter").cloned()
     }
 }
