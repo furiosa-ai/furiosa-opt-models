@@ -96,7 +96,7 @@ class Drafter:
             blocks = shared // (target_bytes_per_block + size)
             return min(blocks, *(cache.capacity for cache in caches))
         memory = budget(device, self.draft.memory_utilization)
-        return min(blocks, fit(caches, memory))
+        return min(blocks, fit(caches, memory, states=0))
 
     def allocate(self, blocks: int, requests: Mapping[str, CachedRequestState]) -> None:
         """Give the draft model an empty cache of `blocks` blocks, which the block tables of

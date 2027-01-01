@@ -20,7 +20,7 @@ from vllm import envs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.bindings import CONVOLUTIONAL, RECURRENT
+from furiosa_opt_vllm.bindings import CONVOLUTIONAL, GATED_DELTA, RECURRENT
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -189,6 +189,14 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         f"requires --no-enable-prefix-caching for a {PER_TOKEN} checkpoint",
     ),
     Contract(
+        "enable_prefix_caching",
+        lambda c: (
+            not (c.model_config and c.cache_config.enable_prefix_caching)
+            or c.model_config.hf_text_config.model_type not in GATED_DELTA
+        ),
+        "requires --no-enable-prefix-caching: cached blocks restore no recurrent state",
+    ),
+    Contract(
         "VLLM_SSM_CONV_STATE_LAYOUT",
         lambda c: (
             not (m := c.model_config)
@@ -206,6 +214,20 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
                 or getattr(c.cache_config, option) in ("auto", "float32")
             ),
             "keeps recurrent state in float32",
+        )
+        for option in ("mamba_cache_dtype", "mamba_ssm_cache_dtype")
+    ),
+    *(
+        Contract(
+            option,
+            lambda c, option=option: (
+                not (m := c.model_config)
+                or m.hf_text_config.model_type not in GATED_DELTA
+                # vLLM resolves an unset state dtype to the one the checkpoint declares.
+                or getattr(c.cache_config, option)
+                in ("auto", "bfloat16", getattr(m.hf_text_config, "mamba_ssm_dtype", None))
+            ),
+            "keeps gated-delta state in bfloat16",
         )
         for option in ("mamba_cache_dtype", "mamba_ssm_cache_dtype")
     ),

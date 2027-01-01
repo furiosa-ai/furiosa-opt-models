@@ -47,6 +47,8 @@ class Platform(interface.Platform):
         from vllm.model_executor.models import ModelRegistry
 
         ModelRegistry.register_model(bindings.HYBRID, "furiosa_opt_vllm.decoder.cache:Hybrid")
+        for architecture in bindings.GATED_DELTA_ARCHITECTURES:
+            ModelRegistry.register_model(architecture, "furiosa_opt_vllm.decoder.cache:GatedDelta")
 
     @classmethod
     @override
@@ -105,12 +107,23 @@ class Platform(interface.Platform):
             if model_config.hf_text_config.model_type in bindings.RECURRENT:
                 vllm_config.cache_config.mamba_cache_dtype = "float32"
                 vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
+            gated = model_config.hf_text_config.model_type in bindings.GATED_DELTA
+            if gated:
+                vllm_config.cache_config.mamba_cache_dtype = "bfloat16"
+                vllm_config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
             if vllm_config.is_mm_encoder_only:
                 from furiosa_opt_vllm.encoder.config import verify
 
                 verify(vllm_config)
             else:
-                decoder.verify(vllm_config)
+                from furiosa_opt_vllm.decoder.cache import paged
+
+                spec = decoder.verify(vllm_config)
+                if gated:
+                    # The runner refuses an operator's block size other than the compiled one.
+                    if not vllm_config.cache_config.user_specified_block_size:
+                        vllm_config.cache_config.block_size = paged(spec.cache)[0].block_size
+                    decoder.chunk(vllm_config, spec.rows)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.Worker"
 

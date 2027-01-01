@@ -1,11 +1,14 @@
+import shutil
 from importlib.metadata import EntryPoint, EntryPoints
 from pathlib import Path
 from typing import Final, Literal, TypedDict, get_args
 
 import pytest
 import torch
+from huggingface_hub import hf_hub_download
 from pydantic import ValidationError
 from support import refusal
+from tests.integrations.inventory import INVENTORY
 from transformers import (
     AutoConfig,
     BambaConfig,
@@ -29,6 +32,7 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm.decoder.schedule import AsyncScheduler
 from furiosa_opt_vllm.decoder.speculative import Method
 from furiosa_opt_vllm.platform import Platform
 
@@ -181,6 +185,30 @@ def test_refuses_ignored(ignored: Ignored, option: str, served: Path) -> None:
     """Startup names each requested option the plugin cannot honor."""
     arguments = EngineArgs(model=str(served), dtype="bfloat16", skip_tokenizer_init=True, **ignored)
     assert refusal(arguments) == option
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("model", "chips", "block"),
+    [("Qwen/Qwen3.6-35B-A3B-FP8", 2, 16), ("Qwen/Qwen3.8-Flash-Next-FP8", 4, 1024)],
+)
+def test_schedules_gated_delta_as_compiled(
+    model: str, chips: int, block: int, tmp_path: Path
+) -> None:
+    """Blocks take the compiled size, and steps overlap."""
+    published = hf_hub_download(model, "config.json", revision=INVENTORY.revisions[model])
+    _ = shutil.copy(published, tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        tensor_parallel_size=chips,
+        max_model_len=1024,
+        enable_prefix_caching=False,
+    ).create_engine_config()
+    assert config.cache_config.block_size == block
+    assert config.scheduler_config.async_scheduling
+    assert config.scheduler_config.get_scheduler_cls() is AsyncScheduler
 
 
 @pytest.mark.usefixtures("platform_env")

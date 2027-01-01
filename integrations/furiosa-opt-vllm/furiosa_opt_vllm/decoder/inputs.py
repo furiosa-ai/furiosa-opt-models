@@ -19,6 +19,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder.cache import States
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -66,7 +67,7 @@ class Step:
                 engine.decoder.Sequence(
                     count,
                     start,
-                    [engine.decoder.cache.Table.Paged(blocks) for blocks in request.block_ids],
+                    self._tables(request),
                     keep=engine.decoder.Keep.Range(first, count),
                     adapter=self.adapters.get(req_id),
                 )
@@ -79,6 +80,20 @@ class Step:
         for req_id, count in scheduled.items():
             requests[req_id].num_computed_tokens += count
         return output, kept
+
+    def _tables(self, request: CachedRequestState) -> list[engine.decoder.cache.Table]:
+        """The entries `request` holds of each cache: the blocks vLLM's tables list of a paged one,
+        and its own of a recurrent one, read once earlier tokens wrote it."""
+        blocks = iter(request.block_ids)
+        tables: list[engine.decoder.cache.Table] = []
+        for spec in self.decoder.model.spec.cache:
+            if isinstance(spec, engine.decoder.cache.Spec.Recurrent):
+                state = self.state.states.of(request.req_id)
+                read = state if request.num_computed_tokens > 0 else None
+                tables.append(engine.decoder.cache.Table.Recurrent([state], read=read))
+            else:
+                tables.append(engine.decoder.cache.Table.Paged(next(blocks)))
+        return tables
 
     def _token(self, request: CachedRequestState, position: int) -> int | Token:
         """The token of `request` at `position`: one the host knows or drafted, else the one an
@@ -118,6 +133,11 @@ class State:
     draws: dict[str, dict[int, torch.Tensor]] = field(default_factory=dict)
     # The uncollected call output that selects a request's next token.
     selecting: dict[str, Token] = field(default_factory=dict)
+    # The recurrent entries the running requests hold.
+    states: States = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.states = States(self.batch.max_num_reqs)
 
     @classmethod
     def allocate(cls, config: VllmConfig, assigned: KVCacheConfig) -> State:
@@ -150,6 +170,10 @@ class State:
             for state in (self.draws, self.requests, self.selecting):
                 _ = state.pop(req_id, None)
             _ = self.batch.remove_request(req_id)
+            self.states.release(req_id)
+        # A preempted request computes its tokens again from the first one.
+        for req_id in scheduler.preempted_req_ids or ():
+            self.states.release(req_id)
         for req_id in tuple(self.batch.req_id_to_index):
             if req_id not in scheduled or req_id in resent:
                 _ = self.batch.remove_request(req_id)

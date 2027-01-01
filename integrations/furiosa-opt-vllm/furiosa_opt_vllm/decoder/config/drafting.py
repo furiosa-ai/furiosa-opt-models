@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from furiosa_opt_vllm.bindings import RECURRENT
+from furiosa_opt_vllm.bindings import GATED_DELTA, RECURRENT
 from furiosa_opt_vllm.config import CACHE_DTYPES, Contract
 from furiosa_opt_vllm.decoder.config.online import online_quantization
 
@@ -66,4 +66,4 @@ DRAFT_MODEL: Final[tuple[Contract[SpeculativeConfig], ...]] = (
 
 def recurrent(model: ModelConfig) -> bool:
     """Whether `model` keeps recurrent state, which no speculative method can roll back."""
-    return model.is_hybrid or model.hf_text_config.model_type in RECURRENT
+    return model.is_hybrid or model.hf_text_config.model_type in (*RECURRENT, *GATED_DELTA)

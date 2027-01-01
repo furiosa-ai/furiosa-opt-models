@@ -14,6 +14,25 @@ if TYPE_CHECKING:
 RECURRENT: Final = ("mamba", "mamba2", "bamba")
 CONVOLUTIONAL: Final = ("mamba2", "bamba")
 
+# The model types and architectures that alternate gated-delta recurrence and attention, whose state
+# the plugin keeps outside vLLM's block pool.
+GATED_DELTA: Final = (
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+)
+GATED_DELTA_ARCHITECTURES: Final = (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5ForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5MoeForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+)
+
 # The model type and architecture whose layers either attend or keep recurrent state.
 HybridType: TypeAlias = Literal["bamba"]
 HYBRID_TYPE: Final[HybridType] = "bamba"

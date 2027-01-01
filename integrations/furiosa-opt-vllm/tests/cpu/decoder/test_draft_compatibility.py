@@ -84,6 +84,21 @@ def test_refuses_unlike_caches_and_windows() -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
+def test_sizes_a_draft_apart_by_its_own_memory() -> None:
+    """A draft on chips of its own bounds the target's blocks by what its chips have left."""
+    cache = engine.decoder.cache.Spec.Paged([0], 16, 64)
+    memory = 10 * cache.total_entry_bytes
+    apart = SimpleNamespace(
+        placement=engine.Placement([1], range(8)), capacity=memory, available=memory
+    )
+    decoder = SimpleNamespace(
+        model=SimpleNamespace(spec=SimpleNamespace(cache=[cache])), device=apart
+    )
+    target = SimpleNamespace(placement=engine.Placement([0], range(8)))
+    sized = Drafter(decoder, target, SimpleNamespace(memory_utilization=1.0))
+    assert [sized.capacity(blocks, 64) for blocks in (4, 64)] == [4, 10]
+
+
 def test_refuses_tokenless_target() -> None:
     """A target that keeps no attention cache of token IDs takes no draft model."""
     source = {"model": MODEL, "revision": INVENTORY.revisions[MODEL]}
