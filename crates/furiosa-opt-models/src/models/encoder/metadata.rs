@@ -25,7 +25,8 @@ pub struct Metadata<X: Memory = device::Dram> {
 }
 
 impl Metadata {
-    /// Uninitialized memory of `device` that holds what `host` packs.
+    /// Uninitialized memory of `device` with room for what `host` packs, which a call refuses before
+    /// a copy fills it.
     pub fn empty(device: &Device, host: &Metadata<host::Dram>) -> Result<Self, Error> {
         Place::empty(device, host)
     }
@@ -71,7 +72,8 @@ impl Metadata<host::Dram> {
     }
 
     /// Prepares a copy to every chip of `device` in one transfer: `.await` runs it, `.submit()`
-    /// only starts it, and [`Prepared::output`] writes it into metadata placed before.
+    /// only starts it, and [`Prepared::output`] writes it into metadata placed before, which no
+    /// clone may share.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Self>> {
         Place::to_device(self, device)
     }

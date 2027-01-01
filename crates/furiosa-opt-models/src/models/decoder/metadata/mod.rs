@@ -101,7 +101,8 @@ impl Metadata<host::Dram> {
     }
 
     /// Prepares a copy to every chip of `device` in one transfer: `.await` runs it, `.submit()`
-    /// only starts it, and [`Prepared::output`] writes it into metadata placed before.
+    /// only starts it, and [`Prepared::output`] writes it into metadata placed before, which no
+    /// clone may share.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Self>> {
         Place::to_device(self, device)
     }
@@ -135,7 +136,8 @@ impl Place for Metadata<host::Dram> {
 }
 
 impl Metadata {
-    /// Uninitialized memory of `device` that holds what `host` packs.
+    /// Uninitialized memory of `device` with room for what `host` packs, which a call refuses before
+    /// a copy fills it.
     pub fn empty(device: &Device, host: &Metadata<host::Dram>) -> Result<Self, Error> {
         Place::empty(device, host)
     }
@@ -1524,6 +1526,32 @@ mod tests {
             .collect();
         assert_eq!(values, [60, 70, 80]);
         Ok(())
+    }
+
+    /// A call runs on metadata a copy filled, and on none that only has room for it.
+    #[tokio::test]
+    async fn refuses_to_run_unfilled_metadata() -> Result<(), Error> {
+        let mut device = device()?;
+        let limits = paged::limits::<QWEN3_4B, 36, 0>(false);
+        let cache = Cache::new(&device, &limits.cache[0], 4)?;
+        let call = [sequence(&[0], 0, 1)];
+        let packed = Metadata::pack(&call, &limits, &[&cache], |part, input, returned| {
+            paged::pack::<QWEN3_4B>(part, input, returned, false)
+        })?;
+        let ids = HbmBuffer::alloc(&device, size_of::<u64>())?;
+        let run = |device: &mut Device, metadata: &Metadata| {
+            let output = HbmBuffer::alloc(&*device, size_of::<u64>())?;
+            let output =
+                metadata.run::<i32, m![1]>(device, &ids, |_, _, _, _| Ok(output.alias(..)?));
+            output.map(drop)
+        };
+        let mut metadata = Metadata::empty(&device, &packed)?;
+        assert!(matches!(
+            run(&mut device, &metadata),
+            Err(Error::InvalidInput(_))
+        ));
+        packed.to_device(&mut device).output(&mut metadata).await?;
+        run(&mut device, &metadata)
     }
 
     /// Token IDs fill the rows their metadata gives them, for every input of its shape.

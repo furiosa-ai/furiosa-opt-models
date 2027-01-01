@@ -57,7 +57,7 @@ impl Metadata {
     }
 
     /// Uninitialized memory of `device` that holds what `packed` does, which `to_device` of packed
-    /// metadata fills as its `out`; no call may read it before.
+    /// metadata fills as its `out`; a call refuses it before.
     ///
     /// Raises:
     ///     TypeError: `packed` is not in `host.Dram`.

@@ -23,9 +23,11 @@ pub(crate) type Array = (Vec<i32>, usize);
 /// The I32 arrays of one call in memory `X`, one after another.
 #[derive(Clone, Debug)]
 pub(crate) struct Arrays<X: Memory = device::Dram> {
-    values: Tensor<X>,
-    /// Where each array lies, with room for as many values as its launch may read.
-    ranges: Arc<[Range<usize>]>,
+    /// Written only while no clone shares it, as each keeps its own `ranges`.
+    values: Arc<Tensor<X>>,
+    /// Where each array lies, with room for as many values as its launch may read; none in device
+    /// memory that no copy filled.
+    ranges: Option<Arc<[Range<usize>]>>,
 }
 
 impl Arrays<host::Dram> {
@@ -42,15 +44,23 @@ impl Arrays<host::Dram> {
             bytes.extend(values.iter().flat_map(|value| value.to_le_bytes()));
         }
         Ok(Self {
-            values: Tensor::<host::Dram>::from_bytes(&bytes, vec![bytes.len()], Dtype::U8)?,
-            ranges: ranges.into(),
+            values: Arc::new(Tensor::<host::Dram>::from_bytes(
+                &bytes,
+                vec![bytes.len()],
+                Dtype::U8,
+            )?),
+            ranges: Some(ranges.into()),
         })
     }
 
     /// Bytes the arrays span on each chip, with the room of the last one's launch.
     fn span(&self) -> usize {
-        let ends = self.ranges.iter().map(|range| range.end);
-        ends.max().unwrap_or(0).next_multiple_of(ALIGNMENT)
+        let ranges = self.ranges.iter().flat_map(|ranges| ranges.iter());
+        ranges
+            .map(|range| range.end)
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(ALIGNMENT)
     }
 }
 
@@ -63,15 +73,17 @@ impl<X: Memory> Arrays<X> {
         copy: Running<()>,
     ) -> Result<Running<()>, prelude::Error> {
         let copy = accepted(copy)?;
-        self.ranges = Arc::clone(&packed.ranges);
+        self.ranges = packed.ranges.clone();
         Ok(copy)
     }
 }
 
 impl Arrays {
-    /// A view of each array, in the order they were packed.
+    /// A view of each array, in the order they were packed; refused before a copy filled them.
     pub(crate) fn unpack(&self) -> Result<Vec<HbmBuffer>, Error> {
-        (self.ranges.iter())
+        let ranges = (self.ranges.as_ref())
+            .ok_or_else(|| Error::invalid("no copy filled the metadata of this call"))?;
+        (ranges.iter())
             .map(|range| Ok(self.values.buffer().alias(range.clone())?))
             .collect()
     }
@@ -86,11 +98,12 @@ impl Arrays {
 pub trait Place: Sized {
     type Placed: Send + 'static;
 
-    /// Uninitialized memory of `device` that holds what `host` packs.
+    /// Uninitialized memory of `device` with room for what `host` packs, which no call reads before
+    /// a copy fills it.
     fn empty(device: &Device, host: &Self) -> Result<Self::Placed, Error>;
 
-    /// Starts the copy into `placed`, which stays as it was if it has no room or the device
-    /// refuses the copy.
+    /// Starts the copy into `placed`, which stays as it was if a clone shares it, it has no room or
+    /// the device refuses the copy.
     fn fill(
         &self,
         device: &mut Device,
@@ -112,8 +125,12 @@ impl Place for Arrays<host::Dram> {
 
     fn empty(device: &Device, host: &Self) -> Result<Arrays, Error> {
         Ok(Arrays {
-            values: Tensor::<device::Dram>::empty(device, vec![host.span()], Dtype::U8)?,
-            ranges: Arc::clone(&host.ranges),
+            values: Arc::new(Tensor::<device::Dram>::empty(
+                device,
+                vec![host.span()],
+                Dtype::U8,
+            )?),
+            ranges: None,
         })
     }
 
@@ -127,7 +144,10 @@ impl Place for Arrays<host::Dram> {
                 "the placed metadata has no room for the packed one",
             ));
         }
-        let mut filled = (placed.values.slice(0..self.values.shape()[0])).map_err(refused)?;
+        let values = Arc::get_mut(&mut placed.values).ok_or(prelude::Error::Invalid(
+            "another owner shares the placed metadata",
+        ))?;
+        let mut filled = values.slice(0..self.values.shape()[0]).map_err(refused)?;
         let copy = self.values.to_device(device).output(&mut filled);
         placed.adopt(self, Box::pin(copy.submit()))
     }
@@ -179,7 +199,7 @@ impl<Source: Place> Work for ToDevice<'_, Source, &mut Source::Placed> {
     }
 }
 
-/// Fails if the target has less room than the source packed.
+/// Fails if the target has less room than the source packed, or shares its memory with a clone.
 impl<'a, 'h, Source: Place> IntoOutput<&'h mut Source::Placed> for ToDevice<'a, Source> {
     type Write = ToDevice<'a, Source, &'h mut Source::Placed>;
 
@@ -218,7 +238,7 @@ mod tests {
     fn keeps_its_layout_when_a_copy_is_refused() -> Result<(), Error> {
         let mut placed = Arrays::pack(&[(vec![7], 1), (vec![1, 2, 3], 70)])?;
         let packed = Arrays::pack(&[(vec![5], 1)])?;
-        let held = Arc::clone(&placed.ranges);
+        let held = placed.ranges.clone();
         let foreign = future::ready(Err(DeviceError::ForeignBuffer.into()));
         let refused = placed.adopt(&packed, Box::pin(foreign));
         assert_eq!(placed.ranges, held, "a refused copy moved the arrays");
@@ -228,6 +248,30 @@ mod tests {
         ));
         drop(placed.adopt(&packed, Box::pin(future::pending()))?);
         assert_eq!(placed.ranges, packed.ranges);
+        Ok(())
+    }
+
+    /// Arrays are read only once a copy filled them, and a clone keeps the values it was made with.
+    #[tokio::test]
+    async fn reads_only_the_values_it_was_filled_with() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let first = Arrays::pack(&[(vec![7], 1), (vec![1, 2, 3], 3)])?;
+        let second = Arrays::pack(&[(vec![9; 4], 4)])?;
+        let mut placed = Place::empty(&device, &first)?;
+        assert!(matches!(placed.unpack(), Err(Error::InvalidInput(_))));
+        first.to_device(&mut device).output(&mut placed).await?;
+
+        let clone = placed.clone();
+        let refused = second.to_device(&mut device).output(&mut placed).await;
+        assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
+        for arrays in [&placed, &clone] {
+            let views = arrays.unpack()?;
+            assert_eq!(words(&mut device, &views[0]).await?, [[7]]);
+            assert_eq!(words(&mut device, &views[1]).await?, [[1, 2, 3]]);
+        }
+        drop(clone);
+        second.to_device(&mut device).output(&mut placed).await?;
+        assert_eq!(words(&mut device, &placed.unpack()?[0]).await?, [[9; 4]]);
         Ok(())
     }
 
