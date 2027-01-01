@@ -39,19 +39,10 @@ pub trait Cast<Out> {
     fn forward(self, device: &mut Device) -> Out;
 }
 
-/// The flattened elements, a single one padded to a vector of eight.
-#[derive(Clone, Debug)]
-pub(crate) struct Vector<S>(PhantomData<S>);
-
-impl<S: M + 'static> AxisName for Vector<S> {
-    const NAME: Ident = Ident::new("Flat");
-    const SIZE: usize = if S::SIZE == 1 { 8 } else { S::SIZE };
-}
-
 /// Elements a part holds at most.
 const PART: usize = 512;
 
-/// Elements per slice, an eight-element multiple.
+/// Cells per slice, an eight-element multiple.
 #[derive(Clone, Debug)]
 pub struct Part<S>(PhantomData<S>);
 
@@ -61,12 +52,12 @@ impl<S: M + 'static> AxisName for Part<S> {
     /// lowered by eights until it divides them.
     const SIZE: usize = {
         assert!(
-            S::SIZE > 0 && S::SIZE.is_multiple_of(8),
-            "pointwise tensors require complete eight-element vectors"
+            S::SIZE == 1 || S::SIZE > 0 && S::SIZE.is_multiple_of(8),
+            "pointwise tensors require complete eight-element vectors or a single element"
         );
         let minimum = S::SIZE.div_ceil(SLICES).next_multiple_of(8);
         let mut part = if minimum < PART { minimum } else { PART };
-        while !S::SIZE.is_multiple_of(part) {
+        while part > 8 && !S::SIZE.is_multiple_of(part) {
             part -= 8;
         }
         part
@@ -79,8 +70,10 @@ pub struct Window<S>(PhantomData<S>);
 
 impl<S: M + 'static> AxisName for Window<S> {
     const NAME: Ident = Ident::new("Window");
-    /// As many parts as divide the elements, at most one a slice.
-    const SIZE: usize = {
+    /// As many parts as divide the elements, at most one a slice, or a single element.
+    const SIZE: usize = if S::SIZE == 1 {
+        1
+    } else {
         let parts = S::SIZE / <Part<S> as AxisName>::SIZE;
         let mut lanes = if parts < SLICES { parts } else { SLICES };
         while !parts.is_multiple_of(lanes) {
@@ -90,71 +83,74 @@ impl<S: M + 'static> AxisName for Window<S> {
     };
 }
 
-type Width<S> = Symbol<Vector<S>>;
-type Extent<S> = Symbol<Window<Width<S>>>;
-type Segment<S> = Symbol<Part<Width<S>>>;
-type Batch<S> = m![
-    { Width<S> } / ({ Extent<S> }) = 1 # ({ Width<S> } / ({ Extent<S> })),
-    { Width<S> } % ({ Extent<S> })
-];
+/// The cells that hold `E` in whole vectors of eight: a single element pads to one.
+#[derive(Clone, Debug)]
+pub(crate) struct Vectors<E>(PhantomData<E>);
+
+impl<E: M + 'static> AxisName for Vectors<E> {
+    const NAME: Ident = Ident::new("Vectors");
+    const SIZE: usize = E::SIZE.next_multiple_of(8);
+}
+
+type Width<S> = Symbol<Flat<S>>;
+type Extent<S> = Symbol<Window<S>>;
 type BatchMut<S> = m![
     { Width<S> } / ({ Extent<S> }) = 1 #{!} ({ Width<S> } / ({ Extent<S> })),
     { Width<S> } % ({ Extent<S> })
 ];
-pub(super) type Slices<S> = m![{ Width<S> } % ({ Extent<S> }) / ({ Segment<S> }) # 256];
-pub(super) type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
+
+// In data memory the width and its window hold whole vectors.
+type Padded<S> = m![{ Width<S> } # ({ Symbol<Vectors<S>> })];
+type Span<S> = Symbol<Vectors<Extent<S>>>;
+type Segment<S> = Symbol<Part<S>>;
+type Batch<S> = m![
+    { Padded<S> } / ({ Span<S> }) = 1 # ({ Padded<S> } / ({ Span<S> })),
+    { Padded<S> } % ({ Span<S> })
+];
+pub(super) type Slices<S> = m![{ Padded<S> } % ({ Span<S> }) / ({ Segment<S> }) # 256];
+pub(super) type Elements<S> = m![{ Padded<S> } % ({ Segment<S> })];
 pub(crate) type Rows<D, S, P = m![1]> = DmTensor<D, P, m![1 # 2], Slices<S>, Elements<S>>;
 pub(super) type Registers<S, P = m![1]> = VrfTensor<f32, P, m![1 # 2], Slices<S>, Elements<S>>;
 
 impl<S: Cells> Window<S> {
+    /// `step` of every window by its index. A single element takes no loop: the compiler cannot
+    /// place a transfer that reads padding past a tensor in one.
+    pub(super) fn each(mut step: impl FnMut(usize)) {
+        if const { S::SIZE == 1 } {
+            step(0);
+        } else {
+            for index in 0..S::SIZE / Window::<S>::SIZE {
+                step(index);
+            }
+        }
+    }
+
+    /// Window `index` of `input` in DM.
+    pub(super) fn load<D: Float, P: M>(
+        device: &mut Device,
+        input: &HbmTensor<D, P, S>,
+        index: usize,
+    ) -> Rows<D, S, P> {
+        let input = view::relabel::<HbmTensorView<_, P, m![{ Width<S> }]>, _>(input.view());
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            view::tile::<m![{ Padded<S> } / ({ Span<S> })], 1, Batch<S>, _>(
+                view::pad::<Padded<S>, _>(input),
+                index,
+            ),
+        )
+    }
+
     /// `input` through `formula` window by window, computed in FP32 in DM and rounded once to `D`
-    /// on its way back; a single element pads to a vector of eight.
+    /// on its way back.
     pub(in crate::functional) fn map<D: Float, P: M>(
         device: &mut Device,
         input: &HbmTensor<D, P, S>,
         formula: impl Fn(&mut Device, Rows<D, S, P>) -> Rows<f32, S, P>,
     ) -> HbmTensor<D, P, S> {
-        if const { S::SIZE == 1 } {
-            // Padded to a part (eight cells here) rather than to 8: this branch is instantiated for
-            // every `S`, and the reshape below asserts equal sizes for each.
-            type Padded<S> = m![{ Symbol<Flat<S>> } = 1 # ({ Segment<S> })];
-            let input =
-                view::relabel::<HbmTensorView<_, P, m![{ Symbol<Flat<S>> }]>, _>(input.view());
-            let input = contramap::<
-                DmTensor<D, P, m![1 # 2], m![1 # 256], Padded<S>>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, view::pad::<Padded<S>, _>(input));
-            let input: Rows<D, S, P> = view::relabel(input);
-            let mut result = hbm::<D, P, m![{ Symbol<Flat<S>> }]>();
-            let output = formula(&mut *device, input);
-            let output = map(&mut *device, Map::<Rows<D, S, P>>::round(), output);
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    view::tile::<m![{ Width<S> }], 1, m![{ Width<S> } = 1 # 8], _>(
-                        output.view(),
-                        0,
-                    ),
-                    view::tile::<m![{ Symbol<Flat<S>> }], 1, m![{ Symbol<Flat<S>> } = 1], _>(
-                        result.view_mut(),
-                        0,
-                    ),
-                ),
-            );
-            return view::relabel(result);
-        }
-
-        let mut result = hbm::<D, P, m![{ Symbol<Flat<S>> }]>();
-        for index in 0..S::SIZE / Window::<Width<S>>::SIZE {
-            let input = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
-                device,
-                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, P, m![{ Symbol<Flat<S>> }]>, _>(input.view()),
-                    index,
-                ),
-            );
+        let mut result = hbm::<D, P, m![{ Width<S> }]>();
+        Self::each(|index| {
+            let input = Self::load(device, input, index);
             let output = formula(&mut *device, input);
             let output = map(&mut *device, Map::<Rows<D, S, P>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
@@ -167,7 +163,7 @@ impl<S: Cells> Window<S> {
                     ),
                 ),
             );
-        }
+        });
         view::relabel(result)
     }
 
@@ -177,21 +173,9 @@ impl<S: Cells> Window<S> {
         rhs: &HbmTensor<D, P, S>,
     ) -> HbmTensor<D, P, S> {
         let mut result = hbm::<D, P, m![{ Width<S> }]>();
-        for index in 0..S::SIZE / Window::<S>::SIZE {
-            let lhs = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
-                device,
-                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, P, m![{ Width<S> }]>, _>(lhs.view()),
-                    index,
-                ),
-            );
-            let rhs = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
-                device,
-                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, P, m![{ Width<S> }]>, _>(rhs.view()),
-                    index,
-                ),
-            );
+        Self::each(|index| {
+            let lhs = Self::load(device, lhs, index);
+            let rhs = Self::load(device, rhs, index);
             let rhs = contramap::<Registers<S, P>, { Transport::Direct(Tu::Sub) }, (), _>(
                 &mut *device,
                 rhs.view(),
@@ -212,7 +196,7 @@ impl<S: Cells> Window<S> {
                     ),
                 ),
             );
-        }
+        });
         view::relabel(result)
     }
 }

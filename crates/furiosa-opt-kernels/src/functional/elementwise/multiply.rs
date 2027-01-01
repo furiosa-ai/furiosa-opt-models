@@ -1,7 +1,7 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, of rows and per-row scalars, and
 //! of row indices and the bytes from one row to the next.
 
-use super::{Batch, BatchMut, Extent, Mul, Rows, Slices, Width, Window};
+use super::{BatchMut, Extent, Mul, Rows, Slices, Width, Window};
 use crate::functional::linear::Groups;
 use crate::functional::normalization::{Chunk, Spread};
 use crate::primitives::order::Packets;
@@ -32,14 +32,8 @@ impl<F: M, P: M + 'static, D: Float, S: Cells> Mul
     fn forward(self, device: &mut Device) -> Self::Output {
         let (input, Repeated(factor)) = self;
         let mut result = hbm::<D, P, m![{ Width<S> }]>();
-        for index in 0..S::SIZE / Window::<S>::SIZE {
-            let input = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
-                device,
-                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, P, m![{ Width<S> }]>, _>(input.view()),
-                    index,
-                ),
-            );
+        Window::<S>::each(|index| {
+            let input = Window::<S>::load(device, input, index);
             let scale = contramap::<
                 DmTensor<f32, P, m![1 # 2], Slices<S>, m![1 # 8]>,
                 { Transport::Tdma },
@@ -68,7 +62,7 @@ impl<F: M, P: M + 'static, D: Float, S: Cells> Mul
                     ),
                 ),
             );
-        }
+        });
         view::relabel(result)
     }
 }
