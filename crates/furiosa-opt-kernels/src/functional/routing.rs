@@ -15,16 +15,16 @@ use crate::tensor::{Chip, dm, layout::BroadcastClusters as Cluster, prelude::*, 
 
 /// Each row's FP32 probabilities, paired with its selected experts, each in the first word of an
 /// eight-byte pair.
-pub type Probabilities<R, K, C = Chip> = HbmTensor<f32, C, m![R, K, 1 # 2]>;
+pub type Probabilities<R, K, P = Chip> = HbmTensor<f32, P, m![R, K, 1 # 2]>;
 
 /// One row a slice, a row's experts in its elements.
-type PerExpert<D, R, E, C> = DmTensor<D, C, Cluster, m![R # 256], m![E]>;
+type PerExpert<D, R, E, P> = DmTensor<D, P, Cluster, m![R # 256], m![E]>;
 
 /// One value a row.
-type PerRow<D, R, C> = DmTensor<D, C, Cluster, m![R # 256], m![1 # 8]>;
+type PerRow<D, R, P> = DmTensor<D, P, Cluster, m![R # 256], m![1 # 8]>;
 
 /// One value a row and selection, each in an eight-byte pair.
-type PerSelection<D, R, K, C> = DmTensor<D, C, Cluster, m![R # 256], m![K, 1 # 2]>;
+type PerSelection<D, R, K, P> = DmTensor<D, P, Cluster, m![R # 256], m![K, 1 # 2]>;
 
 /// A row's experts, eight at a time.
 type OfExperts<E> = Packets<m![E / 8], m![E % 8]>;
@@ -40,33 +40,33 @@ const NEGATIVE: Guard = Guard::set(0);
 
 /// Each row's `Selected` most likely experts and their probabilities.
 #[inline(always)]
-pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
+pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
     device: &mut Device,
-    logits: &HbmTensor<bf16, C, m![R, Experts]>,
-    ranks: &HbmTensor<i32, C, m![Experts]>,
-) -> (Indices<R, Selected, C>, Probabilities<R, Selected, C>) {
+    logits: &HbmTensor<bf16, P, m![R, Experts]>,
+    ranks: &HbmTensor<i32, P, m![Experts]>,
+) -> (Indices<R, Selected, P>, Probabilities<R, Selected, P>) {
     const {
         assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
         assert!(0 < Selected::SIZE && Selected::SIZE <= Experts::SIZE);
     };
     let logits =
-        contramap::<PerExpert<bf16, R, Experts, C>, { Transport::Tdma }, (), _>(device, logits);
+        contramap::<PerExpert<bf16, R, Experts, P>, { Transport::Tdma }, (), _>(device, logits);
     let ranks =
-        contramap::<DmTensor<i32, C, Cluster, m![256], m![Experts]>, { Transport::Tdma }, (), _>(
+        contramap::<DmTensor<i32, P, Cluster, m![256], m![Experts]>, { Transport::Tdma }, (), _>(
             device, ranks,
         );
     let ranks = contramap::<
-        VrfTensor<i32, C, Cluster, m![256], m![Experts]>,
+        VrfTensor<i32, P, Cluster, m![256], m![Experts]>,
         { Transport::Direct(Tu::Sub) },
         OfExperts<Experts>,
         _,
     >(&mut *device, ranks.view());
-    let ranks: VrfTensor<i32, C, Cluster, m![R # 256], m![Experts]> = view::relabel(ranks);
+    let ranks: VrfTensor<i32, P, Cluster, m![R # 256], m![Experts]> = view::relabel(ranks);
     // Flipping a negative logit's magnitude bits makes the signed key follow the float.
     let zero = Guard::set(1);
     let keys = map(
         &mut *device,
-        Map::<PerExpert<i32, R, Experts, C>, OfExperts<Experts>>::tagged(
+        Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::tagged(
             [Cmp::Less(0.0f32), Cmp::Equal(0.0), Cmp::False, Cmp::False],
             |logit| {
                 logit
@@ -80,14 +80,14 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
         logits.view(),
     );
     type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
-    type Largest<R, Selected, C> = DmTensor<i32, C, Cluster, m![R # 256], Choice<Selected>>;
+    type Largest<R, Selected, P> = DmTensor<i32, P, Cluster, m![R # 256], Choice<Selected>>;
     type OverExperts<E, Kept = m![1 # 8]> = Along<E, OfExperts<E>, m![1], Kept>;
-    let mut chosen: PerSelection<i32, R, Selected, C> = dm();
+    let mut chosen: PerSelection<i32, R, Selected, P> = dm();
     primitives::reduce(
         &mut *device,
         primitives::Reduce::<
             { ReduceOp::Max },
-            Largest<R, Selected, C>,
+            Largest<R, Selected, P>,
             OverExperts<Experts, m![1 # 2]>,
         >::words(|key| key.fours(), |largest| largest.pad()),
         (
@@ -100,7 +100,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     #[unroll]
     for at in 0..Selected::SIZE - 1 {
         let previous = contramap::<
-            VrfTensor<i32, C, Cluster, m![R # 256], m![1 # 8]>,
+            VrfTensor<i32, P, Cluster, m![R # 256], m![1 # 8]>,
             { Transport::Direct(Tu::Sub) },
             OfSelection<m![1], m![1 # 8]>,
             _,
@@ -113,7 +113,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
         );
         let distance = map(
             &mut *device,
-            Map::<PerExpert<i32, R, Experts, C>, OfExperts<Experts>>::words(|key| {
+            Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::words(|key| {
                 key.sub(&previous)
             }),
             keys.view(),
@@ -122,7 +122,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
             &mut *device,
             primitives::Reduce::<
                 { ReduceOp::Max },
-                Largest<R, Selected, C>,
+                Largest<R, Selected, P>,
                 OverExperts<Experts, m![1 # 2]>,
             >::words(
                 |distance| {
@@ -142,7 +142,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     }
     let maximum = primitives::reduce(
         &mut *device,
-        primitives::Reduce::<{ ReduceOp::Max }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
+        primitives::Reduce::<{ ReduceOp::Max }, PerRow<f32, R, P>, OverExperts<Experts>>::on(
             |logit| logit.fours(),
             |maximum| maximum.pad(),
         ),
@@ -155,7 +155,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
         );
     let total = primitives::reduce(
         &mut *device,
-        primitives::Reduce::<{ ReduceOp::Sum }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
+        primitives::Reduce::<{ ReduceOp::Sum }, PerRow<f32, R, P>, OverExperts<Experts>>::on(
             |logit| logit.fours().sub(&maximum).exp(),
             |total| total.pad(),
         ),
@@ -168,7 +168,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
         );
     let indices = map(
         &mut *device,
-        Map::<PerSelection<i32, R, Selected, C>, OfSelection<m![Selected]>>::words(|key| {
+        Map::<PerSelection<i32, R, Selected, P>, OfSelection<m![Selected]>>::words(|key| {
             key.and(511).rsub(const { Experts::SIZE as i32 - 1 })
         }),
         chosen.view(),
@@ -176,7 +176,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
     // A key without its rank, shifted back and unflipped, is the logit's FP32 bits.
     let probabilities = map(
         &mut *device,
-        Map::<PerSelection<f32, R, Selected, C>, OfSelection<m![Selected]>>::tagged(
+        Map::<PerSelection<f32, R, Selected, P>, OfSelection<m![Selected]>>::tagged(
             [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
             |key| {
                 key.and(-512)
@@ -200,18 +200,18 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>(
 
 /// Each row's probabilities divided by their sum.
 #[inline(always)]
-pub fn normalize<R: AxisName, K: AxisName, C: M>(
+pub fn normalize<R: AxisName, K: AxisName, P: M>(
     device: &mut Device,
-    probabilities: Probabilities<R, K, C>,
-) -> Probabilities<R, K, C> {
+    probabilities: Probabilities<R, K, P>,
+) -> Probabilities<R, K, P> {
     const { assert!(R::SIZE <= 256) };
     let probabilities =
-        contramap::<PerSelection<f32, R, K, C>, { Transport::Tdma }, (), _>(device, &probabilities);
+        contramap::<PerSelection<f32, R, K, P>, { Transport::Tdma }, (), _>(device, &probabilities);
     let sum = primitives::reduce(
         &mut *device,
         primitives::Reduce::<
             { ReduceOp::Sum },
-            PerRow<f32, R, C>,
+            PerRow<f32, R, P>,
             Along<K, OfSelection<m![K]>, m![1]>,
         >::on(|p| p.first(), |sum| sum.pad()),
         probabilities.view(),
@@ -222,10 +222,10 @@ pub fn normalize<R: AxisName, K: AxisName, C: M>(
     );
     let normalized = map(
         &mut *device,
-        Map::<PerSelection<f32, R, K, C>, OfSelection<m![K]>>::on(|p| p.first().div(&sum).pad()),
+        Map::<PerSelection<f32, R, K, P>, OfSelection<m![K]>>::on(|p| p.first().div(&sum).pad()),
         probabilities.view(),
     );
-    contramap::<Probabilities<R, K, C>, { Transport::Tdma }, (), _>(device, &normalized)
+    contramap::<Probabilities<R, K, P>, { Transport::Tdma }, (), _>(device, &normalized)
 }
 
 #[cfg(test)]
@@ -559,12 +559,12 @@ mod tests {
         block_sharded::<2, 4>(device, router, mlp, logits, input)
     }
 
-    /// `values` on every chip of `C`, a copy each.
-    async fn replicated<D: MaterializableScalar, C: M, E: M>(
+    /// `values` on every chip of `P`, a copy each.
+    async fn replicated<D: MaterializableScalar, P: M, E: M>(
         device: &mut Device,
         values: &[D],
-    ) -> HbmTensor<D, C, E> {
-        HostTensor::<D, m![{ C }, { E }]>::from_vec(values.repeat(C::SIZE))
+    ) -> HbmTensor<D, P, E> {
+        HostTensor::<D, m![{ P }, { E }]>::from_vec(values.repeat(P::SIZE))
             .to_hbm(&mut device.pdma)
             .await
             .unwrap()
@@ -593,28 +593,28 @@ mod tests {
         }
     }
 
-    /// The block's router, its experts and its inputs on the chips of `C`, `L` experts a chip.
-    async fn operands<const L: usize, C: M>(
+    /// The block's router, its experts and its inputs on the chips of `P`, `L` experts a chip.
+    async fn operands<const L: usize, P: M>(
         device: &mut Device,
         values: &Values,
     ) -> (
-        TopK<Total, Picked, C>,
-        Mlp<L, C>,
-        HbmTensor<bf16, C, m![Eight, Total]>,
-        HbmTensor<bf16, C, m![Eight, Model]>,
+        TopK<Total, Picked, P>,
+        Mlp<L, P>,
+        HbmTensor<bf16, P, m![Eight, Total]>,
+        HbmTensor<bf16, P, m![Eight, Model]>,
     ) {
         let ranks: Vec<i32> = (0..Total::SIZE as i32).rev().collect();
-        let router = TopK::new(replicated::<i32, C, m![Total]>(device, &ranks).await);
+        let router = TopK::new(replicated::<i32, P, m![Total]>(device, &ranks).await);
         let mlp = ExpertMlp {
             router: (),
-            gate: bank::<L, C, Wide, Model>(device, &values.gate).await,
+            gate: bank::<L, P, Wide, Model>(device, &values.gate).await,
             activation: Silu,
-            up: bank::<L, C, Wide, Model>(device, &values.up).await,
+            up: bank::<L, P, Wide, Model>(device, &values.up).await,
             multiply: Multiply,
-            down: bank::<L, C, Model, Wide>(device, &values.down).await,
+            down: bank::<L, P, Model, Wide>(device, &values.down).await,
         };
-        let logits = replicated::<bf16, C, m![Eight, Total]>(device, &values.logits).await;
-        let input = replicated::<bf16, C, m![Eight, Model]>(device, &values.input).await;
+        let logits = replicated::<bf16, P, m![Eight, Total]>(device, &values.logits).await;
+        let input = replicated::<bf16, P, m![Eight, Model]>(device, &values.input).await;
         (router, mlp, logits, input)
     }
 

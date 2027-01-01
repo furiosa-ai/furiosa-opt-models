@@ -417,7 +417,11 @@ fn audio_source(document: &Value) -> Result<(), Refusal> {
     let rates = decoder.decoder_rates.as_slice();
     let checked = || {
         fixed("decoder_type", decoder.decoder_type.as_str(), "bigvgan")?;
-        fixed("decoder_dim", decoder.decoder_dim, audio_vae::C1024::SIZE)?;
+        fixed(
+            "decoder_dim",
+            decoder.decoder_dim,
+            audio_vae::Channels::<1024>::SIZE,
+        )?;
         fixed("decoder_rates", rates, &[5, 5, 2, 2, 2, 2, 2][..])?;
         fixed(
             "vae_latent_channels",

@@ -63,17 +63,14 @@ impl Readout<(), ()> {
 impl<W, B, I> Readout<Linear<W, B>, I> {
     /// This greedy readout with its bias and token ranks written in data memory, where each call's
     /// passes read them.
-    pub(crate) fn stage<H: AxisName, V: AxisName, Chips: M + 'static>(
+    pub(crate) fn stage<H: AxisName, V: AxisName, P: M + 'static>(
         &self,
         device: &mut Device,
-    ) -> Readout<
-        Linear<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
-        Columns<H, V, i32, Chips>,
-    >
+    ) -> Readout<Linear<&HbmTensor<bf16, P, m![V, H]>, Columns<H, V, f32, P>>, Columns<H, V, i32, P>>
     where
-        W: Borrow<HbmTensor<bf16, Chips, m![V, H]>>,
-        B: Borrow<HbmTensor<f32, Chips, m![V]>>,
-        I: Borrow<HbmTensor<i32, Chips, m![V]>>,
+        W: Borrow<HbmTensor<bf16, P, m![V, H]>>,
+        B: Borrow<HbmTensor<f32, P, m![V]>>,
+        I: Borrow<HbmTensor<i32, P, m![V]>>,
     {
         Readout(
             Linear::new(
@@ -124,15 +121,12 @@ impl<W, B, I> Readout<Linear<W, B>, I> {
 }
 
 /// Each row's token; every row of the envelope is projected.
-impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H, R, Chips>>
-    for Readout<
-        Linear<&HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
-        Columns<H, V, i32, Chips>,
-    >
+impl<H: AxisName, V: AxisName, R: AxisName, P: M + 'static> Module<&Spread<H, R, P>>
+    for Readout<Linear<&HbmTensor<bf16, P, m![V, H]>, Columns<H, V, f32, P>>, Columns<H, V, i32, P>>
 {
-    type Output = Chosen<R, Chips>;
+    type Output = Chosen<R, P>;
 
-    fn forward(&self, device: &mut Device, input: &Spread<H, R, Chips>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &Spread<H, R, P>) -> Self::Output {
         argmax(device, (input, self.0.weight, &self.0.bias, &self.1))
     }
 }

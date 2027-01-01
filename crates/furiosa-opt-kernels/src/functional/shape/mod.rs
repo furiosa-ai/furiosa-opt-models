@@ -46,49 +46,49 @@ impl<const N: usize> AxisName for Run<N> {
 }
 
 /// The same data-memory cells under other axis names.
-impl<D, SX, SC, SS, SE, DX, DC, DS, DE> Reshape<DmTensor<D, DX, DC, DS, DE>>
-    for DmTensor<D, SX, SC, SS, SE>
+impl<D, SP, SC, SS, SE, DP, DC, DS, DE> Reshape<DmTensor<D, DP, DC, DS, DE>>
+    for DmTensor<D, SP, SC, SS, SE>
 where
     D: Scalar,
-    SX: M,
+    SP: M,
     SC: M,
     SS: Cells,
     SE: Cells,
-    DX: M,
+    DP: M,
     DC: M,
     DS: Cells,
     DE: Cells,
 {
     #[inline(always)]
-    fn forward(self, _: &mut Device) -> DmTensor<D, DX, DC, DS, DE> {
+    fn forward(self, _: &mut Device) -> DmTensor<D, DP, DC, DS, DE> {
         let input = self;
         view::relabel(input)
     }
 }
 
 /// The same HBM cells under other axis names.
-impl<D: Scalar, Chips: M, Input: Cells, Output: Cells> Reshape<HbmTensor<D, Chips, Output>>
-    for HbmTensor<D, Chips, Input>
+impl<D: Scalar, P: M, Input: Cells, Output: Cells> Reshape<HbmTensor<D, P, Output>>
+    for HbmTensor<D, P, Input>
 {
     #[inline(always)]
-    fn forward(self, _: &mut Device) -> HbmTensor<D, Chips, Output> {
+    fn forward(self, _: &mut Device) -> HbmTensor<D, P, Output> {
         let input = self;
         view::relabel(input)
     }
 }
 
 /// A copy of `input` under other axis names.
-impl<D: MaterializableScalar, Chip: M, Input: Cells, Output: Cells>
-    Reshape<HbmTensor<D, Chip, Output>> for &HbmTensor<D, Chip, Input>
+impl<D: MaterializableScalar, P: M, Input: Cells, Output: Cells> Reshape<HbmTensor<D, P, Output>>
+    for &HbmTensor<D, P, Input>
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<D, Chip, Output> {
+    fn forward(self, device: &mut Device) -> HbmTensor<D, P, Output> {
         let input = self;
         let mut output = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                view::relabel::<HbmTensorView<_, Chip, Output>, _>(input.view()),
+                view::relabel::<HbmTensorView<_, P, Output>, _>(input.view()),
                 output.view_mut(),
             ),
         );

@@ -33,7 +33,7 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 |---|---|
 | `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
 | `primitives` | The seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`; the only code that runs a pass of a Tensor Unit |
-| `functional` | PyTorch stateless tensor ops: the 32 canonical operations, grouped under the twelve `torch.nn.functional` modules. No strategy traits or enums, no host packing, no paged KV, and no `furiosa_opt_std`, raw views or `unsafe` |
+| `functional` | PyTorch stateless tensor ops: the canonical operations, grouped as `torch.nn.functional` groups them. No strategy traits or enums, no host packing, no paged KV, and no `furiosa_opt_std`, raw views or `unsafe` |
 | `modules` | `nn.Module` mirrors that several models compose: weight-owning blocks, with no traits, no free functions, no strategy enums and no callbacks |
 | `models` | Sized models under their Hugging Face or Diffusers names: `llama` is the shared origin, with thin aliases such as `qwen3.rs` and `mistral3.rs`; `minimax_h3` holds its four Diffusers components; `vision_language/gemma4` |
 
@@ -142,22 +142,23 @@ This is where a size gets its name:
 | `chips` | The chips the model compiles for, read from its topology |
 | `scope` | The prefix the checkpoint stores the model's tensors under, empty when there is none |
 | `check` | The function that refuses a checkpoint or option this entry does not serve |
-| `program` | How its parameters move and its calls are packed and launched |
+| `quantizes` | Whether its load quantizes the BF16 projections of the checkpoint |
+| `ops` | How its parameters move and its calls are packed and launched |
 
 Exactly one entry must accept a checkpoint: `check` reads the config and tensor names, and two entries that both accept one are an error.
 [`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) calls a constructor for each way a decoder is launched, so a row names only the model type, its architecture, its size and its check:
 
 | Constructor | Launches |
 |---|---|
-| `Entry::dense` | Each part of a call at once |
-| `Entry::adapted` | As `dense`, and its calls may run LoRA adapters |
-| `Entry::windowed_gemma`, `Entry::windowed_muse` | The rows of a decoder whose sliding and full attention layers cache apart |
-| `Entry::chunked` | One prompt chunk, or rows that each attend alone |
+| `dense` | Each part of a call at once |
+| `adapted` | As `dense`, and its calls may run LoRA adapters |
+| `tp2` | Each part of a call at once, over two chips |
+| `windowed_gemma`, `windowed_muse` | The rows of a decoder whose sliding and full attention layers cache apart |
 
 The registry alone chooses how a model runs: `Sequential<M>` walks its tree, or `Scheduled<M>` runs its `schedule.rs` ([Execution order](compose.md#execution-order)).
 
 The model's type ends here.
-[`registry`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names it only inside the functions of an entry's `program`, and a root holds that `registry::Entry` beside its parameters.
+[`registry`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names it only inside the functions of an entry's `ops`, and a root holds that `registry::Entry` beside its parameters.
 Roots and the Python binding therefore need no change for a new model.
 
 ## Pack its calls

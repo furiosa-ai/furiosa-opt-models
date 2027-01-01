@@ -6,18 +6,18 @@ use crate::functional::elementwise::complex::Coefficients;
 use crate::functional::elementwise::{Mul, mul};
 use crate::tensor::{hbm, layout::Single, live::Live, prelude::*, scalar::Float};
 
-impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
+impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, P: M>
     Module<(
         (
-            &'q HbmTensor<bf16, Chips, m![R, Width]>,
-            &'k HbmTensor<bf16, Chips, m![R, Width]>,
+            &'q HbmTensor<bf16, P, m![R, Width]>,
+            &'k HbmTensor<bf16, P, m![R, Width]>,
         ),
-        &Rotation<Head, Chips, R>,
-    )> for Rotary<Head, Head, bf16, Chips>
+        &Rotation<Head, P, R>,
+    )> for Rotary<Head, Head, bf16, P>
 {
     type Output = (
-        HbmTensor<bf16, Chips, m![R, Width]>,
-        HbmTensor<bf16, Chips, m![R, Width]>,
+        HbmTensor<bf16, P, m![R, Width]>,
+        HbmTensor<bf16, P, m![R, Width]>,
     );
 
     fn forward(
@@ -25,10 +25,10 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         device: &mut Device,
         ((query, key), rotation): (
             (
-                &'q HbmTensor<bf16, Chips, m![R, Width]>,
-                &'k HbmTensor<bf16, Chips, m![R, Width]>,
+                &'q HbmTensor<bf16, P, m![R, Width]>,
+                &'k HbmTensor<bf16, P, m![R, Width]>,
             ),
-            &Rotation<Head, Chips, R>,
+            &Rotation<Head, P, R>,
         ),
     ) -> Self::Output {
         (
@@ -45,22 +45,22 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 /// `kept = max(1, 256 / Head)` and `depth` is 8 for heads at most 64 wide, otherwise 4.
 /// The returned interval remains exactly the input interval; aligned intervals touch no
 /// surrounding rows. Empty work reads neither tensors nor coefficient tables.
-impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
+impl<Head: AxisName, Width: AxisName, R: AxisName, P: M>
     Module<(
         Live<
             (
-                &HbmTensor<bf16, Chips, m![R, Width]>,
-                &HbmTensor<bf16, Chips, m![R, Width]>,
+                &HbmTensor<bf16, P, m![R, Width]>,
+                &HbmTensor<bf16, P, m![R, Width]>,
             ),
             R,
         >,
-        &Rotation<Head, Chips, R>,
-    )> for Rotary<Head, Head, bf16, Chips>
+        &Rotation<Head, P, R>,
+    )> for Rotary<Head, Head, bf16, P>
 {
     type Output = Live<
         (
-            HbmTensor<bf16, Chips, m![R, Width]>,
-            HbmTensor<bf16, Chips, m![R, Width]>,
+            HbmTensor<bf16, P, m![R, Width]>,
+            HbmTensor<bf16, P, m![R, Width]>,
         ),
         R,
     >;
@@ -71,12 +71,12 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         (input, rotation): (
             Live<
                 (
-                    &HbmTensor<bf16, Chips, m![R, Width]>,
-                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                    &HbmTensor<bf16, P, m![R, Width]>,
+                    &HbmTensor<bf16, P, m![R, Width]>,
                 ),
                 R,
             >,
-            &Rotation<Head, Chips, R>,
+            &Rotation<Head, P, R>,
         ),
     ) -> Self::Output {
         let (mut query, mut key) = (hbm(), hbm());
@@ -85,24 +85,24 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, Q: Cells, K: Cells, D: Float, Chip: M>
+impl<Head: AxisName, Rotated: AxisName, Q: Cells, K: Cells, D: Float, P: M>
     Module<(
         (
-            HbmTensor<bf16, Chip, m![{ Q }, Head]>,
-            HbmTensor<bf16, Chip, m![{ K }, Head]>,
+            HbmTensor<bf16, P, m![{ Q }, Head]>,
+            HbmTensor<bf16, P, m![{ K }, Head]>,
         ),
-        &Rotation<Rotated, Chip>,
-    )> for Rotary<Head, Rotated, D, Chip>
+        &Rotation<Rotated, P>,
+    )> for Rotary<Head, Rotated, D, P>
 where
     for<'r> (
-        &'r HbmTensor<bf16, Chip, m![{ K }, Head]>,
-        [&'r Coefficients<Single, Rotated, Chip>; 2],
-        &'r mut HbmTensor<D, Chip, m![{ K }, Head]>,
+        &'r HbmTensor<bf16, P, m![{ K }, Head]>,
+        [&'r Coefficients<Single, Rotated, P>; 2],
+        &'r mut HbmTensor<D, P, m![{ K }, Head]>,
     ): Mul<Output = ()>,
 {
     type Output = (
-        HbmTensor<bf16, Chip, m![{ Q }, Head]>,
-        HbmTensor<D, Chip, m![{ K }, Head]>,
+        HbmTensor<bf16, P, m![{ Q }, Head]>,
+        HbmTensor<D, P, m![{ K }, Head]>,
     );
 
     fn forward(
@@ -110,10 +110,10 @@ where
         device: &mut Device,
         ((query, key), rotation): (
             (
-                HbmTensor<bf16, Chip, m![{ Q }, Head]>,
-                HbmTensor<bf16, Chip, m![{ K }, Head]>,
+                HbmTensor<bf16, P, m![{ Q }, Head]>,
+                HbmTensor<bf16, P, m![{ K }, Head]>,
             ),
-            &Rotation<Rotated, Chip>,
+            &Rotation<Rotated, P>,
         ),
     ) -> Self::Output {
         let mut rotated_query = hbm();

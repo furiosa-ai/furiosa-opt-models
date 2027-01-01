@@ -12,22 +12,22 @@ pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// The FP32 vectors of the features the normalizing pass keeps in its registers: weight and bias.
 const VECTORS: usize = 2;
 
-/// Each of `Rows`' values of a slice's part of `W`, eight at a time.
-type Eights<W, Rows, Part> = Packets<m![{ Rows }, W % ({ Part }) / 8], m![W % ({ Part }) % 8]>;
+/// Each of `R`' values of a slice's part of `W`, eight at a time.
+type Eights<W, R, Part> = Packets<m![{ R }, W % ({ Part }) / 8], m![W % ({ Part }) % 8]>;
 
 /// Rows of `D` as `bf16((x - mean) / sqrt(var + eps) * w + b)`, the variance of the centered rows,
 /// FP32 inside, tile `t` computing while `t + 1` arrives and `t - 1` is stored.
-impl<D, W: AxisName, R: AxisName, Chips: M> LayerNorm
+impl<D, W: AxisName, R: AxisName, P: M> LayerNorm
     for (
-        &HbmTensor<D, Chips, m![R, W]>,
-        &HbmTensor<bf16, Chips, m![W]>,
-        &HbmTensor<bf16, Chips, m![W]>,
-        &HbmTensor<f32, Chips, m![1]>,
+        &HbmTensor<D, P, m![R, W]>,
+        &HbmTensor<bf16, P, m![W]>,
+        &HbmTensor<bf16, P, m![W]>,
+        &HbmTensor<f32, P, m![1]>,
     )
 where
     D: Readable,
 {
-    type Output = HbmTensor<bf16, Chips, m![R, W]>;
+    type Output = HbmTensor<bf16, P, m![R, W]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -40,28 +40,27 @@ where
             );
             R::SIZE / TileRows::<W, VECTORS>::SIZE
         };
-        let feature = |device: &mut Device, vector: &HbmTensor<bf16, Chips, m![W]>| {
-            let in_dm = contramap::<Tile<bf16, R, W, VECTORS, Chips>, { Transport::Tdma }, (), _>(
+        let feature = |device: &mut Device, vector: &HbmTensor<bf16, P, m![W]>| {
+            let in_dm = contramap::<Tile<bf16, R, W, VECTORS, P>, { Transport::Tdma }, (), _>(
                 device,
                 vector.view(),
             );
-            contramap::<Operand<f32, R, W, VECTORS, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            contramap::<Operand<f32, R, W, VECTORS, P>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 in_dm.view(),
             )
         };
         let (weight, bias) = (feature(device, weight), feature(device, bias));
-        let epsilon =
-            contramap::<Tile<f32, R, W, VECTORS, Chips, m![1 # 8]>, { Transport::Tdma }, (), _>(
-                device,
-                view::pad::<m![1 # 8], _>(epsilon.view()),
-            );
-        type Statistics<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips, m![1 # 8]>;
-        let epsilon = contramap::<Statistics<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+        let epsilon = contramap::<Tile<f32, R, W, VECTORS, P, m![1 # 8]>, { Transport::Tdma }, (), _>(
+            device,
+            view::pad::<m![1 # 8], _>(epsilon.view()),
+        );
+        type Statistics<R, W, P> = Operand<f32, R, W, VECTORS, P, m![1 # 8]>;
+        let epsilon = contramap::<Statistics<R, W, P>, { Transport::Direct(Tu::Sub) }, (), _>(
             &mut *device,
             epsilon.view(),
         );
-        let stage = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, Chips>| {
+        let stage = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, P>| {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -76,39 +75,34 @@ where
             );
         };
         let mut output = hbm();
-        let mut store =
-            |device: &mut Device, tile: &Tile<bf16, R, W, VECTORS, Chips>, at: usize| {
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        tile.view(),
-                        view::tile::<
-                            m![R / ({ T<W> })],
-                            1,
-                            m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W],
-                            _,
-                        >(output.view_mut(), at),
-                    ),
-                );
-            };
+        let mut store = |device: &mut Device, tile: &Tile<bf16, R, W, VECTORS, P>, at: usize| {
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    tile.view(),
+                    view::tile::<
+                        m![R / ({ T<W> })],
+                        1,
+                        m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W],
+                        _,
+                    >(output.view_mut(), at),
+                ),
+            );
+        };
         let standardize =
             |device: &mut Device,
-             rows: &Tile<D, R, W, VECTORS, Chips>,
-             normalized: &mut Tile<bf16, R, W, VECTORS, Chips>| {
+             rows: &Tile<D, R, W, VECTORS, P>,
+             normalized: &mut Tile<bf16, R, W, VECTORS, P>| {
                 type Whole<W> = m![{ m![1] }, { TilePart<W, VECTORS> }];
-                let rows: DmTensorView<'_, D, Chips, _, _, Whole<W>> = view::relabel(rows.view());
-                let normalized: DmTensorViewMut<'_, bf16, Chips, _, _, Whole<W>> =
+                let rows: DmTensorView<'_, D, P, _, _, Whole<W>> = view::relabel(rows.view());
+                let normalized: DmTensorViewMut<'_, bf16, P, _, _, Whole<W>> =
                     view::relabel(normalized.view_mut());
                 super::layer_norm(device, (rows, (&weight, &bias, &epsilon), normalized));
             };
-        let (mut first, mut second): (
-            Tile<D, R, W, VECTORS, Chips>,
-            Tile<D, R, W, VECTORS, Chips>,
-        ) = (dm(), dm());
-        let (mut kept, mut held): (
-            Tile<bf16, R, W, VECTORS, Chips>,
-            Tile<bf16, R, W, VECTORS, Chips>,
-        ) = (dm(), dm());
+        let (mut first, mut second): (Tile<D, R, W, VECTORS, P>, Tile<D, R, W, VECTORS, P>) =
+            (dm(), dm());
+        let (mut kept, mut held): (Tile<bf16, R, W, VECTORS, P>, Tile<bf16, R, W, VECTORS, P>) =
+            (dm(), dm());
         stage(&mut *device, 0, &mut first);
         if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
             stage(&mut *device, 1, &mut second);
@@ -130,30 +124,30 @@ where
     }
 }
 
-/// `Rows` held in parts of `Part` features across slices, as `bf16((x - mean) / sqrt(var + epsilon) *
+/// `R` held in parts of `Part` features across slices, as `bf16((x - mean) / sqrt(var + epsilon) *
 /// weight + bias)`, the variance of the centered rows, FP32 inside. A slice's registers hold its part
 /// of the weight and of the bias, and the epsilon.
-impl<const T: Tu, D, W, X, C, S, Rows, Part> LayerNorm
+impl<const T: Tu, D, W, P, C, S, R, Part> LayerNorm
     for (
         Unit<T>,
         (
-            DmTensorView<'_, D, X, C, S, m![{ Rows }, W % ({ Part })]>,
+            DmTensorView<'_, D, P, C, S, m![{ R }, W % ({ Part })]>,
             (
-                &VrfTensor<f32, X, C, S, m![W % ({ Part })]>,
-                &VrfTensor<f32, X, C, S, m![W % ({ Part })]>,
-                &VrfTensor<f32, X, C, S, m![1 # 8]>,
+                &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+                &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+                &VrfTensor<f32, P, C, S, m![1 # 8]>,
             ),
-            DmTensorViewMut<'_, bf16, X, C, S, m![{ Rows }, W % ({ Part })]>,
+            DmTensorViewMut<'_, bf16, P, C, S, m![{ R }, W % ({ Part })]>,
         ),
     )
 where
     Device: AsMut<TuContext<T>>,
     D: Readable,
     W: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: SliceReduce<W, Part>,
-    Rows: Cells,
+    R: Cells,
     Part: Count + 'static,
 {
     type Output = ();
@@ -162,53 +156,44 @@ where
     fn forward(self, device: &mut Device) {
         let (_, (rows, (weight, bias, epsilon), normalized)) = self;
         const { S::NO_COPIES };
-        type Statistic<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
-        type Total<W, Rows, Part> = Along<W, Eights<W, Rows, Part>, Rows, m![1 # 8], true>;
-        let total =
-            reduce(
-                &mut *device,
-                Reduce::<
-                    { ReduceOp::Sum },
-                    Statistic<X, C, S::Reduced, Rows>,
-                    Total<W, Rows, Part>,
-                    T,
-                >::on(|x| x.fours(), |sum| sum.div(const { W::SIZE as f32 }).pad()),
-                rows.clone(),
-            );
-        let total: Statistic<X, C, S, Rows> = view::relabel(total);
+        type Statistic<P, C, S, R> = DmTensor<f32, P, C, S, m![{ R }, 1 # 8]>;
+        type Total<W, R, Part> = Along<W, Eights<W, R, Part>, R, m![1 # 8], true>;
+        let total = reduce(
+            &mut *device,
+            Reduce::<{ ReduceOp::Sum }, Statistic<P, C, S::Reduced, R>, Total<W, R, Part>, T>::on(
+                |x| x.fours(),
+                |sum| sum.div(const { W::SIZE as f32 }).pad(),
+            ),
+            rows.clone(),
+        );
+        let total: Statistic<P, C, S, R> = view::relabel(total);
         let mean = contramap::<
-            VrfTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>,
+            VrfTensor<f32, P, C, S, m![{ R }, 1 # 8]>,
             { Transport::Direct(Tu::Sub) },
-            Packets<Rows, m![1 # 8]>,
+            Packets<R, m![1 # 8]>,
             _,
         >(&mut *device, total.view());
-        let spread =
-            reduce(
-                &mut *device,
-                Reduce::<
-                    { ReduceOp::Sum },
-                    Statistic<X, C, S::Reduced, Rows>,
-                    Total<W, Rows, Part>,
-                    T,
-                >::on(
-                    |x| x.fours().sub(&mean).square(),
-                    |sum| sum.div(const { W::SIZE as f32 }).pad(),
-                ),
-                rows.clone(),
-            );
-        let spread: Statistic<X, C, S, Rows> = view::relabel(spread);
+        let spread = reduce(
+            &mut *device,
+            Reduce::<{ ReduceOp::Sum }, Statistic<P, C, S::Reduced, R>, Total<W, R, Part>, T>::on(
+                |x| x.fours().sub(&mean).square(),
+                |sum| sum.div(const { W::SIZE as f32 }).pad(),
+            ),
+            rows.clone(),
+        );
+        let spread: Statistic<P, C, S, R> = view::relabel(spread);
         let inverse = map(
             &mut *device,
             Map::<
-                VrfTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>,
-                Packets<Rows, m![1 # 8]>,
+                VrfTensor<f32, P, C, S, m![{ R }, 1 # 8]>,
+                Packets<R, m![1 # 8]>,
                 { Tu::Sub },
             >::on(|x| x.first().add(epsilon).rsqrt().pad()),
             spread.view(),
         );
         map(
             device,
-            Map::<DmTensor<bf16, X, C, S, m![1]>, Eights<W, Rows, Part>, T>::on(|x| {
+            Map::<DmTensor<bf16, P, C, S, m![1]>, Eights<W, R, Part>, T>::on(|x| {
                 x.fp(|x| x.sub(&mean).mul(&inverse).mul1(weight)).plus(bias)
             }),
             (rows, normalized),
@@ -216,23 +201,23 @@ where
     }
 }
 
-impl<D, W, X, C, S, Rows, Part> LayerNorm
+impl<D, W, P, C, S, R, Part> LayerNorm
     for (
-        DmTensorView<'_, D, X, C, S, m![{ Rows }, W % ({ Part })]>,
+        DmTensorView<'_, D, P, C, S, m![{ R }, W % ({ Part })]>,
         (
-            &VrfTensor<f32, X, C, S, m![W % ({ Part })]>,
-            &VrfTensor<f32, X, C, S, m![W % ({ Part })]>,
-            &VrfTensor<f32, X, C, S, m![1 # 8]>,
+            &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+            &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+            &VrfTensor<f32, P, C, S, m![1 # 8]>,
         ),
-        DmTensorViewMut<'_, bf16, X, C, S, m![{ Rows }, W % ({ Part })]>,
+        DmTensorViewMut<'_, bf16, P, C, S, m![{ R }, W % ({ Part })]>,
     )
 where
     D: Readable,
     W: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: SliceReduce<W, Part>,
-    Rows: Cells,
+    R: Cells,
     Part: Count + 'static,
 {
     type Output = ();

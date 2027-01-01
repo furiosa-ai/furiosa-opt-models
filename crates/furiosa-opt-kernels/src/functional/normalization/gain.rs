@@ -7,26 +7,23 @@ use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::{hbm, layout::Tile, prelude::*, view};
 
 /// The FP32 epsilon of a norm whose type does not fix it, in the first cell of a padded vector.
-pub type Epsilon<Chips = m![1]> = HbmTensor<f32, Chips, m![1 # 8]>;
+pub type Epsilon<P = m![1]> = HbmTensor<f32, P, m![1 # 8]>;
 
 type Reduced = m![256];
 
 /// A feature slice's part of every row, eight features at a time.
-type RowEights<Width, Rows> =
-    Packets<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
+type RowEights<Width, R> = Packets<m![R, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
 
 /// `rows / sqrt(mean(rows²) + epsilon)` per row with FP32 statistics and one BF16 rounding; epsilon
 /// joins the whole row's mean square once, as a device operand.
-impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
-    for (&Spread<Width, Rows, Chips>, &(), &Epsilon<Chips>)
-{
-    type Output = Spread<Width, Rows, Chips>;
+impl<Width: AxisName, R: AxisName, P: M> RmsNorm for (&Spread<Width, R, P>, &(), &Epsilon<P>) {
+    type Output = Spread<Width, R, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (input, (), epsilon) = self;
         let epsilon = contramap::<
-            DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]>,
+            DmTensor<f32, P, Cluster, FeatureSlices<Width>, m![1 # 8]>,
             { Transport::Tdma },
             (),
             _,
@@ -40,8 +37,8 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
             &mut *device,
             Reduce::<
                 { ReduceOp::Sum },
-                DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]>,
-                Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], true>,
+                DmTensor<f32, P, Cluster, Reduced, m![R, 1 # 8]>,
+                Along<Width, RowEights<Width, R>, m![R], m![1 # 8], true>,
             >::on(
                 |x| x.fours().square(),
                 |sum| sum.div(const { Width::SIZE as f32 }).pad(),
@@ -49,20 +46,20 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
             input.view(),
         );
         // Every slice holds the same row scalar; each row keeps its original address.
-        let variance: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
+        let variance: DmTensor<f32, P, Cluster, FeatureSlices<Width>, m![R, 1 # 8]> =
             view::relabel(variance);
         let inverse = map(
             &mut *device,
             Map::<
-                VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]>,
-                Packets<m![Rows], m![1 # 8]>,
+                VrfTensor<f32, P, Cluster, FeatureSlices<Width>, m![R, 1 # 8]>,
+                Packets<m![R], m![1 # 8]>,
                 { Tu::Sub },
             >::on(|square| square.first().add(&epsilon).rsqrt().pad()),
             variance.view(),
         );
         map(
             device,
-            Map::<Spread<Width, Rows, Chips>, RowEights<Width, Rows>>::fours(|x| {
+            Map::<Spread<Width, R, P>, RowEights<Width, R>>::fours(|x| {
                 x.mul(&inverse).mul1(1.0_f32)
             }),
             input.view(),
@@ -71,38 +68,33 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
 }
 
 /// Rows normalized at a time: a row's inverse takes a register flit, beside that of the epsilon.
-type Batch<Rows> = Symbol<Tile<Rows, 128>>;
+type Batch<R> = Symbol<Tile<R, 128>>;
 
 /// Every row of `input` by its RMS and the gain `weight`, 128 rows a tile.
-impl<Width: AxisName, Rows: AxisName, Chips: M, Weight> RmsNorm
-    for (
-        &HbmTensor<bf16, Chips, m![Rows, Width]>,
-        &Weight,
-        &Epsilon<Chips>,
-    )
+impl<Width: AxisName, R: AxisName, P: M, Weight> RmsNorm
+    for (&HbmTensor<bf16, P, m![R, Width]>, &Weight, &Epsilon<P>)
 where
     for<'r> (
-        &'r Spread<Width, Tile<Rows, 128>, Chips>,
+        &'r Spread<Width, Tile<R, 128>, P>,
         &'r Weight,
-        &'r Epsilon<Chips>,
-    ): RmsNorm<Output = Spread<Width, Tile<Rows, 128>, Chips>>,
+        &'r Epsilon<P>,
+    ): RmsNorm<Output = Spread<Width, Tile<R, 128>, P>>,
 {
-    type Output = HbmTensor<bf16, Chips, m![Rows, Width]>;
+    type Output = HbmTensor<bf16, P, m![R, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight, epsilon) = self;
-        type Batched<Rows, Width> = m![Rows / ({ Batch<Rows> }), { Batch<Rows> }, Width];
-        let mut output: HbmTensor<bf16, Chips, Batched<Rows, Width>> = hbm();
-        for at in 0..<m![Rows / ({ Batch<Rows> })] as M>::SIZE {
-            let rows =
-                view::relabel::<HbmTensorView<_, Chips, Batched<Rows, Width>>, _>(input.view());
-            let rows = contramap::<Spread<Width, Tile<Rows, 128>, Chips>, { Transport::Tdma }, (), _>(
+        type Batched<R, Width> = m![R / ({ Batch<R> }), { Batch<R> }, Width];
+        let mut output: HbmTensor<bf16, P, Batched<R, Width>> = hbm();
+        for at in 0..<m![R / ({ Batch<R> })] as M>::SIZE {
+            let rows = view::relabel::<HbmTensorView<_, P, Batched<R, Width>>, _>(input.view());
+            let rows = contramap::<Spread<Width, Tile<R, 128>, P>, { Transport::Tdma }, (), _>(
                 device,
                 view::tile::<
-                    m![Rows / ({ Batch<Rows> })],
+                    m![R / ({ Batch<R> })],
                     1,
-                    m![ Rows / ({ Batch<Rows> }) = 1 # (Rows / ({ Batch<Rows> })), { Batch<Rows> }, Width ],
+                    m![ R / ({ Batch<R> }) = 1 # (R / ({ Batch<R> })), { Batch<R> }, Width ],
                     _,
                 >(rows, at),
             );
@@ -112,9 +104,9 @@ where
                 (
                     normalized.view(),
                     view::tile::<
-                        m![Rows / ({ Batch<Rows> })],
+                        m![R / ({ Batch<R> })],
                         1,
-                        m![ Rows / ({ Batch<Rows> }) = 1 #{!} (Rows / ({ Batch<Rows> })), { Batch<Rows> }, Width ],
+                        m![ R / ({ Batch<R> }) = 1 #{!} (R / ({ Batch<R> })), { Batch<R> }, Width ],
                         _,
                     >(output.view_mut(), at),
                 ),

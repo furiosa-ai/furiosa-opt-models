@@ -37,18 +37,18 @@ impl<Attention, FeedForward, Norm, Add> PreNorm<Attention, FeedForward, Norm, Ad
     }
 }
 
-impl<X, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add> Module<&X>
+impl<I, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add> Module<&I>
     for PreNorm<Attention, FeedForward, Norm, Add>
 where
-    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Norm: for<'x> Module<&'x I, Output = N1> + for<'h> Module<&'h H, Output = N2>,
     Attention: for<'y> Module<&'y N1, Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
-    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+    Add: for<'x, 'a> Module<(&'x I, &'a A), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, input: &X) -> O {
+    fn forward(&self, device: &mut Device, input: &I) -> O {
         let normalized = self.input_layernorm.forward(&mut *device, input);
         let branch = self.self_attn.forward(&mut *device, &normalized);
         let hidden = self.attention_add.forward(&mut *device, (input, &branch));
@@ -58,18 +58,18 @@ where
     }
 }
 
-impl<X, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add, Ctx> Module<(X, Ctx)>
+impl<I, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add, Ctx> Module<(I, Ctx)>
     for PreNorm<Attention, FeedForward, Norm, Add>
 where
-    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Norm: for<'x> Module<&'x I, Output = N1> + for<'h> Module<&'h H, Output = N2>,
     Attention: for<'y> Module<(&'y N1, Ctx), Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
-    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+    Add: for<'x, 'a> Module<(&'x I, &'a A), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+    fn forward(&self, device: &mut Device, (input, ctx): (I, Ctx)) -> O {
         let normalized = self.input_layernorm.forward(&mut *device, &input);
         let branch = self.self_attn.forward(&mut *device, (&normalized, ctx));
         let hidden = self.attention_add.forward(&mut *device, (&input, &branch));
@@ -79,13 +79,13 @@ where
     }
 }
 
-impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
-    Module<(X, Env, &'s mut AttentionState)> for PreNorm<Attention, FeedForward, Norm, Add>
+impl<'s, I, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
+    Module<(I, Env, &'s mut AttentionState)> for PreNorm<Attention, FeedForward, Norm, Add>
 where
-    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Norm: for<'x> Module<&'x I, Output = N1> + for<'h> Module<&'h H, Output = N2>,
     Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
-    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+    Add: for<'x, 'a> Module<(&'x I, &'a A), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
@@ -93,7 +93,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, env, attention): (X, Env, &'s mut AttentionState),
+        (input, env, attention): (I, Env, &'s mut AttentionState),
     ) -> O {
         let normalized = self.input_layernorm.forward(&mut *device, &input);
         let branch = self
@@ -150,21 +150,21 @@ impl<Attention, FeedForward, Norm, Add> SandwichNorm<Attention, FeedForward, Nor
     }
 }
 
-impl<X, N1, A, AN, H, N2, F, FN, O, Attention, FeedForward, Norm, Add, Ctx> Module<(X, Ctx)>
+impl<I, N1, A, AN, H, N2, F, FN, O, Attention, FeedForward, Norm, Add, Ctx> Module<(I, Ctx)>
     for SandwichNorm<Attention, FeedForward, Norm, Add>
 where
     Attention: for<'y> Module<(&'y N1, Ctx), Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
-    Norm: for<'x> Module<&'x X, Output = N1>
+    Norm: for<'x> Module<&'x I, Output = N1>
         + for<'a> Module<&'a A, Output = AN>
         + for<'h> Module<&'h H, Output = N2>
         + for<'f> Module<&'f F, Output = FN>,
-    Add: for<'x, 'a> Module<(&'x X, &'a AN), Output = H>
+    Add: for<'x, 'a> Module<(&'x I, &'a AN), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f FN), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+    fn forward(&self, device: &mut Device, (input, ctx): (I, Ctx)) -> O {
         let normalized = self.input_layernorm.forward(&mut *device, &input);
         let branch = self.self_attn.forward(&mut *device, (&normalized, ctx));
         let normalized = self.post_attention_layernorm.forward(&mut *device, &branch);
@@ -182,16 +182,16 @@ where
     }
 }
 
-impl<'s, X, N1, A, AN, H, N2, F, FN, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
-    Module<(X, Env, &'s mut AttentionState)> for SandwichNorm<Attention, FeedForward, Norm, Add>
+impl<'s, I, N1, A, AN, H, N2, F, FN, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
+    Module<(I, Env, &'s mut AttentionState)> for SandwichNorm<Attention, FeedForward, Norm, Add>
 where
     Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
-    Norm: for<'x> Module<&'x X, Output = N1>
+    Norm: for<'x> Module<&'x I, Output = N1>
         + for<'a> Module<&'a A, Output = AN>
         + for<'h> Module<&'h H, Output = N2>
         + for<'f> Module<&'f F, Output = FN>,
-    Add: for<'x, 'a> Module<(&'x X, &'a AN), Output = H>
+    Add: for<'x, 'a> Module<(&'x I, &'a AN), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f FN), Output = O>,
 {
     type Output = O;
@@ -199,7 +199,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, env, attention): (X, Env, &'s mut AttentionState),
+        (input, env, attention): (I, Env, &'s mut AttentionState),
     ) -> O {
         let normalized = self.input_layernorm.forward(&mut *device, &input);
         let branch = self

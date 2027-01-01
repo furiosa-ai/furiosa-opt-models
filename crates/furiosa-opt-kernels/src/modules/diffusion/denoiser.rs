@@ -15,12 +15,12 @@ pub struct Transformer<Embedding, Conditioning, Body, Head> {
 }
 
 /// The input is the sample, the encoded text and the time; the env holds the body's reader.
-impl<'x, I, C, T, X, K, Y, O, BodyEnv: Copy, Embedding, Conditioning, Body, Head>
+impl<'x, I, C, T, H, K, Y, O, BodyEnv: Copy, Embedding, Conditioning, Body, Head>
     Module<((I, &'x C, T), BodyEnv)> for Transformer<Embedding, Conditioning, Body, Head>
 where
-    Embedding: Module<(I, &'x C), Output = X>,
+    Embedding: Module<(I, &'x C), Output = H>,
     Conditioning: Module<(T, &'x C), Output = K>,
-    Body: for<'k> Module<(X, (&'k K, BodyEnv)), Output = Y>,
+    Body: for<'k> Module<(H, (&'k K, BodyEnv)), Output = Y>,
     Head: for<'y, 'k> Module<(&'y Y, &'k K), Output = O>,
 {
     type Output = O;
@@ -38,13 +38,13 @@ where
 }
 
 /// The input is the sample, the encoded text and the time; the state holds the body's slot.
-impl<'s, 'x, I, C, T, X, K, Y, O, BodyEnv: Copy, BodyState, Embedding, Conditioning, Body, Head>
+impl<'s, 'x, I, C, T, H, K, Y, O, BodyEnv: Copy, BodyState, Embedding, Conditioning, Body, Head>
     Module<((I, &'x C, T), BodyEnv, &'s mut BodyState)>
     for Transformer<Embedding, Conditioning, Body, Head>
 where
-    Embedding: Module<(I, &'x C), Output = X>,
+    Embedding: Module<(I, &'x C), Output = H>,
     Conditioning: Module<(T, &'x C), Output = K>,
-    Body: for<'k> Module<(X, (&'k K, BodyEnv), &'s mut BodyState), Output = Y>,
+    Body: for<'k> Module<(H, (&'k K, BodyEnv), &'s mut BodyState), Output = Y>,
     Head: for<'y, 'k> Module<(&'y Y, &'k K), Output = O>,
 {
     type Output = O;

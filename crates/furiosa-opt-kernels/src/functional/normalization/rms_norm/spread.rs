@@ -18,16 +18,16 @@ type Eights<W> = Packets<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>;
 
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
 /// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
-impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M> RmsNorm
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, P: M> RmsNorm
     for (
-        &HbmTensor<D, Chips, m![R, Width]>,
-        &HbmTensor<bf16, Chips, m![Width]>,
+        &HbmTensor<D, P, m![R, Width]>,
+        &HbmTensor<bf16, P, m![Width]>,
         F32<EPSILON>,
     )
 where
     D: Readable,
 {
-    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+    type Output = HbmTensor<bf16, P, m![R, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -40,9 +40,7 @@ where
             );
             R::SIZE / TileRows::<Width, VECTORS>::SIZE
         };
-        let stage = |device: &mut Device,
-                     at: usize,
-                     tile: &mut Tile<D, R, Width, VECTORS, Chips>| {
+        let stage = |device: &mut Device, at: usize, tile: &mut Tile<D, R, Width, VECTORS, P>| {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -58,7 +56,7 @@ where
         };
         let mut output = hbm();
         let mut store = |device: &mut Device,
-                         tile: &Tile<bf16, R, Width, VECTORS, Chips>,
+                         tile: &Tile<bf16, R, Width, VECTORS, P>,
                          at: usize| {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
@@ -73,23 +71,22 @@ where
                 ),
             );
         };
-        let weight = contramap::<Tile<bf16, R, Width, VECTORS, Chips>, { Transport::Tdma }, (), _>(
+        let weight = contramap::<Tile<bf16, R, Width, VECTORS, P>, { Transport::Tdma }, (), _>(
             device,
             weight.view(),
         );
-        let weight = contramap::<
-            Operand<f32, R, Width, VECTORS, Chips>,
-            { Transport::Direct(Tu::Sub) },
-            (),
-            _,
-        >(&mut *device, weight.view());
+        let weight =
+            contramap::<Operand<f32, R, Width, VECTORS, P>, { Transport::Direct(Tu::Sub) }, (), _>(
+                &mut *device,
+                weight.view(),
+            );
         let normalize =
             |device: &mut Device,
-             rows: &Tile<D, R, Width, VECTORS, Chips>,
-             normalized: &mut Tile<bf16, R, Width, VECTORS, Chips>| {
-                type Mean<R, Width, Chips> = DmTensor<
+             rows: &Tile<D, R, Width, VECTORS, P>,
+             normalized: &mut Tile<bf16, R, Width, VECTORS, P>| {
+                type Mean<R, Width, P> = DmTensor<
                     f32,
-                    Chips,
+                    P,
                     m![R % ({ T<Width> }) / ({ Lines<Width, VECTORS> })],
                     m![
                         R % ({ Lines<Width, VECTORS> }),
@@ -101,7 +98,7 @@ where
                     &mut *device,
                     Reduce::<
                         { ReduceOp::Sum },
-                        Mean<R, Width, Chips>,
+                        Mean<R, Width, P>,
                         Along<Width, Eights<Width>, m![1], m![1 # 8], true>,
                     >::on(
                         |x| x.fours().square(),
@@ -113,11 +110,11 @@ where
                     ),
                     rows.view(),
                 );
-                let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = view::relabel(mean);
+                let mean: Tile<f32, R, Width, VECTORS, P, m![1 # 8]> = view::relabel(mean);
                 let inverse = map(
                     &mut *device,
                     Map::<
-                        Operand<f32, R, Width, VECTORS, Chips, m![1 # 8]>,
+                        Operand<f32, R, Width, VECTORS, P, m![1 # 8]>,
                         Packets<m![1], m![1 # 8]>,
                         { Tu::Sub },
                     >::on(|square| square.first().rsqrt().pad()),
@@ -125,19 +122,19 @@ where
                 );
                 map(
                     device,
-                    Map::<Tile<bf16, R, Width, VECTORS, Chips>, Eights<Width>>::fours(|x| {
+                    Map::<Tile<bf16, R, Width, VECTORS, P>, Eights<Width>>::fours(|x| {
                         x.mul(&inverse).mul1(&weight)
                     }),
                     (rows.view(), normalized.view_mut()),
                 );
             };
         let (mut first, mut second): (
-            Tile<D, R, Width, VECTORS, Chips>,
-            Tile<D, R, Width, VECTORS, Chips>,
+            Tile<D, R, Width, VECTORS, P>,
+            Tile<D, R, Width, VECTORS, P>,
         ) = (dm(), dm());
         let (mut kept, mut held): (
-            Tile<bf16, R, Width, VECTORS, Chips>,
-            Tile<bf16, R, Width, VECTORS, Chips>,
+            Tile<bf16, R, Width, VECTORS, P>,
+            Tile<bf16, R, Width, VECTORS, P>,
         ) = (dm(), dm());
         stage(&mut *device, 0, &mut first);
         if const { R::SIZE / TileRows::<Width, VECTORS>::SIZE > 1 } {
@@ -161,17 +158,17 @@ where
 }
 
 /// The same by a gain held in any form of its tensor.
-impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T> RmsNorm
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, P: M, T> RmsNorm
     for (
-        &HbmTensor<D, Chips, m![R, Width]>,
-        &Parameter<m![Width], Chips, T>,
+        &HbmTensor<D, P, m![R, Width]>,
+        &Parameter<m![Width], P, T>,
         F32<EPSILON>,
     )
 where
     D: Readable,
-    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, P, m![Width]>>,
 {
-    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+    type Output = HbmTensor<bf16, P, m![R, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {

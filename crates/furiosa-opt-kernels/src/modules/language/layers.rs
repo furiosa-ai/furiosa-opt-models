@@ -6,13 +6,13 @@
 use crate::Module;
 use crate::tensor::prelude::Device;
 
-impl<X, L, const N: usize, Ctx: Copy> Module<(X, Ctx)> for [L; N]
+impl<I, L, const N: usize, Ctx: Copy> Module<(I, Ctx)> for [L; N]
 where
-    L: Module<(X, Ctx), Output = X>,
+    L: Module<(I, Ctx), Output = I>,
 {
-    type Output = X;
+    type Output = I;
 
-    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
+    fn forward(&self, device: &mut Device, (mut hidden, ctx): (I, Ctx)) -> I {
         if N > 0 {
             #[expect(
                 clippy::needless_range_loop,
@@ -26,18 +26,18 @@ where
     }
 }
 
-impl<'s, X, LayerState, L, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
+impl<'s, I, LayerState, L, const N: usize, Env: Copy> Module<(I, Env, &'s mut [LayerState; N])>
     for [L; N]
 where
-    L: Module<(X, Env, &'s mut LayerState), Output = X>,
+    L: Module<(I, Env, &'s mut LayerState), Output = I>,
 {
-    type Output = X;
+    type Output = I;
 
     fn forward(
         &self,
         device: &mut Device,
-        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
-    ) -> X {
+        (mut hidden, env, state): (I, Env, &'s mut [LayerState; N]),
+    ) -> I {
         if N > 0 {
             for (index, slot) in state.iter_mut().enumerate() {
                 hidden = self[index].forward(&mut *device, (hidden, env, slot));

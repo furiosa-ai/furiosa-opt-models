@@ -15,7 +15,7 @@ pub trait ScaledDotProductAttention {
     fn forward(self, device: &mut Device) -> Self::Output;
 }
 
-pub(crate) type Rows<D, Count, Width, Chips = m![1]> = HbmTensor<D, Chips, m![Count, Width]>;
+pub(crate) type Rows<D, Count, Width, P = m![1]> = HbmTensor<D, P, m![Count, Width]>;
 pub(crate) type Scale = HbmTensor<f32, m![1], m![1]>;
 
 /// Width constructors a model module names its attention widths with; head counts, head width
@@ -118,13 +118,13 @@ pub mod geometry {
 /// One slice per lane and KV head, holding the head's query rows or its key or value row of each
 /// row group; a row's key and value scatter from here, so its group stays in the element. Fewer
 /// than eight KV heads leave the slices of the absent ones empty.
-pub(super) type HeadSlice<Rows, KvHeads> = m![{ Layout<Rows>::Lanes } # 8, KvHeads # 8, 1 # 4];
+pub(super) type HeadSlice<R, KvHeads> = m![{ Layout<R>::Lanes } # 8, KvHeads # 8, 1 # 4];
 
-pub(super) type RowGroups<Rows, Group> = m![{ linear::Groups<Rows> }, Group];
+pub(super) type RowGroups<R, Group> = m![{ linear::Groups<R> }, Group];
 
-/// The query heads of each of `Rows` rows as attention reads them.
-pub type Heads<Rows, KvHeads, Group, Head> =
-    DmTensor<bf16, Chip, m![1 # 2], HeadSlice<Rows, KvHeads>, m![{ RowGroups<Rows, Group> }, Head]>;
+/// The query heads of each of `R` rows as attention reads them.
+pub type Heads<R, KvHeads, Group, Head> =
+    DmTensor<bf16, Chip, m![1 # 2], HeadSlice<R, KvHeads>, m![{ RowGroups<R, Group> }, Head]>;
 
 /// `softmax(scale * q kᵀ) v` over the keys that each query sees.
 #[inline(always)]

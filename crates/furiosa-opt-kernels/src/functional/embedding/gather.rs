@@ -9,11 +9,10 @@ use crate::tensor::{
 };
 
 /// Runtime list of individually retained contiguous rows.
-pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m![Width]>>;
+pub type RowStorage<Width, D = f32, P = Chip> = Slice<HbmTensor<D, P, m![Width]>>;
 
-type Selected<Chips, W, R, D> =
-    DmTensor<D, Chips, m![1 # 2], m![{ Layout<R>::Lanes } # 256], m![W]>;
-type Indices<Chips, R> = HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]>;
+type Selected<P, W, R, D> = DmTensor<D, P, m![1 # 2], m![{ Layout<R>::Lanes } # 256], m![W]>;
+type Indices<P, R> = HbmTensor<i32, P, m![{ Layout<R>::Lanes }]>;
 type Groups<R> = Layout<R>::Groups;
 type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 
@@ -21,20 +20,19 @@ type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 pub(crate) type Span = live::Rows<512>;
 
 /// The rows of `input` at `offsets`, in the order of the offsets.
-impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Embedding<HbmTensor<D, Chips, m![R, W]>>
-    for (&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>)
+impl<W: AxisName, R: AxisName, D: MaterializableScalar, P: M + 'static>
+    Embedding<HbmTensor<D, P, m![R, W]>> for (&RowStorage<W, D, P>, &HbmTensor<i32, P, m![R]>)
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<D, Chips, m![R, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<D, P, m![R, W]> {
         let (input, offsets) = self;
         if const { <Groups<R> as M>::SIZE == 1 } {
-            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
+            let selected = flat_map::<Selected<P, W, R, D>, (), _>(device, (input, offsets));
             contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
         } else {
             let mut output = hbm();
             for group in 0..<Groups<R> as M>::SIZE {
-                let mut index: Indices<Chips, R> = hbm();
+                let mut index: Indices<P, R> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -47,7 +45,7 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
                         index.view_mut(),
                     ),
                 );
-                let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
+                let selected = flat_map::<Selected<P, W, R, D>, (), _>(device, (input, &index));
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -62,24 +60,21 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 /// Rows of a dense table, the table's rows any mapping before its features.
-impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>
-    Embedding<HbmTensor<D, Chips, m![C, W]>>
-    for (
-        &HbmTensor<D, Chips, m![{ R }, W]>,
-        &HbmTensor<i32, Chips, m![C]>,
-    )
+impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, P: M + 'static>
+    Embedding<HbmTensor<D, P, m![C, W]>>
+    for (&HbmTensor<D, P, m![{ R }, W]>, &HbmTensor<i32, P, m![C]>)
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<D, Chips, m![C, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<D, P, m![C, W]> {
         let (input, offsets) = self;
         if const { <Groups<C> as M>::SIZE == 1 } {
             let selected =
-                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
+                flat_map::<Selected<P, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
             contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
         } else {
             let mut output = hbm();
             for group in 0..<Groups<C> as M>::SIZE {
-                let mut index: Indices<Chips, C> = hbm();
+                let mut index: Indices<P, C> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -92,10 +87,8 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
                         index.view_mut(),
                     ),
                 );
-                let selected = flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(
-                    device,
-                    (input, &index),
-                );
+                let selected =
+                    flat_map::<Selected<P, W, C, D>, Keyed<R, m![W]>, _>(device, (input, &index));
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -117,16 +110,16 @@ impl<
     S: M,
     E: M,
     I: M,
-    Chips: M + 'static,
+    P: M + 'static,
     D: MaterializableScalar,
-> Embedding<DmTensor<D, Chips, C, S, E>>
+> Embedding<DmTensor<D, P, C, S, E>>
     for (
-        Layer<&Blocks<Heads, Head, Block, D, Chips>>,
-        &HbmTensor<i32, Chips, I>,
+        Layer<&Blocks<Heads, Head, Block, D, P>>,
+        &HbmTensor<i32, P, I>,
     )
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+    fn forward(self, device: &mut Device) -> DmTensor<D, P, C, S, E> {
         let (pool, indices) = self;
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(device, (Entry::from_layer(pool), indices))
     }
@@ -143,17 +136,17 @@ impl<
     I: M,
     Sparse: M,
     L: M,
-    Chips: M + 'static,
+    P: M + 'static,
     D: MaterializableScalar,
-> Embedding<DmTensor<D, Chips, C, S, E>>
+> Embedding<DmTensor<D, P, C, S, E>>
     for (
-        Layer<&Blocks<Heads, Head, Block, D, Chips>>,
-        &HbmTensor<i32, Chips, I>,
-        Lengths<'_, Sparse, HbmTensor<i32, Chips, L>, true>,
+        Layer<&Blocks<Heads, Head, Block, D, P>>,
+        &HbmTensor<i32, P, I>,
+        Lengths<'_, Sparse, HbmTensor<i32, P, L>, true>,
     )
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+    fn forward(self, device: &mut Device) -> DmTensor<D, P, C, S, E> {
         let (pool, indices, lengths) = self;
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(
             device,
@@ -241,18 +234,18 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]
-    fn selected<Width: AxisName, D: MaterializableScalar, Rows: AxisName>(
+    fn selected<Width: AxisName, D: MaterializableScalar, R: AxisName>(
         device: &mut Device,
-        input: &(RowStorage<Width, D>, HbmTensor<i32, m![1], m![Rows]>),
-    ) -> HbmTensor<D, m![1], m![Rows, Width]> {
+        input: &(RowStorage<Width, D>, HbmTensor<i32, m![1], m![R]>),
+    ) -> HbmTensor<D, m![1], m![R, Width]> {
         embedding(device, (&input.0, &input.1))
     }
 
-    async fn select<D: MaterializableScalar, Width: AxisName, Rows: AxisName>(
+    async fn select<D: MaterializableScalar, Width: AxisName, R: AxisName>(
         values: Vec<D>,
         rows: Vec<usize>,
     ) {
-        assert_eq!(rows.len(), Rows::SIZE);
+        assert_eq!(rows.len(), R::SIZE);
         let mut device = crate::tests::open(selected.topology());
         let mut bytes = vec![0; D::size_in_bytes_from_length(values.len())];
         for (index, &value) in values.iter().enumerate() {
@@ -277,9 +270,9 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let offsets: HbmTensor<i32, m![1], m![Rows]> = indices.try_into().unwrap();
-        let buffer = HbmBuffer::alloc(&device, Rows::SIZE * Width::SIZE * D::BITS / 8).unwrap();
-        let mut output: HbmTensor<D, m![1], m![Rows, Width]> =
+        let offsets: HbmTensor<i32, m![1], m![R]> = indices.try_into().unwrap();
+        let buffer = HbmBuffer::alloc(&device, R::SIZE * Width::SIZE * D::BITS / 8).unwrap();
+        let mut output: HbmTensor<D, m![1], m![R, Width]> =
             buffer.alias(..).unwrap().try_into().unwrap();
         let input = (source, offsets);
         launch(selected, (&mut device, &input))
@@ -299,39 +292,39 @@ mod tests {
     }
 
     #[device(chip = 1)]
-    fn gathered<Width: AxisName, D: MaterializableScalar, Source: AxisName, Rows: AxisName>(
+    fn gathered<Width: AxisName, D: MaterializableScalar, Source: AxisName, R: AxisName>(
         device: &mut Device,
         input: &(
             HbmTensor<D, m![1], m![Source, Width]>,
-            HbmTensor<i32, m![1], m![Rows]>,
+            HbmTensor<i32, m![1], m![R]>,
         ),
-    ) -> HbmTensor<D, m![1], m![Rows, Width]> {
+    ) -> HbmTensor<D, m![1], m![R, Width]> {
         embedding(device, (&input.0, &input.1))
     }
 
     axes![Source = 5, Many = 512];
 
-    async fn gather<D: MaterializableScalar, Width: AxisName, Rows: AxisName>(
+    async fn gather<D: MaterializableScalar, Width: AxisName, R: AxisName>(
         values: Vec<D>,
         rows: Vec<usize>,
     ) {
-        assert_eq!(rows.len(), Rows::SIZE);
+        assert_eq!(rows.len(), R::SIZE);
         let mut device = crate::tests::open(gathered.topology());
         let source = HostTensor::<D, m![Source, Width]>::from_vec(values.clone())
             .to_hbm::<m![1], m![Source, Width]>(&mut device.pdma)
             .await
             .unwrap();
-        let offsets = HostTensor::<i32, m![Rows]>::from_vec(
+        let offsets = HostTensor::<i32, m![R]>::from_vec(
             rows.iter()
                 .map(|&row| i32::try_from(row * Width::SIZE * D::BITS / 8).unwrap()),
         )
-        .to_hbm::<m![1], m![Rows]>(&mut device.pdma)
+        .to_hbm::<m![1], m![R]>(&mut device.pdma)
         .await
         .unwrap();
         let actual = launch(gathered, (&mut device, &(source, offsets)))
             .await
             .unwrap()
-            .to_host::<m![Rows, Width]>(&mut device.pdma)
+            .to_host::<m![R, Width]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();

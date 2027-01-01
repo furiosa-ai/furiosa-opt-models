@@ -21,32 +21,32 @@ type Both = m![2];
 
 /// The slices a cluster gives each block of outputs: one for every 128 inputs, a power of two.
 #[derive(Clone, Debug)]
-struct Ring<In>(PhantomData<In>);
+struct Ring<I>(PhantomData<I>);
 
-impl<In: AxisName> AxisName for Ring<In> {
+impl<I: AxisName> AxisName for Ring<I> {
     const NAME: Ident = Ident::new("Ring");
     const SIZE: usize = {
         assert!(
-            In::SIZE > 0 && In::SIZE.is_multiple_of(128) && In::SIZE <= 128 * 256,
+            I::SIZE > 0 && I::SIZE.is_multiple_of(128) && I::SIZE <= 128 * 256,
             "whole bursts of inputs split over the slices"
         );
-        (In::SIZE / 128).next_power_of_two()
+        (I::SIZE / 128).next_power_of_two()
     };
 }
 
 /// The outputs one slice computes: the fewest whole bursts of BF16 that the rings share.
 #[derive(Clone, Debug)]
-struct Block<In, Out>(PhantomData<(In, Out)>);
+struct Block<I, O>(PhantomData<(I, O)>);
 
-impl<In: AxisName, Out: AxisName> AxisName for Block<In, Out> {
+impl<I: AxisName, O: AxisName> AxisName for Block<I, O> {
     const NAME: Ident = Ident::new("Block");
     const SIZE: usize = {
         assert!(
-            Out::SIZE > 0 && Out::SIZE.is_multiple_of(128),
+            O::SIZE > 0 && O::SIZE.is_multiple_of(128),
             "blocks of whole bursts split the outputs"
         );
         let mut outputs = 128;
-        while !Out::SIZE.is_multiple_of(outputs) || Out::SIZE / outputs > 256 / Ring::<In>::SIZE {
+        while !O::SIZE.is_multiple_of(outputs) || O::SIZE / outputs > 256 / Ring::<I>::SIZE {
             outputs += 128;
         }
         outputs
@@ -55,54 +55,51 @@ impl<In: AxisName, Out: AxisName> AxisName for Block<In, Out> {
 
 /// The matrix rows a slice holds at once: the most, at most 256, whose packets split its block.
 #[derive(Clone, Debug)]
-struct Height<In, Out>(PhantomData<(In, Out)>);
+struct Height<I, O>(PhantomData<(I, O)>);
 
-impl<In: AxisName, Out: AxisName> AxisName for Height<In, Out> {
+impl<I: AxisName, O: AxisName> AxisName for Height<I, O> {
     const NAME: Ident = Ident::new("Height");
     const SIZE: usize = {
         let mut rows = 256;
-        while !Block::<In, Out>::SIZE.is_multiple_of(rows) {
+        while !Block::<I, O>::SIZE.is_multiple_of(rows) {
             rows /= 2;
         }
         rows
     };
 }
 
-type B<In, Out> = Symbol<Block<In, Out>>;
-type Rings<In> = m![256 / ({ Symbol<Ring<In>> })];
-type Parts<In> = m![In / 128 # ({ Symbol<Ring<In>> })];
-type Share<In> = m![In % 128];
-type Slices<In, Out> = m![Out / ({ B<In, Out> }) # ({ Rings<In> }), { Parts<In> }];
-type Reduced<In, Out> = m![Out / ({ B<In, Out> }) # ({ Rings<In> }), 1 # ({ Symbol<Ring<In>> })];
+type B<I, O> = Symbol<Block<I, O>>;
+type Rings<I> = m![256 / ({ Symbol<Ring<I>> })];
+type Parts<I> = m![I / 128 # ({ Symbol<Ring<I>> })];
+type Share<I> = m![I % 128];
+type Slices<I, O> = m![O / ({ B<I, O> }) # ({ Rings<I> }), { Parts<I> }];
+type Reduced<I, O> = m![O / ({ B<I, O> }) # ({ Rings<I> }), 1 # ({ Symbol<Ring<I>> })];
 
 /// The matrix rows of a tile, and the tiles of a block.
-type Tall<In, Out> = m![Out % ({ Symbol<Height<In, Out>> })];
-type Stack<In, Out> = m![Out % ({ B<In, Out> }) / ({ Symbol<Height<In, Out>> })];
-type Placed<In, Out> = m![1 #{!} ({ Stack<In, Out> }), { Tall<In, Out> }];
-type Weight<C, K, In, Out> =
-    DmTensor<bf16, C, K, Slices<In, Out>, m![{ Tall<In, Out> }, { Share<In> }]>;
+type Tall<I, O> = m![O % ({ Symbol<Height<I, O>> })];
+type Stack<I, O> = m![O % ({ B<I, O> }) / ({ Symbol<Height<I, O>> })];
+type Placed<I, O> = m![1 #{!} ({ Stack<I, O> }), { Tall<I, O> }];
+type Weight<P, K, I, O> = DmTensor<bf16, P, K, Slices<I, O>, m![{ Tall<I, O> }, { Share<I> }]>;
 
-impl<In: AxisName, Out: AxisName> Height<In, Out> {
+impl<I: AxisName, O: AxisName> Height<I, O> {
     /// Tile `at` of `weight`, on each cluster of `K`.
     #[inline(always)]
-    fn land<C: M, K: M>(
+    fn land<P: M, K: M>(
         device: &mut Device,
-        weight: &HbmTensor<bf16, C, m![Out, In]>,
+        weight: &HbmTensor<bf16, P, m![O, I]>,
         at: usize,
-    ) -> Weight<C, K, In, Out> {
+    ) -> Weight<P, K, I, O> {
         let weight = contramap::<
-            DmTensor<bf16, C, Both, Slices<In, Out>, m![{ Tall<In, Out> }, { Share<In> }]>,
+            DmTensor<bf16, P, Both, Slices<I, O>, m![{ Tall<I, O> }, { Share<I> }]>,
             { Transport::Tdma },
             (),
             _,
         >(
             device,
-            view::tile::<
-                Stack<In, Out>,
-                1,
-                m![Out / ({ B<In, Out> }), { Tall<In, Out> } # ({ B<In, Out> }), In],
-                _,
-            >(weight.view(), at),
+            view::tile::<Stack<I, O>, 1, m![O / ({ B<I, O> }), { Tall<I, O> } # ({ B<I, O> }), I], _>(
+                weight.view(),
+                at,
+            ),
         );
         // Both clusters hold the tile, whichever rows each multiplies.
         view::relabel(weight)
@@ -115,47 +112,40 @@ axes![RowTile = 128];
 /// The tiles of the rows, in row order.
 type Ts<R> = Symbol<Tiles<R, RowTile>>;
 type Halves = m![RowTile / 64];
-type Landed<C, In, Out> =
-    DmTensor<bf16, C, Halves, Slices<In, Out>, m![RowTile % 64, { Share<In> }]>;
-type Register<C, In, Out> = TrfTensor<
+type Landed<P, I, O> = DmTensor<bf16, P, Halves, Slices<I, O>, m![RowTile % 64, { Share<I> }]>;
+type Register<P, I, O> =
+    TrfTensor<bf16, P, Halves, Slices<I, O>, m![RowTile % 8], m![RowTile % 64 / 8, { Share<I> }]>;
+type Product<P, I, O> = DmTensor<
     bf16,
-    C,
+    P,
     Halves,
-    Slices<In, Out>,
-    m![RowTile % 8],
-    m![RowTile % 64 / 8, { Share<In> }],
->;
-type Product<C, In, Out> = DmTensor<
-    bf16,
-    C,
-    Halves,
-    m![Out / ({ B<In, Out> }) # ({ Rings<In> }), RowTile % 64 / 8 # ({ Symbol<Ring<In>> })],
-    m![RowTile % 8, { Tall<In, Out> }],
+    m![O / ({ B<I, O> }) # ({ Rings<I> }), RowTile % 64 / 8 # ({ Symbol<Ring<I>> })],
+    m![RowTile % 8, { Tall<I, O> }],
 >;
 
 impl RowTile {
     /// Tile `at` of `input`, a copy in every block's slices.
     #[inline(always)]
-    fn land<In: AxisName, Out: AxisName, R: AxisName, C: M>(
+    fn land<I: AxisName, O: AxisName, R: AxisName, P: M>(
         device: &mut Device,
-        input: &HbmTensor<bf16, C, m![R, In]>,
+        input: &HbmTensor<bf16, P, m![R, I]>,
         at: usize,
-    ) -> Landed<C, In, Out> {
+    ) -> Landed<P, I, O> {
         let rows = contramap::<
             DmTensor<
                 bf16,
-                C,
+                P,
                 Halves,
-                m![{ Rings<In> }, { Parts<In> }],
-                m![RowTile % 64, { Share<In> }],
+                m![{ Rings<I> }, { Parts<I> }],
+                m![RowTile % 64, { Share<I> }],
             >,
             { Transport::Tdma },
             (),
             _,
         >(
             device,
-            view::tile::<Ts<R>, 1, m![1 # ({ Ts<R> }), RowTile, In], _>(
-                view::relabel::<HbmTensorView<_, C, m![{ Ts<R> }, RowTile, In]>, _>(input.view()),
+            view::tile::<Ts<R>, 1, m![1 # ({ Ts<R> }), RowTile, I], _>(
+                view::relabel::<HbmTensorView<_, P, m![{ Ts<R> }, RowTile, I]>, _>(input.view()),
                 at,
             ),
         );
@@ -163,10 +153,10 @@ impl RowTile {
     }
 
     #[inline(always)]
-    fn fill<In: AxisName, Out: AxisName, C: M>(
+    fn fill<I: AxisName, O: AxisName, P: M>(
         device: &mut Device,
-        rows: &Landed<C, In, Out>,
-    ) -> Register<C, In, Out> {
+        rows: &Landed<P, I, O>,
+    ) -> Register<P, I, O> {
         contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,
             rows.view(),
@@ -175,31 +165,28 @@ impl RowTile {
 
     /// A tile of rows by a tile of the matrix, each sum rounded once.
     #[inline(always)]
-    fn multiply<In: AxisName, Out: AxisName, C: M>(
+    fn multiply<I: AxisName, O: AxisName, P: M>(
         device: &mut Device,
-        weight: &Weight<C, Halves, In, Out>,
-        rows: &Register<C, In, Out>,
-    ) -> Product<C, In, Out> {
+        weight: &Weight<P, Halves, I, O>,
+        rows: &Register<P, I, O>,
+    ) -> Product<P, I, O> {
         contract(
             device,
             Contract::<
-                Product<C, In, Out>,
+                Product<P, I, O>,
                 { Transport::Direct(Tu::Main) },
                 Nest<
-                    Packets<m![{ Tall<In, Out> }, { Share<In> } / 16], m![In % 16]>,
+                    Packets<m![{ Tall<I, O> }, { Share<I> } / 16], m![I % 16]>,
+                    Packets<m![{ Tall<I, O> }, { Share<I> } / 32, RowTile % 64 / 8], m![I % 32]>,
+                    Packets<m![{ Tall<I, O> }, RowTile % 64 / 8], m![1]>,
                     Packets<
-                        m![{ Tall<In, Out> }, { Share<In> } / 32, RowTile % 64 / 8],
-                        m![In % 32],
-                    >,
-                    Packets<m![{ Tall<In, Out> }, RowTile % 64 / 8], m![1]>,
-                    Packets<
-                        m![{ Tall<In, Out> }, RowTile % 64 / 8],
+                        m![{ Tall<I, O> }, RowTile % 64 / 8],
                         m![RowTile % 8],
-                        Turned<m![{ Tall<In, Out> } / 4, RowTile % 8], m![Out % 4]>,
+                        Turned<m![{ Tall<I, O> } / 4, RowTile % 8], m![O % 4]>,
                     >,
                 >,
             >::then(LaneMode::Interleaved, |x| {
-                x.reduce_slices::<{ ReduceOp::Sum }, _, Tall<In, Out>>()
+                x.reduce_slices::<{ ReduceOp::Sum }, _, Tall<I, O>>()
                     .plain()
             }),
             (weight.view(), rows, ()),
@@ -208,27 +195,22 @@ impl RowTile {
 
     /// Tile `at` of the rows, of the columns of the matrix's tile `tile`, into `output`.
     #[inline(always)]
-    fn store<In: AxisName, Out: AxisName, R: AxisName, C: M>(
+    fn store<I: AxisName, O: AxisName, R: AxisName, P: M>(
         device: &mut Device,
-        product: &Product<C, In, Out>,
-        output: &mut HbmTensor<bf16, C, m![R, Out]>,
+        product: &Product<P, I, O>,
+        output: &mut HbmTensor<bf16, P, m![R, O]>,
         (at, tile): (usize, usize),
     ) {
-        type Columns<In, Out> = m![Out / ({ B<In, Out> }), { Placed<In, Out> }];
-        let output = view::relabel::<HbmTensorViewMut<_, C, m![{ Ts<R> }, RowTile, Out]>, _>(
+        type Columns<I, O> = m![O / ({ B<I, O> }), { Placed<I, O> }];
+        let output = view::relabel::<HbmTensorViewMut<_, P, m![{ Ts<R> }, RowTile, O]>, _>(
             output.view_mut(),
         );
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 product.view(),
-                view::tile::<
-                    Stack<In, Out>,
-                    1,
-                    m![1 #{!} ({ Ts<R> }), RowTile, { Columns<In, Out> }],
-                    _,
-                >(
-                    view::tile::<Ts<R>, 1, m![1 #{!} ({ Ts<R> }), RowTile, Out], _>(output, at),
+                view::tile::<Stack<I, O>, 1, m![1 #{!} ({ Ts<R> }), RowTile, { Columns<I, O> }], _>(
+                    view::tile::<Ts<R>, 1, m![1 #{!} ({ Ts<R> }), RowTile, O], _>(output, at),
                     tile,
                 ),
             ),
@@ -237,15 +219,15 @@ impl RowTile {
 }
 
 /// Rows into rows, a tile at a time.
-impl<In: AxisName, Out: AxisName, R: AxisName, C: M, W> Linear
+impl<I: AxisName, O: AxisName, R: AxisName, P: M, W> Linear
     for (
-        &HbmTensor<bf16, C, m![R, In]>,
+        &HbmTensor<bf16, P, m![R, I]>,
         &W,
         &(),
-        &mut HbmTensor<bf16, C, m![R, Out]>,
+        &mut HbmTensor<bf16, P, m![R, O]>,
     )
 where
-    W: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    W: Borrow<HbmTensor<bf16, P, m![O, I]>>,
 {
     type Output = ();
 
@@ -253,15 +235,15 @@ where
     fn forward(self, device: &mut Device) {
         const {
             assert!(
-                Ring::<In>::SIZE >= 8,
+                Ring::<I>::SIZE >= 8,
                 "a product's rows leave in eight slices"
             )
         };
         let (input, weight, (), output) = self;
         let last = const { <Ts<R> as M>::SIZE - 1 };
-        for tile in 0..<Stack<In, Out> as M>::SIZE {
+        for tile in 0..<Stack<I, O> as M>::SIZE {
             let first = RowTile::land(device, input, 0);
-            let weight = Height::<In, Out>::land(device, weight.borrow(), tile);
+            let weight = Height::<I, O>::land(device, weight.borrow(), tile);
             let mut rows = RowTile::land(device, input, last.min(1));
             let mut register = RowTile::fill(device, &first);
             for at in 0..last {
@@ -277,100 +259,96 @@ where
 }
 
 /// One row's FP32 product with each row of a matrix; `E` is the row where its tensor holds it.
-impl<In: AxisName, Out: AxisName, E: M, C: M> Linear
+impl<I: AxisName, O: AxisName, E: M, P: M> Linear
     for (
-        HbmTensorView<'_, bf16, C, E>,
-        &HbmTensor<bf16, C, m![Out, In]>,
+        HbmTensorView<'_, bf16, P, E>,
+        &HbmTensor<bf16, P, m![O, I]>,
         &(),
     )
 {
-    type Output = HbmTensor<f32, C, m![Out]>;
+    type Output = HbmTensor<f32, P, m![O]>;
 
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<f32, C, m![Out]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<f32, P, m![O]> {
         let (input, weight, ()) = self;
         let input = contramap::<
-            DmTensor<bf16, C, Both, m![{ Rings<In> }, { Parts<In> }], Share<In>>,
+            DmTensor<bf16, P, Both, m![{ Rings<I> }, { Parts<I> }], Share<I>>,
             { Transport::Tdma },
             (),
             _,
         >(device, input);
-        let input: DmTensor<bf16, C, Both, Slices<In, Out>, Share<In>> = view::relabel(input);
+        let input: DmTensor<bf16, P, Both, Slices<I, O>, Share<I>> = view::relabel(input);
         let input = contramap::<
-            TrfTensor<bf16, C, Both, Slices<In, Out>, m![1], m![1, { Share<In> }]>,
+            TrfTensor<bf16, P, Both, Slices<I, O>, m![1], m![1, { Share<I> }]>,
             { Transport::Direct(Tu::Sub) },
             (),
             _,
         >(device, input.view());
-        let mut sums: DmTensor<f32, C, Both, Reduced<In, Out>, m![Out % ({ B<In, Out> })]> = dm();
-        for at in 0..<Stack<In, Out> as M>::SIZE {
-            let weight = Height::<In, Out>::land::<C, Both>(device, weight, at);
+        let mut sums: DmTensor<f32, P, Both, Reduced<I, O>, m![O % ({ B<I, O> })]> = dm();
+        for at in 0..<Stack<I, O> as M>::SIZE {
+            let weight = Height::<I, O>::land::<P, Both>(device, weight, at);
             contract(
                 &mut *device,
                 Contract::<
-                    DmTensor<f32, C, Both, Reduced<In, Out>, Placed<In, Out>>,
+                    DmTensor<f32, P, Both, Reduced<I, O>, Placed<I, O>>,
                     { Transport::Direct(Tu::Main) },
                     Nest<
-                        Packets<m![{ Tall<In, Out> }, { Share<In> } / 16], m![In % 16]>,
-                        Packets<m![{ Tall<In, Out> }, { Share<In> } / 32], m![In % 32]>,
-                        Packets<Tall<In, Out>, m![1]>,
-                        Packets<
-                            Tall<In, Out>,
-                            m![1 # 8],
-                            Turned<m![{ Tall<In, Out> } / 2], m![Out % 2]>,
-                        >,
+                        Packets<m![{ Tall<I, O> }, { Share<I> } / 16], m![I % 16]>,
+                        Packets<m![{ Tall<I, O> }, { Share<I> } / 32], m![I % 32]>,
+                        Packets<Tall<I, O>, m![1]>,
+                        Packets<Tall<I, O>, m![1 # 8], Turned<m![{ Tall<I, O> } / 2], m![O % 2]>>,
                     >,
                 >::then(LaneMode::Interleaved, |x| {
-                    x.reduce_slices::<{ ReduceOp::Sum }, _, Tall<In, Out>>()
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, Tall<I, O>>()
                         .plain()
                 }),
                 (
                     weight.view(),
                     &input,
-                    view::tile::<Stack<In, Out>, 1, Placed<In, Out>, _>(sums.view_mut(), at),
+                    view::tile::<Stack<I, O>, 1, Placed<I, O>, _>(sums.view_mut(), at),
                 ),
             );
         }
-        contramap::<HbmTensor<f32, C, m![Out]>, { Transport::Tdma }, (), _>(device, &sums)
+        contramap::<HbmTensor<f32, P, m![O]>, { Transport::Tdma }, (), _>(device, &sums)
     }
 }
 
 /// One row's product with each row of a matrix, rounded once.
-impl<In: AxisName, Out: AxisName, C: M> Linear
+impl<I: AxisName, O: AxisName, P: M> Linear
     for (
-        &HbmTensor<bf16, C, m![In]>,
-        &HbmTensor<bf16, C, m![Out, In]>,
+        &HbmTensor<bf16, P, m![I]>,
+        &HbmTensor<bf16, P, m![O, I]>,
         &(),
     )
 {
-    type Output = HbmTensor<bf16, C, m![Out]>;
+    type Output = HbmTensor<bf16, P, m![O]>;
 
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<bf16, C, m![Out]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, P, m![O]> {
         let (input, weight, bias) = self;
         let sums = linear(&mut *device, (input.view(), weight, bias));
-        type Whole<D, C, Out> = DmTensor<D, C, Both, m![1 # 256], m![Out]>;
-        let sums = contramap::<Whole<f32, C, Out>, { Transport::Tdma }, (), _>(device, &sums);
-        let rounded: Whole<bf16, C, Out> = cast(&mut *device, sums);
+        type Whole<D, P, O> = DmTensor<D, P, Both, m![1 # 256], m![O]>;
+        let sums = contramap::<Whole<f32, P, O>, { Transport::Tdma }, (), _>(device, &sums);
+        let rounded: Whole<bf16, P, O> = cast(&mut *device, sums);
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &rounded)
     }
 }
 
 /// A row read as its heads in order.
-impl<In: AxisName, Out: AxisName, Heads: AxisName, Head: AxisName, C: M> Linear
+impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, P: M> Linear
     for (
-        &HbmTensor<bf16, C, m![Heads, Head]>,
-        &HbmTensor<bf16, C, m![Out, In]>,
+        &HbmTensor<bf16, P, m![Heads, Head]>,
+        &HbmTensor<bf16, P, m![O, I]>,
         &(),
     )
 {
-    type Output = HbmTensor<bf16, C, m![Out]>;
+    type Output = HbmTensor<bf16, P, m![O]>;
 
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<bf16, C, m![Out]> {
-        const { assert!(In::SIZE == Heads::SIZE * Head::SIZE) };
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, P, m![O]> {
+        const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         let (input, weight, bias) = self;
-        let input = view::alias::<m![In], _, _, _>(input);
+        let input = view::alias::<m![I], _, _, _>(input);
         linear(device, (&*input, weight, bias))
     }
 }
@@ -388,22 +366,22 @@ mod tests {
     axes![Samples = 640, Hidden = 2048, Text = 3840, Wide = 12288];
 
     #[device(chip = 1)]
-    fn project<In: AxisName, Out: AxisName, R: AxisName>(
+    fn project<I: AxisName, O: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &linear::Linear<Weight<In, Out>>,
-        input: &HbmTensor<bf16, Chip, m![R, In]>,
-    ) -> HbmTensor<bf16, Chip, m![R, Out]> {
+        linear: &linear::Linear<Weight<I, O>>,
+        input: &HbmTensor<bf16, Chip, m![R, I]>,
+    ) -> HbmTensor<bf16, Chip, m![R, O]> {
         let mut output = HbmTensor::new();
         linear.forward(device, (input, &mut output));
         output
     }
 
     #[device(chip = 1)]
-    fn project_one<In: AxisName, Out: AxisName>(
+    fn project_one<I: AxisName, O: AxisName>(
         device: &mut Device,
-        linear: &linear::Linear<HbmTensor<bf16, Chip, m![Out, In]>>,
-        input: &HbmTensor<bf16, Chip, m![In]>,
-    ) -> HbmTensor<bf16, Chip, m![Out]> {
+        linear: &linear::Linear<HbmTensor<bf16, Chip, m![O, I]>>,
+        input: &HbmTensor<bf16, Chip, m![I]>,
+    ) -> HbmTensor<bf16, Chip, m![O]> {
         linear.forward(device, input)
     }
 
@@ -424,32 +402,32 @@ mod tests {
         }
     }
 
-    async fn rows_match<In: AxisName, Out: AxisName, R: AxisName>() {
+    async fn rows_match<I: AxisName, O: AxisName, R: AxisName>() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let weight = random(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
-        let inputs = random(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
+        let weight = random(O::SIZE * I::SIZE, 0x9e37_79b9_7f4a_7c15);
+        let inputs = random(R::SIZE * I::SIZE, 0x2545_f491_4f6c_dd1d);
         let linear = linear::Linear::new(
             Parameter::new(
-                HostTensor::<bf16, m![Out, In]>::from_vec(weight.clone())
-                    .to_hbm::<Chip, m![Out, In]>(&mut device.pdma)
+                HostTensor::<bf16, m![O, I]>::from_vec(weight.clone())
+                    .to_hbm::<Chip, m![O, I]>(&mut device.pdma)
                     .await
                     .unwrap(),
             ),
             (),
         );
-        let input = HostTensor::<bf16, m![R, In]>::from_vec(inputs.clone())
-            .to_hbm::<Chip, m![R, In]>(&mut device.pdma)
+        let input = HostTensor::<bf16, m![R, I]>::from_vec(inputs.clone())
+            .to_hbm::<Chip, m![R, I]>(&mut device.pdma)
             .await
             .unwrap();
         let output = launch(project, (&mut device, &linear, &input))
             .await
             .unwrap()
-            .to_host::<m![R, Out]>(&mut device.pdma)
+            .to_host::<m![R, O]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
-        check(&output, &inputs, &weight, In::SIZE);
+        check(&output, &inputs, &weight, I::SIZE);
     }
 
     /// Rows of a resident matrix, and of one whose block takes several tiles.

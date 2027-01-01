@@ -16,22 +16,22 @@ mod rows;
 
 axes![Group = 6, Timestep = 2, Modality = 3];
 
-/// BF16 rows in HBM, a copy or a part on each chip of `Chips`.
-pub type Rows<R, W, Chips = m![1]> = HbmTensor<bf16, Chips, m![R, W]>;
+/// BF16 rows in HBM, a copy or a part on each chip of `P`.
+pub type Rows<R, W, P = m![1]> = HbmTensor<bf16, P, m![R, W]>;
 
 /// The live rows alone: the timesteps of a step out of a time embedding over a whole strip of rows.
-impl<R: AxisName, W: AxisName, Chips: M> Reshape<HbmTensor<f32, Chips, m![Timestep, W]>>
-    for Live<&HbmTensor<f32, Chips, m![R, W]>, R>
+impl<R: AxisName, W: AxisName, P: M> Reshape<HbmTensor<f32, P, m![Timestep, W]>>
+    for Live<&HbmTensor<f32, P, m![R, W]>, R>
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<f32, Chips, m![Timestep, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<f32, P, m![Timestep, W]> {
         let mut kept = hbm();
         let rows = view::tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W], _>(
             self.value().view(),
             self.start(),
         );
         // The tile's rows are the live ones in order; only the row axis is renamed.
-        let rows = view::relabel::<HbmTensorView<_, Chips, m![Timestep # R, W]>, _>(rows);
+        let rows = view::relabel::<HbmTensorView<_, P, m![Timestep # R, W]>, _>(rows);
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows, kept.view_mut()));
         kept
     }

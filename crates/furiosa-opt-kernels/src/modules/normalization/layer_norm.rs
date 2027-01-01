@@ -29,42 +29,40 @@ impl<Weight, Epsilon, const EPSILON: usize> LayerNorm<Weight, Epsilon, EPSILON> 
     }
 }
 
-impl<Width: AxisName, Rows: AxisName, const EPSILON: usize>
-    Module<&HbmTensor<f32, m![1], m![Rows, Width]>>
+impl<Width: AxisName, R: AxisName, const EPSILON: usize>
+    Module<&HbmTensor<f32, m![1], m![R, Width]>>
     for LayerNorm<HbmTensor<f32, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, EPSILON>
 {
-    type Output = HbmTensor<f32, m![1], m![Rows, Width]>;
+    type Output = HbmTensor<f32, m![1], m![R, Width]>;
 
-    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![Rows, Width]>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![R, Width]>) -> Self::Output {
         todo!("NPU layer normalization of FP32 rows with FP32 parameters")
     }
 }
 
 /// The owned norm runs as its borrowed view.
-impl<D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize>
-    Module<&HbmTensor<D, Chips, m![R, W]>>
-    for LayerNorm<HbmTensor<bf16, Chips, m![W]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
+impl<D, W: AxisName, R: AxisName, P: M, const EPSILON: usize> Module<&HbmTensor<D, P, m![R, W]>>
+    for LayerNorm<HbmTensor<bf16, P, m![W]>, HbmTensor<f32, P, m![1]>, EPSILON>
 where
     D: Readable,
 {
-    type Output = HbmTensor<bf16, Chips, m![R, W]>;
+    type Output = HbmTensor<bf16, P, m![R, W]>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, m![R, W]>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, m![R, W]>) -> Self::Output {
         let view: LayerNorm<_, _, EPSILON> =
             LayerNorm::new(&self.weight, &self.bias, &self.epsilon);
         view.forward(device, input)
     }
 }
 
-impl<'w, D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize>
-    Module<&HbmTensor<D, Chips, m![R, W]>>
-    for LayerNorm<&'w HbmTensor<bf16, Chips, m![W]>, &'w HbmTensor<f32, Chips, m![1]>, EPSILON>
+impl<'w, D, W: AxisName, R: AxisName, P: M, const EPSILON: usize> Module<&HbmTensor<D, P, m![R, W]>>
+    for LayerNorm<&'w HbmTensor<bf16, P, m![W]>, &'w HbmTensor<f32, P, m![1]>, EPSILON>
 where
     D: Readable,
 {
-    type Output = HbmTensor<bf16, Chips, m![R, W]>;
+    type Output = HbmTensor<bf16, P, m![R, W]>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, m![R, W]>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, m![R, W]>) -> Self::Output {
         layer_norm(device, (input, self.weight, self.bias, self.epsilon))
     }
 }

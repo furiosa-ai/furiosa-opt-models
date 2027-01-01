@@ -15,7 +15,7 @@ use std::ops::Range;
 
 const KV_SCATTER_DM_LIMIT: usize = 32 * 1024;
 
-pub(crate) type HiddenRows<Chips, Width, Rows> = HbmTensor<bf16, Chips, RowMajor<Width, Rows>>;
+pub(crate) type HiddenRows<P, Width, R> = HbmTensor<bf16, P, RowMajor<Width, R>>;
 
 /// The feature slices whose features one stored slice holds: sixteen, or the greatest smaller power
 /// of two that divides the feature slices.
@@ -46,29 +46,29 @@ impl<Width: AxisName> AxisName for Span<Width> {
 pub(crate) type Spanned<Width> = Symbol<Span<Width>>;
 
 /// Rows in the slices a store transfers whole: each slice holds a span of every row.
-pub(crate) type Stored<Chips, Width, Rows> = DmTensor<
+pub(crate) type Stored<P, Width, R> = DmTensor<
     bf16,
-    Chips,
+    P,
     m![2],
     m![
         Width / ({ Spanned<Width> }) # (256 / ({ Symbol<Joined<Width>> })),
         1 # ({ Symbol<Joined<Width>> })
     ],
-    m![Rows, Width % ({ Spanned<Width> })],
+    m![R, Width % ({ Spanned<Width> })],
 >;
 
 /// The slots of an envelope's rows and its live rows: rows `0..rows.rows()` write their slots,
 /// and a later row's entry is never read.
-pub type Slots<'s, R, Chips = Chip> = (&'s HbmTensor<i32, Chips, m![R]>, Live<(), R>);
+pub type Slots<'s, R, P = Chip> = (&'s HbmTensor<i32, P, m![R]>, Live<(), R>);
 
-/// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
+/// A store's `T` rows in DM, `SHARE` a slice: each cluster copies and scatters its own four heads, so
 /// no scatter reads the other cluster's copy.
-type Token<Chips, T, const P: usize, Heads, Head> = DmTensor<
+type Token<P, T, const SHARE: usize, Heads, Head> = DmTensor<
     bf16,
-    Chips,
+    P,
     m![Heads / 4],
-    m![Heads % 4, T / { P } # 64],
-    m![T % { P }, KeyValue, Head],
+    m![Heads % 4, T / { SHARE } # 64],
+    m![T % { SHARE }, KeyValue, Head],
 >;
 
 /// Rows of a store, longest first: each store is the longest that the remaining live rows
@@ -79,25 +79,25 @@ const LENGTHS: [usize; 3] = [512, 128, 32];
 const PACKET: usize = 8;
 
 #[derive(Clone, Debug)]
-struct KvPerSlice<Rows, Heads>(PhantomData<(Rows, Heads)>);
+struct KvPerSlice<R, Heads>(PhantomData<(R, Heads)>);
 
-impl<Rows: AxisName, Heads: AxisName> AxisName for KvPerSlice<Rows, Heads> {
+impl<R: AxisName, Heads: AxisName> AxisName for KvPerSlice<R, Heads> {
     const NAME: Ident = Ident::new("KvPerSlice");
-    const SIZE: usize = Rows::SIZE.div_ceil(256 / Heads::SIZE);
+    const SIZE: usize = R::SIZE.div_ceil(256 / Heads::SIZE);
 }
 
-type KvRows<Chips, R, Heads, Head> = HbmTensor<bf16, Chips, m![R, Heads, Head]>;
-type KvToken<Chips, T, Heads, Head> = DmTensor<
+type KvRows<P, R, Heads, Head> = HbmTensor<bf16, P, m![R, Heads, Head]>;
+type KvToken<P, T, Heads, Head> = DmTensor<
     bf16,
-    Chips,
+    P,
     m![1 # 2],
     m![Heads, T / ({ Symbol<KvPerSlice<T, Heads>> }) # (256 / Heads)],
     m![T % ({ Symbol<KvPerSlice<T, Heads>> }), KeyValue, Head],
 >;
 
 /// The rows of `input` stored contiguously in HBM.
-impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter for &Spread<Width, Rows, Chips> {
-    type Output = HiddenRows<Chips, Width, Rows>;
+impl<Width: AxisName, R: AxisName, P: M + 'static> Scatter for &Spread<Width, R, P> {
+    type Output = HiddenRows<P, Width, R>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -111,10 +111,10 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter for &Spread<Wi
 
 /// Only the live rows: every row in one transfer when all are live, else each whole packet in
 /// one, then each row of a partial last packet alone; a later row of the output is left unwritten.
-impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
+impl<Width: AxisName, R: AxisName, P: M + 'static> Scatter
     for (
-        (&Spread<Width, Rows, Chips>, Live<(), Rows>),
-        &mut HiddenRows<Chips, Width, Rows>,
+        (&Spread<Width, R, P>, Live<(), R>),
+        &mut HiddenRows<P, Width, R>,
     )
 {
     type Output = ();
@@ -123,7 +123,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
     fn forward(self, device: &mut Device) {
         let ((input, live), output) = self;
         let rows = Span::<Width>::gather(device, input);
-        live.cover::<Lanes<Rows>, _>(
+        live.cover::<Lanes<R>, _>(
             &mut (device, output),
             (
                 |(device, output)| {
@@ -137,17 +137,15 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
                         device,
                         (
                             view::tile::<
-                                Layout<Rows>::Groups,
+                                Layout<R>::Groups,
                                 1,
-                                Layout<Rows>::Elements<m![Width % ({ Spanned<Width> })]>,
+                                Layout<R>::Elements<m![Width % ({ Spanned<Width> })]>,
                                 _,
                             >(rows.view(), packet),
-                            view::tile::<
-                                Layout<Rows>::Groups,
-                                1,
-                                Layout<Rows>::GroupMut<m![Width]>,
-                                _,
-                            >(output.view_mut(), packet),
+                            view::tile::<Layout<R>::Groups, 1, Layout<R>::GroupMut<m![Width]>, _>(
+                                output.view_mut(),
+                                packet,
+                            ),
                         ),
                     );
                 },
@@ -155,13 +153,11 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (
-                            view::tile::<
-                                m![Rows],
-                                1,
-                                m![Rows = 1 # Rows, Width % ({ Spanned<Width> })],
-                                _,
-                            >(rows.view(), row),
-                            view::tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Width], _>(
+                            view::tile::<m![R], 1, m![R = 1 # R, Width % ({ Spanned<Width> })], _>(
+                                rows.view(),
+                                row,
+                            ),
+                            view::tile::<m![R], 1, m![R = 1 #{!} R, Width], _>(
                                 output.view_mut(),
                                 row,
                             ),
@@ -174,8 +170,8 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
 }
 
 /// An HBM tensor into storage its caller owns, element for element.
-impl<D: MaterializableScalar, Chips: M, E: M> Scatter
-    for (&HbmTensor<D, Chips, E>, &mut HbmTensor<D, Chips, E>)
+impl<D: MaterializableScalar, P: M, E: M> Scatter
+    for (&HbmTensor<D, P, E>, &mut HbmTensor<D, P, E>)
 {
     type Output = ();
 
@@ -187,10 +183,10 @@ impl<D: MaterializableScalar, Chips: M, E: M> Scatter
 }
 
 /// Copy a checked initialized prefix into equal-capacity storage, leaving its suffix untouched.
-impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName> Scatter
+impl<D: MaterializableScalar, R: AxisName, W: AxisName, P: M, B: AxisName> Scatter
     for (
-        &Live<&HbmTensor<D, C, m![R, W]>, R, B>,
-        &mut HbmTensor<D, C, m![R, W]>,
+        &Live<&HbmTensor<D, P, m![R, W]>, R, B>,
+        &mut HbmTensor<D, P, m![R, W]>,
     )
 {
     type Output = ();
@@ -217,10 +213,10 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName> Scatt
 }
 
 /// Tile `at` of an envelope's rows, `N` rows a tile, into storage its caller owns.
-impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M + 'static> Scatter
+impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, P: M + 'static> Scatter
     for (
-        &HbmTensor<D, Chips, m![{ Symbol<Tile<R, N>> }, S]>,
-        (&mut HbmTensor<D, Chips, m![R, S]>, usize),
+        &HbmTensor<D, P, m![{ Symbol<Tile<R, N>> }, S]>,
+        (&mut HbmTensor<D, P, m![R, S]>, usize),
     )
 {
     type Output = ();
@@ -229,8 +225,7 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
     fn forward(self, device: &mut Device) {
         let (tile, (rows, at)) = self;
         type T<R, const N: usize> = Symbol<Tile<R, N>>;
-        let tile =
-            view::relabel::<HbmTensorView<_, Chips, m![R % ({ T<R, N> }), S]>, _>(tile.view());
+        let tile = view::relabel::<HbmTensorView<_, P, m![R % ({ T<R, N> }), S]>, _>(tile.view());
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -247,21 +242,21 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
 }
 
 /// Each row's token.
-impl<R: AxisName, Chips: M + 'static> Scatter for &Selected<R, Chips> {
-    type Output = HbmTensor<i32, Chips, m![R]>;
+impl<R: AxisName, P: M + 'static> Scatter for &Selected<R, P> {
+    type Output = HbmTensor<i32, P, m![R]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let tokens = self;
-        contramap::<HbmTensor<i32, Chips, m![R]>, { Transport::Tdma }, (), _>(device, tokens)
+        contramap::<HbmTensor<i32, P, m![R]>, { Transport::Tdma }, (), _>(device, tokens)
     }
 }
 
 /// Tile `at` of a launch's tokens, `R` rows a tile, where its rows sit among the launch's.
-impl<R: AxisName, Capacity: AxisName, Chips: M + 'static> Scatter
+impl<R: AxisName, Capacity: AxisName, P: M + 'static> Scatter
     for (
-        &Selected<R, Chips>,
-        (&mut HbmTensor<i32, Chips, m![Capacity]>, usize),
+        &Selected<R, P>,
+        (&mut HbmTensor<i32, P, m![Capacity]>, usize),
     )
 {
     type Output = ();
@@ -286,19 +281,11 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static> Scatter
 
 /// Rows whose tokens each head's slices hold whole: each row's interleaved key and value is written
 /// in the slot its byte offset names, so one call writes any number of rows as one-row calls would.
-impl<
-    R: M,
-    Heads: AxisName,
-    Head: AxisName,
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    Spread: M,
-> Scatter
+impl<R: M, Heads: AxisName, Head: AxisName, D: MaterializableScalar, P: M, C: M, Spread: M> Scatter
     for (
-        &mut Blocks<Heads, Head, Block, D, Chips>,
-        &HbmTensor<i32, Chips, R>,
-        &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![{ R }, KeyValue, Head]>,
+        &mut Blocks<Heads, Head, Block, D, P>,
+        &HbmTensor<i32, P, R>,
+        &DmTensor<D, P, C, m![Heads, { Spread }], m![{ R }, KeyValue, Head]>,
     )
 {
     type Output = ();
@@ -315,19 +302,12 @@ impl<
 
 /// The live rows' interleaved keys and values written in the slots their byte offsets name, all in
 /// one transfer when every row is live, else a packet at a time; no other slot changes.
-impl<
-    R: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    D: MaterializableScalar,
-    Chips: M,
-    Cluster: M,
-    Spread: M,
-> Scatter
+impl<R: AxisName, Heads: AxisName, Head: AxisName, D: MaterializableScalar, P: M, C: M, Spread: M>
+    Scatter
     for (
-        &mut Blocks<Heads, Head, Block, D, Chips>,
-        Slots<'_, R, Chips>,
-        &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![R, KeyValue, Head]>,
+        &mut Blocks<Heads, Head, Block, D, P>,
+        Slots<'_, R, P>,
+        &DmTensor<D, P, C, m![Heads, { Spread }], m![R, KeyValue, Head]>,
     )
 {
     type Output = ();
@@ -347,7 +327,7 @@ impl<
                 },
                 |(device, layer), packet| {
                     // A scatter takes its offsets as a whole tensor.
-                    let mut index: HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]> =
+                    let mut index: HbmTensor<i32, P, m![{ Layout<R>::Lanes }]> =
                         hbm();
                     contramap::<_, { Transport::Tdma }, (), _>(device, (view::tile::<Layout<R>::Groups, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }], _>(slot.view(), packet), index.view_mut()));
                     flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], Payload<Heads, Spread, Head>>, _>(
@@ -361,7 +341,7 @@ impl<
                 );
                 },
                 |(device, layer), row| {
-                    let mut index: HbmTensor<i32, Chips, m![1]> = hbm();
+                    let mut index: HbmTensor<i32, P, m![1]> = hbm();
                     contramap::<_, { Transport::Tdma }, (), _>(
                         device,
                         (
@@ -386,14 +366,14 @@ impl<
 
 /// Only the live rows write, each into its slot: stores of each of `LENGTHS`, longest
 /// first, while the live rows fill one, then the rest a packet, then a row, at a time.
-impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static> Scatter
+impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, P: M + 'static> Scatter
     for (
-        Layer<&mut Blocks<Heads, Head, Block, bf16, Chips>>,
-        &HbmTensor<i32, Chips, m![Reach]>,
+        Layer<&mut Blocks<Heads, Head, Block, bf16, P>>,
+        &HbmTensor<i32, P, m![Reach]>,
         Live<(), R>,
         (
-            &KvRows<Chips, Reach, Heads, Head>,
-            &KvRows<Chips, Reach, Heads, Head>,
+            &KvRows<P, Reach, Heads, Head>,
+            &KvRows<P, Reach, Heads, Head>,
         ),
     )
 {
@@ -460,36 +440,36 @@ impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + '
 }
 
 /// `rows` written over the `N` rows of `stream` from row `at`.
-impl<W: AxisName, R: AxisName, const N: usize, Chips: M> Scatter
+impl<W: AxisName, R: AxisName, const N: usize, P: M> Scatter
     for (
-        HbmTensor<f32, Chips, m![R, W]>,
-        &HbmTensor<f32, Chips, m![{ Symbol<Run<N>> }, W]>,
+        HbmTensor<f32, P, m![R, W]>,
+        &HbmTensor<f32, P, m![{ Symbol<Run<N>> }, W]>,
         usize,
     )
 {
-    type Output = HbmTensor<f32, Chips, m![R, W]>;
+    type Output = HbmTensor<f32, P, m![R, W]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (mut stream, rows, at) = self;
         type L<const N: usize> = Symbol<Run<N>>;
         let target = view::tile::<m![R], N, m![R = ({ L<N> }) #{!} R, W], _>(stream.view_mut(), at);
-        let target = view::relabel::<HbmTensorViewMut<_, Chips, m![{ L<N> } #{!} R, W]>, _>(target);
-        let rows: &HbmTensor<f32, Chips, m![{ L<N> }, W]> = rows;
+        let target = view::relabel::<HbmTensorViewMut<_, P, m![{ L<N> } #{!} R, W]>, _>(target);
+        let rows: &HbmTensor<f32, P, m![{ L<N> }, W]> = rows;
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), target));
         stream
     }
 }
 
 /// The first `count` rows' keys and values written in the slots their byte offsets name.
-impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static> Scatter
+impl<R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static> Scatter
     for (
-        &mut Blocks<Heads, Head, Block, bf16, Chips>,
-        &HbmTensor<i32, Chips, m![R]>,
+        &mut Blocks<Heads, Head, Block, bf16, P>,
+        &HbmTensor<i32, P, m![R]>,
         usize,
         (
-            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
-            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &HbmTensor<bf16, P, m![R, Heads, Head]>,
+            &HbmTensor<bf16, P, m![R, Heads, Head]>,
         ),
     )
 {
@@ -528,19 +508,18 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static> Scatter
 }
 
 /// Writes the live rows `.1` of layer `.0`.
-impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
-    Scatter
+impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static> Scatter
     for (
-        LayerPool<'a, Heads, Head, f8e4m3, Chips>,
-        &HbmTensor<i32, Chips, m![SlotsCap]>,
+        LayerPool<'a, Heads, Head, f8e4m3, P>,
+        &HbmTensor<i32, P, m![SlotsCap]>,
         (
-            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
-            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &HbmTensor<bf16, P, m![R, Heads, Head]>,
+            &HbmTensor<bf16, P, m![R, Heads, Head]>,
         ),
         (usize, Range<usize>),
     )
 {
-    type Output = LayerPool<'a, Heads, Head, f8e4m3, Chips>;
+    type Output = LayerPool<'a, Heads, Head, f8e4m3, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -576,19 +555,18 @@ impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, Chips
 }
 
 /// Writes the 256 rows of tile `.1` of layer `.0`, all of them live.
-impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
-    Scatter
+impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static> Scatter
     for (
-        LayerPool<'a, Heads, Head, f8e4m3, Chips>,
-        &HbmTensor<i32, Chips, m![SlotsCap]>,
+        LayerPool<'a, Heads, Head, f8e4m3, P>,
+        &HbmTensor<i32, P, m![SlotsCap]>,
         (
-            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
-            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &HbmTensor<bf16, P, m![R, Heads, Head]>,
+            &HbmTensor<bf16, P, m![R, Heads, Head]>,
         ),
         (usize, usize),
     )
 {
-    type Output = LayerPool<'a, Heads, Head, f8e4m3, Chips>;
+    type Output = LayerPool<'a, Heads, Head, f8e4m3, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -600,29 +578,29 @@ impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, Chips
 
 /// A store's rows, `N` of them in turn.
 impl<const N: usize> live::Rows<N> {
-    /// Copies the `N` rows from `row` and writes each to its slot in `pool`, `P` of them a slice.
+    /// Copies the `N` rows from `row` and writes each to its slot in `pool`, `SHARE` of them a slice.
     fn store<
         'a,
-        const P: usize,
+        const SHARE: usize,
         Reach: AxisName,
         Heads: AxisName,
         Head: AxisName,
-        Chips: M + 'static,
+        P: M + 'static,
     >(
         device: &mut Device,
-        pool: &mut Layer<&mut Blocks<Heads, Head, Block, bf16, Chips>>,
-        slots: &HbmTensor<i32, Chips, m![Reach]>,
+        pool: &mut Layer<&mut Blocks<Heads, Head, Block, bf16, P>>,
+        slots: &HbmTensor<i32, P, m![Reach]>,
         (key, value): (
-            &'a KvRows<Chips, Reach, Heads, Head>,
-            &'a KvRows<Chips, Reach, Heads, Head>,
+            &'a KvRows<P, Reach, Heads, Head>,
+            &'a KvRows<P, Reach, Heads, Head>,
         ),
         row: usize,
     ) {
         type T<const N: usize> = Symbol<live::Rows<N>>;
-        const { assert!(P == N.div_ceil(64)) };
-        let mut token = alloc::<Token<Chips, Self, P, Heads, Head>>();
-        let window = |tensor: &'a KvRows<Chips, Reach, Heads, Head>| {
-            view::relabel::<HbmTensorView<_, Chips, m![{ T<N> } # Reach, Heads, Head]>, _>(
+        const { assert!(SHARE == N.div_ceil(64)) };
+        let mut token = alloc::<Token<P, Self, SHARE, Heads, Head>>();
+        let window = |tensor: &'a KvRows<P, Reach, Heads, Head>| {
+            view::relabel::<HbmTensorView<_, P, m![{ T<N> } # Reach, Heads, Head]>, _>(
                 view::tile::<m![Reach], N, m![Reach = { N } # Reach, Heads, Head], _>(
                     tensor.view(),
                     row,
@@ -633,7 +611,7 @@ impl<const N: usize> live::Rows<N> {
             device,
             (
                 window(key),
-                view::tile::<m![KeyValue], 1, m![{ T<N> } % { P }, KeyValue = 1 #{!} 2, Head], _>(
+                view::tile::<m![KeyValue], 1, m![{ T<N> } % { SHARE }, KeyValue = 1 #{!} 2, Head], _>(
                     token.view_mut(),
                     0,
                 ),
@@ -643,7 +621,7 @@ impl<const N: usize> live::Rows<N> {
             device,
             (
                 window(value),
-                view::tile::<m![KeyValue], 1, m![{ T<N> } % { P }, KeyValue = 1 #{!} 2, Head], _>(
+                view::tile::<m![KeyValue], 1, m![{ T<N> } % { SHARE }, KeyValue = 1 #{!} 2, Head], _>(
                     token.view_mut(),
                     1,
                 ),
@@ -672,23 +650,20 @@ impl<const N: usize> live::Rows<N> {
 
     /// Writes the `N` rows from `row` to the slots their offsets name.
     #[inline(always)]
-    fn write<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>(
+    fn write<R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static>(
         device: &mut Device,
-        layer: &mut Blocks<Heads, Head, Block, bf16, Chips>,
-        slots: &HbmTensor<i32, Chips, m![R]>,
-        (keys, values): (
-            &KvRows<Chips, R, Heads, Head>,
-            &KvRows<Chips, R, Heads, Head>,
-        ),
+        layer: &mut Blocks<Heads, Head, Block, bf16, P>,
+        slots: &HbmTensor<i32, P, m![R]>,
+        (keys, values): (&KvRows<P, R, Heads, Head>, &KvRows<P, R, Heads, Head>),
         row: usize,
     ) {
         type T<const N: usize> = Symbol<live::Rows<N>>;
         type RowsPerSlice<const N: usize, Heads> = Symbol<KvPerSlice<live::Rows<N>, Heads>>;
-        let mut token: KvToken<Chips, Self, Heads, Head> = dm();
+        let mut token: KvToken<P, Self, Heads, Head> = dm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                view::relabel::<HbmTensorView<_, Chips, m![{ T<N> } # R, Heads, Head]>, _>(
+                view::relabel::<HbmTensorView<_, P, m![{ T<N> } # R, Heads, Head]>, _>(
                     view::tile::<m![R], N, m![R = { N } # R, Heads, Head], _>(keys.view(), row),
                 ),
                 view::tile::<
@@ -702,7 +677,7 @@ impl<const N: usize> live::Rows<N> {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                view::relabel::<HbmTensorView<_, Chips, m![{ T<N> } # R, Heads, Head]>, _>(
+                view::relabel::<HbmTensorView<_, P, m![{ T<N> } # R, Heads, Head]>, _>(
                     view::tile::<m![R], N, m![R = { N } # R, Heads, Head], _>(values.view(), row),
                 ),
                 view::tile::<
@@ -722,21 +697,12 @@ impl<const N: usize> live::Rows<N> {
 
     /// [`Self::write`] in layer `layer` of `pool`, the rows rounded to E4M3 codes on their way.
     #[inline(always)]
-    fn encode<
-        SlotsCap: AxisName,
-        R: AxisName,
-        Heads: AxisName,
-        Head: AxisName,
-        Chips: M + 'static,
-    >(
+    fn encode<SlotsCap: AxisName, R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static>(
         device: &mut Device,
-        pool: &mut LayerPool<'_, Heads, Head, f8e4m3, Chips>,
+        pool: &mut LayerPool<'_, Heads, Head, f8e4m3, P>,
         layer: usize,
-        slots: &HbmTensor<i32, Chips, m![SlotsCap]>,
-        (keys, values): (
-            &KvRows<Chips, R, Heads, Head>,
-            &KvRows<Chips, R, Heads, Head>,
-        ),
+        slots: &HbmTensor<i32, P, m![SlotsCap]>,
+        (keys, values): (&KvRows<P, R, Heads, Head>, &KvRows<P, R, Heads, Head>),
         row: usize,
     ) {
         const {
@@ -746,17 +712,12 @@ impl<const N: usize> live::Rows<N> {
         };
         type T<const N: usize> = Symbol<live::Rows<N>>;
         // A slice holds one row, whose heads are one run of the cache.
-        let mut token: DmTensor<
-            bf16,
-            Chips,
-            m![1 # 2],
-            m![{ T<N> } # 256],
-            m![KeyValue, Heads, Head],
-        > = dm();
+        let mut token: DmTensor<bf16, P, m![1 # 2], m![{ T<N> } # 256], m![KeyValue, Heads, Head]> =
+            dm();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                view::relabel::<HbmTensorView<_, Chips, m![{ T<N> } # R, Heads, Head]>, _>(
+                view::relabel::<HbmTensorView<_, P, m![{ T<N> } # R, Heads, Head]>, _>(
                     view::tile::<m![R], N, m![R = { N } # R, Heads, Head], _>(keys.view(), row),
                 ),
                 view::tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head], _>(
@@ -768,7 +729,7 @@ impl<const N: usize> live::Rows<N> {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                view::relabel::<HbmTensorView<_, Chips, m![{ T<N> } # R, Heads, Head]>, _>(
+                view::relabel::<HbmTensorView<_, P, m![{ T<N> } # R, Heads, Head]>, _>(
                     view::tile::<m![R], N, m![R = { N } # R, Heads, Head], _>(values.view(), row),
                 ),
                 view::tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head], _>(
@@ -780,7 +741,7 @@ impl<const N: usize> live::Rows<N> {
         let cast = map(
             &mut *device,
             Map::<
-                DmTensor<f8e4m3, Chips, m![1 # 2], m![{ T<N> } # 256], m![KeyValue, Heads, Head]>,
+                DmTensor<f8e4m3, P, m![1 # 2], m![{ T<N> } # 256], m![KeyValue, Heads, Head]>,
                 Packets<
                     m![KeyValue, Heads, Head / 8],
                     m![Head % 8],
@@ -837,23 +798,22 @@ impl<const N: usize> live::Rows<N> {
 impl<Width: AxisName> Span<Width> {
     /// The rows of `input` in the slices a store transfers whole.
     #[inline(always)]
-    fn gather<Rows: AxisName, Chips: M + 'static>(
+    fn gather<R: AxisName, P: M + 'static>(
         device: &mut Device,
-        input: &Spread<Width, Rows, Chips>,
-    ) -> Stored<Chips, Width, Rows> {
+        input: &Spread<Width, R, P>,
+    ) -> Stored<P, Width, R> {
         type Slice<Width> = Symbol<Chunk<Width>>;
         type Order<Time, Fetched, Width> =
             Packets<Time, m![Width % 16], m![Width % 16], Fetched, m![Width % 16]>;
-        type Whole<Rows, Width> =
-            Order<m![Rows, Width % ({ Spanned<Width> }) / 16], m![Rows], Width>;
+        type Whole<R, Width> = Order<m![R, Width % ({ Spanned<Width> }) / 16], m![R], Width>;
         // The switch delivers the other slices' packets innermost.
-        type Parts<Rows, Width> = Order<
+        type Parts<R, Width> = Order<
             m![
-                Rows,
+                R,
                 Width % ({ Slice<Width> }) / 16,
                 Width % ({ Spanned<Width> }) / ({ Slice<Width> })
             ],
-            m![Rows, Width % ({ Slice<Width> }) / 16],
+            m![R, Width % ({ Slice<Width> }) / 16],
             Width,
         >;
         let route = SwitchConfig::Broadcast1 {
@@ -862,18 +822,16 @@ impl<Width: AxisName> Span<Width> {
         };
         if const { <Chunk<Width> as AxisName>::SIZE == 16 } {
             return contramap::<
-                Stored<Chips, Width, Rows>,
+                Stored<P, Width, R>,
                 { Transport::Switch(Tu::Main) },
-                Whole<Rows, Width>,
+                Whole<R, Width>,
                 _,
             >(device, (input.view(), route));
         }
-        contramap::<
-            Stored<Chips, Width, Rows>,
-            { Transport::Switch(Tu::Main) },
-            Parts<Rows, Width>,
-            _,
-        >(device, (input.view(), route))
+        contramap::<Stored<P, Width, R>, { Transport::Switch(Tu::Main) }, Parts<R, Width>, _>(
+            device,
+            (input.view(), route),
+        )
     }
 }
 

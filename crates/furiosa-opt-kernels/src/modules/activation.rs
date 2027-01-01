@@ -28,59 +28,53 @@ pub struct Silu;
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Tanh;
 
-impl<D: Float, S: Cells, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Gelu {
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M + 'static> Module<&HbmTensor<D, P, S>> for Gelu {
+    type Output = HbmTensor<D, P, S>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, S>) -> Self::Output {
         activation::gelu(device, input)
     }
 }
 
-impl<D: Float, S: Cells, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for NewGelu {
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M + 'static> Module<&HbmTensor<D, P, S>> for NewGelu {
+    type Output = HbmTensor<D, P, S>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, S>) -> Self::Output {
         activation::gelu_tanh(device, input)
     }
 }
 
-impl<D: Float, S: Cells, Chips: M> Module<&HbmTensor<D, Chips, S>> for Silu {
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M> Module<&HbmTensor<D, P, S>> for Silu {
+    type Output = HbmTensor<D, P, S>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, S>) -> Self::Output {
         activation::silu(device, input)
     }
 }
 
-impl<D: Float, S: Cells, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Tanh {
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M + 'static> Module<&HbmTensor<D, P, S>> for Tanh {
+    type Output = HbmTensor<D, P, S>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, S>) -> Self::Output {
         activation::tanh(device, input)
     }
 }
 
-impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W, R, Chips>, R>>
-    for Silu
-{
-    type Output = Live<Spread<W, R, Chips>, R>;
+impl<'x, W: AxisName, R: AxisName, P: M + 'static> Module<&'x Live<Spread<W, R, P>, R>> for Silu {
+    type Output = Live<Spread<W, R, P>, R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<Spread<W, R, Chips>, R>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &'x Live<Spread<W, R, P>, R>) -> Self::Output {
         activation::silu(device, input)
     }
 }
 
-impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, In]>> for Silu {
-    type Output = DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>;
+impl<I: AxisName, P: M> Module<HbmTensorView<'_, f32, P, m![Timestep, I]>> for Silu {
+    type Output = DmTensor<bf16, P, m![2], m![1 # 256], m![Timestep, I]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        time: HbmTensorView<'_, f32, Chips, m![Timestep, In]>,
+        time: HbmTensorView<'_, f32, P, m![Timestep, I]>,
     ) -> Self::Output {
         activation::silu(device, time)
     }
@@ -90,56 +84,50 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Softplus;
 
-impl<D: Float, S: Cells, Chips: M> Module<&HbmTensor<D, Chips, S>> for Softplus {
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M> Module<&HbmTensor<D, P, S>> for Softplus {
+    type Output = HbmTensor<D, P, S>;
 
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, P, S>) -> Self::Output {
         activation::softplus(device, input)
     }
 }
 
 /// Rows in HBM, a tile of rows at a time; as for rows on chip, the SiLU of the gate rounds to
 /// BF16 before it multiplies the up half.
-impl<'x, I: AxisName, R: AxisName, Chips: M>
-    Module<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
+impl<'x, I: AxisName, R: AxisName, P: M>
+    Module<&'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
 {
-    type Output = HbmTensor<bf16, Chips, m![R, I]>;
+    type Output = HbmTensor<bf16, P, m![R, I]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-    ) -> HbmTensor<bf16, Chips, m![R, I]> {
+        input: &'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>,
+    ) -> HbmTensor<bf16, P, m![R, I]> {
         let mut output = hbm();
         Module::forward(&SwiGlu, device, (input, &mut output));
         output
     }
 }
 
-impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells>
-    Module<(
-        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for SwiGlu
+impl<'a, 'b, D: Float, P: M, C: M, S: Cells, E: Cells>
+    Module<(&'a DmTensor<D, P, C, S, E>, &'b DmTensor<D, P, C, S, E>)> for SwiGlu
 {
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+    type Output = DmTensor<D, P, C, S, E>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (gate, up): (
-            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-        ),
+        (gate, up): (&'a DmTensor<D, P, C, S, E>, &'b DmTensor<D, P, C, S, E>),
     ) -> Self::Output {
         swiglu(device, (gate, up))
     }
 }
 
-impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
+impl<'x, 'y, I: AxisName, R: AxisName, P: M>
     Module<(
-        &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-        &'y mut HbmTensor<bf16, Chips, m![R, I]>,
+        &'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>,
+        &'y mut HbmTensor<bf16, P, m![R, I]>,
     )> for SwiGlu
 {
     type Output = ();
@@ -148,18 +136,18 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
         &self,
         device: &mut Device,
         (input, output): (
-            &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-            &'y mut HbmTensor<bf16, Chips, m![R, I]>,
+            &'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>,
+            &'y mut HbmTensor<bf16, P, m![R, I]>,
         ),
     ) {
         swiglu(device, (input, output))
     }
 }
 
-impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
+impl<'x, 'y, I: AxisName, R: AxisName, P: M, Capacity: AxisName>
     Module<(
-        &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-        &'y mut HbmTensor<bf16, Chips, m![R, I]>,
+        &'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>,
+        &'y mut HbmTensor<bf16, P, m![R, I]>,
         Live<(), Capacity>,
     )> for SwiGlu
 {
@@ -169,8 +157,8 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
         &self,
         device: &mut Device,
         (input, output, live): (
-            &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-            &'y mut HbmTensor<bf16, Chips, m![R, I]>,
+            &'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>,
+            &'y mut HbmTensor<bf16, P, m![R, I]>,
             Live<(), Capacity>,
         ),
     ) {
@@ -178,10 +166,10 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
     }
 }
 
-impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
+impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, P: M>
     Module<(
-        &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
-        &'y mut HbmTensor<bf16, Chips, m![R, I]>,
+        &'r Live<&'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>, R, B>,
+        &'y mut HbmTensor<bf16, P, m![R, I]>,
     )> for SwiGlu
 {
     type Output = Live<(), R>;
@@ -190,8 +178,8 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
         &self,
         device: &mut Device,
         (input, output): (
-            &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
-            &'y mut HbmTensor<bf16, Chips, m![R, I]>,
+            &'r Live<&'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>, R, B>,
+            &'y mut HbmTensor<bf16, P, m![R, I]>,
         ),
     ) -> Self::Output {
         swiglu(device, (input, output))
@@ -199,14 +187,14 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
 }
 
 /// The owned result carries only the work initialized by the checked prefix.
-impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, Chips: M>
-    Module<&'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>> for SwiGlu
+impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, P: M>
+    Module<&'r Live<&'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>, R, B>> for SwiGlu
 {
-    type Output = Live<HbmTensor<bf16, Chips, m![R, I]>, R>;
+    type Output = Live<HbmTensor<bf16, P, m![R, I]>, R>;
     fn forward(
         &self,
         device: &mut Device,
-        input: &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
+        input: &'r Live<&'x HbmTensor<bf16, P, m![R, { Symbol<GateUp<I>> }]>, R, B>,
     ) -> Self::Output {
         let mut output = hbm();
         Module::forward(self, device, (input, &mut output)).with(output)

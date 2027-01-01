@@ -250,14 +250,16 @@ impl<const C: Config, const E: usize> Program<C, E, ()>
     }
 }
 
-axes![
-    Rows8 = 8,
-    Rows16 = 16,
-    Wide32 = 32,
-    Wide64 = 64,
-    Term = 2,
-    Part = 2
-];
+axes![Term = 2, Part = 2];
+
+/// The rows of a tile, whose name differs from that of the [`Capacity`] rows they are cut from.
+#[derive(Clone, Debug)]
+struct TileRows<const N: usize>;
+
+impl<const N: usize> AxisName for TileRows<N> {
+    const NAME: Ident = Ident::new("TileRows");
+    const SIZE: usize = N;
+}
 
 /// The layers `L` of a launch, stacked leaf by leaf.
 type Layers<L, const DEPTH: usize> = <L as Transfer>::In<(Depth<DEPTH>, Dram)>;
@@ -1260,7 +1262,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize>
     const BLOCKS: bool = false;
     type Eight = Stored;
     type More = Stored;
-    type Tile = Wide32;
+    type Tile = TileRows<32>;
     type Scales = ();
     type QueryS = GroupS<C, Self>;
     type QueryOut = m![Head];
@@ -1420,7 +1422,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize>
     const BLOCKS: bool = false;
     type Eight = Stored;
     type More = Stored;
-    type Tile = Wide32;
+    type Tile = TileRows<32>;
     type Scales = ();
     type QueryS = GroupS<C, Self>;
     type QueryOut = m![Head];
@@ -1783,7 +1785,7 @@ mod blocks {
     impl Weights<CONFIG> for BlockScaled {
         type Eight = Stored;
         type More = Restored;
-        type Tile = Wide64;
+        type Tile = TileRows<64>;
         const BLOCKS: bool = true;
         type Landed<Cl: M, S: M, Out: M + 'static, In: M + 'static> = Staged<Cl, S, Out, In>;
         type Scales = Factors;
@@ -2365,21 +2367,23 @@ type CodedHeads<'a, const C: Config, const DEPTH: usize, const EPSILON: usize> =
 );
 
 /// Down-projection inputs of the rows a register holds, where a slice's fill whole pairs of flits.
-type Paired<const C: Config> =
-    m![Rows128 / 8, { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 64)];
+type Paired<const C: Config> = m![
+    { Symbol<TileRows<128>> } / 8,
+    { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 64)
+];
 
 /// The same where they are an odd count of flits: these pair across two outputs, so eight row
 /// groups share each flit.
 type Shared<const C: Config> = m![
-    Rows128 / 64,
+    { Symbol<TileRows<128>> } / 64,
     { Symbol<Intermediate<C>> } % ({ Symbol<Intermediate<C>> } / 64) / 32,
-    Rows128 / 8 % 8,
+    { Symbol<TileRows<128>> } / 8 % 8,
     { Symbol<Intermediate<C>> } % 32
 ];
 
 type RowsCoded<Dst, Scales> = Scaled<Dst, Scales, { Quantization::Fp8Channel }>;
 
-axes![Rows32 = 32, Rows64 = 64, Rows128 = 128, OutGroups = 8];
+axes![OutGroups = 8];
 
 /// A tile's rows, `E` of each in a slice of `S`.
 type Rows<D, C, S, R, E> = DmTensor<D, Chip, C, S, m![R % 8, { E }]>;
@@ -2646,7 +2650,7 @@ mod narrow {
 
 /// What a tile of 128 rows needs, a slice holding 256 features of a row.
 mod wide {
-    pub(super) use super::Rows128 as R;
+    pub(super) type R = TileRows<128>;
     use super::*;
 
     axes![Tiles = 8];
@@ -13777,10 +13781,10 @@ fn forward<
     input: HiddenHbm<C>,
     launch: Launch<'_, C>,
 ) -> HiddenHbm<C> {
-    if const { !A::ADDS } && launch.rows <= Rows8::SIZE {
-        straight::<C, W, W::Eight, Rows8, DEPTH, EPSILON>(device, stack, norms, input, launch)
-    } else if const { !A::ADDS } && launch.rows <= Rows16::SIZE {
-        straight::<C, W, W::More, Rows16, DEPTH, EPSILON>(device, stack, norms, input, launch)
+    if const { !A::ADDS } && launch.rows <= TileRows::<8>::SIZE {
+        straight::<C, W, W::Eight, TileRows<8>, DEPTH, EPSILON>(device, stack, norms, input, launch)
+    } else if const { !A::ADDS } && launch.rows <= TileRows::<16>::SIZE {
+        straight::<C, W, W::More, TileRows<16>, DEPTH, EPSILON>(device, stack, norms, input, launch)
     } else {
         let layer = |index: usize| Depth::<DEPTH>::tree::<W>(stack, index);
         let queries = launch.queries();
@@ -14497,31 +14501,31 @@ fn forward_coded<const C: Config, Down: Operand, H, const DEPTH: usize, const EP
         work,
         ..
     } = launch;
-    if rows <= Rows8::SIZE {
-        narrow::<C, Rows8, _, DEPTH, EPSILON>(
+    if rows <= TileRows::<8>::SIZE {
+        narrow::<C, TileRows<8>, _, DEPTH, EPSILON>(
             device,
             stack,
             (weights, norms),
             x_hbm,
             ((low, high), cache, work),
         )
-    } else if rows <= Rows32::SIZE {
-        narrow::<C, Rows32, _, DEPTH, EPSILON>(
+    } else if rows <= TileRows::<32>::SIZE {
+        narrow::<C, TileRows<32>, _, DEPTH, EPSILON>(
             device,
             stack,
             (weights, norms),
             x_hbm,
             ((low, high), cache, work),
         )
-    } else if rows <= Rows64::SIZE {
-        narrow::<C, Rows64, _, DEPTH, EPSILON>(
+    } else if rows <= TileRows::<64>::SIZE {
+        narrow::<C, TileRows<64>, _, DEPTH, EPSILON>(
             device,
             stack,
             (weights, norms),
             x_hbm,
             ((low, high), cache, work),
         )
-    } else if rows <= Rows128::SIZE {
+    } else if rows <= TileRows::<128>::SIZE {
         // # One whole tile
         use wide::*;
 
@@ -14671,7 +14675,7 @@ fn forward_coded<const C: Config, Down: Operand, H, const DEPTH: usize, const EP
             x_hbm = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (x_hbm, t, &x));
         }
         x_hbm
-    } else if rows <= <Capacity>::SIZE - Rows128::SIZE {
+    } else if rows <= <Capacity>::SIZE - TileRows::<128>::SIZE {
         // # Tiles of 128 rows
         use wide::*;
         let last = rows.div_ceil(R::SIZE) - 1;
@@ -15946,7 +15950,7 @@ fn narrow<const C: Config, R: AxisName, H, const DEPTH: usize, const EPSILON: us
 
         let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
         let x: HiddenCodes<C, R> = quantize(device, &x);
-        let rows = if const { R::SIZE <= Rows8::SIZE } {
+        let rows = if const { R::SIZE <= TileRows::<8>::SIZE } {
             // One row group spreads quicker by DMA, which moves a flit of it at a time.
             let codes =
                 contramap::<HiddenRoute<C, R>, { Transport::Tdma }, (), _>(device, &x.codes);
@@ -16016,7 +16020,7 @@ fn narrow<const C: Config, R: AxisName, H, const DEPTH: usize, const EPSILON: us
         let (codes, _, scales) = feed::<C, R, _, _>(device, (&rows, &scales), (&w_gate, &w_up));
 
         // # Down projection
-        let rows = if const { R::SIZE <= Rows8::SIZE } {
+        let rows = if const { R::SIZE <= TileRows::<8>::SIZE } {
             let codes = contramap::<InterRoute<C, R>, { Transport::Tdma }, (), _>(device, &codes);
             contramap::<InterTrf<C, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &codes)
         } else {

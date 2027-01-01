@@ -65,13 +65,10 @@ impl<E: M + 'static> AxisName for Run<E> {
 }
 
 /// `bf16(bf16(silu(gate)) * up)` into `output`, a tile of `O` outputs eight at a time over `Time`.
-impl<O: AxisName, Time: M, Chips: M, Cluster: M, Slice: M, E: M> Swiglu
+impl<O: AxisName, Time: M, P: M, C: M, S: M, E: M> Swiglu
     for (
-        (
-            &DmTensor<bf16, Chips, Cluster, Slice, E>,
-            &DmTensor<bf16, Chips, Cluster, Slice, E>,
-        ),
-        &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
+        (&DmTensor<bf16, P, C, S, E>, &DmTensor<bf16, P, C, S, E>),
+        &mut DmTensor<bf16, P, C, S, E>,
         PhantomData<(O, Time)>,
     )
 {
@@ -82,47 +79,42 @@ impl<O: AxisName, Time: M, Chips: M, Cluster: M, Slice: M, E: M> Swiglu
         let ((gate, up), output, _) = self;
         let active = map(
             &mut *device,
-            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::fours(|x| {
+            Map::<DmTensor<bf16, P, C, S, E>, Packets<Time, m![O % 8]>>::fours(|x| {
                 x.stash().sigmoid().mul(Stash)
             }),
             gate.view(),
         );
         let up = contramap::<
-            VrfTensor<f32, Chips, Cluster, Slice, E>,
+            VrfTensor<f32, P, C, S, E>,
             { Transport::Direct(Tu::Sub) },
             Packets<Time, m![O % 8]>,
             _,
         >(&mut *device, up.view());
         map(
             device,
-            Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::fours(|x| {
-                x.mul(&up)
-            }),
+            Map::<DmTensor<bf16, P, C, S, E>, Packets<Time, m![O % 8]>>::fours(|x| x.mul(&up)),
             (active.view(), output.view_mut()),
         );
     }
 }
 
 /// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
-impl<const UNIT: Tu, D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
+impl<const UNIT: Tu, D: Float, P: M, C: M, S: Cells, E: Cells> Swiglu
     for (
         Unit<UNIT>,
-        (
-            &DmTensor<D, Chips, Cluster, Slice, Elem>,
-            &DmTensor<D, Chips, Cluster, Slice, Elem>,
-        ),
+        (&DmTensor<D, P, C, S, E>, &DmTensor<D, P, C, S, E>),
     )
 where
     Device: AsMut<TuContext<UNIT>>,
 {
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+    type Output = DmTensor<D, P, C, S, E>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (_, (gate, up)) = self;
         const {
             assert!(
-                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                E::SIZE > 0 && E::SIZE.is_multiple_of(8),
                 "SwiGlu requires a positive multiple of 8 elements per slice"
             );
         }
@@ -131,50 +123,48 @@ where
         type Chunk<E> = m![{ Symbol<Flat<E>> } % ({ Step<E> })];
 
         if const {
-            SwiGluVrf::<Elem>::SIZE <= 1536
-                && Elem::SIZE.is_multiple_of(SwiGluVrf::<Elem>::SIZE)
-                && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
-                && Elem::SIZE / SwiGluVrf::<Elem>::SIZE
-                    <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
+            SwiGluVrf::<E>::SIZE <= 1536
+                && E::SIZE.is_multiple_of(SwiGluVrf::<E>::SIZE)
+                && SwiGluVrf::<E>::SIZE.is_multiple_of(8)
+                && E::SIZE / SwiGluVrf::<E>::SIZE <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
         } {
-            type Chunked<'a, D, Chips, Cluster, Slice, Elem> =
-                DmTensorView<'a, D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>;
-            let gate: Chunked<_, _, _, _, Elem> = view::relabel(gate.view());
-            let up: Chunked<_, _, _, _, Elem> = view::relabel(up.view());
-            let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
-                dm();
+            type Chunked<'a, D, P, C, S, E> =
+                DmTensorView<'a, D, P, C, S, m![{ Chunks<E> }, { Chunk<E> }]>;
+            let gate: Chunked<_, _, _, _, E> = view::relabel(gate.view());
+            let up: Chunked<_, _, _, _, E> = view::relabel(up.view());
+            let mut out: DmTensor<D, P, C, S, m![{ Chunks<E> }, { Chunk<E> }]> = dm();
             #[unroll]
-            for c in 0..const { Elem::SIZE / SwiGluVrf::<Elem>::SIZE } {
+            for c in 0..const { E::SIZE / SwiGluVrf::<E>::SIZE } {
                 let up_c = view::tile::<
-                    Chunks<Elem>,
+                    Chunks<E>,
                     1,
-                    m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }],
+                    m![{ Chunks<E> } = 1 # ({ Chunks<E> }), { Chunk<E> }],
                     _,
                 >(up.clone(), c)
-                .unpad::<m![{ Chunk<Elem> }]>();
+                .unpad::<m![{ Chunk<E> }]>();
                 let gate_c = view::tile::<
-                    Chunks<Elem>,
+                    Chunks<E>,
                     1,
-                    m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }],
+                    m![{ Chunks<E> } = 1 # ({ Chunks<E> }), { Chunk<E> }],
                     _,
                 >(gate.clone(), c)
-                .unpad::<m![{ Chunk<Elem> }]>();
+                .unpad::<m![{ Chunk<E> }]>();
                 type Eights<E> = Packets<m![{ Chunk<E> } / 8], m![{ Chunk<E> } % 8]>;
                 let up = contramap::<
-                    VrfTensor<f32, Chips, Cluster, Slice, m![{ Chunk<Elem> }]>,
+                    VrfTensor<f32, P, C, S, m![{ Chunk<E> }]>,
                     { Transport::Direct(Tu::Sub) },
-                    Eights<Elem>,
+                    Eights<E>,
                     _,
                 >(&mut *device, up_c);
                 type Place<E> = m![{ Chunks<E> } = 1 #{!} ({ Chunks<E> }), { Chunk<E> }];
                 map(
                     &mut *device,
-                    Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>, UNIT>::fours(
-                        |x| x.stash().sigmoid().mul(Stash).mul1(&up),
-                    ),
+                    Map::<DmTensor<D, P, C, S, Place<E>>, Eights<E>, UNIT>::fours(|x| {
+                        x.stash().sigmoid().mul(Stash).mul1(&up)
+                    }),
                     (
                         gate_c,
-                        view::tile::<Chunks<Elem>, 1, Place<Elem>, _>(out.view_mut(), c),
+                        view::tile::<Chunks<E>, 1, Place<E>, _>(out.view_mut(), c),
                     ),
                 );
             }
@@ -182,16 +172,14 @@ where
         }
         type Elements<E> = m![{ Symbol<Flat<E>> }];
         type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
-        let gate =
-            view::relabel::<DmTensorView<_, Chips, Cluster, Slice, Elements<Elem>>, _>(gate.view());
-        let up =
-            view::relabel::<DmTensorView<_, Chips, Cluster, Slice, Elements<Elem>>, _>(up.view());
-        type Values<D, Chips, Cluster, Slice, E> = DmTensor<D, Chips, Cluster, Slice, Elements<E>>;
+        let gate = view::relabel::<DmTensorView<_, P, C, S, Elements<E>>, _>(gate.view());
+        let up = view::relabel::<DmTensorView<_, P, C, S, Elements<E>>, _>(up.view());
+        type Values<D, P, C, S, E> = DmTensor<D, P, C, S, Elements<E>>;
         let activated = map(
             &mut *device,
             Map::<
-                Values<D, Chips, Cluster, Slice, Elem>,
-                Packets<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>,
+                Values<D, P, C, S, E>,
+                Packets<m![{ Elements<E> } / 8], m![{ Elements<E> } % 8]>,
                 UNIT,
             >::fours(|x| x.stash().sigmoid().mul(Stash)),
             gate,
@@ -199,8 +187,8 @@ where
         let product = zip_with(
             device,
             ZipWith::<
-                Values<D, Chips, Cluster, Slice, Elem>,
-                Interleave<Runs<Elem>, m![{ Elements<Elem> } % ({ Symbol<Run<Elem>> }) / 8]>,
+                Values<D, P, C, S, E>,
+                Interleave<Runs<E>, m![{ Elements<E> } % ({ Symbol<Run<E>> }) / 8]>,
                 UNIT,
             >::on(|pair| pair.zip_mul()),
             (activated.view(), up),
@@ -209,13 +197,10 @@ where
     }
 }
 
-impl<D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
-    for (
-        &DmTensor<D, Chips, Cluster, Slice, Elem>,
-        &DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )
+impl<D: Float, P: M, C: M, S: Cells, E: Cells> Swiglu
+    for (&DmTensor<D, P, C, S, E>, &DmTensor<D, P, C, S, E>)
 {
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+    type Output = DmTensor<D, P, C, S, E>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {

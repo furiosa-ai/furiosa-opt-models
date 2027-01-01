@@ -23,25 +23,25 @@ type Window<V> = Symbol<Extent<V>>;
 type Slices<V> = m![V % ({ Window<V> }) / ({ Segment<V> }) # 256];
 pub type Elements<V> = m![V / ({ Window<V> }), V % ({ Segment<V> })];
 type Time<V> = m![V / ({ Window<V> }), V % ({ Segment<V> }) / 8];
-type Rows<D, V, Chips = Chip> = DmTensor<D, Chips, Cluster, Slices<V>, Elements<V>>;
-type Reduced<D, Chips = Chip> = DmTensor<D, Chips, Cluster, m![1 # 256], m![1 # 8]>;
+type Rows<D, V, P = Chip> = DmTensor<D, P, Cluster, Slices<V>, Elements<V>>;
+type Reduced<D, P = Chip> = DmTensor<D, P, Cluster, m![1 # 256], m![1 # 8]>;
 
 /// Each row's token in one slice of the first cluster, as the argmax of a projection leaves it.
-pub type Selected<Rows, Chips = Chip> =
-    DmTensor<i32, Chips, m![1 # 2], m![1 # 256], m![Rows # ({ Symbol<Selection<Rows>> })]>;
+pub type Selected<R, P = Chip> =
+    DmTensor<i32, P, m![1 # 2], m![1 # 256], m![R # ({ Symbol<Selection<R>> })]>;
 
 /// A row's token cells: several rows keep each group's eight token lanes, the cells the argmax of
 /// a projection leaves its tokens in, so it returns those cells in place.
 #[derive(Debug, Clone)]
-pub struct Selection<Rows>(PhantomData<Rows>);
+pub struct Selection<R>(PhantomData<R>);
 
-impl<Rows: AxisName> AxisName for Selection<Rows> {
-    const NAME: Ident = Rows::NAME;
+impl<R: AxisName> AxisName for Selection<R> {
+    const NAME: Ident = R::NAME;
 
-    const SIZE: usize = if Rows::SIZE < 2 {
+    const SIZE: usize = if R::SIZE < 2 {
         2
     } else {
-        <Groups<Rows> as M>::SIZE * 8
+        <Groups<R> as M>::SIZE * 8
     };
 }
 
@@ -89,27 +89,25 @@ impl<V: AxisName> AxisName for Extent<V> {
 
 /// First maximum of a finite vocabulary vector, by `indices`, the reversed token IDs
 /// `V::SIZE - 1 - token`: the largest rank among the tied is the lowest index.
-impl<V: AxisName, Chip: M> Argmax
-    for (&HbmTensor<bf16, Chip, m![V]>, &HbmTensor<i32, Chip, m![V]>)
-{
-    type Output = HbmTensor<i32, Chip, m![1 # 4]>;
+impl<V: AxisName, P: M> Argmax for (&HbmTensor<bf16, P, m![V]>, &HbmTensor<i32, P, m![V]>) {
+    type Output = HbmTensor<i32, P, m![1 # 4]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (logits, indices) = self;
-        let logits = contramap::<Rows<bf16, V, Chip>, { Transport::Tdma }, (), _>(device, logits);
+        let logits = contramap::<Rows<bf16, V, P>, { Transport::Tdma }, (), _>(device, logits);
         type Order<V> = Packets<Time<V>, m![V % 8]>;
         type Whole<V> = Along<V, Order<V>, m![1], m![1 # 8], true>;
         let maximum = reduce(
             &mut *device,
-            Reduce::<{ ReduceOp::Max }, Reduced<f32, Chip>, Whole<V>>::on(
+            Reduce::<{ ReduceOp::Max }, Reduced<f32, P>, Whole<V>>::on(
                 |logit| logit.fours(),
                 |maximum| maximum.pad(),
             ),
             logits.view(),
         );
         // Every reduced slice holds the same scalar; restore the original slice labels.
-        let maximum: DmTensor<f32, Chip, Cluster, Slices<V>, m![1 # 8]> = view::relabel(maximum);
+        let maximum: DmTensor<f32, P, Cluster, Slices<V>, m![1 # 8]> = view::relabel(maximum);
         let maximum =
             contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
@@ -118,14 +116,14 @@ impl<V: AxisName, Chip: M> Argmax
         // Canonicalize -0 so equal signed zeros obey the same first-index rule.
         let shifted = map(
             &mut *device,
-            Map::<Rows<f32, V, Chip>, Order<V>>::on(|logit| {
+            Map::<Rows<f32, V, P>, Order<V>>::on(|logit| {
                 logit.fp(|logit| logit.sub(&maximum)).plus(0.0_f32)
             }),
             logits.view(),
         );
-        let indices = contramap::<Rows<i32, V, Chip>, { Transport::Tdma }, (), _>(device, indices);
+        let indices = contramap::<Rows<i32, V, P>, { Transport::Tdma }, (), _>(device, indices);
         let indices = contramap::<
-            VrfTensor<i32, Chip, Cluster, Slices<V>, Elements<V>>,
+            VrfTensor<i32, P, Cluster, Slices<V>, Elements<V>>,
             { Transport::Direct(Tu::Sub) },
             Order<V>,
             _,
@@ -134,14 +132,12 @@ impl<V: AxisName, Chip: M> Argmax
         // after adding the largest index, including a subtraction that overflows to -infinity.
         let ranked = map(
             &mut *device,
-            Map::<Rows<i32, V, Chip>, Order<V>>::on(|difference| {
-                difference.bits().add_sat(&indices)
-            }),
+            Map::<Rows<i32, V, P>, Order<V>>::on(|difference| difference.bits().add_sat(&indices)),
             shifted.view(),
         );
         let rank = reduce(
             &mut *device,
-            Reduce::<{ ReduceOp::Max }, Reduced<i32, Chip>, Whole<V>>::words(
+            Reduce::<{ ReduceOp::Max }, Reduced<i32, P>, Whole<V>>::words(
                 |rank| rank.fours(),
                 |rank| rank.pad(),
             ),
@@ -150,12 +146,12 @@ impl<V: AxisName, Chip: M> Argmax
         let token = map(
             &mut *device,
             Map::<
-                DmTensor<i32, Chip, Cluster, m![1 # 256], m![1 # 4]>,
+                DmTensor<i32, P, Cluster, m![1 # 256], m![1 # 4]>,
                 Packets<m![1], m![1 # 8], m![1 # 4]>,
             >::words(|rank| rank.rsub(const { V::SIZE as i32 - 1 })),
             rank.view(),
         );
-        contramap::<HbmTensor<i32, Chip, m![1 # 4]>, { Transport::Tdma }, (), _>(device, &token)
+        contramap::<HbmTensor<i32, P, m![1 # 4]>, { Transport::Tdma }, (), _>(device, &token)
     }
 }
 

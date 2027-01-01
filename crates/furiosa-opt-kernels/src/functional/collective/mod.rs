@@ -49,8 +49,8 @@ pub type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
 pub(crate) type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
 type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];
 /// A chip's rows in the sum's layout: each slice one part of every row.
-type RowsLocal<D, Chips, Lead, W> =
-    DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![{ Lead }, W / 1024, W % 4]>;
+type RowsLocal<D, P, Lead, W> =
+    DmTensor<D, P, m![1 # 2], ReductionSlices<W>, m![{ Lead }, W / 1024, W % 4]>;
 
 /// The rows one pass of a sum of rows takes: the partner's rows of a pass take one 32-byte VRF
 /// packet for each row and kilofeature, at most 4 KiB.
@@ -247,19 +247,19 @@ impl<const N: usize> Shard<N> {
 
     /// Both partials of each chip's pair in round `round`, the lower chip's first.
     #[inline(always)]
-    fn exchange<Cluster: M, Slice: M, E: M>(
+    fn exchange<C: M, S: M, E: M>(
         device: &mut Device,
-        input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        input: DmTensor<f32, ChipMap<N>, C, S, E>,
         round: usize,
     ) -> (
-        DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
-        DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        DmTensor<f32, ChipMap<N>, C, S, E>,
+        DmTensor<f32, ChipMap<N>, C, S, E>,
     ) {
         let peer = contramap::<DmTensor<_, _, _, _, E>, { Transport::Tdma }, (), _>(
             device,
             (&input, const { Self::partners() }[round]),
         );
-        let mut pair = dm::<f32, ChipMap<N>, Cluster, Slice, m![Two, { E }]>();
+        let mut pair = dm::<f32, ChipMap<N>, C, S, m![Two, { E }]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -287,11 +287,11 @@ impl<const N: usize> Shard<N> {
 
     /// One butterfly exchange and canonical `low + high` FP32 sum in any vector-aligned layout.
     #[inline(always)]
-    fn round<Cluster: M, Slice: M, E: M + 'static>(
+    fn round<C: M, S: M, E: M + 'static>(
         device: &mut Device,
-        input: DmTensor<f32, ChipMap<N>, Cluster, Slice, E>,
+        input: DmTensor<f32, ChipMap<N>, C, S, E>,
         round: usize,
-    ) -> DmTensor<f32, ChipMap<N>, Cluster, Slice, E> {
+    ) -> DmTensor<f32, ChipMap<N>, C, S, E> {
         let (low, high) = Self::exchange(device, input, round);
         add(device, (low.view(), high.view()))
     }

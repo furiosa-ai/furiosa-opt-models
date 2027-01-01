@@ -8,60 +8,60 @@ use crate::tensor::{layout::AxisFactor, prelude::*, view};
 
 /// Rows of whole heads turned by row tile `index` of the coefficient tables, modulo the tiles they
 /// hold.
-impl<Head: AxisName, Chips: M, C: M, S: Cells, Rows: AxisFactor + Cells, Cap: AxisName>
+impl<Head: AxisName, P: M, C: M, S: Cells, R: AxisFactor + Cells, Cap: AxisName>
     Module<(
-        &DmTensor<bf16, Chips, C, S, m![{ Rows }, Head]>,
-        &Coefficients<Cap, Head, Chips>,
-        &Coefficients<Cap, Head, Chips>,
+        &DmTensor<bf16, P, C, S, m![{ R }, Head]>,
+        &Coefficients<Cap, Head, P>,
+        &Coefficients<Cap, Head, P>,
         usize,
-    )> for Rotary<Head, Head, bf16, Chips>
+    )> for Rotary<Head, Head, bf16, P>
 {
-    type Output = DmTensor<bf16, Chips, C, S, m![{ Rows }, Head]>;
+    type Output = DmTensor<bf16, P, C, S, m![{ R }, Head]>;
 
     fn forward(
         &self,
         device: &mut Device,
         (input, low, high, index): (
-            &DmTensor<bf16, Chips, C, S, m![{ Rows }, Head]>,
-            &Coefficients<Cap, Head, Chips>,
-            &Coefficients<Cap, Head, Chips>,
+            &DmTensor<bf16, P, C, S, m![{ R }, Head]>,
+            &Coefficients<Cap, Head, P>,
+            &Coefficients<Cap, Head, P>,
             usize,
         ),
     ) -> Self::Output {
-        type Tile<Rows> = Symbol<<Rows as AxisFactor>::Axis>;
-        type Tiles<Cap, Rows> = m![Cap / ({ Tile<Rows> })];
+        type Tile<R> = Symbol<<R as AxisFactor>::Axis>;
+        type Tiles<Cap, R> = m![Cap / ({ Tile<R> })];
         const {
             assert!(
-                Cap::SIZE.is_multiple_of(Rows::Axis::SIZE),
+                Cap::SIZE.is_multiple_of(R::Axis::SIZE),
                 "the tables hold whole tiles of rows"
             );
             assert!(
-                Rows::Axis::SIZE.is_multiple_of(Rows::SIZE),
+                R::Axis::SIZE.is_multiple_of(R::SIZE),
                 "the slices hold equal parts of a tile's rows"
             );
         }
-        let tile = index % const { Cap::SIZE / Rows::Axis::SIZE };
+        let tile = index % const { Cap::SIZE / R::Axis::SIZE };
         let load = |device: &mut Device,
-                    table: &Coefficients<Cap, Head, Chips>|
-         -> DmTensor<bf16, Chips, C, S, m![{ Rows }, Head]> {
+                    table: &Coefficients<Cap, Head, P>|
+         -> DmTensor<bf16, P, C, S, m![{ R }, Head]> {
             let rows = contramap::<
-                DmTensor<bf16, Chips, C, S, m![{ Rows }, OutputHalf, { Symbol<Row<Head>> }]>,
+                DmTensor<bf16, P, C, S, m![{ R }, OutputHalf, { Symbol<Row<Head>> }]>,
                 { Transport::Tdma },
                 (),
                 _,
             >(
                 device,
                 view::tile::<
-                    Tiles<Cap, Rows>,
+                    Tiles<Cap, R>,
                     1,
-                    m![{ Tiles<Cap, Rows> } = 1 # ({ Tiles<Cap, Rows> }), { Tile<Rows> }, OutputHalf, { Symbol<Row<Head>> }],
+                    m![{ Tiles<Cap, R> } = 1 # ({ Tiles<Cap, R> }), { Tile<R> }, OutputHalf, { Symbol<Row<Head>> }],
                     _,
                 >(
                     view::relabel::<
                         HbmTensorView<
                             _,
-                            Chips,
-                            m![{ Tiles<Cap, Rows> }, { Tile<Rows> }, OutputHalf, { Symbol<Row<Head>> }],
+                            P,
+                            m![{ Tiles<Cap, R> }, { Tile<R> }, OutputHalf, { Symbol<Row<Head>> }],
                         >,
                         _,
                     >(table.view()),

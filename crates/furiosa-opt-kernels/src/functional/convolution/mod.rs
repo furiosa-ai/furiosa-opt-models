@@ -50,33 +50,33 @@ pub(crate) trait Interpolate<Out> {
 /// Dense coefficients over frames, BF16 in output, tap, input order, held as `T`, the HBM tensor
 /// or a borrow of it.
 pub type Coefficients<
-    In,
-    Out,
+    I,
+    O,
     Tap,
-    X = Chip,
-    T = HbmTensor<bf16, X, m![{ Symbol<Produced<Out>> }, Tap, In]>,
-> = Parameter<m![{ Symbol<Produced<Out>> }, Tap, In], X, T>;
+    P = Chip,
+    T = HbmTensor<bf16, P, m![{ Symbol<Produced<O>> }, Tap, I]>,
+> = Parameter<m![{ Symbol<Produced<O>> }, Tap, I], P, T>;
 
 /// An FP32 bias per output channel of dense coefficients over frames.
-pub type Bias<Out, X = Chip> = HbmTensor<f32, X, m![{ Symbol<Produced<Out>> }]>;
+pub type Bias<O, P = Chip> = HbmTensor<f32, P, m![{ Symbol<Produced<O>> }]>;
 
 /// The output channels of a convolution, named apart from its input channels.
 #[derive(Clone, Debug)]
-pub struct Produced<Out>(PhantomData<Out>);
+pub struct Produced<O>(PhantomData<O>);
 
-impl<Out: AxisName> AxisName for Produced<Out> {
+impl<O: AxisName> AxisName for Produced<O> {
     const NAME: Ident = Ident::new("Produced");
-    const SIZE: usize = Out::SIZE;
+    const SIZE: usize = O::SIZE;
 }
 
 /// Depthwise coefficients by two: each of eight output lanes' weights of the 32 window-pair rows,
 /// from 5 rows before the block's first input row, as a BF16 sum of two (`Split`).
-pub type DownBand<X = Chip> = HbmTensor<bf16, X, m![Lane, Split, Term, Reach]>;
+pub type DownBand<P = Chip> = HbmTensor<bf16, P, m![Lane, Split, Term, Reach]>;
 
 /// Banded coefficients into one channel: lane `l` weighs row `q` of the window pair by tap `q - l`;
 /// held as `T`, the HBM tensor or a borrow of it.
-pub type Band<C, X = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> =
-    Parameter<m![Lane, Term, Lag, C], X, T>;
+pub type Band<C, P = Chip, T = HbmTensor<bf16, P, m![Lane, Term, Lag, C]>> =
+    Parameter<m![Lane, Term, Lag, C], P, T>;
 
 /// Scale an axis extent by an exact positive rational factor.
 #[derive(Clone, Debug)]
@@ -101,16 +101,16 @@ pub type Double<E> = Scale<E, 2, 1>;
 pub type Pixels<H, W> = Grid<H, W, Single, Single>;
 
 /// Channel-first FP32 coefficients over one spatial axis: output channel, input channel, tap.
-pub type Temporal<In, Out, Tap> = HbmTensor<f32, m![1], m![Out, In, Tap]>;
+pub type Temporal<I, O, Tap> = HbmTensor<f32, m![1], m![O, I, Tap]>;
 
 /// Channel-first FP32 coefficients over two spatial axes: output channel, input channel, kernel
 /// row and column.
-pub type Spatial<In, Out, Kernel> = HbmTensor<
+pub type Spatial<I, O, Kernel> = HbmTensor<
     f32,
     m![1],
     m![
-        { Symbol<linear::affine::Outputs<Out>> },
-        { Symbol<linear::affine::Inputs<In>> },
+        { Symbol<linear::affine::Outputs<O>> },
+        { Symbol<linear::affine::Inputs<I>> },
         { Symbol<KernelRows<Kernel>> },
         { Symbol<KernelColumns<Kernel>> }
     ],
@@ -134,44 +134,44 @@ impl<K: AxisName> AxisName for KernelColumns<K> {
     const SIZE: usize = K::SIZE;
 }
 
-type Part<In> = Symbol<Narrow<In>>;
-type Block<Out, Tap> = Symbol<Outputs<Out, Tap>>;
-type Rows<In, Out, Tap, S> = Symbol<Group<In, Out, Tap, S>>;
-type Count<D, In, Out, Tap, S> = Symbol<Slabs<D, In, Out, Tap, S>>;
+type Part<I> = Symbol<Narrow<I>>;
+type Block<O, Tap> = Symbol<Outputs<O, Tap>>;
+type Rows<I, O, Tap, S> = Symbol<Group<I, O, Tap, S>>;
+type Count<D, I, O, Tap, S> = Symbol<Slabs<D, I, O, Tap, S>>;
 
-/// A slab's output channels: the outer digit of `Out`.
-type Slab<D, In, Out, Tap, S> = m![Out / (Out / ({ Count<D, In, Out, Tap, S> }))];
+/// A slab's output channels: the outer digit of `O`.
+type Slab<D, I, O, Tap, S> = m![O / (O / ({ Count<D, I, O, Tap, S> }))];
 /// The output channels of one slab.
-type Channels<D, In, Out, Tap, S> = m![Out % (Out / ({ Count<D, In, Out, Tap, S> }))];
+type Channels<D, I, O, Tap, S> = m![O % (O / ({ Count<D, I, O, Tap, S> }))];
 /// A slice's output channels of one slab.
-type Within<D, In, Out, Tap, S> = m![Out % ({ Block<Out, Tap> } / ({ Count<D, In, Out, Tap, S> }))];
+type Within<D, I, O, Tap, S> = m![O % ({ Block<O, Tap> } / ({ Count<D, I, O, Tap, S> }))];
 /// The output block of a slab a slice computes.
-type Blocks<D, In, Out, Tap, S> = m![
-    Out % (Out / ({ Count<D, In, Out, Tap, S> })) / ({ Block<
-        Out,
+type Blocks<D, I, O, Tap, S> = m![
+    O % (O / ({ Count<D, I, O, Tap, S> })) / ({ Block<
+        O,
         Tap,
-    > } / ({ Count<D, In, Out, Tap, S> }))
+    > } / ({ Count<D, I, O, Tap, S> }))
 ];
 
 /// A cluster's slices: row group, output block, input part.
-type Slices<D, In, Out, Tap, S> = m![[
-    { Symbol<S> } / ({ Rows<In, Out, Tap, S> }),
-    { Blocks<D, In, Out, Tap, S> },
-    In / ({ Part<In> })
+type Slices<D, I, O, Tap, S> = m![[
+    { Symbol<S> } / ({ Rows<I, O, Tap, S> }),
+    { Blocks<D, I, O, Tap, S> },
+    I / ({ Part<I> })
 ] # 256];
 
 /// The slices holding results: the first input part of each row group and output block.
-type Reduced<D, In, Out, Tap, S> = m![[
-    { Symbol<S> } / ({ Rows<In, Out, Tap, S> }),
-    { Blocks<D, In, Out, Tap, S> },
-    1 # (In / ({ Part<In> }))
+type Reduced<D, I, O, Tap, S> = m![[
+    { Symbol<S> } / ({ Rows<I, O, Tap, S> }),
+    { Blocks<D, I, O, Tap, S> },
+    1 # (I / ({ Part<I> }))
 ] # 256];
 
-type Row<In, Out, Tap, S> = m![{ Symbol<S> } % ({ Rows<In, Out, Tap, S> })];
-type Packet<In> = m![In % ({ Part<In> })];
-type Chunks<In> = m![In / ({ Part<In> })];
-type Flit<In> = m![In % ({ Part<In> }) # 16];
-type Lanes<D, In, Out, Tap, S> = m![{ Within<D, In, Out, Tap, S> } / 8];
+type Row<I, O, Tap, S> = m![{ Symbol<S> } % ({ Rows<I, O, Tap, S> })];
+type Packet<I> = m![I % ({ Part<I> })];
+type Chunks<I> = m![I / ({ Part<I> })];
+type Flit<I> = m![I % ({ Part<I> }) # 16];
+type Lanes<D, I, O, Tap, S> = m![{ Within<D, I, O, Tap, S> } / 8];
 
 /// `y[c, t] = sum_k f[k] x[c, clamp(2t + k - 5)]` for every row of each block of a span of
 /// half the rows; `input` repeats its edge samples over its padding rows.
@@ -183,28 +183,28 @@ impl<
     const WIDE_ROWS: usize,
     const WIDE_BLOCK: usize,
     const WIDE_LIVE: usize,
-    X: M,
-> Interpolate<Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, X>>
+    P: M,
+> Interpolate<Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, P>>
     for (
-        &Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>,
-        &DownBand<X>,
+        &Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, P>,
+        &DownBand<P>,
     )
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, X> {
+    fn forward(self, device: &mut Device) -> Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, P> {
         let (input, weight) = self;
         const { assert!(WIDE_ROWS == 2 * ROWS && WIDE_BLOCK == 2 * BLOCK) };
-        let band: &DownBand<X> = weight;
-        type Rows<C, S, X> =
-            DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Reach, C]>;
-        let near: Rows<C, Span<ROWS, BLOCK, LIVE>, X> =
+        let band: &DownBand<P> = weight;
+        type Rows<C, S, P> =
+            DmTensor<bf16, P, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Reach, C]>;
+        let near: Rows<C, Span<ROWS, BLOCK, LIVE>, P> =
             view::relabel(Span::read(&mut *device, input, LEAD - 5));
-        let far: Rows<C, Span<ROWS, BLOCK, LIVE>, X> =
+        let far: Rows<C, Span<ROWS, BLOCK, LIVE>, P> =
             view::relabel(Span::read(&mut *device, input, LEAD - 5 + 16));
         let band = contramap::<
             DmTensor<
                 bf16,
-                X,
+                P,
                 m![Stereo],
                 frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
                 m![Lane, Split, Term, Reach],
@@ -215,7 +215,7 @@ impl<
         >(device, band);
         let register: TrfTensor<
             bf16,
-            X,
+            P,
             m![Stereo],
             frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
             m![Lane],
@@ -235,7 +235,7 @@ impl<
         ];
         let filtered: DmTensor<
             bf16,
-            X,
+            P,
             m![Stereo],
             frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
             m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }, Lane, C],
@@ -271,13 +271,13 @@ impl<
 
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.
-impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M> Conv1d
+impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, P: M> Conv1d
     for (
-        &Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>,
-        &HbmTensor<bf16, X, m![Lane, Term, Lag, C]>,
+        &Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, P>,
+        &HbmTensor<bf16, P, m![Lane, Term, Lag, C]>,
     )
 {
-    type Output = HbmTensor<f32, X, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
+    type Output = HbmTensor<f32, P, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -285,16 +285,16 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
         const {
             assert!(C::SIZE <= 16);
         };
-        type Rows<C, S, X> =
-            DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
-        let near: Rows<C, Span<ROWS, BLOCK, LIVE>, X> =
+        type Rows<C, S, P> =
+            DmTensor<bf16, P, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
+        let near: Rows<C, Span<ROWS, BLOCK, LIVE>, P> =
             view::relabel(Span::read(&mut *device, input, LEAD - 3));
-        let far: Rows<C, Span<ROWS, BLOCK, LIVE>, X> =
+        let far: Rows<C, Span<ROWS, BLOCK, LIVE>, P> =
             view::relabel(Span::read(&mut *device, input, LEAD - 3 + 8));
         let band = contramap::<
             DmTensor<
                 bf16,
-                X,
+                P,
                 m![Stereo],
                 frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
                 m![Lane, Term, Lag, C],
@@ -305,7 +305,7 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
         >(device, weight);
         let register: TrfTensor<
             bf16,
-            X,
+            P,
             m![Stereo],
             frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
             m![Lane],
@@ -318,7 +318,7 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
         >(device, band.view());
         let samples: DmTensor<
             f32,
-            X,
+            P,
             m![Stereo],
             frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
             m![{ Symbol<Groups<Span<ROWS, BLOCK, LIVE>>> }, Lane],
@@ -347,13 +347,13 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
         );
         let samples: DmTensor<
             f32,
-            X,
+            P,
             m![Stereo],
             frames::Blocks<Span<ROWS, BLOCK, LIVE>>,
             m![{ frames::Row<Span<ROWS, BLOCK, LIVE>> }],
         > = view::relabel(samples);
         contramap::<
-            HbmTensor<f32, X, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>,
+            HbmTensor<f32, P, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>,
             { Transport::Tdma },
             (),
             _,
@@ -365,22 +365,22 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
 /// over zero-padded `input`; the result's padding rows are left unwritten.
 impl<
     D: Bf16In,
-    In: AxisName,
-    Out: AxisName,
+    I: AxisName,
+    O: AxisName,
     Tap: AxisName,
     const ROWS: usize,
     const BLOCK: usize,
     const LIVE: usize,
-    X: M,
+    P: M,
 > Conv1d
     for (
-        &Frames<D, In, Span<ROWS, BLOCK, LIVE>, X>,
+        &Frames<D, I, Span<ROWS, BLOCK, LIVE>, P>,
         usize,
-        &HbmTensor<bf16, X, m![Out, Tap, In]>,
-        &HbmTensor<f32, X, m![Out]>,
+        &HbmTensor<bf16, P, m![O, Tap, I]>,
+        &HbmTensor<f32, P, m![O]>,
     )
 {
-    type Output = Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X>;
+    type Output = Frames<f32, O, Span<ROWS, BLOCK, LIVE>, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -389,10 +389,10 @@ impl<
         let pad = (Tap::SIZE - 1) * dilation / 2;
         let mut columns: DmTensor<
             D,
-            X,
+            P,
             m![Stereo],
-            Slices<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-            m![Tap, { Row<In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }, { Packet<In> }],
+            Slices<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+            m![Tap, { Row<I, O, Tap, Span<ROWS, BLOCK, LIVE>> }, { Packet<I> }],
         > = dm();
         #[unroll]
         for tap in 0..Tap::SIZE {
@@ -405,29 +405,28 @@ impl<
                         1,
                         m![
                             Tap = 1 #{!} Tap,
-                            { Row<In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
-                            { Packet<In> }
+                            { Row<I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
+                            { Packet<I> }
                         ],
                         _,
                     >(columns.view_mut(), tap),
                 ),
             );
         }
-        let mut output = alloc::<Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X>>();
-        type Selected<D, In, Out, Tap, S> =
-            m![{ Slab<D, In, Out, Tap, S> } = 1 # ({ Slab<D, In, Out, Tap, S> })];
-        type Written<D, In, Out, Tap, S> =
-            m![{ Slab<D, In, Out, Tap, S> } = 1 #{!} ({ Slab<D, In, Out, Tap, S> })];
-        type Time<D, In, Out, Tap, S> =
-            m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }, Tap];
-        for slab in 0..<Slab<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> as M>::SIZE {
+        let mut output = alloc::<Frames<f32, O, Span<ROWS, BLOCK, LIVE>, P>>();
+        type Selected<D, I, O, Tap, S> =
+            m![{ Slab<D, I, O, Tap, S> } = 1 # ({ Slab<D, I, O, Tap, S> })];
+        type Written<D, I, O, Tap, S> =
+            m![{ Slab<D, I, O, Tap, S> } = 1 #{!} ({ Slab<D, I, O, Tap, S> })];
+        type Time<D, I, O, Tap, S> = m![{ Row<I, O, Tap, S> }, { Lanes<D, I, O, Tap, S> }, Tap];
+        for slab in 0..<Slab<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> as M>::SIZE {
             let weight = contramap::<
                 DmTensor<
                     bf16,
-                    X,
+                    P,
                     m![Stereo],
-                    Slices<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-                    m![{ Within<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap, { Packet<In> }],
+                    Slices<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+                    m![{ Within<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap, { Packet<I> }],
                 >,
                 { Transport::Tdma },
                 (),
@@ -435,43 +434,43 @@ impl<
             >(
                 device,
                 view::tile::<
-                    Slab<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
+                    Slab<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
                     1,
                     m![
-                        { Selected<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
-                        { Channels<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
+                        { Selected<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
+                        { Channels<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
                         Tap,
-                        In
+                        I
                     ],
                     _,
                 >(weight.view(), slab),
             );
             let register: TrfTensor<
                 bf16,
-                X,
+                P,
                 m![Stereo],
-                Slices<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-                m![Out % 8],
-                m![{ Lanes<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap, { Flit<In> }],
+                Slices<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+                m![O % 8],
+                m![{ Lanes<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap, { Flit<I> }],
             > = contramap::<
                 TrfTensor<_, _, _, _, _, _>,
                 { Transport::Direct(Tu::Sub) },
                 Packets<
-                    m![Out % 8, { Lanes<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap],
-                    Flit<In>,
-                    Flit<In>,
-                    m![Out % 8, { Lanes<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap],
-                    Packet<In>,
+                    m![O % 8, { Lanes<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap],
+                    Flit<I>,
+                    Flit<I>,
+                    m![O % 8, { Lanes<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }, Tap],
+                    Packet<I>,
                 >,
                 _,
             >(device, weight.view());
             let bias = contramap::<
                 DmTensor<
                     f32,
-                    X,
+                    P,
                     m![Stereo],
-                    Reduced<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-                    m![{ Within<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }],
+                    Reduced<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+                    m![{ Within<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }],
                 >,
                 { Transport::Tdma },
                 (),
@@ -479,75 +478,74 @@ impl<
             >(
                 device,
                 view::tile::<
-                    Slab<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
+                    Slab<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
                     1,
                     m![
-                        { Selected<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
-                        { Channels<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }
+                        { Selected<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
+                        { Channels<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }
                     ],
                     _,
                 >(bias.view(), slab),
             );
             let bias: VrfTensor<
                 f32,
-                X,
+                P,
                 m![Stereo],
-                Reduced<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-                m![{ Within<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }],
+                Reduced<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+                m![{ Within<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }],
             > = contramap::<
                 VrfTensor<_, _, _, _, _>,
                 { Transport::Direct(Tu::Sub) },
-                Packets<m![{ Lanes<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }], m![Out % 8]>,
+                Packets<m![{ Lanes<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }], m![O % 8]>,
                 _,
             >(device, bias.view());
-            type Each<D, In, Out, Tap, S> =
-                m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }];
+            type Each<D, I, O, Tap, S> = m![{ Row<I, O, Tap, S> }, { Lanes<D, I, O, Tap, S> }];
             let result: DmTensor<
                 f32,
-                X,
+                P,
                 m![Stereo],
-                Reduced<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
+                Reduced<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
                 m![
-                    { Row<In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
-                    { Within<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }
+                    { Row<I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
+                    { Within<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }
                 ],
             > = contract(
                 device,
                 Contract::<
-                    DmTensor<f32, _, _, Reduced<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>, _>,
+                    DmTensor<f32, _, _, Reduced<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>, _>,
                     { Transport::Direct(Tu::Main) },
                     Nest<
                         ReadAs<
                             bf16,
                             Packets<
-                                Time<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-                                Flit<In>,
-                                Flit<In>,
-                                Time<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
-                                Packet<In>,
+                                Time<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+                                Flit<I>,
+                                Flit<I>,
+                                Time<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
+                                Packet<I>,
                             >,
                         >,
-                        Packets<Time<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>, Flit<In>>,
-                        Packets<Each<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>, m![1]>,
-                        Packets<Each<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>, m![Out % 8]>,
+                        Packets<Time<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>, Flit<I>>,
+                        Packets<Each<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>, m![1]>,
+                        Packets<Each<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>, m![O % 8]>,
                     >,
                 >::then(LaneMode::Interleaved, |x| {
-                    x.reduce_slices::<{ ReduceOp::Sum }, _, Each<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>>()
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, Each<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>>()
                         .plain()
                         .fp(|x| x.add(&bias))
                 }),
                 (columns.view(), &register, ()),
             );
-            let interior: HbmTensorViewMut<'_, f32, X, _> =
+            let interior: HbmTensorViewMut<'_, f32, P, _> =
                 view::relabel::<
                     HbmTensorViewMut<
                         _,
-                        X,
+                        P,
                         m![
                             Stereo,
                             { Interior<Span<ROWS, BLOCK, LIVE>> },
-                            { Slab<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
-                            { Channels<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }
+                            { Slab<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
+                            { Channels<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }
                         ],
                     >,
                     _,
@@ -557,13 +555,13 @@ impl<
                 (
                     result.view(),
                     view::tile::<
-                        Slab<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>>,
+                        Slab<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>>,
                         1,
                         m![
                             Stereo,
                             { Interior<Span<ROWS, BLOCK, LIVE>> },
-                            { Written<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> },
-                            { Channels<D, In, Out, Tap, Span<ROWS, BLOCK, LIVE>> }
+                            { Written<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> },
+                            { Channels<D, I, O, Tap, Span<ROWS, BLOCK, LIVE>> }
                         ],
                         _,
                     >(interior, slab),
@@ -584,8 +582,8 @@ pub(crate) fn conv1d<A: Conv1d>(device: &mut Device, args: A) -> A::Output {
 /// row: the phases are consecutive rows of the output, whose padding rows are left unwritten.
 #[inline(always)]
 pub(crate) fn conv_transpose1d<
-    In: AxisName,
-    Out: AxisName,
+    I: AxisName,
+    O: AxisName,
     const STRIDE: usize,
     const ROWS: usize,
     const BLOCK: usize,
@@ -593,15 +591,15 @@ pub(crate) fn conv_transpose1d<
     const OUT_ROWS: usize,
     const OUT_BLOCK: usize,
     const OUT_LIVE: usize,
-    X: M,
+    P: M,
 >(
     device: &mut Device,
     (input, weight, bias): (
-        &Frames<f32, In, Span<ROWS, BLOCK, LIVE>, X>,
-        &HbmTensor<bf16, X, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
-        &transpose::Bias<Out, STRIDE, X>,
+        &Frames<f32, I, Span<ROWS, BLOCK, LIVE>, P>,
+        &HbmTensor<bf16, P, m![{ Symbol<Phased<O, STRIDE>> }, Three, I]>,
+        &transpose::Bias<O, STRIDE, P>,
     ),
-) -> Frames<f32, Out, Span<OUT_ROWS, OUT_BLOCK, OUT_LIVE>, X> {
+) -> Frames<f32, O, Span<OUT_ROWS, OUT_BLOCK, OUT_LIVE>, P> {
     const { assert!(OUT_ROWS == STRIDE * ROWS) };
     let phased = conv1d(&mut *device, (input, 1, weight, bias));
     let mut output = alloc();
@@ -687,37 +685,37 @@ pub(crate) mod tests {
 
     /// The case uploaded as the device convolution reads it.
     impl Case {
-        async fn upload<In: AxisName, Out: AxisName, Tap: AxisName, S: AxisName>(
+        async fn upload<I: AxisName, O: AxisName, Tap: AxisName, S: AxisName>(
             device: &mut Device,
             case: &Case,
             samples: usize,
         ) -> (
-            Frames<bf16, In, S>,
-            HbmTensor<bf16, Chip, m![Out, Tap, In]>,
-            HbmTensor<f32, Chip, m![Out]>,
+            Frames<bf16, I, S>,
+            HbmTensor<bf16, Chip, m![O, Tap, I]>,
+            HbmTensor<f32, Chip, m![O]>,
         ) {
             let rows = LEAD + S::SIZE + LEAD;
-            let input = HostTensor::<bf16, m![Stereo, { FrameRows<S> }, In]>::from_vec(
-                Self::frame(samples, In::SIZE, rows, &case.signal)
+            let input = HostTensor::<bf16, m![Stereo, { FrameRows<S> }, I]>::from_vec(
+                Self::frame(samples, I::SIZE, rows, &case.signal)
                     .into_iter()
                     .map(bf16::from_f32)
                     .collect::<Vec<_>>(),
             )
-            .to_hbm::<Chip, m![Stereo, { FrameRows<S> }, In]>(&mut device.pdma)
+            .to_hbm::<Chip, m![Stereo, { FrameRows<S> }, I]>(&mut device.pdma)
             .await
             .unwrap();
-            let weight = HostTensor::<bf16, m![Out, Tap, In]>::from_vec(
+            let weight = HostTensor::<bf16, m![O, Tap, I]>::from_vec(
                 case.weights
                     .iter()
                     .copied()
                     .map(bf16::from_f32)
                     .collect::<Vec<_>>(),
             )
-            .to_hbm::<Chip, m![Out, Tap, In]>(&mut device.pdma)
+            .to_hbm::<Chip, m![O, Tap, I]>(&mut device.pdma)
             .await
             .unwrap();
-            let bias = HostTensor::<f32, m![Out]>::from_vec(case.bias.clone())
-                .to_hbm::<Chip, m![Out]>(&mut device.pdma)
+            let bias = HostTensor::<f32, m![O]>::from_vec(case.bias.clone())
+                .to_hbm::<Chip, m![O]>(&mut device.pdma)
                 .await
                 .unwrap();
             (input, weight, bias)
@@ -725,18 +723,18 @@ pub(crate) mod tests {
 
         /// The device result against the definition with zeros outside the signal, on every
         /// `stride`-th output row and the last; padding rows must be zero.
-        fn check<In: AxisName, Out: AxisName, Tap: AxisName, const DILATION: usize, S: AxisName>(
+        fn check<I: AxisName, O: AxisName, Tap: AxisName, const DILATION: usize, S: AxisName>(
             case: &Case,
             actual: &[f32],
             samples: usize,
             stride: usize,
         ) {
-            Self::check_rows::<In, Out, Tap, DILATION, S>(case, actual, samples, stride, true);
+            Self::check_rows::<I, O, Tap, DILATION, S>(case, actual, samples, stride, true);
         }
 
         fn check_rows<
-            In: AxisName,
-            Out: AxisName,
+            I: AxisName,
+            O: AxisName,
             Tap: AxisName,
             const DILATION: usize,
             S: AxisName,
@@ -747,7 +745,7 @@ pub(crate) mod tests {
             stride: usize,
             pads: bool,
         ) {
-            let (cin, cout, taps) = (In::SIZE, Out::SIZE, Tap::SIZE);
+            let (cin, cout, taps) = (I::SIZE, O::SIZE, Tap::SIZE);
             let pad = (taps - 1) * DILATION / 2;
             let rows = LEAD + S::SIZE + LEAD;
             let mut worst = 0.0f64;

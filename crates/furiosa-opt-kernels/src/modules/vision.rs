@@ -23,11 +23,11 @@ pub struct Embedding<Project, Prefix, Position, Norm, Add> {
     pub add: Add,
 }
 
-impl<I, X, Y, Project, Prefix, Position, Norm, Add> Module<I>
+impl<I, H, Y, Project, Prefix, Position, Norm, Add> Module<I>
     for Embedding<Project, Prefix, Position, Norm, Add>
 where
-    Project: Module<I, Output = X>,
-    Prefix: Module<X, Output = Position>,
+    Project: Module<I, Output = H>,
+    Prefix: Module<H, Output = Position>,
     Add: for<'a, 'b> Module<(&'a Position, &'b Position), Output = Position>,
     Norm: Module<Position, Output = Y>,
 {

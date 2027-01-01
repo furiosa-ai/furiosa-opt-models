@@ -13,10 +13,10 @@ pub type Copies = [[usize; 3]; 3];
 /// Packs three sources into the leading rows `work` of `output`, bit for bit, positive zero between
 /// them; rows past work remain untouched. Every copy is bounded by its allocations, the work and the
 /// copies before it: those that lie within them, in order, are preserved exactly.
-impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, P: M> Cat
     for (
-        (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
-        &mut Rows<R, W, C>,
+        (&Rows<A, W, P>, &Rows<B, W, P>, &Rows<D, W, P>),
+        &mut Rows<R, W, P>,
         Copies,
         Live<(), R>,
     )
@@ -50,14 +50,14 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
 }
 
 /// The same into new rows, which are written up to the work.
-impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, P: M> Cat
     for (
-        (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
+        (&Rows<A, W, P>, &Rows<B, W, P>, &Rows<D, W, P>),
         Copies,
         Live<(), R>,
     )
 {
-    type Output = Live<Rows<R, W, C>, R>;
+    type Output = Live<Rows<R, W, P>, R>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -72,10 +72,10 @@ impl Run<1> {
     /// Copies `count` rows of `source` from row `from` to row `at` of `output`, long strips first, in
     /// fixed-size strips that retain the span-copy layouts; none reaches outside the checked interval.
     #[inline(always)]
-    fn copy<S: AxisName, O: AxisName, W: AxisName, C: M>(
+    fn copy<S: AxisName, O: AxisName, W: AxisName, P: M>(
         device: &mut Device,
-        source: &Rows<S, W, C>,
-        output: &mut Rows<O, W, C>,
+        source: &Rows<S, W, P>,
+        output: &mut Rows<O, W, P>,
         from: usize,
         at: usize,
         count: usize,
@@ -131,15 +131,15 @@ impl Run<1> {
     /// Overwrite exactly these rows without reading any old destination value, reusing one zero
     /// strip for whole strips and individual rows at exact, non-strip capacities and endpoints.
     #[inline(always)]
-    fn clear<O: AxisName, W: AxisName, C: M>(
+    fn clear<O: AxisName, W: AxisName, P: M>(
         device: &mut Device,
-        output: &mut Rows<O, W, C>,
+        output: &mut Rows<O, W, P>,
         first: usize,
         count: usize,
     ) {
         if count > 0 {
-            type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Run<1>> }, W]>;
-            let zero = contramap::<Row<W, C>, { Transport::Direct(Tu::Sub) }, (), _>(
+            type Row<W, P> = DmTensor<bf16, P, m![1 # 2], m![1 # 256], m![{ Symbol<Run<1>> }, W]>;
+            let zero = contramap::<Row<W, P>, { Transport::Direct(Tu::Sub) }, (), _>(
                 &mut *device,
                 Fill::<0>,
             );
@@ -149,7 +149,7 @@ impl Run<1> {
                 // Retain the single row and its allocation padding as a row axis.
                 // Flattening that padding into W would change the requested feature view.
                 let target = view::relabel::<
-                    HbmTensorViewMut<_, C, m![{ Symbol<Run<1>> } #{!} O, W]>,
+                    HbmTensorViewMut<_, P, m![{ Symbol<Run<1>> } #{!} O, W]>,
                     _,
                 >(target);
                 contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
@@ -161,10 +161,10 @@ impl Run<1> {
 impl<const N: usize> Run<N> {
     /// Copies the strip of `N` rows from row `from` to row `at`.
     #[inline(always)]
-    fn piece<S: AxisName, O: AxisName, W: AxisName, C: M>(
+    fn piece<S: AxisName, O: AxisName, W: AxisName, P: M>(
         device: &mut Device,
-        source: &Rows<S, W, C>,
-        output: &mut Rows<O, W, C>,
+        source: &Rows<S, W, P>,
+        output: &mut Rows<O, W, P>,
         from: usize,
         at: usize,
     ) {
@@ -172,8 +172,8 @@ impl<const N: usize> Run<N> {
         let source = view::tile::<m![S], N, m![S = ({ Strip<N> }) # S, W], _>(source.view(), from);
         let target =
             view::tile::<m![O], N, m![O = ({ Strip<N> }) #{!} O, W], _>(output.view_mut(), at);
-        let source = view::relabel::<HbmTensorView<_, C, m![{ Strip<N> } # S, W]>, _>(source);
-        let target = view::relabel::<HbmTensorViewMut<_, C, m![{ Strip<N> } #{!} O, W]>, _>(target);
+        let source = view::relabel::<HbmTensorView<_, P, m![{ Strip<N> } # S, W]>, _>(source);
+        let target = view::relabel::<HbmTensorViewMut<_, P, m![{ Strip<N> } #{!} O, W]>, _>(target);
         contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
     }
 }

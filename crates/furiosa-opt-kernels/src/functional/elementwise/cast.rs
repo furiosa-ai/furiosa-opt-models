@@ -15,9 +15,9 @@ type Order<D, E> = Packets<
 >;
 
 /// A tile that holds `D` is itself.
-impl<D: Scalar, X: M, C: M, S: M, E: M> Cast<DmTensor<D, X, C, S, E>> for DmTensor<D, X, C, S, E> {
+impl<D: Scalar, P: M, C: M, S: M, E: M> Cast<DmTensor<D, P, C, S, E>> for DmTensor<D, P, C, S, E> {
     #[inline(always)]
-    fn forward(self, _: &mut Device) -> DmTensor<D, X, C, S, E> {
+    fn forward(self, _: &mut Device) -> DmTensor<D, P, C, S, E> {
         self
     }
 }
@@ -45,17 +45,17 @@ macro_rules! rounds {
 rounds!(f8e4m3 => bf16, bf16 => f8e4m3, f32 => bf16);
 
 /// Every element converted to `Out`, in the slices and order of the input.
-impl<In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out, X, C, S, E>>
-    for &DmTensor<In, X, C, S, E>
+impl<In: Float, Out: Float, P: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out, P, C, S, E>>
+    for &DmTensor<In, P, C, S, E>
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> DmTensor<Out, X, C, S, E> {
+    fn forward(self, device: &mut Device) -> DmTensor<Out, P, C, S, E> {
         let input = self;
         const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
         let input = view::flatten(input.view());
         let output = map(
             device,
-            Map::<DmTensor<Out, X, C, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::on(|x| x),
+            Map::<DmTensor<Out, P, C, S, m![{ Symbol<Flat<E>> }]>, Order<In, E>>::on(|x| x),
             input,
         );
         view::unflatten(output)

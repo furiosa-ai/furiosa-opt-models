@@ -44,8 +44,6 @@ use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::Bf16In;
 use crate::tensor::{Chip, alloc};
-// The folded input's output axis must also name the first stage's input axis.
-pub use input::{C1024, K7};
 use std::borrow::Borrow;
 use std::f32::consts::TAU;
 use std::marker::PhantomData;
@@ -111,20 +109,25 @@ pub type Stage<
     const REPLICATE: bool = false,
 > = BigVganStage<
     Upsample<In, Out, STRIDE, S, C, X>,
-    Block<Out, K3, Wide, C, X>,
-    Block<Out, K7, Wide, C, X>,
-    Block<Out, K11, Wide, C, X>,
+    Block<Out, Taps<3>, Wide, C, X>,
+    Block<Out, Taps<7>, Wide, C, X>,
+    Block<Out, Taps<11>, Wide, C, X>,
     Mean<REPLICATE>,
 >;
 
 /// The stages in order, each with the span it computes and that span at twice its rate.
-pub type Stage0<C, X> = Stage<C1024, C512, 5, Fifth, Span<2080, 16, 2070>, C, X>;
-pub type Stage1<C, X> = Stage<C512, C256, 5, TwentyFifth, Span<10400, 80, 10350>, C, X>;
-pub type Stage2<C, X> = Stage<C256, C128, 2, Fiftieth, Span<20800, 160, 20700>, C, X>;
-pub type Stage3<C, X> = Stage<C128, C64, 2, Hundredth, Span<41600, 208, 41400>, C, X>;
-pub type Stage4<C, X> = Stage<C64, C32, 2, TwoHundredth, Span<83200, 400, 82800>, C, X>;
-pub type Stage5<C, X> = Stage<C32, C16, 2, FourHundredth, Span<166400, 800, 165600>, C, X>;
-pub type Stage6<C, X> = Stage<C16, C8, 2, Samples, TwiceSamples, C, X, true>;
+pub type Stage0<C, X> = Stage<Channels<1024>, Channels<512>, 5, Fifth, Span<2080, 16, 2070>, C, X>;
+pub type Stage1<C, X> =
+    Stage<Channels<512>, Channels<256>, 5, TwentyFifth, Span<10400, 80, 10350>, C, X>;
+pub type Stage2<C, X> =
+    Stage<Channels<256>, Channels<128>, 2, Fiftieth, Span<20800, 160, 20700>, C, X>;
+pub type Stage3<C, X> =
+    Stage<Channels<128>, Channels<64>, 2, Hundredth, Span<41600, 208, 41400>, C, X>;
+pub type Stage4<C, X> =
+    Stage<Channels<64>, Channels<32>, 2, TwoHundredth, Span<83200, 400, 82800>, C, X>;
+pub type Stage5<C, X> =
+    Stage<Channels<32>, Channels<16>, 2, FourHundredth, Span<166400, 800, 165600>, C, X>;
+pub type Stage6<C, X> = Stage<Channels<16>, Channels<8>, 2, Samples, TwiceSamples, C, X, true>;
 
 /// Normalized transposed coefficients split into three-tap phases, with a bias per phase.
 /// Input padding is zero; the upsampled frame repeats edge samples for the first activation.
@@ -142,47 +145,47 @@ pub type Upsample<In, Out, const STRIDE: usize, S, C = Chips, X = Dram> = Convol
 >;
 
 /// Three residual units of one kernel width, at dilations 1, 3 and 5.
-pub type Block<Channels, Tap, Wide, C = Chips, X = Dram> = AmpBlock<
-    Activation<Channels, Wide, C, X>,
-    Dilated<Channels, Tap, 1, C, X>,
-    Dilated<Channels, Tap, 3, C, X>,
-    Dilated<Channels, Tap, 5, C, X>,
-    Dilated<Channels, Tap, 1, C, X>,
+pub type Block<Width, Tap, Wide, C = Chips, X = Dram> = AmpBlock<
+    Activation<Width, Wide, C, X>,
+    Dilated<Width, Tap, 1, C, X>,
+    Dilated<Width, Tap, 3, C, X>,
+    Dilated<Width, Tap, 5, C, X>,
+    Dilated<Width, Tap, 1, C, X>,
     Sum,
 >;
 
 /// A residual unit of [`Block`].
-pub type Unit<Channels, Tap, const DILATION: usize, Wide, C = Chips, X = Dram> = AmpUnit<
-    Activation<Channels, Wide, C, X>,
-    Dilated<Channels, Tap, DILATION, C, X>,
-    Dilated<Channels, Tap, 1, C, X>,
+pub type Unit<Width, Tap, const DILATION: usize, Wide, C = Chips, X = Dram> = AmpUnit<
+    Activation<Width, Wide, C, X>,
+    Dilated<Width, Tap, DILATION, C, X>,
+    Dilated<Width, Tap, 1, C, X>,
     Sum,
 >;
 
 /// Dense normalized BF16 coefficients and FP32 bias; edge padding prepares the next activation.
-pub type Dilated<Channels, Tap, const DILATION: usize, C = Chips, X = Dram> = Convolution<
+pub type Dilated<Width, Tap, const DILATION: usize, C = Chips, X = Dram> = Convolution<
     convolution::Coefficients<
-        Channels,
-        Channels,
+        Width,
+        Width,
         Tap,
         C,
-        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Produced<Channels>> }, Tap, Channels]>,
+        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Produced<Width>> }, Tap, Width]>,
     >,
-    <X as Memory>::Tensor<f32, C, m![{ Symbol<Produced<Channels>> }]>,
+    <X as Memory>::Tensor<f32, C, m![{ Symbol<Produced<Width>> }]>,
     1,
     DILATION,
 >;
 
 /// The stored up/down filters around SnakeBeta, with all four storage kinds selected by `X`.
 /// The existing loader owns filter packing and the log-scale parameter conversion under `act`.
-pub type Activation<Channels, Wide, C = Chips, X = Dram> = AntiAliased<
-    Channels,
+pub type Activation<Width, Wide, C = Chips, X = Dram> = AntiAliased<
+    Width,
     Wide,
     C,
     <X as Memory>::Tensor<bf16, C, m![Quad, Phase, Half, Split, Term, Lag]>,
     <X as Memory>::Tensor<bf16, C, m![Lane, Split, Term, Reach]>,
-    <X as Memory>::Tensor<i32, C, m![Channels]>,
-    <X as Memory>::Tensor<f32, C, m![Channels]>,
+    <X as Memory>::Tensor<i32, C, m![Width]>,
+    <X as Memory>::Tensor<f32, C, m![Width]>,
 >;
 
 /// Post activation followed by the output waveform convolution.
@@ -207,12 +210,16 @@ where
 
 /// Post activation, then the bias-free seven-tap output convolution and waveform clamp.
 pub type Head<C = Chips, X = Dram> = WaveformHead<
-    Activation<C8, TwiceSamples, C, X>,
-    Waveform<C8, C, <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>,
+    Activation<Channels<8>, TwiceSamples, C, X>,
+    Waveform<
+        Channels<8>,
+        C,
+        <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, { Symbol<Channels<8>> }]>,
+    >,
 >;
 
 /// Stereo latent channels, 207 live samples out of 208 allocated in each.
-pub type Input<C = Chips> = Channels<LatentFrames, C>;
+pub type Input<C = Chips> = Latents<LatentFrames, C>;
 
 /// Stereo waveform, 165,600 live samples per channel in a 166,400-sample envelope.
 /// Consumers trim each channel to `Samples::SAMPLES`, rather than concatenate padding as audio.
@@ -228,7 +235,7 @@ pub mod input {
     //! No latent statistics transform is applied. The parent decoder supplies lifted rows and
     //! the physical audio checkpoint scope.
 
-    use super::Lifted;
+    use super::{Channels, Lifted, Taps};
     use crate::Module;
     use crate::functional::convolution::frames::{Frames, Span};
     use crate::functional::convolution::{Bias, Coefficients, Produced, conv1d};
@@ -253,8 +260,8 @@ pub mod input {
     /// direction and bias shapes are `[1024, 1, 1]`, `[1024, 2048, 7]` and `[1024]`.
     #[derive(DeviceSend, Transfer)]
     #[transfer(manual)]
-    pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = Bias<C1024, C>> {
-        pub weight: Coefficients<Lifted, C1024, K7, C, T>,
+    pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = Bias<Channels<1024>, C>> {
+        pub weight: Coefficients<Lifted, Channels<1024>, Taps<7>, C, T>,
         pub bias: B,
     }
 
@@ -270,9 +277,9 @@ pub mod input {
     where
         D: Bf16In,
         T: Borrow<HbmTensor<bf16, C, Layout>>,
-        B: Borrow<Bias<C1024, C>>,
+        B: Borrow<Bias<Channels<1024>, C>>,
     {
-        type Output = Frames<f32, C1024, Span<ROWS, BLOCK, LIVE>, C>;
+        type Output = Frames<f32, Channels<1024>, Span<ROWS, BLOCK, LIVE>, C>;
 
         fn forward(
             &self,
@@ -290,12 +297,10 @@ pub mod input {
     }
 
     /// Coefficients in the public dense convolution's output, tap, lifted-input order.
-    pub type Layout = m![{ Symbol<Produced<C1024>> }, K7, Lifted];
+    pub type Layout = m![{ Symbol<Produced<Channels<1024>>> }, { Symbol<Taps<7>> }, Lifted];
 
     /// One FP32 bias for each dense output channel.
-    pub type BiasLayout = m![{ Symbol<Produced<C1024>> }];
-
-    axes![C1024 = 1024, K7 = 7];
+    pub type BiasLayout = m![{ Symbol<Produced<Channels<1024>>> }];
 }
 
 /// Allocated rows, slice block sizes and live samples at each successive upsampling stage.
@@ -310,17 +315,24 @@ pub type Samples = Span<166400, 800, 165600>;
 /// The waveform's span at twice its rate, where the last activations run.
 pub type TwiceSamples = Span<332800, 1600, 331200>;
 
-axes![
-    C512 = 512,
-    C256 = 256,
-    C128 = 128,
-    C64 = 64,
-    C32 = 32,
-    C16 = 16,
-    C8 = 8,
-    K3 = 3,
-    K11 = 11
-];
+/// The features of a convolution's input. Its output is [`Produced`] or [`Phased`], so that one
+/// mapping never holds two axes of this name.
+#[derive(Clone, Debug)]
+pub struct Channels<const N: usize>;
+
+impl<const N: usize> AxisName for Channels<N> {
+    const NAME: Ident = Ident::new("Channels");
+    const SIZE: usize = N;
+}
+
+/// The taps of a convolution's kernel.
+#[derive(Clone, Debug)]
+pub struct Taps<const N: usize>;
+
+impl<const N: usize> AxisName for Taps<N> {
+    const NAME: Ident = Ident::new("Taps");
+    const SIZE: usize = N;
+}
 
 // # BigVGAN
 
@@ -734,14 +746,14 @@ impl AxisName for Lifted {
 }
 
 /// A latent channel by channel, each channel's samples after the live ones ignored.
-pub type Channels<S, X = Chip> = HbmTensor<f32, X, m![Stereo, Latent, { Symbol<S> }]>;
+pub type Latents<S, X = Chip> = HbmTensor<f32, X, m![Stereo, Latent, { Symbol<S> }]>;
 
 /// Each sample's channels as a row, `[z, 1, 1, 0, ...]` on every live one and zero on the padding.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Lift;
 
 impl<'x, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
-    Module<&'x Channels<Span<ROWS, BLOCK, LIVE>, X>> for Lift
+    Module<&'x Latents<Span<ROWS, BLOCK, LIVE>, X>> for Lift
 {
     type Output = Frames<f32, Lifted, Span<ROWS, BLOCK, LIVE>, X>;
 
@@ -754,7 +766,7 @@ impl<'x, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M>
     fn forward(
         &self,
         device: &mut Device,
-        latent: &'x Channels<Span<ROWS, BLOCK, LIVE>, X>,
+        latent: &'x Latents<Span<ROWS, BLOCK, LIVE>, X>,
     ) -> Self::Output {
         type Block<S, X, E> = DmTensor<f32, X, m![Stereo], Blocks<S>, E>;
         let channels = contramap::<
@@ -1102,10 +1114,8 @@ mod tests {
     type DoubledSamples = Span<416, 8, 414>;
     type Samples = Span<208, 8, 207>;
 
-    axes![Channels8 = 8];
-
     #[device(chip = 1)]
-    fn lift(device: &mut Device, latent: &Channels<Samples>) -> Frames<f32, Lifted, Samples> {
+    fn lift(device: &mut Device, latent: &Latents<Samples>) -> Frames<f32, Lifted, Samples> {
         Lift.forward(device, latent)
     }
 
@@ -1148,11 +1158,20 @@ mod tests {
     #[device(chip = 1)]
     fn upsample(
         device: &mut Device,
-        input: &Frames<f32, Channels8, Samples>,
-        weight: &HbmTensor<bf16, Chip, m![{ Symbol<Phased<Channels8, 2>> }, Three, Channels8]>,
-        bias: &Bias<Channels8, 2, Chip>,
-    ) -> Frames<f32, Channels8, DoubledSamples> {
-        ConvolutionTranspose::<Coefficients<Channels8, Channels8, 2, Chip, _>, _, 2, DoubledSamples> {
+        input: &Frames<f32, Channels<8>, Samples>,
+        weight: &HbmTensor<
+            bf16,
+            Chip,
+            m![{ Symbol<Phased<Channels<8>, 2>> }, Three, { Symbol<Channels<8>> }],
+        >,
+        bias: &Bias<Channels<8>, 2, Chip>,
+    ) -> Frames<f32, Channels<8>, DoubledSamples> {
+        ConvolutionTranspose::<
+            Coefficients<Channels<8>, Channels<8>, 2, Chip, _>,
+            _,
+            2,
+            DoubledSamples,
+        > {
             weight: Parameter::new(weight),
             bias,
             samples: PhantomData,
@@ -1164,7 +1183,7 @@ mod tests {
     async fn upsample_pads_around_output_live_samples() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = crate::tests::open(upsample.topology());
-        let (in_rows, out_rows, ch) = (LEAD + 208 + LEAD, LEAD + 416 + LEAD, Channels8::SIZE);
+        let (in_rows, out_rows, ch) = (LEAD + 208 + LEAD, LEAD + 416 + LEAD, Channels::<8>::SIZE);
         let mut input_vec = vec![0.0f32; 2 * in_rows * ch];
         for side in 0..2 {
             for s in 0..Samples::SAMPLES {
@@ -1187,25 +1206,27 @@ mod tests {
             }
         }
         let input =
-            HostTensor::<f32, m![Stereo, { FrameRows<Samples> }, Channels8]>::from_vec(input_vec)
+            HostTensor::<f32, m![Stereo, { FrameRows<Samples> }, { Symbol<Channels<8>> }]>::from_vec(input_vec)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
-        let weight =
-            HostTensor::<bf16, m![{ Symbol<Phased<Channels8, 2>> }, Three, Channels8]>::from_vec(
-                weight_vec,
-            )
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let bias = HostTensor::<f32, m![{ Symbol<Phased<Channels8, 2>> }]>::from_vec(bias_vec)
+        let weight = HostTensor::<
+            bf16,
+            m![{ Symbol<Phased<Channels<8>, 2>> }, Three, { Symbol<Channels<8>> }],
+        >::from_vec(weight_vec)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let bias = HostTensor::<f32, m![{ Symbol<Phased<Channels<8>, 2>> }]>::from_vec(bias_vec)
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
         let output = launch(upsample, (&mut device, &input, &weight, &bias))
             .await
             .unwrap()
-            .to_host::<m![Stereo, { FrameRows<DoubledSamples> }, Channels8]>(&mut device.pdma)
+            .to_host::<m![Stereo, { FrameRows<DoubledSamples> }, { Symbol<Channels<8>> }]>(
+                &mut device.pdma,
+            )
             .await
             .unwrap()
             .into_vec();

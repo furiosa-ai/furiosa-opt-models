@@ -21,13 +21,13 @@ use crate::tensor::{Chip, alloc, dm, hbm, prelude::*, view};
 use std::marker::PhantomData;
 
 /// Each row's selected experts, best first, each in the first word of an eight-byte pair.
-pub(crate) type Indices<R, K, C = Chip> = HbmTensor<i32, C, m![R, K, 1 # 2]>;
+pub(crate) type Indices<R, K, P = Chip> = HbmTensor<i32, P, m![R, K, 1 # 2]>;
 
 /// Each row's `Width` features for each of its `K` selected experts.
-pub(crate) type Rows<R, K, Width, C = Chip> = HbmTensor<bf16, C, m![R, K, Width]>;
+pub(crate) type Rows<R, K, Width, P = Chip> = HbmTensor<bf16, P, m![R, K, Width]>;
 
 /// One value a row and selection, in the first word of an eight-byte pair.
-type Slots<D, R, K, C> = HbmTensor<D, C, m![R, K, 1 # 2]>;
+type Slots<D, R, K, P> = HbmTensor<D, P, m![R, K, 1 # 2]>;
 
 /// Every row's selections, row after row.
 #[derive(Clone, Debug)]
@@ -42,16 +42,16 @@ impl<R: AxisName, K: AxisName> Selections<R, K> {
     /// Each selection's expert among `weights`, clamped into them for another chip's expert, and
     /// its mask: all ones for an expert of `weights`, zero for the others.
     #[inline(always)]
-    fn locate<const N: usize, C: M>(
+    fn locate<const N: usize, P: M>(
         device: &mut Device,
-        indices: &Indices<R, K, C>,
-        first: &HbmTensor<i32, C, m![1 # 8]>,
-    ) -> (Slots<i32, R, K, C>, Slots<i32, R, K, C>) {
-        type Each<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 2]>;
+        indices: &Indices<R, K, P>,
+        first: &HbmTensor<i32, P, m![1 # 8]>,
+    ) -> (Slots<i32, R, K, P>, Slots<i32, R, K, P>) {
+        type Each<D, R, K, P> = DmTensor<D, P, Cluster, m![1 # 256], m![R, K, 1 # 2]>;
         /// One value a packet, so no count of rows or selections has to fill one.
-        type Packets<D, R, K, C> = DmTensor<D, C, Cluster, m![1 # 256], m![R, K, 1 # 8]>;
+        type Packets<D, R, K, P> = DmTensor<D, P, Cluster, m![1 # 256], m![R, K, 1 # 8]>;
         let first = contramap::<
-            DmTensor<i32, C, Cluster, m![1 # 256], m![1 # 8]>,
+            DmTensor<i32, P, Cluster, m![1 # 256], m![1 # 8]>,
             { Transport::Tdma },
             (),
             _,
@@ -61,20 +61,20 @@ impl<R: AxisName, K: AxisName> Selections<R, K> {
                 device,
                 first.view(),
             );
-        let indices = contramap::<Each<i32, R, K, C>, { Transport::Tdma }, (), _>(device, indices);
+        let indices = contramap::<Each<i32, R, K, P>, { Transport::Tdma }, (), _>(device, indices);
         let local = zip_with(
             device,
-            ZipWith::<Packets<i32, R, K, C>>::words(|x, first| x.sub(first)),
+            ZipWith::<Packets<i32, R, K, P>>::words(|x, first| x.sub(first)),
             (indices.view(), &first),
         );
         let index = map(
             device,
-            Map::<Packets<i32, R, K, C>>::words(|x| x.max(0).min(N as i32 - 1)),
+            Map::<Packets<i32, R, K, P>>::words(|x| x.max(0).min(N as i32 - 1)),
             local.view(),
         );
         let mask = map(
             device,
-            Map::<Packets<i32, R, K, C>>::tagged(
+            Map::<Packets<i32, R, K, P>>::tagged(
                 [
                     Cmp::Less(0),
                     Cmp::Greater(N as i32 - 1),
@@ -96,33 +96,33 @@ impl<R: AxisName, K: AxisName> Selections<R, K> {
 /// `first..first + N`.
 impl<
     'x,
-    Row: Fn(usize, usize) -> HbmTensorView<'x, bf16, C, E>,
+    Row: Fn(usize, usize) -> HbmTensorView<'x, bf16, P, E>,
     I: AxisName,
-    Out: AxisName,
+    O: AxisName,
     R: AxisName,
     K: AxisName,
     E: M,
     const N: usize,
-    C: M,
+    P: M,
 > Linear
     for (
-        (Row, &Indices<R, K, C>, &HbmTensor<i32, C, m![1 # 8]>),
-        &[HbmTensor<bf16, C, m![Out, I]>; N],
+        (Row, &Indices<R, K, P>, &HbmTensor<i32, P, m![1 # 8]>),
+        &[HbmTensor<bf16, P, m![O, I]>; N],
         &(),
     )
 {
-    type Output = Rows<R, K, Out, C>;
+    type Output = Rows<R, K, O, P>;
 
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> Rows<R, K, Out, C> {
+    fn forward(self, device: &mut Device) -> Rows<R, K, O, P> {
         let ((row, indices, first), weights, bias) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         const { assert!(N > 0 && K::SIZE > 0) };
         let (index, mask) = Selections::locate::<N, _>(device, indices, first);
-        let mut output = alloc::<Rows<R, K, Out, C>>();
+        let mut output = alloc::<Rows<R, K, O, P>>();
         for r in 0..R::SIZE {
             for k in 0..K::SIZE {
-                let mut at: HbmTensor<i32, C, m![1]> = hbm();
+                let mut at: HbmTensor<i32, P, m![1]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -136,7 +136,7 @@ impl<
                 let expert =
                     contramap::<i32, { Transport::Tdma }, (), _>(device, at.view()) as usize;
                 let first = linear(&mut *device, (row(r, k), &weights[expert], bias));
-                let mut keep: HbmTensor<i32, C, m![1 # 2]> = hbm();
+                let mut keep: HbmTensor<i32, P, m![1 # 2]> = hbm();
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
@@ -148,12 +148,12 @@ impl<
                     ),
                 );
                 let keep = contramap::<
-                    DmTensor<i32, C, Cluster, m![256], m![1 # 8]>,
+                    DmTensor<i32, P, Cluster, m![256], m![1 # 8]>,
                     { Transport::Tdma },
                     (),
                     _,
                 >(device, view::pad::<m![1 # 8], _>(keep.view()));
-                let keep: DmTensor<i32, C, Cluster, FeatureSlices<Out>, m![1 # 8]> =
+                let keep: DmTensor<i32, P, Cluster, FeatureSlices<O>, m![1 # 8]> =
                     view::relabel(keep);
                 let keep = contramap::<
                     VrfTensor<i32, _, _, _, m![1 # 8]>,
@@ -162,40 +162,32 @@ impl<
                     _,
                 >(device, keep.view());
                 let first = contramap::<
-                    DmTensor<f32, C, Cluster, FeatureSlices<Out>, m![Out % ({ Cs<Out> })]>,
+                    DmTensor<f32, P, Cluster, FeatureSlices<O>, m![O % ({ Cs<O> })]>,
                     { Transport::Tdma },
                     (),
                     _,
                 >(device, &first);
                 // The mask keeps the sum or clears it between two sign flips, so a cleared row is
                 // -0 whatever the stand-in matrix made, Inf and NaN included.
-                let rounded: DmTensor<
-                    bf16,
-                    C,
-                    Cluster,
-                    FeatureSlices<Out>,
-                    m![Out % ({ Cs<Out> })],
-                > = zip_with(
-                    device,
-                    ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, keep| {
-                        x.plain()
-                            .bits()
-                            .xor(i32::MIN)
-                            .and(keep)
-                            .floats()
-                            .fp(|x| x.mul(-1_f32))
-                    }),
-                    (first.view(), &keep),
-                );
+                let rounded: DmTensor<bf16, P, Cluster, FeatureSlices<O>, m![O % ({ Cs<O> })]> =
+                    zip_with(
+                        device,
+                        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, keep| {
+                            x.plain()
+                                .bits()
+                                .xor(i32::MIN)
+                                .and(keep)
+                                .floats()
+                                .fp(|x| x.mul(-1_f32))
+                        }),
+                        (first.view(), &keep),
+                    );
                 contramap::<_, { Transport::Tdma }, (), _>(
                     device,
                     (
                         rounded.view(),
-                        view::tile::<m![K], 1, m![R = 1 #{!} R, K = 1 #{!} K, Out], _>(
-                            view::tile::<m![R], 1, m![R = 1 #{!} R, K, Out], _>(
-                                output.view_mut(),
-                                r,
-                            ),
+                        view::tile::<m![K], 1, m![R = 1 #{!} R, K = 1 #{!} K, O], _>(
+                            view::tile::<m![R], 1, m![R = 1 #{!} R, K, O], _>(output.view_mut(), r),
                             k,
                         ),
                     ),
@@ -207,36 +199,36 @@ impl<
 }
 
 /// Each row's selected rows weighted by their probabilities, folded in FP32 in choice order and
-/// rounded once, on every chip of `C` its own rows.
-impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
-    for (&Rows<R, K, W, C>, &Probabilities<R, K, C>, &())
+/// rounded once, on every chip of `P` its own rows.
+impl<R: AxisName, K: AxisName, W: AxisName, P: M> Linear
+    for (&Rows<R, K, W, P>, &Probabilities<R, K, P>, &())
 {
-    type Output = HbmTensor<bf16, C, m![R, W]>;
+    type Output = HbmTensor<bf16, P, m![R, W]>;
 
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<bf16, C, m![R, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, P, m![R, W]> {
         let (rows, probabilities, ()) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         type Lanes<R> = m![{ Layout<R>::Lanes }];
         let rows = contramap::<
-            DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, K, W % ({ Cs<W> })]>,
+            DmTensor<bf16, P, Cluster, FeatureSlices<W>, m![R, K, W % ({ Cs<W> })]>,
             { Transport::Tdma },
             (),
             _,
         >(device, rows);
         let probabilities = contramap::<
-            DmTensor<f32, C, Cluster, m![256], m![R, K, 1 # 2]>,
+            DmTensor<f32, P, Cluster, m![256], m![R, K, 1 # 2]>,
             { Transport::Tdma },
             (),
             _,
         >(device, probabilities);
-        let probabilities: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, K, 1 # 2]> =
+        let probabilities: DmTensor<f32, P, Cluster, FeatureSlices<W>, m![R, K, 1 # 2]> =
             view::relabel(probabilities);
-        let mut sums: DmTensor<f32, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> = dm();
+        let mut sums: DmTensor<f32, P, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]> = dm();
         // A group's probabilities take a 32-byte VRF packet each, so each group loads its own.
         for group in 0..<Layout<R>::Groups as M>::SIZE {
             let weight = contramap::<
-                VrfTensor<f32, C, Cluster, FeatureSlices<W>, m![{ Lanes<R> }, K, 1 # 8]>,
+                VrfTensor<f32, P, Cluster, FeatureSlices<W>, m![{ Lanes<R> }, K, 1 # 8]>,
                 { Transport::Direct(Tu::Sub) },
                 OfSelection<m![{ Lanes<R> }, K], m![1 # 8]>,
                 _,
@@ -253,7 +245,7 @@ impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
                 &mut *device,
                 primitives::Reduce::<
                     { ReduceOp::Sum },
-                    DmTensor<f32, C, Cluster, FeatureSlices<W>, Place<R, W>>,
+                    DmTensor<f32, P, Cluster, FeatureSlices<W>, Place<R, W>>,
                     Down<K, Order<R, K, W>, m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>,
                 >::on(|x| x.fours().mul(&weight), |sum| sum.eights()),
                 (
@@ -270,12 +262,12 @@ impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
         let rounded = map(
             &mut *device,
             Map::<
-                DmTensor<bf16, C, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]>,
+                DmTensor<bf16, P, Cluster, FeatureSlices<W>, m![R, W % ({ Cs<W> })]>,
                 Packets<m![R, W % ({ Cs<W> }) / 8], m![W % 8]>,
             >::on(|sum| sum),
             sums.view(),
         );
-        contramap::<HbmTensor<bf16, C, m![R, W]>, { Transport::Tdma }, (), _>(device, &rounded)
+        contramap::<HbmTensor<bf16, P, m![R, W]>, { Transport::Tdma }, (), _>(device, &rounded)
     }
 }
 

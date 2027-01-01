@@ -10,20 +10,20 @@ use crate::tensor::{Parameter, dm, layout::Flat, prelude::*, view};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-/// `Rows` rows, a `Part` of each in a slice, and `Rows` rows whole.
-pub(crate) type Parts<D, X, C, S, Rows, Width, Part> =
-    DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>;
-pub(crate) type Wholes<X, C, S, Rows, Width> = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
+/// `R` rows, a `Part` of each in a slice, and `R` rows whole.
+pub(crate) type Parts<D, P, C, S, R, Width, Part> =
+    DmTensor<D, P, C, S, m![{ R }, Width % ({ Part })]>;
+pub(crate) type Wholes<P, C, S, R, Width> = DmTensor<bf16, P, C, S, m![{ R }, Width]>;
 
 /// As many of a tile's rows as a register holds the factors of, beside a gain of `Part` features.
 #[derive(Clone, Debug)]
-struct VrfRows<Rows, Part>(PhantomData<(Rows, Part)>);
+struct VrfRows<R, Part>(PhantomData<(R, Part)>);
 
-impl<Rows: M + 'static, Part: M + 'static> AxisName for VrfRows<Rows, Part> {
+impl<R: M + 'static, Part: M + 'static> AxisName for VrfRows<R, Part> {
     const NAME: Ident = Ident::new("VrfRows");
     const SIZE: usize = {
-        let mut step = Rows::SIZE;
-        while step * 32 + Part::SIZE * 4 + 1024 > VRF || !Rows::SIZE.is_multiple_of(step) {
+        let mut step = R::SIZE;
+        while step * 32 + Part::SIZE * 4 + 1024 > VRF || !R::SIZE.is_multiple_of(step) {
             step /= 2;
             assert!(step > 0, "single row inverse and gain exceed VRF");
         }
@@ -31,36 +31,36 @@ impl<Rows: M + 'static, Part: M + 'static> AxisName for VrfRows<Rows, Part> {
     };
 }
 
-/// Each of `Rows`' values `E`, eight at a time and `FETCHED` a fetch.
-type Eights<Rows, E, const FETCHED: usize> = Packets<
-    m![{ Rows }, { E } / 8],
+/// Each of `R`' values `E`, eight at a time and `FETCHED` a fetch.
+type Eights<R, E, const FETCHED: usize> = Packets<
+    m![{ R }, { E } / 8],
     m![{ E } % 8],
     m![{ E } % 8],
-    m![{ Rows }, { E } / { FETCHED }],
+    m![{ R }, { E } / { FETCHED }],
     m![{ E } % { FETCHED }],
 >;
 /// Each row's mean square.
-type RowSquares<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
+type RowSquares<P, C, S, R> = DmTensor<f32, P, C, S, m![{ R }, 1 # 8]>;
 
 /// Each row over its root mean square, times `gain`, every row whole in a slice beside the whole gain.
-impl<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows> RmsNorm
+impl<const T: Tu, const EPSILON: usize, Width, P, C, S, R> RmsNorm
     for (
         Unit<T>,
         (
-            &Wholes<X, C, S, Rows, Width>,
-            &DmTensor<bf16, X, C, S, m![Width]>,
+            &Wholes<P, C, S, R, Width>,
+            &DmTensor<bf16, P, C, S, m![Width]>,
             F32<EPSILON>,
         ),
     )
 where
     Device: AsMut<TuContext<T>>,
     Width: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: Cells,
-    Rows: Cells,
+    R: Cells,
 {
-    type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
+    type Output = DmTensor<bf16, P, C, S, m![{ R }, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -69,8 +69,8 @@ where
             device,
             Reduce::<
                 { ReduceOp::Sum },
-                RowSquares<X, C, S, Rows>,
-                Along<Width, Eights<Rows, m![Width], 16>, Rows>,
+                RowSquares<P, C, S, R>,
+                Along<Width, Eights<R, m![Width], 16>, R>,
                 T,
             >::on(
                 |x| x.fours().square(),
@@ -82,7 +82,7 @@ where
             ),
             rows.view(),
         );
-        VrfRows::<Rows, m![Width]>::divide::<16, T, _, _, _, _>(device, rows, &squares, |device| {
+        VrfRows::<R, m![Width]>::divide::<16, T, _, _, _, _>(device, rows, &squares, |device| {
             type Eights<Width> = Packets<
                 m![Width / 8],
                 m![Width % 8],
@@ -98,20 +98,20 @@ where
     }
 }
 
-impl<const EPSILON: usize, Width, X, C, S, Rows> RmsNorm
+impl<const EPSILON: usize, Width, P, C, S, R> RmsNorm
     for (
-        &Wholes<X, C, S, Rows, Width>,
-        &DmTensor<bf16, X, C, S, m![Width]>,
+        &Wholes<P, C, S, R, Width>,
+        &DmTensor<bf16, P, C, S, m![Width]>,
         F32<EPSILON>,
     )
 where
     Width: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: Cells,
-    Rows: Cells,
+    R: Cells,
 {
-    type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
+    type Output = DmTensor<bf16, P, C, S, m![{ R }, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -121,12 +121,12 @@ where
 
 /// Each row over its root mean square, times `gain`, on `UNIT`: a `Part` of every row lies in each
 /// slice, with that part of the gain in as many clusters.
-impl<const UNIT: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> RmsNorm
+impl<const UNIT: Tu, const EPSILON: usize, D, Width, P, C, S, R, Part, GC> RmsNorm
     for (
         Unit<UNIT>,
         (
-            &Parts<D, X, C, S, Rows, Width, Part>,
-            &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
+            &Parts<D, P, C, S, R, Width, Part>,
+            &DmTensor<bf16, P, GC, S, m![Width % ({ Part })]>,
             F32<EPSILON>,
         ),
     )
@@ -134,14 +134,14 @@ where
     Device: AsMut<TuContext<UNIT>>,
     D: Readable,
     Width: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: Cells,
+    R: Cells,
     Part: Count + 'static,
     GC: M,
 {
-    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
+    type Output = Parts<bf16, P, C, S, R, Width, Part>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -153,8 +153,8 @@ where
             );
         }
         let gain =
-            view::relabel::<DmTensorView<_, X, C, S, m![Width % ({ Part })]>, _>(gain.view());
-        VrfRows::<Rows, m![Width % ({ Part })]>::normalize::<UNIT, EPSILON, _, _, _, _>(
+            view::relabel::<DmTensorView<_, P, C, S, m![Width % ({ Part })]>, _>(gain.view());
+        VrfRows::<R, m![Width % ({ Part })]>::normalize::<UNIT, EPSILON, _, _, _, _>(
             device,
             rows,
             |device| {
@@ -166,23 +166,23 @@ where
     }
 }
 
-impl<const EPSILON: usize, D, Width, X, C, S, Rows, Part, GC> RmsNorm
+impl<const EPSILON: usize, D, Width, P, C, S, R, Part, GC> RmsNorm
     for (
-        &Parts<D, X, C, S, Rows, Width, Part>,
-        &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
+        &Parts<D, P, C, S, R, Width, Part>,
+        &DmTensor<bf16, P, GC, S, m![Width % ({ Part })]>,
         F32<EPSILON>,
     )
 where
     D: Readable,
     Width: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: Cells,
+    R: Cells,
     Part: Count + 'static,
     GC: M,
 {
-    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
+    type Output = Parts<bf16, P, C, S, R, Width, Part>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -191,33 +191,33 @@ where
 }
 
 /// The gain a model keeps in HBM is written in the slices each time a norm reads it.
-impl<const EPSILON: usize, D, Width, X, C, S, Rows, Part, T> RmsNorm
+impl<const EPSILON: usize, D, Width, P, C, S, R, Part, T> RmsNorm
     for (
-        &Parts<D, X, C, S, Rows, Width, Part>,
-        &Parameter<m![Width], X, T>,
+        &Parts<D, P, C, S, R, Width, Part>,
+        &Parameter<m![Width], P, T>,
         F32<EPSILON>,
     )
 where
     D: Readable,
     Width: AxisName,
-    X: M,
+    P: M,
     C: M,
     S: SliceReduce<Width, Part>,
-    Rows: Cells,
+    R: Cells,
     Part: Count + 'static,
-    T: Borrow<HbmTensor<bf16, X, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, P, m![Width]>>,
 {
-    type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
+    type Output = Parts<bf16, P, C, S, R, Width, Part>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (rows, gain, _) = self;
-        VrfRows::<Rows, m![Width % ({ Part })]>::normalize::<{ Tu::Main }, EPSILON, _, _, _, _>(
+        VrfRows::<R, m![Width % ({ Part })]>::normalize::<{ Tu::Main }, EPSILON, _, _, _, _>(
             device,
             rows,
             |device| {
                 let gain = contramap::<
-                    DmTensor<bf16, X, C, S, m![Width % ({ Part })]>,
+                    DmTensor<bf16, P, C, S, m![Width % ({ Part })]>,
                     { Transport::Tdma },
                     (),
                     _,
@@ -231,28 +231,28 @@ where
     }
 }
 
-impl<Rows: Cells, E: Cells> VrfRows<Rows, E> {
+impl<R: Cells, E: Cells> VrfRows<R, E> {
     /// `rows / sqrt(squares) * gain`, by as many rows at a time as a register holds the factors of.
     #[inline(always)]
-    fn divide<const FETCHED: usize, const T: Tu, D: Readable, X: M, C: M, S: Cells>(
+    fn divide<const FETCHED: usize, const T: Tu, D: Readable, P: M, C: M, S: Cells>(
         device: &mut Device,
-        rows: &DmTensor<D, X, C, S, m![{ Rows }, { E }]>,
-        squares: &RowSquares<X, C, S, Rows>,
-        gain: impl FnOnce(&mut Device) -> VrfTensor<f32, X, C, S, E>,
-    ) -> DmTensor<bf16, X, C, S, m![{ Rows }, { E }]>
+        rows: &DmTensor<D, P, C, S, m![{ R }, { E }]>,
+        squares: &RowSquares<P, C, S, R>,
+        gain: impl FnOnce(&mut Device) -> VrfTensor<f32, P, C, S, E>,
+    ) -> DmTensor<bf16, P, C, S, m![{ R }, { E }]>
     where
         Device: AsMut<TuContext<T>>,
     {
-        if const { Rows::SIZE == Self::SIZE } {
-            let inverse = Self::inverse::<Rows, _, _, _>(device, squares.view());
+        if const { R::SIZE == Self::SIZE } {
+            let inverse = Self::inverse::<R, _, _, _>(device, squares.view());
             let gain = gain(device);
             return map(
-            device,
-            Map::<DmTensor<bf16, X, C, S, m![{ Rows }, { E }]>, Eights<Rows, E, FETCHED>, T>::fours(
-                |x| x.mul(&inverse).mul1(&gain),
-            ),
-            rows.view(),
-        );
+                device,
+                Map::<DmTensor<bf16, P, C, S, m![{ R }, { E }]>, Eights<R, E, FETCHED>, T>::fours(
+                    |x| x.mul(&inverse).mul1(&gain),
+                ),
+                rows.view(),
+            );
         }
         type Tiles<R, E> = m![({ Symbol<Flat<R>> }) / ({ Symbol<VrfRows<R, E>> })];
         type Step<R, E> = m![({ Symbol<Flat<R>> }) % ({ Symbol<VrfRows<R, E>> })];
@@ -261,26 +261,21 @@ impl<Rows: Cells, E: Cells> VrfRows<Rows, E> {
             m![{ Tiles<R, E> } = 1 # ({ Tiles<R, E> }), { Step<R, E> }, { Kept }];
         type Place<R, E> = m![{ Tiles<R, E> } = 1 #{!} ({ Tiles<R, E> }), { Step<R, E> }, { E }];
         let gain = gain(device);
-        let mut output: DmTensor<bf16, X, C, S, Chunks<Rows, E, E>> = dm();
+        let mut output: DmTensor<bf16, P, C, S, Chunks<R, E, E>> = dm();
         let (rows, squares) = (
-            view::relabel::<DmTensorView<_, X, C, S, Chunks<Rows, E, E>>, _>(rows.view()),
-            view::relabel::<DmTensorView<_, X, C, S, Chunks<Rows, E, m![1 # 8]>>, _>(
-                squares.view(),
-            ),
+            view::relabel::<DmTensorView<_, P, C, S, Chunks<R, E, E>>, _>(rows.view()),
+            view::relabel::<DmTensorView<_, P, C, S, Chunks<R, E, m![1 # 8]>>, _>(squares.view()),
         );
         #[unroll]
-        for chunk in 0..const { Rows::SIZE / Self::SIZE } {
-            let squares = view::tile::<Tiles<Rows, E>, 1, Chunk<Rows, E, m![1 # 8]>, _>(
-                squares.clone(),
-                chunk,
-            )
-            .unpad::<m![{ Step<Rows, E> }, 1 # 8]>();
-            let rows = view::tile::<Tiles<Rows, E>, 1, Chunk<Rows, E, E>, _>(rows.clone(), chunk)
-                .unpad::<m![{ Step<Rows, E> }, { E }]>();
-            let inverse = Self::inverse::<Step<Rows, E>, _, _, _>(device, squares);
-            let place =
-                view::tile::<Tiles<Rows, E>, 1, Place<Rows, E>, _>(output.view_mut(), chunk);
-            map(device, Map::<DmTensor<bf16, X, C, S, Place<Rows, E>>, Eights<Step<Rows, E>, E, FETCHED>, T>::fours(
+        for chunk in 0..const { R::SIZE / Self::SIZE } {
+            let squares =
+                view::tile::<Tiles<R, E>, 1, Chunk<R, E, m![1 # 8]>, _>(squares.clone(), chunk)
+                    .unpad::<m![{ Step<R, E> }, 1 # 8]>();
+            let rows = view::tile::<Tiles<R, E>, 1, Chunk<R, E, E>, _>(rows.clone(), chunk)
+                .unpad::<m![{ Step<R, E> }, { E }]>();
+            let inverse = Self::inverse::<Step<R, E>, _, _, _>(device, squares);
+            let place = view::tile::<Tiles<R, E>, 1, Place<R, E>, _>(output.view_mut(), chunk);
+            map(device, Map::<DmTensor<bf16, P, C, S, Place<R, E>>, Eights<Step<R, E>, E, FETCHED>, T>::fours(
             |x| x.mul(&inverse).mul1(&gain),
         ), (rows, place));
         }
@@ -289,39 +284,45 @@ impl<Rows: Cells, E: Cells> VrfRows<Rows, E> {
 
     /// `1 / sqrt(square)` of each row, in the registers of the slices that hold a part of it.
     #[inline(always)]
-    fn inverse<R: M, X: M, C: M, S: M>(
+    fn inverse<Tile: M, P: M, C: M, S: M>(
         device: &mut Device,
-        squares: DmTensorView<'_, f32, X, C, S, m![{ R }, 1 # 8]>,
-    ) -> VrfTensor<f32, X, C, S, m![{ R }, 1 # 8]> {
-        map(device, Map::<VrfTensor<f32, X, C, S, m![{ R }, 1 # 8]>, Packets<R, m![1 # 8]>, { Tu::Sub }>::on(
-        |square| square.first().rsqrt().pad(),
-    ), squares)
+        squares: DmTensorView<'_, f32, P, C, S, m![{ Tile }, 1 # 8]>,
+    ) -> VrfTensor<f32, P, C, S, m![{ Tile }, 1 # 8]> {
+        map(
+            device,
+            Map::<
+                VrfTensor<f32, P, C, S, m![{ Tile }, 1 # 8]>,
+                Packets<Tile, m![1 # 8]>,
+                { Tu::Sub },
+            >::on(|square| square.first().rsqrt().pad()),
+            squares,
+        )
     }
 }
 
-impl<Rows: Cells, Width: AxisName, Part: Count + 'static> VrfRows<Rows, m![Width % ({ Part })]> {
+impl<R: Cells, Width: AxisName, Part: Count + 'static> VrfRows<R, m![Width % ({ Part })]> {
     /// Rows held in parts across slices, whose squares the slices sum, times a `gain` read after them.
     #[inline(always)]
-    fn normalize<const T: Tu, const EPSILON: usize, D, X, C, S>(
+    fn normalize<const T: Tu, const EPSILON: usize, D, P, C, S>(
         device: &mut Device,
-        rows: &Parts<D, X, C, S, Rows, Width, Part>,
-        gain: impl FnOnce(&mut Device) -> VrfTensor<f32, X, C, S, m![Width % ({ Part })]>,
-    ) -> Parts<bf16, X, C, S, Rows, Width, Part>
+        rows: &Parts<D, P, C, S, R, Width, Part>,
+        gain: impl FnOnce(&mut Device) -> VrfTensor<f32, P, C, S, m![Width % ({ Part })]>,
+    ) -> Parts<bf16, P, C, S, R, Width, Part>
     where
         Device: AsMut<TuContext<T>>,
         D: Readable,
-        X: M,
+        P: M,
         C: M,
         S: SliceReduce<Width, Part>,
     {
         const { S::NO_COPIES };
-        type Order<Rows, Width, Part> = Eights<Rows, m![Width % ({ Part })], 8>;
+        type Order<R, Width, Part> = Eights<R, m![Width % ({ Part })], 8>;
         let squares = reduce(
             device,
             Reduce::<
                 { ReduceOp::Sum },
-                RowSquares<X, C, S::Reduced, Rows>,
-                Along<Width, Order<Rows, Width, Part>, Rows, m![1 # 8], true>,
+                RowSquares<P, C, S::Reduced, R>,
+                Along<Width, Order<R, Width, Part>, R, m![1 # 8], true>,
                 T,
             >::on(
                 |x| x.fours().square(),
@@ -333,7 +334,7 @@ impl<Rows: Cells, Width: AxisName, Part: Count + 'static> VrfRows<Rows, m![Width
             ),
             rows.view(),
         );
-        let squares: RowSquares<X, C, S, Rows> = view::relabel(squares);
+        let squares: RowSquares<P, C, S, R> = view::relabel(squares);
         Self::divide::<8, T, _, _, _, _>(device, rows, &squares, gain)
     }
 }

@@ -30,8 +30,8 @@ pub trait Swiglu {
 }
 
 /// `x * sigmoid(x)`.
-impl<D: Float, S: Cells, Chips: M> Silu for &HbmTensor<D, Chips, S> {
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M> Silu for &HbmTensor<D, P, S> {
+    type Output = HbmTensor<D, P, S>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -39,7 +39,7 @@ impl<D: Float, S: Cells, Chips: M> Silu for &HbmTensor<D, Chips, S> {
         Window::<S>::map(device, input, |device, input| {
             map(
                 device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
+                Map::<Rows<f32, S, P>>::on(|x| x.stash().sigmoid().mul(Stash)),
                 input.view(),
             )
         })
@@ -48,15 +48,15 @@ impl<D: Float, S: Cells, Chips: M> Silu for &HbmTensor<D, Chips, S> {
 
 /// `x * sigmoid(x)` of every row of one launch in feature slices, in FP32, rounded to BF16 once;
 /// the result keeps their live rows.
-impl<W: AxisName, R: AxisName, Chips: M + 'static> Silu for &Live<Spread<W, R, Chips>, R> {
-    type Output = Live<Spread<W, R, Chips>, R>;
+impl<W: AxisName, R: AxisName, P: M + 'static> Silu for &Live<Spread<W, R, P>, R> {
+    type Output = Live<Spread<W, R, P>, R>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let input = self;
         let value = map(
             device,
-            Map::<Spread<W, R, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
+            Map::<Spread<W, R, P>>::on(|x| x.stash().sigmoid().mul(Stash)),
             input.value().view(),
         );
         input.with(value)
@@ -64,21 +64,21 @@ impl<W: AxisName, R: AxisName, Chips: M + 'static> Silu for &Live<Spread<W, R, C
 }
 
 /// `bf16(silu(t))` of each timestep's time embedding, FP32 inside and rounded once.
-impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep, In]> {
-    type Output = DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>;
+impl<I: AxisName, P: M> Silu for HbmTensorView<'_, f32, P, m![Timestep, I]> {
+    type Output = DmTensor<bf16, P, m![2], m![1 # 256], m![Timestep, I]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let time = self;
         let in_dm = contramap::<
-            DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]>,
+            DmTensor<f32, P, m![2], m![1 # 256], m![Timestep, I]>,
             { Transport::Tdma },
             (),
             _,
         >(device, time);
         map(
             device,
-            Map::<DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>>::on(|x| {
+            Map::<DmTensor<bf16, P, m![2], m![1 # 256], m![Timestep, I]>>::on(|x| {
                 x.stash().sigmoid().mul(Stash)
             }),
             in_dm.view(),
@@ -88,14 +88,14 @@ impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep,
 
 /// `x * sigmoid(1.702 * x)`.
 #[inline(always)]
-pub fn quick_gelu<D: Float, S: Cells, Chips: M + 'static>(
+pub fn quick_gelu<D: Float, S: Cells, P: M + 'static>(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    input: &HbmTensor<D, P, S>,
+) -> HbmTensor<D, P, S> {
     Window::<S>::map(device, input, |device, input| {
         map(
             device,
-            Map::<Rows<f32, S, Chips>>::on(|x| x.stash().mul(1.702_f32).sigmoid().mul1(Stash)),
+            Map::<Rows<f32, S, P>>::on(|x| x.stash().mul(1.702_f32).sigmoid().mul1(Stash)),
             input.view(),
         )
     })
@@ -103,23 +103,23 @@ pub fn quick_gelu<D: Float, S: Cells, Chips: M + 'static>(
 
 /// The Gaussian error linear unit.
 #[inline(always)]
-pub fn gelu<D: Float, S: Cells, Chips: M + 'static>(
+pub fn gelu<D: Float, S: Cells, P: M + 'static>(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    input: &HbmTensor<D, P, S>,
+) -> HbmTensor<D, P, S> {
     Window::<S>::map(device, input, |device, input| {
-        let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+        let source = contramap::<Registers<S, P>, { Transport::Direct(Tu::Sub) }, (), _>(
             &mut *device,
             input.view(),
         );
         let erf = map(
             &mut *device,
-            Map::<Rows<f32, S, Chips>>::on(|x| x.mul(core::f32::consts::FRAC_1_SQRT_2).erf()),
+            Map::<Rows<f32, S, P>>::on(|x| x.mul(core::f32::consts::FRAC_1_SQRT_2).erf()),
             input.view(),
         );
         zip_with(
             device,
-            ZipWith::<Rows<f32, S, Chips>>::on(|erf, x| erf.add(1_f32).mul(x).mul1(0.5_f32)),
+            ZipWith::<Rows<f32, S, P>>::on(|erf, x| erf.add(1_f32).mul(x).mul1(0.5_f32)),
             (erf.view(), &source),
         )
     })
@@ -128,10 +128,10 @@ pub fn gelu<D: Float, S: Cells, Chips: M + 'static>(
 /// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`, the tanh approximation of GELU, in FP32 over
 /// three passes.
 #[inline(always)]
-pub fn gelu_tanh<D: Float, S: Cells, Chips: M + 'static>(
+pub fn gelu_tanh<D: Float, S: Cells, P: M + 'static>(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    input: &HbmTensor<D, P, S>,
+) -> HbmTensor<D, P, S> {
     const {
         assert!(
             <Elements<S> as M>::SIZE.is_multiple_of(8)
@@ -144,28 +144,28 @@ pub fn gelu_tanh<D: Float, S: Cells, Chips: M + 'static>(
     Window::<S>::map(device, input, |device, input| {
         let input = view::flatten(input.view());
         let source = contramap::<
-            VrfTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>,
+            VrfTensor<f32, P, m![1 # 2], Slices<S>, FlatE<S>>,
             { Transport::Direct(Tu::Sub) },
             (),
             _,
         >(&mut *device, input.clone());
         let square = zip_with(
             &mut *device,
-            ZipWith::<DmTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
+            ZipWith::<DmTensor<f32, P, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
                 x.mul(source).mul1(0.044715_f32).add(1_f32)
             }),
             (input, &source),
         );
         let tanh = zip_with(
             &mut *device,
-            ZipWith::<DmTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
+            ZipWith::<DmTensor<f32, P, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
                 x.mul(source).mul1(0.797_884_6_f32).tanh()
             }),
             (square.view(), &source),
         );
         let output = zip_with(
             device,
-            ZipWith::<DmTensor<f32, Chips, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
+            ZipWith::<DmTensor<f32, P, m![1 # 2], Slices<S>, FlatE<S>>>::on(|x, source| {
                 x.add(1_f32).mul(source).mul1(0.5_f32)
             }),
             (tanh.view(), &source),
@@ -176,14 +176,14 @@ pub fn gelu_tanh<D: Float, S: Cells, Chips: M + 'static>(
 
 /// The logistic function.
 #[inline(always)]
-pub fn sigmoid<D: Float, S: Cells, Chips: M>(
+pub fn sigmoid<D: Float, S: Cells, P: M>(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    input: &HbmTensor<D, P, S>,
+) -> HbmTensor<D, P, S> {
     Window::<S>::map(device, input, |device, input| {
         map(
             device,
-            Map::<Rows<f32, S, Chips>>::on(|x| x.sigmoid()),
+            Map::<Rows<f32, S, P>>::on(|x| x.sigmoid()),
             input.view(),
         )
     })
@@ -191,14 +191,14 @@ pub fn sigmoid<D: Float, S: Cells, Chips: M>(
 
 /// The hyperbolic tangent.
 #[inline(always)]
-pub fn tanh<D: Float, S: Cells, Chips: M + 'static>(
+pub fn tanh<D: Float, S: Cells, P: M + 'static>(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    input: &HbmTensor<D, P, S>,
+) -> HbmTensor<D, P, S> {
     Window::<S>::map(device, input, |device, input| {
         map(
             device,
-            Map::<Rows<f32, S, Chips>>::on(|x| x.tanh()),
+            Map::<Rows<f32, S, P>>::on(|x| x.tanh()),
             input.view(),
         )
     })
@@ -218,28 +218,28 @@ pub fn swiglu<A: Swiglu>(device: &mut Device, args: A) -> A::Output {
 
 /// `ln(1 + exp(x))`, and `x` itself above the threshold, as torch computes it.
 #[inline(always)]
-pub fn softplus<D: Float, S: Cells, Chips: M>(
+pub fn softplus<D: Float, S: Cells, P: M>(
     device: &mut Device,
-    input: &HbmTensor<D, Chips, S>,
-) -> HbmTensor<D, Chips, S> {
+    input: &HbmTensor<D, P, S>,
+) -> HbmTensor<D, P, S> {
     Window::<S>::map(device, input, |device, input| {
-        let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+        let source = contramap::<Registers<S, P>, { Transport::Direct(Tu::Sub) }, (), _>(
             &mut *device,
             input.view(),
         );
         let held = map(
             &mut *device,
-            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| x.min(THRESHOLD)),
+            Map::<Rows<f32, S, P>, Own<Elements<S>>>::on(|x| x.min(THRESHOLD)),
             input.view(),
         );
         let grown = map(
             &mut *device,
-            Map::<Rows<f32, S, Chips>>::on(|x| x.exp().add(1_f32)),
+            Map::<Rows<f32, S, P>>::on(|x| x.exp().add(1_f32)),
             held.view(),
         );
         map(
             device,
-            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| x.fp(|x| x.ln()).max(&source)),
+            Map::<Rows<f32, S, P>, Own<Elements<S>>>::on(|x| x.fp(|x| x.ln()).max(&source)),
             grown.view(),
         )
     })

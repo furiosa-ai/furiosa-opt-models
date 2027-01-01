@@ -696,7 +696,13 @@ mod tests {
             (
                 "dense convolution",
                 digest::<
-                    audio_vae::Unit<audio_vae::C8, audio_vae::K3, 1, audio_vae::TwiceSamples, Chip>,
+                    audio_vae::Unit<
+                        audio_vae::Channels<8>,
+                        audio_vae::Taps<3>,
+                        1,
+                        audio_vae::TwiceSamples,
+                        Chip,
+                    >,
                 >(
                     plain(),
                     &[
@@ -726,13 +732,19 @@ mod tests {
             (
                 "transposed convolution",
                 digest::<
-                    audio_vae::Upsample<audio_vae::C16, audio_vae::C8, 2, audio_vae::Samples, Chip>,
+                    audio_vae::Upsample<
+                        audio_vae::Channels<16>,
+                        audio_vae::Channels<8>,
+                        2,
+                        audio_vae::Samples,
+                        Chip,
+                    >,
                 >(plain(), normed),
                 0x3b38_41a9_3141_30db,
             ),
             (
                 "waveform",
-                digest::<audio_vae::Waveform<audio_vae::C8>>(
+                digest::<audio_vae::Waveform<audio_vae::Channels<8>>>(
                     plain(),
                     &[
                         ("weight_g", &[1, 1, 1], FP32, Scales),

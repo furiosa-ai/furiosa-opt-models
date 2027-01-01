@@ -24,15 +24,15 @@ pub struct Projection<Query, Key = Query, Value = Key> {
     pub v_proj: Value,
 }
 
-impl<X, Q, K, V, Query, Key, Value> Module<&X> for Projection<Query, Key, Value>
+impl<I, Q, K, V, Query, Key, Value> Module<&I> for Projection<Query, Key, Value>
 where
-    Query: for<'x> Module<&'x X, Output = Q>,
-    Key: for<'x> Module<&'x X, Output = K>,
-    Value: for<'x> Module<&'x X, Output = V>,
+    Query: for<'x> Module<&'x I, Output = Q>,
+    Key: for<'x> Module<&'x I, Output = K>,
+    Value: for<'x> Module<&'x I, Output = V>,
 {
     type Output = (Q, K, V);
 
-    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &I) -> Self::Output {
         let query = self.q_proj.forward(&mut *device, input);
         let key = self.k_proj.forward(&mut *device, input);
         let value = self.v_proj.forward(device, input);
@@ -71,19 +71,19 @@ impl<Qkv, Attend, Project, const OUTPUT: &'static str, Position, Cache, QueryNor
     Attention<Qkv, Attend, Project, OUTPUT, Position, Cache, QueryNorm, KeyNorm>
 {
     /// Write one decoded token's keys and values into a paged cache slot.
-    fn write_slot<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>(
+    fn write_slot<Heads: AxisName, Head: AxisName, D: MaterializableScalar, P: M>(
         device: &mut Device,
-        layer: &mut Blocks<Heads, Head, Block, D, Chips>,
-        slot: &HbmTensor<i32, Chips, m![1]>,
+        layer: &mut Blocks<Heads, Head, Block, D, P>,
+        slot: &HbmTensor<i32, P, m![1]>,
         (key, value): (
-            &HbmTensor<D, Chips, m![Heads, Head]>,
-            &HbmTensor<D, Chips, m![Heads, Head]>,
+            &HbmTensor<D, P, m![Heads, Head]>,
+            &HbmTensor<D, P, m![Heads, Head]>,
         ),
     ) {
         type Slices<Heads> = m![Heads, 1 # (256 / Heads)];
-        let mut token: DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![1, KeyValue, Head]> = dm();
+        let mut token: DmTensor<D, P, m![1 # 2], Slices<Heads>, m![1, KeyValue, Head]> = dm();
         let key = contramap::<
-            DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![Head]>,
+            DmTensor<D, P, m![1 # 2], Slices<Heads>, m![Head]>,
             { Transport::Tdma },
             (),
             _,
@@ -99,7 +99,7 @@ impl<Qkv, Attend, Project, const OUTPUT: &'static str, Position, Cache, QueryNor
             ),
         );
         let value = contramap::<
-            DmTensor<D, Chips, m![1 # 2], Slices<Heads>, m![Head]>,
+            DmTensor<D, P, m![1 # 2], Slices<Heads>, m![Head]>,
             { Transport::Tdma },
             (),
             _,
@@ -120,34 +120,29 @@ impl<Qkv, Attend, Project, const OUTPUT: &'static str, Position, Cache, QueryNor
     /// Scatter key and value rows to caller-supplied physical byte offsets.
     fn scatter_rows<
         Width: AxisName,
-        Rows: AxisName,
+        R: AxisName,
         D: MaterializableScalar,
-        O: Borrow<Offsets<Rows, Chips>>,
-        L: Borrow<Length<Chips>>,
-        Chips: M + 'static,
+        Offset: Borrow<Offsets<R, P>>,
+        L: Borrow<Length<P>>,
+        P: M + 'static,
     >(
         _: &mut Device,
-        _: &mut table::KeyValue<RowStorage<Width, D, Chips>>,
-        _: &(O, L),
+        _: &mut table::KeyValue<RowStorage<Width, D, P>>,
+        _: &(Offset, L),
         _: (
-            &HbmTensor<D, Chips, m![Rows, Width]>,
-            &HbmTensor<D, Chips, m![Rows, Width]>,
+            &HbmTensor<D, P, m![R, Width]>,
+            &HbmTensor<D, P, m![R, Width]>,
         ),
     ) {
         todo!("NPU scatter of only the first count rows to distinct physical byte offsets")
     }
 
     /// Gather key and value rows from caller-owned storage at independent byte offsets.
-    fn gather_rows<
-        Width: AxisName,
-        Count: AxisName,
-        D: MaterializableScalar,
-        Chips: M + 'static,
-    >(
+    fn gather_rows<Width: AxisName, Count: AxisName, D: MaterializableScalar, P: M + 'static>(
         device: &mut Device,
-        cache: &table::KeyValue<RowStorage<Width, D, Chips>>,
-        offsets: &Offsets<Count, Chips>,
-    ) -> table::KeyValue<HbmTensor<D, Chips, m![Count, Width]>> {
+        cache: &table::KeyValue<RowStorage<Width, D, P>>,
+        offsets: &Offsets<Count, P>,
+    ) -> table::KeyValue<HbmTensor<D, P, m![Count, Width]>> {
         (
             embedding(&mut *device, (&cache.0, &offsets.0)),
             embedding(device, (&cache.1, &offsets.1)),
@@ -156,16 +151,16 @@ impl<Qkv, Attend, Project, const OUTPUT: &'static str, Position, Cache, QueryNor
 }
 
 /// Uncached self-attention with no context.
-impl<X, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str> Module<&X>
+impl<I, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str> Module<&I>
     for Attention<Qkv, Attend, Project, OUTPUT>
 where
-    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    Qkv: for<'x> Module<&'x I, Output = (Q, K, V)>,
     Attend: for<'b> Module<(&'b Q, &'b K, &'b V), Output = Y>,
     Project: for<'x> Module<&'x Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(&self, device: &mut Device, input: &X) -> Z {
+    fn forward(&self, device: &mut Device, input: &I) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
         let hidden = self.attend.forward(&mut *device, (&query, &keys, &values));
         self.o_proj.forward(device, &hidden)
@@ -173,16 +168,33 @@ where
 }
 
 /// Uncached self-attention with context `(positions, (), read)` and no Q/K norms or rotary.
-impl<'e, X, P: Copy, R: Copy, Q, K, V, Y, Z, Qkv, Attend, Project, const OUTPUT: &'static str>
-    Module<(&X, &'e (P, (), R))> for Attention<Qkv, Attend, Project, OUTPUT>
+impl<
+    'e,
+    I,
+    Ids: Copy,
+    ReadOperand: Copy,
+    Q,
+    K,
+    V,
+    Y,
+    Z,
+    Qkv,
+    Attend,
+    Project,
+    const OUTPUT: &'static str,
+> Module<(&I, &'e (Ids, (), ReadOperand))> for Attention<Qkv, Attend, Project, OUTPUT>
 where
-    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
-    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, R), Output = Y>,
+    Qkv: for<'x> Module<&'x I, Output = (Q, K, V)>,
+    Attend: for<'b> Module<(&'b Q, &'b K, &'b V, ReadOperand), Output = Y>,
     Project: for<'x> Module<&'x Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(&self, device: &mut Device, (input, (_, (), read)): (&X, &'e (P, (), R))) -> Z {
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (_, (), read)): (&I, &'e (Ids, (), ReadOperand)),
+    ) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
         let hidden = self
             .attend
@@ -194,9 +206,9 @@ where
 /// Uncached self-attention with context `(positions, (), read)` and Q/K RMS norms.
 impl<
     'e,
-    X,
-    P: Copy,
-    R: Copy,
+    I,
+    Ids: Copy,
+    ReadOperand: Copy,
     Q,
     K,
     V,
@@ -209,12 +221,12 @@ impl<
     Project,
     NormW: AxisName,
     NormE,
-    NormC: M,
-    NormP,
+    NormP: M,
+    NormG,
     const NORM_EPS: usize,
     NormRot,
     const OUTPUT: &'static str,
-> Module<(&X, &'e (P, (), R))>
+> Module<(&I, &'e (Ids, (), ReadOperand))>
     for Attention<
         Qkv,
         Attend,
@@ -222,19 +234,23 @@ impl<
         OUTPUT,
         (),
         (),
-        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
-        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
+        RmsNorm<NormW, NormE, NormP, NormG, NORM_EPS, NormRot>,
+        RmsNorm<NormW, NormE, NormP, NormG, NORM_EPS, NormRot>,
     >
 where
-    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
-    RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>:
+    Qkv: for<'x> Module<&'x I, Output = (Q, K, V)>,
+    RmsNorm<NormW, NormE, NormP, NormG, NORM_EPS, NormRot>:
         for<'x> Module<&'x Q, Output = NQ> + for<'x> Module<&'x K, Output = NK>,
-    Attend: for<'b> Module<(&'b NQ, &'b NK, &'b V, R), Output = Y>,
+    Attend: for<'b> Module<(&'b NQ, &'b NK, &'b V, ReadOperand), Output = Y>,
     Project: for<'x> Module<&'x Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(&self, device: &mut Device, (input, (_, (), read)): (&X, &'e (P, (), R))) -> Z {
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (_, (), read)): (&I, &'e (Ids, (), ReadOperand)),
+    ) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
         let query = self.q_norm.forward(&mut *device, &query);
         let keys = self.k_norm.forward(&mut *device, &keys);
@@ -248,9 +264,9 @@ where
 /// Uncached self-attention with context `(positions, (), read)` and rotary positions.
 impl<
     'e,
-    X,
-    P: Copy,
-    R: Copy,
+    I,
+    Ids: Copy,
+    ReadOperand: Copy,
     Q,
     K,
     V,
@@ -263,11 +279,11 @@ impl<
     Attend,
     Project,
     const OUTPUT: &'static str,
-> Module<(&X, &'e (P, (), R))> for Attention<Qkv, Attend, Project, OUTPUT, Position>
+> Module<(&I, &'e (Ids, (), ReadOperand))> for Attention<Qkv, Attend, Project, OUTPUT, Position>
 where
-    Qkv: for<'x> Module<&'x X, Output = (Q, K, V)>,
-    Position: Module<((Q, K), P), Output = (RQ, RK)>,
-    Attend: for<'b> Module<(&'b RQ, &'b RK, &'b V, R), Output = Y>,
+    Qkv: for<'x> Module<&'x I, Output = (Q, K, V)>,
+    Position: Module<((Q, K), Ids), Output = (RQ, RK)>,
+    Attend: for<'b> Module<(&'b RQ, &'b RK, &'b V, ReadOperand), Output = Y>,
     Project: for<'x> Module<&'x Y, Output = Z>,
 {
     type Output = Z;
@@ -275,7 +291,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, (positions, (), read)): (&X, &'e (P, (), R)),
+        (input, (positions, (), read)): (&I, &'e (Ids, (), ReadOperand)),
     ) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
         let (query, keys) = self
@@ -294,9 +310,9 @@ impl<
     'e,
     's,
     'b,
-    X,
-    P,
-    R,
+    I,
+    Ids,
+    ReadOperand,
     Q,
     K,
     RQ,
@@ -305,21 +321,28 @@ impl<
     Heads: AxisName,
     Head: AxisName,
     D: MaterializableScalar,
-    Chips: M,
+    P: M,
     Qkv,
     Position,
     Attend,
     Project,
 >
     Module<(
-        &'x X,
-        &'e (P, HbmTensor<i32, Chips, m![1]>, R),
-        &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+        &'x I,
+        &'e (Ids, HbmTensor<i32, P, m![1]>, ReadOperand),
+        &'s mut &'b mut Blocks<Heads, Head, Block, D, P>,
     )> for Attention<Qkv, Attend, Project, "o_proj", Position>
 where
-    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Heads, Head]>)>,
-    Position: Module<((Q, K), &'e P), Output = (RQ, HbmTensor<D, Chips, m![Heads, Head]>)>,
-    Attend: for<'a> Module<(&'a RQ, &'a Blocks<Heads, Head, Block, D, Chips>, &'e R), Output = Y>,
+    Qkv: Module<&'x I, Output = (Q, K, HbmTensor<D, P, m![Heads, Head]>)>,
+    Position: Module<((Q, K), &'e Ids), Output = (RQ, HbmTensor<D, P, m![Heads, Head]>)>,
+    Attend: for<'a> Module<
+            (
+                &'a RQ,
+                &'a Blocks<Heads, Head, Block, D, P>,
+                &'e ReadOperand,
+            ),
+            Output = Y,
+        >,
     Project: for<'a> Module<&'a Y, Output = Z>,
 {
     type Output = Z;
@@ -328,9 +351,9 @@ where
         &self,
         device: &mut Device,
         (input, (positions, slot, read), cache): (
-            &'x X,
-            &'e (P, HbmTensor<i32, Chips, m![1]>, R),
-            &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+            &'x I,
+            &'e (Ids, HbmTensor<i32, P, m![1]>, ReadOperand),
+            &'s mut &'b mut Blocks<Heads, Head, Block, D, P>,
         ),
     ) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
@@ -350,9 +373,9 @@ impl<
     'e,
     's,
     'b,
-    X,
-    P,
-    R,
+    I,
+    Ids,
+    ReadOperand,
     Q,
     K,
     NQ,
@@ -363,22 +386,22 @@ impl<
     Heads: AxisName,
     Head: AxisName,
     D: MaterializableScalar,
-    Chips: M,
+    P: M,
     Qkv,
     Position,
     Attend,
     Project,
     NormW: AxisName,
     NormE,
-    NormC: M,
-    NormP,
+    NormP: M,
+    NormG,
     const NORM_EPS: usize,
     NormRot,
 >
     Module<(
-        &'x X,
-        &'e (P, HbmTensor<i32, Chips, m![1]>, R),
-        &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+        &'x I,
+        &'e (Ids, HbmTensor<i32, P, m![1]>, ReadOperand),
+        &'s mut &'b mut Blocks<Heads, Head, Block, D, P>,
     )>
     for Attention<
         Qkv,
@@ -387,15 +410,22 @@ impl<
         "o_proj",
         Position,
         (),
-        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
-        RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>,
+        RmsNorm<NormW, NormE, NormP, NormG, NORM_EPS, NormRot>,
+        RmsNorm<NormW, NormE, NormP, NormG, NORM_EPS, NormRot>,
     >
 where
-    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Heads, Head]>)>,
-    RmsNorm<NormW, NormE, NormC, NormP, NORM_EPS, NormRot>:
+    Qkv: Module<&'x I, Output = (Q, K, HbmTensor<D, P, m![Heads, Head]>)>,
+    RmsNorm<NormW, NormE, NormP, NormG, NORM_EPS, NormRot>:
         for<'a> Module<&'a Q, Output = NQ> + for<'a> Module<&'a K, Output = NK>,
-    Position: Module<((NQ, NK), &'e P), Output = (RQ, HbmTensor<D, Chips, m![Heads, Head]>)>,
-    Attend: for<'a> Module<(&'a RQ, &'a Blocks<Heads, Head, Block, D, Chips>, &'e R), Output = Y>,
+    Position: Module<((NQ, NK), &'e Ids), Output = (RQ, HbmTensor<D, P, m![Heads, Head]>)>,
+    Attend: for<'a> Module<
+            (
+                &'a RQ,
+                &'a Blocks<Heads, Head, Block, D, P>,
+                &'e ReadOperand,
+            ),
+            Output = Y,
+        >,
     Project: for<'a> Module<&'a Y, Output = Z>,
 {
     type Output = Z;
@@ -404,9 +434,9 @@ where
         &self,
         device: &mut Device,
         (input, (positions, slot, read), cache): (
-            &'x X,
-            &'e (P, HbmTensor<i32, Chips, m![1]>, R),
-            &'s mut &'b mut Blocks<Heads, Head, Block, D, Chips>,
+            &'x I,
+            &'e (Ids, HbmTensor<i32, P, m![1]>, ReadOperand),
+            &'s mut &'b mut Blocks<Heads, Head, Block, D, P>,
         ),
     ) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, input);
@@ -422,13 +452,13 @@ where
 }
 
 /// Cached self-attention with a custom cache writer module (such as compressed latent storage).
-impl<'x, 'e, 's, 'b, X, P, W, R, C, Q, K, V, Y, Z, Qkv, Write, Attend, Project>
-    Module<(&'x X, &'e (P, W, R), &'s mut &'b mut C)>
+impl<'x, 'e, 's, 'b, I, Ids, W, ReadOperand, C, Q, K, V, Y, Z, Qkv, Write, Attend, Project>
+    Module<(&'x I, &'e (Ids, W, ReadOperand), &'s mut &'b mut C)>
     for Attention<Qkv, Attend, Project, "o_proj", (), Write>
 where
-    Qkv: Module<(&'x X, &'e P), Output = (Q, K, V)>,
+    Qkv: Module<(&'x I, &'e Ids), Output = (Q, K, V)>,
     Write: for<'w, 'k> Module<(&'w mut C, &'e W, (&'k K, &'k V)), Output = ()>,
-    Attend: for<'a> Module<(&'a Q, &'a C, &'e R), Output = Y>,
+    Attend: for<'a> Module<(&'a Q, &'a C, &'e ReadOperand), Output = Y>,
     Project: for<'a> Module<&'a Y, Output = Z>,
 {
     type Output = Z;
@@ -436,7 +466,11 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, (positions, write, read), cache): (&'x X, &'e (P, W, R), &'s mut &'b mut C),
+        (input, (positions, write, read), cache): (
+            &'x I,
+            &'e (Ids, W, ReadOperand),
+            &'s mut &'b mut C,
+        ),
     ) -> Z {
         let (query, keys, values) = self.qkv.forward(&mut *device, (input, positions));
         self.cache
@@ -453,8 +487,8 @@ impl<
     's,
     'b,
     'c,
-    X,
-    P,
+    I,
+    Ids,
     Q,
     K,
     RQ,
@@ -462,34 +496,34 @@ impl<
     Y,
     Z,
     Width: AxisName,
-    Rows: AxisName,
+    R: AxisName,
     D: MaterializableScalar,
-    O: Borrow<Offsets<Rows, Chips>>,
-    L: Borrow<Length<Chips>>,
+    Offset: Borrow<Offsets<R, P>>,
+    L: Borrow<Length<P>>,
     ReadOperand,
-    Chips: M + 'static,
+    P: M + 'static,
     Qkv,
     Position,
     Attend,
     Project,
 >
     Module<(
-        &'x X,
-        (&'e P, ()),
+        &'x I,
+        (&'e Ids, ()),
         &'s mut (
-            &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
-            &'c (O, L),
+            &'b mut table::KeyValue<RowStorage<Width, D, P>>,
+            &'c (Offset, L),
             &'c ReadOperand,
         ),
     )> for Attention<Qkv, Attend, Project, "o_proj", Position>
 where
-    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Rows, Width]>)>,
-    Position: Module<((Q, K), &'e P), Output = (RQ, RK)>,
-    RK: Borrow<HbmTensor<D, Chips, m![Rows, Width]>>,
+    Qkv: Module<&'x I, Output = (Q, K, HbmTensor<D, P, m![R, Width]>)>,
+    Position: Module<((Q, K), &'e Ids), Output = (RQ, RK)>,
+    RK: Borrow<HbmTensor<D, P, m![R, Width]>>,
     Attend: for<'a> Module<
             (
                 &'a RQ,
-                &'a table::KeyValue<RowStorage<Width, D, Chips>>,
+                &'a table::KeyValue<RowStorage<Width, D, P>>,
                 &'c ReadOperand,
             ),
             Output = Y,
@@ -502,11 +536,11 @@ where
         &self,
         device: &mut Device,
         (input, (positions, ()), (cache, write, read)): (
-            &'x X,
-            (&'e P, ()),
+            &'x I,
+            (&'e Ids, ()),
             &'s mut (
-                &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
-                &'c (O, L),
+                &'b mut table::KeyValue<RowStorage<Width, D, P>>,
+                &'c (Offset, L),
                 &'c ReadOperand,
             ),
         ),
@@ -529,46 +563,46 @@ impl<
     's,
     'b,
     'c,
-    X,
-    P,
+    I,
+    Ids,
     Mask,
     Q,
     Y,
     Z,
     Width: AxisName,
-    Rows: AxisName,
+    R: AxisName,
     Count: AxisName,
     D: MaterializableScalar,
-    O: Borrow<Offsets<Rows, Chips>>,
-    L: Borrow<Length<Chips>>,
-    Chips: M + 'static,
+    Offset: Borrow<Offsets<R, P>>,
+    L: Borrow<Length<P>>,
+    P: M + 'static,
     Qkv,
     Attend,
     Project,
 >
     Module<(
-        &'x X,
-        (&'e P, &'e Mask),
+        &'x I,
+        (&'e Ids, &'e Mask),
         &'s mut (
-            &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
-            &'c (O, L),
-            &'c Offsets<Count, Chips>,
+            &'b mut table::KeyValue<RowStorage<Width, D, P>>,
+            &'c (Offset, L),
+            &'c Offsets<Count, P>,
         ),
     )> for Attention<Qkv, Attend, Project>
 where
     Qkv: Module<
-            &'x X,
+            &'x I,
             Output = (
                 Q,
-                HbmTensor<D, Chips, m![Rows, Width]>,
-                HbmTensor<D, Chips, m![Rows, Width]>,
+                HbmTensor<D, P, m![R, Width]>,
+                HbmTensor<D, P, m![R, Width]>,
             ),
         >,
     Attend: for<'a> Module<
             (
                 &'a Q,
-                &'a HbmTensor<D, Chips, m![Count, Width]>,
-                &'a HbmTensor<D, Chips, m![Count, Width]>,
+                &'a HbmTensor<D, P, m![Count, Width]>,
+                &'a HbmTensor<D, P, m![Count, Width]>,
                 &'e Mask,
             ),
             Output = Y,
@@ -581,12 +615,12 @@ where
         &self,
         device: &mut Device,
         (input, (_, mask), (cache, write, read)): (
-            &'x X,
-            (&'e P, &'e Mask),
+            &'x I,
+            (&'e Ids, &'e Mask),
             &'s mut (
-                &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
-                &'c (O, L),
-                &'c Offsets<Count, Chips>,
+                &'b mut table::KeyValue<RowStorage<Width, D, P>>,
+                &'c (Offset, L),
+                &'c Offsets<Count, P>,
             ),
         ),
     ) -> Z {
@@ -607,8 +641,8 @@ impl<
     's,
     'b,
     'c,
-    X,
-    P,
+    I,
+    Ids,
     Mask,
     Q,
     K,
@@ -616,34 +650,34 @@ impl<
     Y,
     Z,
     Width: AxisName,
-    Rows: AxisName,
+    R: AxisName,
     Count: AxisName,
     D: MaterializableScalar,
-    O: Borrow<Offsets<Rows, Chips>>,
-    L: Borrow<Length<Chips>>,
-    Chips: M + 'static,
+    Offset: Borrow<Offsets<R, P>>,
+    L: Borrow<Length<P>>,
+    P: M + 'static,
     Qkv,
     Position,
     Attend,
     Project,
 >
     Module<(
-        &'x X,
-        (&'e P, &'e Mask),
+        &'x I,
+        (&'e Ids, &'e Mask),
         &'s mut (
-            &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
-            &'c (O, L),
-            &'c Offsets<Count, Chips>,
+            &'b mut table::KeyValue<RowStorage<Width, D, P>>,
+            &'c (Offset, L),
+            &'c Offsets<Count, P>,
         ),
     )> for Attention<Qkv, Attend, Project, "o_proj", Position>
 where
-    Qkv: Module<&'x X, Output = (Q, K, HbmTensor<D, Chips, m![Rows, Width]>)>,
-    Position: Module<((Q, K), &'e P), Output = (RQ, HbmTensor<D, Chips, m![Rows, Width]>)>,
+    Qkv: Module<&'x I, Output = (Q, K, HbmTensor<D, P, m![R, Width]>)>,
+    Position: Module<((Q, K), &'e Ids), Output = (RQ, HbmTensor<D, P, m![R, Width]>)>,
     Attend: for<'a> Module<
             (
                 &'a RQ,
-                &'a HbmTensor<D, Chips, m![Count, Width]>,
-                &'a HbmTensor<D, Chips, m![Count, Width]>,
+                &'a HbmTensor<D, P, m![Count, Width]>,
+                &'a HbmTensor<D, P, m![Count, Width]>,
                 &'e Mask,
             ),
             Output = Y,
@@ -656,12 +690,12 @@ where
         &self,
         device: &mut Device,
         (input, (positions, mask), (cache, write, read)): (
-            &'x X,
-            (&'e P, &'e Mask),
+            &'x I,
+            (&'e Ids, &'e Mask),
             &'s mut (
-                &'b mut table::KeyValue<RowStorage<Width, D, Chips>>,
-                &'c (O, L),
-                &'c Offsets<Count, Chips>,
+                &'b mut table::KeyValue<RowStorage<Width, D, P>>,
+                &'c (Offset, L),
+                &'c Offsets<Count, P>,
             ),
         ),
     ) -> Z {
@@ -685,40 +719,35 @@ impl<
     'e,
     's,
     'b,
-    X,
+    I,
     Source,
     ReadOperand: Copy,
     Q,
     Y,
     Z,
     Width: AxisName,
-    Rows: AxisName,
+    R: AxisName,
     D: MaterializableScalar,
-    Chips: M + 'static,
+    P: M + 'static,
     Qkv,
     KvProj,
     Attend,
     Project,
 >
     Module<(
-        &'x X,
+        &'x I,
         (ReadOperand, &'e Source),
-        &'s mut &'b mut Access<Width, Rows, D, Chips>,
+        &'s mut &'b mut Access<Width, R, D, P>,
     )> for Attention<Qkv, Attend, Project, "o_proj", (), KvProj>
 where
-    Qkv: Module<&'x X, Output = Q>,
-    KvProj: Module<
-            &'e Source,
-            Output = (
-                HbmTensor<D, Chips, m![Rows, Width]>,
-                HbmTensor<D, Chips, m![Rows, Width]>,
-            ),
-        >,
+    Qkv: Module<&'x I, Output = Q>,
+    KvProj:
+        Module<&'e Source, Output = (HbmTensor<D, P, m![R, Width]>, HbmTensor<D, P, m![R, Width]>)>,
     Attend: for<'a> Module<
             (
                 &'a Q,
-                &'a HbmTensor<D, Chips, m![Rows, Width]>,
-                &'a HbmTensor<D, Chips, m![Rows, Width]>,
+                &'a HbmTensor<D, P, m![R, Width]>,
+                &'a HbmTensor<D, P, m![R, Width]>,
                 ReadOperand,
             ),
             Output = Y,
@@ -731,9 +760,9 @@ where
         &self,
         device: &mut Device,
         (input, (context, source), memory): (
-            &'x X,
+            &'x I,
             (ReadOperand, &'e Source),
-            &'s mut &'b mut Access<Width, Rows, D, Chips>,
+            &'s mut &'b mut Access<Width, R, D, P>,
         ),
     ) -> Z {
         let query = self.qkv.forward(&mut *device, input);
@@ -752,32 +781,32 @@ impl<
     'x,
     's,
     'b,
-    X,
+    I,
     ReadOperand: Copy,
     Q,
     Y,
     Z,
     Width: AxisName,
-    Rows: AxisName,
+    R: AxisName,
     D: MaterializableScalar,
-    Chips: M + 'static,
+    P: M + 'static,
     Qkv,
     KvProj,
     Attend,
     Project,
 >
     Module<(
-        &'x X,
+        &'x I,
         (ReadOperand, ()),
-        &'s mut &'b mut Access<Width, Rows, D, Chips>,
+        &'s mut &'b mut Access<Width, R, D, P>,
     )> for Attention<Qkv, Attend, Project, "o_proj", (), KvProj>
 where
-    Qkv: Module<&'x X, Output = Q>,
+    Qkv: Module<&'x I, Output = Q>,
     Attend: for<'a> Module<
             (
                 &'a Q,
-                &'a HbmTensor<D, Chips, m![Rows, Width]>,
-                &'a HbmTensor<D, Chips, m![Rows, Width]>,
+                &'a HbmTensor<D, P, m![R, Width]>,
+                &'a HbmTensor<D, P, m![R, Width]>,
                 ReadOperand,
             ),
             Output = Y,
@@ -790,9 +819,9 @@ where
         &self,
         device: &mut Device,
         (input, (context, ()), memory): (
-            &'x X,
+            &'x I,
             (ReadOperand, ()),
-            &'s mut &'b mut Access<Width, Rows, D, Chips>,
+            &'s mut &'b mut Access<Width, R, D, P>,
         ),
     ) -> Z {
         let query = self.qkv.forward(&mut *device, input);
@@ -805,11 +834,11 @@ where
 }
 
 /// Cross-attention over already-stored K/V memory, with a caller-supplied read descriptor.
-impl<'x, 'e, 's, 'c, X, R, D, K, V, Q, Y, Z, Qkv, KvProj, Attend, Project>
-    Module<(&'x X, &'e R, &'s mut (D, &'c (K, V)))>
+impl<'x, 'e, 's, 'c, I, ReadOperand, D, K, V, Q, Y, Z, Qkv, KvProj, Attend, Project>
+    Module<(&'x I, &'e ReadOperand, &'s mut (D, &'c (K, V)))>
     for Attention<Qkv, Attend, Project, "o_proj", (), KvProj>
 where
-    Qkv: Module<&'x X, Output = Q>,
+    Qkv: Module<&'x I, Output = Q>,
     Attend: for<'a> Module<(&'a Q, &'c K, &'c V, &'s D), Output = Y>,
     Project: for<'a> Module<&'a Y, Output = Z>,
 {
@@ -818,7 +847,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, _, (read, (keys, values))): (&'x X, &'e R, &'s mut (D, &'c (K, V))),
+        (input, _, (read, (keys, values))): (&'x I, &'e ReadOperand, &'s mut (D, &'c (K, V))),
     ) -> Z {
         let query = self.qkv.forward(&mut *device, input);
         let hidden = self

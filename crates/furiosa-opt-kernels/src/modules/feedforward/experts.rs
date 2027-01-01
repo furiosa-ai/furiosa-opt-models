@@ -8,22 +8,22 @@ use crate::tensor::{Chip, prelude::*, view};
 /// `output[r][k] = weights[indices[r][k] - first] @ input[r]`, or `@ input[r][k]`; -0 for an
 /// index outside `first..first + COUNT`.
 #[derive(DeviceSend)]
-pub struct Experts<In: AxisName, Out: AxisName, const COUNT: usize, C: M = Chip> {
+pub struct Experts<I: AxisName, O: AxisName, const COUNT: usize, P: M = Chip> {
     /// Expert matrices in [Out, In] order.
-    pub weights: [HbmTensor<bf16, C, m![Out, In]>; COUNT],
+    pub weights: [HbmTensor<bf16, P, m![O, I]>; COUNT],
     /// The router's index of the first expert, in the first lane of eight.
-    pub first: HbmTensor<i32, C, m![1 # 8]>,
+    pub first: HbmTensor<i32, P, m![1 # 8]>,
 }
 
-impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
-    Module<(&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+impl<I: AxisName, O: AxisName, R: AxisName, K: AxisName, const N: usize, P: M>
+    Module<(&HbmTensor<bf16, P, m![R, I]>, &Indices<R, K, P>)> for Experts<I, O, N, P>
 {
-    type Output = Rows<R, K, Out, C>;
+    type Output = Rows<R, K, O, P>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, indices): (&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>),
+        (input, indices): (&HbmTensor<bf16, P, m![R, I]>, &Indices<R, K, P>),
     ) -> Self::Output {
         linear(
             device,
@@ -40,15 +40,15 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
     }
 }
 
-impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
-    Module<(&Rows<R, K, I, C>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+impl<I: AxisName, O: AxisName, R: AxisName, K: AxisName, const N: usize, P: M>
+    Module<(&Rows<R, K, I, P>, &Indices<R, K, P>)> for Experts<I, O, N, P>
 {
-    type Output = Rows<R, K, Out, C>;
+    type Output = Rows<R, K, O, P>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, indices): (&Rows<R, K, I, C>, &Indices<R, K, C>),
+        (input, indices): (&Rows<R, K, I, P>, &Indices<R, K, P>),
     ) -> Self::Output {
         linear(
             device,

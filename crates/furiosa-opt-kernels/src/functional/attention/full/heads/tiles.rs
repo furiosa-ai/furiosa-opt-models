@@ -92,26 +92,26 @@ pub(crate) type Columns<Width, Head> = m![
     { T<Width, Head> } % ({ D<Width, Head> })
 ];
 /// A tile, its rows' heads in a slice in order `Q`.
-pub(crate) type Tile<E, Width, Head, Chips, Q> =
-    DmTensor<E, Chips, Half<Width, Head>, Slices<Width, Head>, m![{ Q }, Head]>;
-type Statistic<Width, Head, Chips, Q> =
-    DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![{ Q }, 1 # 8]>;
-type RowOperand<Width, Head, Chips, Q> =
-    VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![{ Q }, 1 # 8]>;
+pub(crate) type Tile<E, Width, Head, P, Q> =
+    DmTensor<E, P, Half<Width, Head>, Slices<Width, Head>, m![{ Q }, Head]>;
+type Statistic<Width, Head, P, Q> =
+    DmTensor<f32, P, Half<Width, Head>, Slices<Width, Head>, m![{ Q }, 1 # 8]>;
+type RowOperand<Width, Head, P, Q> =
+    VrfTensor<f32, P, Half<Width, Head>, Slices<Width, Head>, m![{ Q }, 1 # 8]>;
 
 /// A tile of row-major rows.
-type Staged<Width, Head, Chips> = Tile<bf16, Width, Head, Chips, Rows<Width, Head>>;
+type Staged<Width, Head, P> = Tile<bf16, Width, Head, P, Rows<Width, Head>>;
 
 /// Head rows in HBM: row-major, every row its heads in order, or head-major, every head its rows in
 /// order.
 impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
     /// Tile `at` of `rows`, written into `tile`.
     #[inline(always)]
-    pub(crate) fn stage<Count: AxisName, Chips: M>(
+    pub(crate) fn stage<Count: AxisName, P: M>(
         device: &mut Device,
-        rows: &HbmTensor<bf16, Chips, m![Count, Width]>,
+        rows: &HbmTensor<bf16, P, m![Count, Width]>,
         at: usize,
-        tile: &mut Staged<Width, Head, Chips>,
+        tile: &mut Staged<Width, Head, P>,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -122,7 +122,7 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
                     m![ { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }), { T<Width, Head> }, { H<Width, Head> }, Head ],
                     _,
                 >(
-                    view::relabel::<HbmTensorView<_, Chips, Banded<Count, Width, Head>>, _>(
+                    view::relabel::<HbmTensorView<_, P, Banded<Count, Width, Head>>, _>(
                         rows.view(),
                     ),
                     at,
@@ -134,10 +134,10 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 
     /// `tile` stored as tile `at` of `rows`.
     #[inline(always)]
-    pub(crate) fn store<Count: AxisName, Chips: M>(
+    pub(crate) fn store<Count: AxisName, P: M>(
         device: &mut Device,
-        tile: &Staged<Width, Head, Chips>,
-        rows: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
+        tile: &Staged<Width, Head, P>,
+        rows: &mut HbmTensor<bf16, P, m![Count, Width]>,
         at: usize,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(
@@ -150,7 +150,7 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
                     m![ { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }), { T<Width, Head> }, { H<Width, Head> }, Head ],
                     _,
                 >(
-                    view::relabel::<HbmTensorViewMut<_, Chips, Banded<Count, Width, Head>>, _>(
+                    view::relabel::<HbmTensorViewMut<_, P, Banded<Count, Width, Head>>, _>(
                         rows.view_mut(),
                     ),
                     at,
@@ -161,11 +161,11 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 
     /// Tile `at` of head-major `rows`, written into `tile`.
     #[inline(always)]
-    pub(crate) fn stage_columns<Count: AxisName, Chips: M>(
+    pub(crate) fn stage_columns<Count: AxisName, P: M>(
         device: &mut Device,
-        rows: &Major<Count, Width, Head, Chips>,
+        rows: &Major<Count, Width, Head, P>,
         at: usize,
-        tile: &mut Tile<bf16, Width, Head, Chips, Columns<Width, Head>>,
+        tile: &mut Tile<bf16, Width, Head, P, Columns<Width, Head>>,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -176,7 +176,7 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
                     m![ { H<Width, Head> }, { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }), { T<Width, Head> }, Head ],
                     _,
                 >(
-                    view::relabel::<HbmTensorView<_, Chips, Headed<Count, Width, Head>>, _>(
+                    view::relabel::<HbmTensorView<_, P, Headed<Count, Width, Head>>, _>(
                         rows.view(),
                     ),
                     at,
@@ -188,10 +188,10 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 
     /// `tile` stored as tile `at` of head-major `rows`.
     #[inline(always)]
-    pub(crate) fn store_columns<Count: AxisName, Chips: M>(
+    pub(crate) fn store_columns<Count: AxisName, P: M>(
         device: &mut Device,
-        tile: &Tile<bf16, Width, Head, Chips, Columns<Width, Head>>,
-        rows: &mut Major<Count, Width, Head, Chips>,
+        tile: &Tile<bf16, Width, Head, P, Columns<Width, Head>>,
+        rows: &mut Major<Count, Width, Head, P>,
         at: usize,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(
@@ -204,7 +204,7 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
                     m![ { H<Width, Head> }, { S<Count, Width, Head> } = 1 #{!} ({ S<Count, Width, Head> }), { T<Width, Head> }, Head ],
                     _,
                 >(
-                    view::relabel::<HbmTensorViewMut<_, Chips, Headed<Count, Width, Head>>, _>(
+                    view::relabel::<HbmTensorViewMut<_, P, Headed<Count, Width, Head>>, _>(
                         rows.view_mut(),
                     ),
                     at,
@@ -216,16 +216,16 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
     /// Every live tile from `stage` through `pass` to `store`, the next tile arriving while one
     /// computes and the tile before it storing.
     #[inline(always)]
-    pub(crate) fn sweep<Count: AxisName, Chips: M, Q: M>(
+    pub(crate) fn sweep<Count: AxisName, P: M, Q: M>(
         device: &mut Device,
-        stage: impl Fn(&mut Device, usize, &mut Tile<bf16, Width, Head, Chips, Q>),
+        stage: impl Fn(&mut Device, usize, &mut Tile<bf16, Width, Head, P, Q>),
         pass: impl Fn(
             &mut Device,
-            &Tile<bf16, Width, Head, Chips, Q>,
+            &Tile<bf16, Width, Head, P, Q>,
             usize,
-            &mut Tile<bf16, Width, Head, Chips, Q>,
+            &mut Tile<bf16, Width, Head, P, Q>,
         ),
-        mut store: impl FnMut(&mut Device, &Tile<bf16, Width, Head, Chips, Q>, usize),
+        mut store: impl FnMut(&mut Device, &Tile<bf16, Width, Head, P, Q>, usize),
         live: Live<(), Count>,
     ) {
         let (first_tile, tiles) = live.groups::<Strip<Width, Head>>();
@@ -233,13 +233,11 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
             return;
         }
         let (mut first, mut second): (
-            Tile<bf16, Width, Head, Chips, Q>,
-            Tile<bf16, Width, Head, Chips, Q>,
+            Tile<bf16, Width, Head, P, Q>,
+            Tile<bf16, Width, Head, P, Q>,
         ) = (dm(), dm());
-        let (mut kept, mut held): (
-            Tile<bf16, Width, Head, Chips, Q>,
-            Tile<bf16, Width, Head, Chips, Q>,
-        ) = (dm(), dm());
+        let (mut kept, mut held): (Tile<bf16, Width, Head, P, Q>, Tile<bf16, Width, Head, P, Q>) =
+            (dm(), dm());
         stage(device, first_tile, &mut first);
         if tiles > 1 {
             stage(device, first_tile + 1, &mut second);
@@ -261,16 +259,16 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 }
 
 /// Head-major rows of `Width` features, `Head` features a head.
-pub(crate) type Major<Count, Width, Head, Chips = m![1]> =
-    HbmTensor<bf16, Chips, m![Width / ({ Symbol<Head> }), Count, Width % ({ Symbol<Head> })]>;
+pub(crate) type Major<Count, Width, Head, P = m![1]> =
+    HbmTensor<bf16, P, m![Width / ({ Symbol<Head> }), Count, Width % ({ Symbol<Head> })]>;
 type Headed<Count, Width, Head> =
     m![{ H<Width, Head> }, { S<Count, Width, Head> }, { T<Width, Head> }, Head];
 
 /// Every head row of `input` divided by its RMS, `EPSILON` the bits of the FP32 epsilon.
-impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize> RmsNorm
-    for (&Major<Count, Width, Head, Chips>, F32<EPSILON>)
+impl<Head: AxisName, Width: AxisName, Count: AxisName, P: M, const EPSILON: usize> RmsNorm
+    for (&Major<Count, Width, Head, P>, F32<EPSILON>)
 {
-    type Output = Major<Count, Width, Head, Chips>;
+    type Output = Major<Count, Width, Head, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -282,11 +280,11 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
             |device, at, tile| Strip::stage_columns(device, input, at, tile),
             |device, rows, _, normalized| {
                 type Q<Width, Head> = Columns<Width, Head>;
-                let mean: Statistic<Width, Head, Chips, Q<Width, Head>> = reduce(
+                let mean: Statistic<Width, Head, P, Q<Width, Head>> = reduce(
                     device,
                     Reduce::<
                         { ReduceOp::Sum },
-                        Statistic<Width, Head, Chips, Q<Width, Head>>,
+                        Statistic<Width, Head, P, Q<Width, Head>>,
                         Along<Head, super::Norm<Q<Width, Head>, Head>, m![{ Q<Width, Head> }]>,
                     >::on(
                         |x| x.fours().square(),
@@ -294,7 +292,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
                     ),
                     rows.view(),
                 );
-                let rms: RowOperand<Width, Head, Chips, Q<Width, Head>> = map(
+                let rms: RowOperand<Width, Head, P, Q<Width, Head>> = map(
                     &mut *device,
                     Map::<
                         VrfTensor<f32, _, _, _, _>,

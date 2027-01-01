@@ -10,39 +10,39 @@ use crate::tensor::{dm, prelude::*, view};
 use core::marker::PhantomData;
 
 /// Heads as their norm leaves them, a chunk of their channels a slice.
-type Normalized<N, R, H, Chips> = DmTensor<
+type Normalized<N, R, H, P> = DmTensor<
     bf16,
-    Chips,
+    P,
     normalization::Cluster,
     normalization::FeatureSlices<H>,
     m![N, R, H % ({ Symbol<normalization::Chunk<H>> })],
 >;
 
-type Heads<Chips, C, S, T, H, Head> = DmTensor<bf16, Chips, C, S, m![T % 8, { H }, Head]>;
+type Heads<P, C, S, T, H, Head> = DmTensor<bf16, P, C, S, m![T % 8, { H }, Head]>;
 
 /// The 128-channel heads of `tile` times its coefficients `(low, high)`, a value rounded once,
 /// after its two products add.
-impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisName> Mul
+impl<P: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisName> Mul
     for (
-        &Heads<Chips, C, S, T, H, Head>,
+        &Heads<P, C, S, T, H, Head>,
         (
-            &Turns<Chips, C, S, Symbol<F>, T, Head>,
-            &Turns<Chips, C, S, Symbol<F>, T, Head>,
+            &Turns<P, C, S, Symbol<F>, T, Head>,
+            &Turns<P, C, S, Symbol<F>, T, Head>,
         ),
         usize,
     )
 {
-    type Output = Heads<Chips, C, S, T, H, Head>;
+    type Output = Heads<P, C, S, T, H, Head>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (x, (low, high), tile) = self;
         const { assert!(Head::SIZE == 128, "a head is two halves of 64 channels") };
-        let mut out: DmTensor<bf16, Chips, C, S, m![T % 8, { H }, OutputHalf, Head % 64]> = dm();
+        let mut out: DmTensor<bf16, P, C, S, m![T % 8, { H }, OutputHalf, Head % 64]> = dm();
         let operand = |device: &mut Device,
-                       turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
+                       turns: &Turns<P, C, S, Symbol<F>, T, Head>,
                        part: usize|
-         -> VrfTensor<f32, Chips, C, S, m![T % 4, OutputHalf, Head % 64]> {
+         -> VrfTensor<f32, P, C, S, m![T % 4, OutputHalf, Head % 64]> {
             let turns = view::tile::<
                 m![T % 8 / 4],
                 1,
@@ -50,10 +50,9 @@ impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisNam
                 _,
             >(
                 view::tile::<m![F], 1, m![F = 1 # F, T % 8, OutputHalf, Head % 64], _>(
-                    view::relabel::<
-                        DmTensorView<_, Chips, C, S, m![F, T % 8, OutputHalf, Head % 64]>,
-                        _,
-                    >(turns.view()),
+                    view::relabel::<DmTensorView<_, P, C, S, m![F, T % 8, OutputHalf, Head % 64]>, _>(
+                        turns.view(),
+                    ),
                     tile,
                 ),
                 part,
@@ -66,7 +65,7 @@ impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisNam
                 m![Head % 16],
             >;
             contramap::<
-                VrfTensor<f32, Chips, C, S, m![T % 4, OutputHalf, Head % 64]>,
+                VrfTensor<f32, P, C, S, m![T % 4, OutputHalf, Head % 64]>,
                 { Transport::Direct(Tu::Sub) },
                 Order<T, Head>,
                 _,
@@ -82,17 +81,16 @@ impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisNam
                 m![T % 8 / 4 = 1 # 2, T % 4, { H }, InputHalf, Head % 64],
                 _,
             >(
-                view::relabel::<
-                    DmTensorView<_, Chips, C, S, m![T % 8, { H }, InputHalf, Head % 64]>,
-                    _,
-                >(x.view()),
+                view::relabel::<DmTensorView<_, P, C, S, m![T % 8, { H }, InputHalf, Head % 64]>, _>(
+                    x.view(),
+                ),
                 part,
             );
             type Place<T, H, Head> = m![T % 8 / 4 = 1 #{!} 2, T % 4, { H }, OutputHalf, Head % 64];
             zip_with(
                 &mut *device,
                 ZipWith::<
-                    DmTensor<bf16, Chips, C, S, Place<T, H, Head>>,
+                    DmTensor<bf16, P, C, S, Place<T, H, Head>>,
                     Interleave<
                         m![T % 4, { H }, OutputHalf],
                         m![Head % 64 / 16],
@@ -114,24 +112,20 @@ impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisNam
 
 /// The heads of a launch's rows times their coefficients, each product rounded to BF16 before the
 /// two add, as PyTorch rounds them.
-impl<Chips: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName> Mul
-    for (
-        &Heads<Chips, C, S, R, H, Head>,
-        [&Coefficients<R, Head, Chips>; 2],
-    )
+impl<P: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName> Mul
+    for (&Heads<P, C, S, R, H, Head>, [&Coefficients<R, Head, P>; 2])
 {
-    type Output = Heads<Chips, C, S, R, H, Head>;
+    type Output = Heads<P, C, S, R, H, Head>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (x, [low, high]) = self;
         const { assert!(Head::SIZE == 128, "a head is two halves of 64 channels") };
-        let mut factors: DmTensor<bf16, Chips, C, S, m![R % 8, OutputHalf, InputHalf, Head % 64]> =
+        let mut factors: DmTensor<bf16, P, C, S, m![R % 8, OutputHalf, InputHalf, Head % 64]> =
             dm();
-        let mut land = |device: &mut Device, rows: &HbmTensor<bf16, Chips, m![R, Head]>, half| {
-            let rows = view::relabel::<HbmTensorView<_, Chips, m![R, OutputHalf, Head % 64]>, _>(
-                rows.view(),
-            );
+        let mut land = |device: &mut Device, rows: &HbmTensor<bf16, P, m![R, Head]>, half| {
+            let rows =
+                view::relabel::<HbmTensorView<_, P, m![R, OutputHalf, Head % 64]>, _>(rows.view());
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -147,18 +141,18 @@ impl<Chips: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName> Mul
         };
         land(device, low, 0);
         land(device, high, 1);
-        let mut out: DmTensor<bf16, Chips, C, S, m![R % 8, { H }, OutputHalf, Head % 64]> = dm();
+        let mut out: DmTensor<bf16, P, C, S, m![R % 8, { H }, OutputHalf, Head % 64]> = dm();
         #[unroll]
         for part in 0..2 {
-            type Order<Rows, Head> = Packets<
-                m![{ Rows }, OutputHalf, InputHalf, Head % 64 / 8],
+            type Order<R, Head> = Packets<
+                m![{ R }, OutputHalf, InputHalf, Head % 64 / 8],
                 m![Head % 8],
                 m![Head % 8],
-                m![{ Rows }, OutputHalf, InputHalf, Head % 64 / 16],
+                m![{ R }, OutputHalf, InputHalf, Head % 64 / 16],
                 m![Head % 16],
             >;
             let factors = contramap::<
-                VrfTensor<f32, Chips, C, S, m![R % 4, OutputHalf, InputHalf, Head % 64]>,
+                VrfTensor<f32, P, C, S, m![R % 4, OutputHalf, InputHalf, Head % 64]>,
                 { Transport::Direct(Tu::Sub) },
                 Order<m![R % 4], Head>,
                 _,
@@ -177,16 +171,15 @@ impl<Chips: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName> Mul
                 m![R % 8 / 4 = 1 # 2, R % 4, { H }, InputHalf, Head % 64],
                 _,
             >(
-                view::relabel::<
-                    DmTensorView<_, Chips, C, S, m![R % 8, { H }, InputHalf, Head % 64]>,
-                    _,
-                >(x.view()),
+                view::relabel::<DmTensorView<_, P, C, S, m![R % 8, { H }, InputHalf, Head % 64]>, _>(
+                    x.view(),
+                ),
                 part,
             );
             let products = map(
                 &mut *device,
                 Map::<
-                    DmTensor<bf16, Chips, C, S, m![R % 4, { H }, OutputHalf, InputHalf, Head % 64]>,
+                    DmTensor<bf16, P, C, S, m![R % 4, { H }, OutputHalf, InputHalf, Head % 64]>,
                     Order<m![R % 4, { H }], Head>,
                 >::fours(|x| x.mul(&factors)),
                 rows,
@@ -195,7 +188,7 @@ impl<Chips: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName> Mul
             zip_with(
                 &mut *device,
                 ZipWith::<
-                    DmTensor<bf16, Chips, C, S, Place<R, H, Head>>,
+                    DmTensor<bf16, P, C, S, Place<R, H, Head>>,
                     Unzip<InputHalf, m![R % 4, { H }, OutputHalf], m![Head % 64 / 16], 16>,
                 >::on(|halves| halves.zip_add()),
                 (
@@ -221,13 +214,10 @@ impl<N: AxisName> AxisName for HeadsPerSlice<N> {
 }
 
 /// A panel of heads in the slices that normalized them, each row times its own coefficients.
-impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
-    for (
-        &Normalized<N, R, Head, Chips>,
-        [&Coefficients<R, Head, Chips>; 2],
-    )
+impl<Head: AxisName, P: M + 'static, N: AxisName, R: AxisName> Mul
+    for (&Normalized<N, R, Head, P>, [&Coefficients<R, Head, P>; 2])
 {
-    type Output = HbmTensor<bf16, Chips, m![R, N, Head]>;
+    type Output = HbmTensor<bf16, P, m![R, N, Head]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -244,14 +234,14 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
         type Factors<H> = m![OutputHalf, InputHalf, { HalfWidth<H> }];
         type FactorView<H> = m![OutputHalf, InputHalf = 1 #{!} 2, { HalfWidth<H> }];
         type Rotated<N, H> = m![{ Local<N> }, OutputHalf, { HalfWidth<H> }];
-        let mut values = dm::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>();
+        let mut values = dm::<bf16, P, Groups<R>, Lanes<R, N>, Products<N, Head>>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
                 view::relabel::<
                     DmTensorView<
                         _,
-                        Chips,
+                        P,
                         normalization::Cluster,
                         m![{ m![InputHalf, { HalfWidth<Head> } / ({ Symbol<normalization::Chunk<Head>> })] } # 256],
                         m![N, R, { HalfWidth<Head> } % ({ Symbol<normalization::Chunk<Head>> })],
@@ -261,10 +251,10 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
                 values.view_mut(),
             ),
         );
-        let mut factors: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> = dm();
-        let mut land = |device: &mut Device, data: &Coefficients<R, Head, Chips>, half| {
+        let mut factors: DmTensor<bf16, P, Groups<R>, Lanes<R, N>, Factors<Head>> = dm();
+        let mut land = |device: &mut Device, data: &Coefficients<R, Head, P>, half| {
             let data = view::relabel::<
-                HbmTensorView<_, Chips, m![R, OutputHalf, { HalfWidth<Head> }]>,
+                HbmTensorView<_, P, m![R, OutputHalf, { HalfWidth<Head> }]>,
                 _,
             >(data.view());
             contramap::<_, { Transport::Tdma }, (), _>(
@@ -285,7 +275,7 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
             m![{ HalfWidth<H> } % 16],
         >;
         let factors = contramap::<
-            VrfTensor<f32, Chips, Groups<R>, Lanes<R, N>, Factors<Head>>,
+            VrfTensor<f32, P, Groups<R>, Lanes<R, N>, Factors<Head>>,
             { Transport::Direct(Tu::Sub) },
             Order<m![OutputHalf], Head>,
             _,
@@ -294,7 +284,7 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
         let products = map(
             &mut *device,
             Map::<
-                DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>,
+                DmTensor<bf16, P, Groups<R>, Lanes<R, N>, Products<N, Head>>,
                 Order<m![{ Local<N> }, OutputHalf], Head>,
             >::fours(|x| x.mul(&factors)),
             values.view(),
@@ -302,18 +292,16 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
         let output = zip_with(
             &mut *device,
             ZipWith::<
-                DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
+                DmTensor<bf16, P, Groups<R>, Lanes<R, N>, Rotated<N, Head>>,
                 Unzip<InputHalf, m![{ Local<N> }, OutputHalf], m![{ HalfWidth<Head> } / 16], 16>,
             >::on(|halves| halves.zip_add()),
             products.view(),
         );
         let output = view::relabel::<
-            DmTensor<_, Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>,
+            DmTensor<_, P, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>,
             _,
         >(output);
-        contramap::<HbmTensor<bf16, Chips, m![R, N, Head]>, { Transport::Tdma }, (), _>(
-            device, &output,
-        )
+        contramap::<HbmTensor<bf16, P, m![R, N, Head]>, { Transport::Tdma }, (), _>(device, &output)
     }
 }
 

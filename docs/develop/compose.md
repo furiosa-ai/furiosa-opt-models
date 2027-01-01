@@ -71,7 +71,7 @@ Nothing dispatches at run time.
 These choices are types or values:
 
 - **Weight form:** a weight stored quantized is a [`Scaled`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization.rs), whose `Quantization` parameter says how its codes are restored to values, such as `Fp8Channel`, or `Nvfp4` with its scale applied `Early` or `Late`.
-- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`functional/linear/dense.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/linear/dense.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/attention/strategy.rs) that attention takes as a parameter).
+- **Tiling:** constants an operation derives from the sizes of its operands, as [`functional/linear/dense.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/linear/dense.rs) does for a contraction. No caller chooses it.
 - **Cache:** `functional::embedding::scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
 - **Placement:** a tensor's `Chip` mapping says which chips hold it. `ChipMap<N>` gives each of `N` chips a part or a copy of its own, and `all_reduce` and `all_gather` join them.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
@@ -83,7 +83,7 @@ A trait beside it is sound when its implementor's type alone decides what it say
 That leaves two shapes:
 
 - **A public trait maps a data type to types and constants.** `Memory` names the tensor type a leaf has in each memory and computes nothing, so any module may use it.
-- **A private trait maps an operand type to the one step an operation does differently for it.** Flash attention stages whole spans for `Visible`, whose absent keys are a suffix, and clears every span for `Scattered`, whose absent keys may lie anywhere. The caller chooses by the type of the data it holds. The trait's methods act on the device, so it stays inside the operation.
+- **A private trait of a schedule maps a type to the steps the schedule does differently for it.** `Updates` of [`llama/schedule.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/llama/schedule.rs) adds the terms of a launch's adapters to each projection, and nothing for `()`. The caller chooses by the type of the data it holds. The trait's methods act on the device, so it stays inside the schedule.
 
 What fails the test goes elsewhere:
 

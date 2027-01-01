@@ -51,7 +51,7 @@ where
 
 impl<
     'x,
-    X,
+    I,
     G,
     A,
     U,
@@ -63,17 +63,17 @@ impl<
     Down,
     const UP: &'static str,
     const DOWN: &'static str,
-> Module<&'x X> for Mlp<Up, Activation, Down, Gate, Multiply, UP, DOWN>
+> Module<&'x I> for Mlp<Up, Activation, Down, Gate, Multiply, UP, DOWN>
 where
-    Gate: Module<&'x X, Output = G>,
+    Gate: Module<&'x I, Output = G>,
     Activation: for<'g> Module<&'g G, Output = A>,
-    Up: Module<&'x X, Output = U>,
+    Up: Module<&'x I, Output = U>,
     Multiply: for<'y> Module<(&'y A, &'y U), Output = P>,
     Down: for<'p> Module<&'p P, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, input: &'x X) -> O {
+    fn forward(&self, device: &mut Device, input: &'x I) -> O {
         let gate = self.gate_proj.forward(&mut *device, input);
         let gate = self.activation.forward(&mut *device, &gate);
         let up = self.fc1.forward(&mut *device, input);
@@ -100,18 +100,18 @@ pub struct ExpertMlp<Gate, Activation, Up, Product, Down, Router = ()> {
     pub down: Down,
 }
 
-impl<X, I, Y, Z, V, W, O, Gate, Activation, Up, Product, Down> Module<(&X, &I)>
+impl<H, I, Y, Z, V, W, O, Gate, Activation, Up, Product, Down> Module<(&H, &I)>
     for ExpertMlp<Gate, Activation, Up, Product, Down, ()>
 where
-    Gate: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
+    Gate: for<'a, 'b> Module<(&'a H, &'b I), Output = Y>,
     Activation: for<'x> Module<&'x Y, Output = Z>,
-    Up: for<'a, 'b> Module<(&'a X, &'b I), Output = V>,
+    Up: for<'a, 'b> Module<(&'a H, &'b I), Output = V>,
     Product: for<'a, 'b> Module<(&'a Z, &'b V), Output = W>,
     Down: for<'a, 'b> Module<(&'a W, &'b I), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (hidden, indices): (&X, &I)) -> O {
+    fn forward(&self, device: &mut Device, (hidden, indices): (&H, &I)) -> O {
         let gate = self.gate.forward(&mut *device, (hidden, indices));
         let gate = self.activation.forward(&mut *device, &gate);
         let up = self.up.forward(&mut *device, (hidden, indices));
@@ -120,20 +120,20 @@ where
     }
 }
 
-impl<X, I, P, Y, Z, V, W, E, O, Gate, Activation, Up, Product, Down, Router> Module<&X>
+impl<H, I, P, Y, Z, V, W, E, O, Gate, Activation, Up, Product, Down, Router> Module<&H>
     for ExpertMlp<Gate, Activation, Up, Product, Down, Router>
 where
-    Router: for<'x> Module<&'x X, Output = (I, P)>,
-    Gate: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
+    Router: for<'x> Module<&'x H, Output = (I, P)>,
+    Gate: for<'a, 'b> Module<(&'a H, &'b I), Output = Y>,
     Activation: for<'x> Module<&'x Y, Output = Z>,
-    Up: for<'a, 'b> Module<(&'a X, &'b I), Output = V>,
+    Up: for<'a, 'b> Module<(&'a H, &'b I), Output = V>,
     Product: for<'a, 'b> Module<(&'a Z, &'b V), Output = W>,
     Down: for<'a, 'b> Module<(&'a W, &'b I), Output = E>,
     for<'a> (&'a E, &'a P, &'a ()): linear::Linear<Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, input: &X) -> O {
+    fn forward(&self, device: &mut Device, input: &H) -> O {
         let (indices, probabilities) = self.router.forward(&mut *device, input);
         let gate = self.gate.forward(&mut *device, (input, &indices));
         let gate = self.activation.forward(&mut *device, &gate);

@@ -25,33 +25,33 @@ pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize
 impl<
     'x,
     D,
-    In,
-    Out,
+    I,
+    O,
     Tap,
     const DILATION: usize,
     const ROWS: usize,
     const BLOCK: usize,
     const LIVE: usize,
-    X,
+    P,
     T,
     B,
-> Module<&'x Frames<D, In, Span<ROWS, BLOCK, LIVE>, X>>
-    for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION>
+> Module<&'x Frames<D, I, Span<ROWS, BLOCK, LIVE>, P>>
+    for Convolution<Coefficients<I, O, Tap, P, T>, B, 1, DILATION>
 where
     D: Bf16In,
-    In: AxisName,
-    Out: AxisName,
+    I: AxisName,
+    O: AxisName,
     Tap: AxisName,
-    X: M,
-    T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Produced<Out>> }, Tap, In]>>,
-    B: Borrow<Bias<Out, X>>,
+    P: M,
+    T: Borrow<HbmTensor<bf16, P, m![{ Symbol<Produced<O>> }, Tap, I]>>,
+    B: Borrow<Bias<O, P>>,
 {
-    type Output = Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X>;
+    type Output = Frames<f32, O, Span<ROWS, BLOCK, LIVE>, P>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x Frames<D, In, Span<ROWS, BLOCK, LIVE>, X>,
+        input: &'x Frames<D, I, Span<ROWS, BLOCK, LIVE>, P>,
     ) -> Self::Output {
         const {
             assert!(Tap::SIZE % 2 == 1 && (Tap::SIZE - 1) * DILATION / 2 <= LEAD);
@@ -60,7 +60,7 @@ where
             &mut *device,
             (input, DILATION, self.weight.tensor(), self.bias.borrow()),
         );
-        let mut output: Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X> = view::relabel(output);
+        let mut output: Frames<f32, O, Span<ROWS, BLOCK, LIVE>, P> = view::relabel(output);
         Span::replicate(device, &mut output);
         output
     }
@@ -75,23 +75,23 @@ impl<
     const WIDE_ROWS: usize,
     const WIDE_BLOCK: usize,
     const WIDE_LIVE: usize,
-    X: M,
+    P: M,
     W,
 >
     Module<(
-        &'x Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>,
+        &'x Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, P>,
         PhantomData<Span<ROWS, BLOCK, LIVE>>,
     )> for Convolution<W, (), 2>
 where
-    W: Borrow<DownBand<X>>,
+    W: Borrow<DownBand<P>>,
 {
-    type Output = Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, X>;
+    type Output = Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, P>;
 
     fn forward(
         &self,
         device: &mut Device,
         (input, _): (
-            &'x Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, X>,
+            &'x Frames<bf16, C, Span<WIDE_ROWS, WIDE_BLOCK, WIDE_LIVE>, P>,
             PhantomData<Span<ROWS, BLOCK, LIVE>>,
         ),
     ) -> Self::Output {
@@ -99,28 +99,27 @@ where
     }
 }
 
-impl<'x, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M, T>
-    Module<&'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>> for Convolution<Band<C, X, T>>
+impl<'x, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, P: M, T>
+    Module<&'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, P>> for Convolution<Band<C, P, T>>
 where
-    T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,
+    T: Borrow<HbmTensor<bf16, P, m![Lane, Term, Lag, C]>>,
 {
-    type Output = HbmTensor<f32, X, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
+    type Output = HbmTensor<f32, P, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, X>,
+        input: &'x Frames<bf16, C, Span<ROWS, BLOCK, LIVE>, P>,
     ) -> Self::Output {
         conv1d(device, (input, self.weight.tensor()))
     }
 }
 
 /// Preserve temporal length with symmetric `Kernel::SIZE / 2` zero padding.
-impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
-    Module<&HbmTensor<f32, m![1], m![I, T]>>
-    for Convolution<Temporal<I, Out, Tap>, Bias<Out, m![1]>>
+impl<I: AxisName, O: AxisName, Tap: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![I, T]>>
+    for Convolution<Temporal<I, O, Tap>, Bias<O, m![1]>>
 {
-    type Output = HbmTensor<f32, m![1], m![Out, T]>;
+    type Output = HbmTensor<f32, m![1], m![O, T]>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![I, T]>) -> Self::Output {
         const { assert!(Tap::SIZE > 0 && Tap::SIZE % 2 == 1) };
@@ -129,11 +128,10 @@ impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
 }
 
 /// Halve temporal length with a three-element kernel and one zero on each side.
-impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
-    Module<&HbmTensor<f32, m![1], m![I, T]>>
-    for Convolution<Temporal<I, Out, Tap>, Bias<Out, m![1]>, 2>
+impl<I: AxisName, O: AxisName, Tap: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![I, T]>>
+    for Convolution<Temporal<I, O, Tap>, Bias<O, m![1]>, 2>
 {
-    type Output = HbmTensor<f32, m![1], m![Out, { Symbol<Half<T>> }]>;
+    type Output = HbmTensor<f32, m![1], m![O, { Symbol<Half<T>> }]>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![I, T]>) -> Self::Output {
         const { assert!(Tap::SIZE == 3 && T::SIZE % 2 == 0) };
@@ -142,10 +140,10 @@ impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
 }
 
 /// Preserve image dimensions with symmetric `Kernel::SIZE / 2` zero padding.
-impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Module<&Image<I, H, W>>
-    for Convolution<Spatial<I, Out, Kernel>, Bias<Out, m![1]>>
+impl<I: AxisName, O: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Module<&Image<I, H, W>>
+    for Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>>
 {
-    type Output = Image<Out, H, W>;
+    type Output = Image<O, H, W>;
 
     fn forward(&self, _: &mut Device, _: &Image<I, H, W>) -> Self::Output {
         const { assert!(Kernel::SIZE > 0 && Kernel::SIZE % 2 == 1) };
@@ -154,10 +152,10 @@ impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Mod
 }
 
 /// Halve both image dimensions with a three-by-three kernel and bottom/right zero padding.
-impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Module<&Image<I, H, W>>
-    for Convolution<Spatial<I, Out, Kernel>, Bias<Out, m![1]>, 2>
+impl<I: AxisName, O: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Module<&Image<I, H, W>>
+    for Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>, 2>
 {
-    type Output = Image<Out, Half<H>, Half<W>>;
+    type Output = Image<O, Half<H>, Half<W>>;
 
     fn forward(&self, _: &mut Device, _: &Image<I, H, W>) -> Self::Output {
         const { assert!(Kernel::SIZE == 3 && H::SIZE % 2 == 0 && W::SIZE % 2 == 0) };

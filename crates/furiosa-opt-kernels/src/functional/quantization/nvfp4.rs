@@ -26,20 +26,20 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
 {
     /// Each element of the `input` view as its E2M1 value in FP32, and each block's E4M3 scale in
     /// the vector registers: `global` puts block scales in E4M3 units, `restore` returns them.
-    pub(crate) fn codes<'i, X: M, C: M, S: M, E: M>(
+    pub(crate) fn codes<'i, P: M, C: M, S: M, E: M>(
         device: &mut Device,
-        input: impl Fn() -> DmTensorView<'i, bf16, X, C, S, E>,
+        input: impl Fn() -> DmTensorView<'i, bf16, P, C, S, E>,
         (global, restore): (
-            &VrfTensor<f32, X, C, S, m![1 # 8]>,
-            &VrfTensor<f32, X, C, S, m![1 # 8]>,
+            &VrfTensor<f32, P, C, S, m![1 # 8]>,
+            &VrfTensor<f32, P, C, S, m![1 # 8]>,
         ),
     ) -> (
-        DmTensor<f32, X, C, S, Grouped>,
-        VrfTensor<f32, X, C, S, Units>,
+        DmTensor<f32, P, C, S, Grouped>,
+        VrfTensor<f32, P, C, S, Units>,
     ) {
         // Rounding is monotone, so the largest rounded `|x| / 6 * global` of a block is the
         // reference's `global * (amax / 6)`.
-        let scale: DmTensor<f8e4m3, X, C, S, Units> = reduce(
+        let scale: DmTensor<f8e4m3, P, C, S, Units> = reduce(
             &mut *device,
             Reduce::<
                 { ReduceOp::Max },
@@ -64,19 +64,19 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
             input(),
         );
         // A zero scale gives an infinite reciprocal; capping it keeps `0 * reciprocal` finite.
-        let reciprocal: DmTensor<f32, X, C, S, Units> = map(
+        let reciprocal: DmTensor<f32, P, C, S, Units> = map(
             &mut *device,
             Map::<DmTensor<f32, _, _, _, _>, Packets<Octets, m![{ Blocks } % 8]>>::on(|x| {
                 x.fp(|x| x.mul(restore).rdiv(1.0f32)).min(f32::MAX)
             }),
             scale.view(),
         );
-        let reciprocal: VrfTensor<f32, X, C, S, Units> =
+        let reciprocal: VrfTensor<f32, P, C, S, Units> =
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 reciprocal.view(),
             );
-        let scaled: DmTensor<f32, X, C, S, Grouped> = zip_with(
+        let scaled: DmTensor<f32, P, C, S, Grouped> = zip_with(
             device,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, reciprocal| {
                 x.plain()
@@ -90,7 +90,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         // to nearest even; subtracting it again is exact.
         let below = Guard::both_set(0, 1);
         let within = Guard::both_set(2, 3);
-        let rounded: DmTensor<f32, X, C, S, Grouped> = zip_with(
+        let rounded: DmTensor<f32, P, C, S, Grouped> = zip_with(
             device,
             ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, (below, within)| {
                 x.compared([
@@ -112,7 +112,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
             }),
             (scaled.view(), (below, within)),
         );
-        let scale: VrfTensor<f32, X, C, S, Units> =
+        let scale: VrfTensor<f32, P, C, S, Units> =
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 scale.view(),
@@ -121,18 +121,18 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
     }
 
     /// The E2M1 `codes` times their blocks' `scale` in BF16, stored in `sink`.
-    pub(crate) fn restored<X: M, C: M, S: M, E: M, Elem: M, To>(
+    pub(crate) fn restored<P: M, C: M, S: M, E: M, O: M, To>(
         device: &mut Device,
-        codes: DmTensorView<'_, f32, X, C, S, E>,
-        scale: &VrfTensor<f32, X, C, S, Units>,
+        codes: DmTensorView<'_, f32, P, C, S, E>,
+        scale: &VrfTensor<f32, P, C, S, Units>,
         sink: To,
     ) -> To::Output
     where
-        To: Sink<bf16, X, C, S, Elem>,
+        To: Sink<bf16, P, C, S, O>,
     {
         map(
             device,
-            Map::<DmTensor<bf16, X, C, S, Elem>, Packets<Eighths, m![Group % 8]>>::fours(|x| {
+            Map::<DmTensor<bf16, P, C, S, O>, Packets<Eighths, m![Group % 8]>>::fours(|x| {
                 x.mul(scale)
             }),
             (codes, sink),

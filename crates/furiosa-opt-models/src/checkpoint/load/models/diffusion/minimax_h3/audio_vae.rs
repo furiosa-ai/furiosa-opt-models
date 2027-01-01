@@ -4,12 +4,12 @@ use crate::Error;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader, split};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::input::{
-    BiasLayout, C1024, Folded, K7, Layout,
+    BiasLayout, Folded, Layout,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio_vae::{
-    AmpBlock, AmpUnit, AntiAliased, Band, BigVGAN, Coefficients, ConvolutionTranspose, Lag, Lane,
-    Latent, Lifted, Snake, Stage0, Stage1, Stage2, Stage3, Stage4, Stage5, Stage6, Stages, Term,
-    Waveform,
+    AmpBlock, AmpUnit, AntiAliased, Band, BigVGAN, Channels, Coefficients, ConvolutionTranspose,
+    Lag, Lane, Latent, Lifted, Snake, Stage0, Stage1, Stage2, Stage3, Stage4, Stage5, Stage6,
+    Stages, Taps, Term, Waveform,
 };
 use furiosa_opt_kernels::modules::convolution::Convolution;
 use furiosa_opt_kernels::tensor::Parameter;
@@ -19,6 +19,10 @@ use std::f64::consts::PI;
 use std::marker::PhantomData;
 
 const PROJECTED: usize = 2048;
+
+/// The output features and taps of the folded convolution.
+type Out = Channels<1024>;
+type Kernel = Taps<7>;
 
 /// What the checkpoint names the children of each stage, which it counts across the chain.
 const STAGES: [&[(&str, &str)]; 7] = [
@@ -123,7 +127,7 @@ impl<C: M + 'static, T: M + 'static, B: M + 'static> Load
             let weight = children.ask(l.leaf(fold::<C>))?;
             let bias = children.ask(l.field("decoder.conv_pre.bias", |l| {
                 l.leaf(|l| {
-                    Ok(l.floats(&[C1024::SIZE])?
+                    Ok(l.floats(&[Out::SIZE])?
                         .replicated::<C, m![{ C }, { BiasLayout }]>())
                 })
             }))?;
@@ -146,7 +150,7 @@ fn fold<C: M + 'static>(
     }))?;
     let bias = children.ask(loader.field("dec_in_proj.bias", |l| l.floats(&[PROJECTED])))?;
     let pre = children.ask(loader.field("decoder.conv_pre", |l| {
-        l.normed(&[C1024::SIZE, PROJECTED, K7::SIZE])
+        l.normed(&[Out::SIZE, PROJECTED, Kernel::SIZE])
     }))?;
     let ((projection, bias), pre) = children.node(projection.zip(bias).zip(pre))?;
     Ok(Reader::new(move || {
@@ -159,12 +163,12 @@ fn fold<C: M + 'static>(
             }
             lifted[row * Lifted::SIZE + Latent::SIZE] = f64::from(bias[row]);
         }
-        let mut folded = vec![0.0_f64; C1024::SIZE * K7::SIZE * Lifted::SIZE];
-        for out in 0..C1024::SIZE {
-            for tap in 0..K7::SIZE {
-                let to = &mut folded[(out * K7::SIZE + tap) * Lifted::SIZE..][..Lifted::SIZE];
+        let mut folded = vec![0.0_f64; Out::SIZE * Kernel::SIZE * Lifted::SIZE];
+        for out in 0..Out::SIZE {
+            for tap in 0..Kernel::SIZE {
+                let to = &mut folded[(out * Kernel::SIZE + tap) * Lifted::SIZE..][..Lifted::SIZE];
                 for middle in 0..PROJECTED {
-                    let weight = pre[(out * PROJECTED + middle) * K7::SIZE + tap];
+                    let weight = pre[(out * PROJECTED + middle) * Kernel::SIZE + tap];
                     for (sum, &value) in to[..=Latent::SIZE]
                         .iter_mut()
                         .zip(&lifted[middle * Lifted::SIZE..][..=Latent::SIZE])

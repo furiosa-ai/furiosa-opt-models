@@ -15,14 +15,14 @@ pub trait Quantize<Out> {
     fn forward(self, device: &mut Device) -> Out;
 }
 
-type Dm<D, X, C, S, E> = DmTensor<D, X, C, S, E>;
+type Dm<D, P, C, S, E> = DmTensor<D, P, C, S, E>;
 
 /// Rows of `K` features, fetched as wide as they lie together.
-type Order<Rows, K> = Packets<
-    m![{ Rows }, { K } / 8],
+type Order<R, K> = Packets<
+    m![{ R }, { K } / 8],
     m![{ K } % 8],
     m![{ K } % 8],
-    m![{ Rows }, { K } / ({ Symbol<FetchWidth<bf16, K>> })],
+    m![{ R }, { K } / ({ Symbol<FetchWidth<bf16, K>> })],
     m![{ K } % ({ Symbol<FetchWidth<bf16, K>> })],
 >;
 
@@ -30,32 +30,32 @@ type Order<Rows, K> = Packets<
 const FLOOR: f32 = 1.0 / (f8e4m3::LARGEST * 512.0);
 
 /// Scales each row by its largest magnitude, that of every slice which `ScaleS` joins, and encodes it.
-impl<const T: Tu, X, C, S, ScaleS, Lead, K>
+impl<const T: Tu, P, C, S, ScaleS, Lead, K>
     Quantize<
         Scaled<
-            Dm<f8e4m3, X, C, S, Pair<Lead, K>>,
-            Dm<f32, X, C, ScaleS, Lead>,
+            Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+            Dm<f32, P, C, ScaleS, Lead>,
             { Quantization::Fp8Channel },
         >,
-    > for (Unit<T>, &Dm<bf16, X, C, S, Pair<Lead, K>>)
+    > for (Unit<T>, &Dm<bf16, P, C, S, Pair<Lead, K>>)
 where
     Device: AsMut<TuContext<T>>,
-    X: M + 'static,
+    P: M + 'static,
     C: M + 'static,
     S: Cells,
     ScaleS: Cells,
     Lead: Cells,
     K: AxisFactor + 'static,
-    Contramap<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
-        for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,
+    Contramap<VrfTensor<f32, P, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
+        for<'b> Command<&'b Dm<f32, P, C, ScaleS, Lead>, Output = VrfTensor<f32, P, C, S, Lead>>,
 {
     #[inline(always)]
     fn forward(
         self,
         device: &mut Device,
     ) -> Scaled<
-        Dm<f8e4m3, X, C, S, Pair<Lead, K>>,
-        Dm<f32, X, C, ScaleS, Lead>,
+        Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+        Dm<f32, P, C, ScaleS, Lead>,
         { Quantization::Fp8Channel },
     > {
         let (_, rows) = self;
@@ -63,12 +63,12 @@ where
             assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
             assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
         }
-        let scales: Dm<f32, X, C, ScaleS, Lead> = if const { same_mapping::<S, ScaleS>() } {
+        let scales: Dm<f32, P, C, ScaleS, Lead> = if const { same_mapping::<S, ScaleS>() } {
             let scales = reduce(
                 device,
                 Reduce::<
                     { ReduceOp::Max },
-                    Dm<f32, X, C, S, Lead>,
+                    Dm<f32, P, C, S, Lead>,
                     Along<K::Axis, Order<Lead, K>, Lead, Dense>,
                     T,
                 >::on(
@@ -83,7 +83,7 @@ where
                 device,
                 Reduce::<
                     { ReduceOp::Max },
-                    Dm<f32, X, C, ScaleS, Lead>,
+                    Dm<f32, P, C, ScaleS, Lead>,
                     Along<K::Axis, Order<Lead, K>, Lead, Dense, true>,
                     T,
                 >::on(
@@ -93,12 +93,12 @@ where
                 rows.view(),
             )
         };
-        let held = contramap::<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }, (), _>(
+        let held = contramap::<VrfTensor<f32, P, C, S, Lead>, { Transport::Direct(Tu::Sub) }, (), _>(
             device, &scales,
         );
         let codes = map(
             device,
-            Map::<Dm<f8e4m3, X, C, S, Pair<Lead, K>>, Order<Lead, K>, T>::on(|x| {
+            Map::<Dm<f8e4m3, P, C, S, Pair<Lead, K>>, Order<Lead, K>, T>::on(|x| {
                 x.fp(|x| x.div(&held))
             }),
             rows.view(),
@@ -111,31 +111,31 @@ where
     }
 }
 
-impl<X, C, S, ScaleS, Lead, K>
+impl<P, C, S, ScaleS, Lead, K>
     Quantize<
         Scaled<
-            Dm<f8e4m3, X, C, S, Pair<Lead, K>>,
-            Dm<f32, X, C, ScaleS, Lead>,
+            Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+            Dm<f32, P, C, ScaleS, Lead>,
             { Quantization::Fp8Channel },
         >,
-    > for &Dm<bf16, X, C, S, Pair<Lead, K>>
+    > for &Dm<bf16, P, C, S, Pair<Lead, K>>
 where
-    X: M + 'static,
+    P: M + 'static,
     C: M + 'static,
     S: Cells,
     ScaleS: Cells,
     Lead: Cells,
     K: AxisFactor + 'static,
-    Contramap<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
-        for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,
+    Contramap<VrfTensor<f32, P, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
+        for<'b> Command<&'b Dm<f32, P, C, ScaleS, Lead>, Output = VrfTensor<f32, P, C, S, Lead>>,
 {
     #[inline(always)]
     fn forward(
         self,
         device: &mut Device,
     ) -> Scaled<
-        Dm<f8e4m3, X, C, S, Pair<Lead, K>>,
-        Dm<f32, X, C, ScaleS, Lead>,
+        Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+        Dm<f32, P, C, ScaleS, Lead>,
         { Quantization::Fp8Channel },
     > {
         (Unit::<{ Tu::Main }>, self).forward(device)

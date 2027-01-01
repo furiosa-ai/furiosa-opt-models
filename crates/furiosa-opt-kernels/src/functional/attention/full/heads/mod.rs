@@ -87,28 +87,28 @@ type Groups<C, W, Head> = m![
     { H<W, Head> } # ({ P<W, Head> }),
     { B<C, W, Head> } % ({ Hb<C, W, Head> }) / ({ L<C, W, Head> })
 ];
-type Part<C, W, Head, X = m![1]> = DmTensor<
+type Part<C, W, Head, P = m![1]> = DmTensor<
     bf16,
-    X,
+    P,
     Cluster<C, W, Head>,
     Groups<C, W, Head>,
     m![{ B<C, W, Head> } % ({ L<C, W, Head> }), Head],
 >;
-type Statistic<C, W, Head, X = m![1]> = DmTensor<
+type Statistic<C, W, Head, P = m![1]> = DmTensor<
     f32,
-    X,
+    P,
     Cluster<C, W, Head>,
     Groups<C, W, Head>,
     m![{ B<C, W, Head> } % ({ L<C, W, Head> }), 1 # 8],
 >;
-type Scalar<C, W, Head, X = m![1]> =
-    VrfTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![1 # 8]>;
+type Scalar<C, W, Head, P = m![1]> =
+    VrfTensor<f32, P, Cluster<C, W, Head>, Groups<C, W, Head>, m![1 # 8]>;
 /// A head's weight, a copy a slice.
-type Gain<C, W, Head, X = m![1]> =
-    VrfTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]>;
-type RowOperand<C, W, Head, X = m![1]> = VrfTensor<
+type Gain<C, W, Head, P = m![1]> =
+    VrfTensor<f32, P, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]>;
+type RowOperand<C, W, Head, P = m![1]> = VrfTensor<
     f32,
-    X,
+    P,
     Cluster<C, W, Head>,
     Groups<C, W, Head>,
     m![{ B<C, W, Head> } % ({ L<C, W, Head> }), 1 # 8],
@@ -117,31 +117,26 @@ type RowOperand<C, W, Head, X = m![1]> = VrfTensor<
 pub(crate) mod tiles;
 
 /// Every row of `input`, each head by its RMS and the shared gain `weight`.
-impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
+impl<Head: AxisName, Width: AxisName, Count: AxisName, P: M> RmsNorm
     for (
-        &HbmTensor<bf16, Chips, m![Count, Width]>,
-        &HbmTensor<f32, Chips, m![Head]>,
-        &HbmTensor<f32, Chips, m![1]>,
+        &HbmTensor<bf16, P, m![Count, Width]>,
+        &HbmTensor<f32, P, m![Head]>,
+        &HbmTensor<f32, P, m![1]>,
     )
 {
-    type Output = HbmTensor<bf16, Chips, m![Count, Width]>;
+    type Output = HbmTensor<bf16, P, m![Count, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight, epsilon) = self;
-        let (weight, epsilon) =
-            Block::<Count, Width, Head>::operands::<Chips>(device, weight, epsilon);
+        let (weight, epsilon) = Block::<Count, Width, Head>::operands::<P>(device, weight, epsilon);
         let tiles = <Bs<Count, Width, Head> as M>::SIZE;
         let last = tiles - 1;
         let mut output = hbm();
-        let (mut current, mut next): (
-            Part<Count, Width, Head, Chips>,
-            Part<Count, Width, Head, Chips>,
-        ) = (dm(), dm());
-        let (mut kept, mut held): (
-            Part<Count, Width, Head, Chips>,
-            Part<Count, Width, Head, Chips>,
-        ) = (dm(), dm());
+        let (mut current, mut next): (Part<Count, Width, Head, P>, Part<Count, Width, Head, P>) =
+            (dm(), dm());
+        let (mut kept, mut held): (Part<Count, Width, Head, P>, Part<Count, Width, Head, P>) =
+            (dm(), dm());
         Block::fill(device, input, 0, &mut current);
         Block::fill(device, input, 1.min(last), &mut next);
         // An odd count's last pair normalizes the last tile twice.
@@ -169,12 +164,12 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
 /// Aligned intervals read and write exactly their rows. Gains and epsilon stage once even
 /// for empty work, but empty work reads no input rows and writes no output rows.
 /// Allocation capacity never becomes initialized work.
-impl<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M> RmsNorm
+impl<Head: AxisName, Count: AxisName, Width: AxisName, P: M> RmsNorm
     for (
-        Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>,
-        &mut HbmTensor<bf16, Chips, m![Count, Width]>,
-        &HbmTensor<f32, Chips, m![Head]>,
-        &HbmTensor<f32, Chips, m![1]>,
+        Live<&HbmTensor<bf16, P, m![Count, Width]>, Count>,
+        &mut HbmTensor<bf16, P, m![Count, Width]>,
+        &HbmTensor<f32, P, m![Head]>,
+        &HbmTensor<f32, P, m![1]>,
     )
 {
     type Output = Live<(), Count>;
@@ -184,17 +179,12 @@ impl<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M> RmsNorm
         let (input, output, weight, epsilon) = self;
         let (first_tile, tiles) = input.groups::<Block<Count, Width, Head>>();
         let input = input.with(*input.value());
-        let (weight, epsilon) =
-            Block::<Count, Width, Head>::operands::<Chips>(device, weight, epsilon);
+        let (weight, epsilon) = Block::<Count, Width, Head>::operands::<P>(device, weight, epsilon);
         let last = tiles.max(1) - 1;
-        let (mut current, mut next): (
-            Part<Count, Width, Head, Chips>,
-            Part<Count, Width, Head, Chips>,
-        ) = (dm(), dm());
-        let (mut kept, mut held): (
-            Part<Count, Width, Head, Chips>,
-            Part<Count, Width, Head, Chips>,
-        ) = (dm(), dm());
+        let (mut current, mut next): (Part<Count, Width, Head, P>, Part<Count, Width, Head, P>) =
+            (dm(), dm());
+        let (mut kept, mut held): (Part<Count, Width, Head, P>, Part<Count, Width, Head, P>) =
+            (dm(), dm());
         // Keep only row DMA conditional: staged VRF parameters remain outside runtime
         // control flow, including for empty work, as in the ordinary full-capacity path.
         for _ in 0..tiles.min(1) {
@@ -234,13 +224,13 @@ impl<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M> RmsNorm
 impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
     /// The head's weight and the epsilon, a copy a slice of each.
     #[inline(always)]
-    fn operands<X: M>(
+    fn operands<P: M>(
         device: &mut Device,
-        weight: &HbmTensor<f32, X, m![Head]>,
-        epsilon: &HbmTensor<f32, X, m![1]>,
-    ) -> (Gain<C, W, Head, X>, Scalar<C, W, Head, X>) {
+        weight: &HbmTensor<f32, P, m![Head]>,
+        epsilon: &HbmTensor<f32, P, m![1]>,
+    ) -> (Gain<C, W, Head, P>, Scalar<C, W, Head, P>) {
         let weight = contramap::<
-            DmTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]>,
+            DmTensor<f32, P, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]>,
             { Transport::Tdma },
             (),
             _,
@@ -252,7 +242,7 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
         // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
         // write each.
         let epsilon = contramap::<
-            DmTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![1 # 8]>,
+            DmTensor<f32, P, Cluster<C, W, Head>, Groups<C, W, Head>, m![1 # 8]>,
             { Transport::Tdma },
             (),
             _,
@@ -266,11 +256,11 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
 
     /// Tile `at` of the rows into `part`.
     #[inline(always)]
-    fn fill<X: M>(
+    fn fill<P: M>(
         device: &mut Device,
-        rows: &HbmTensor<bf16, X, m![C, W]>,
+        rows: &HbmTensor<bf16, P, m![C, W]>,
         at: usize,
-        part: &mut Part<C, W, Head, X>,
+        part: &mut Part<C, W, Head, P>,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -281,7 +271,7 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
                     m![ { Bs<C, W, Head> } = 1 # ({ Bs<C, W, Head> }), { B<C, W, Head> }, { H<W, Head> }, Head ],
                     _,
                 >(
-                    view::relabel::<HbmTensorView<_, X, Blocked<C, W, Head>>, _>(rows.view()),
+                    view::relabel::<HbmTensorView<_, P, Blocked<C, W, Head>>, _>(rows.view()),
                     at,
                 ),
                 part.view_mut(),
@@ -291,10 +281,10 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
 
     /// `part` as tile `at` of the rows.
     #[inline(always)]
-    fn drain<X: M>(
+    fn drain<P: M>(
         device: &mut Device,
-        part: &Part<C, W, Head, X>,
-        rows: &mut HbmTensor<bf16, X, m![C, W]>,
+        part: &Part<C, W, Head, P>,
+        rows: &mut HbmTensor<bf16, P, m![C, W]>,
         at: usize,
     ) {
         contramap::<_, { Transport::Tdma }, (), _>(
@@ -307,7 +297,7 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
                     m![ { Bs<C, W, Head> } = 1 #{!} ({ Bs<C, W, Head> }), { B<C, W, Head> }, { H<W, Head> }, Head ],
                     _,
                 >(
-                    view::relabel::<HbmTensorViewMut<_, X, Blocked<C, W, Head>>, _>(
+                    view::relabel::<HbmTensorViewMut<_, P, Blocked<C, W, Head>>, _>(
                         rows.view_mut(),
                     ),
                     at,
@@ -318,16 +308,16 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
 
     /// The reciprocal RMS of each head row of `part`.
     #[inline(always)]
-    fn inverse<X: M>(
+    fn inverse<P: M>(
         device: &mut Device,
-        part: &Part<C, W, Head, X>,
-        epsilon: &Scalar<C, W, Head, X>,
-    ) -> RowOperand<C, W, Head, X> {
-        let mean: Statistic<C, W, Head, X> = reduce(
+        part: &Part<C, W, Head, P>,
+        epsilon: &Scalar<C, W, Head, P>,
+    ) -> RowOperand<C, W, Head, P> {
+        let mean: Statistic<C, W, Head, P> = reduce(
             device,
             Reduce::<
                 { ReduceOp::Sum },
-                Statistic<C, W, Head, X>,
+                Statistic<C, W, Head, P>,
                 Along<Head, Norm<Rows<C, W, Head>, Head>, Rows<C, W, Head>>,
             >::on(
                 |x| x.fours().square(),
@@ -346,15 +336,15 @@ impl<C: AxisName, W: AxisName, Head: AxisName> Block<C, W, Head> {
 
     /// `part` by its rows' reciprocal RMS and the weight.
     #[inline(always)]
-    fn scale<X: M>(
+    fn scale<P: M>(
         device: &mut Device,
-        part: &Part<C, W, Head, X>,
-        (weight, inverse): (&Gain<C, W, Head, X>, &RowOperand<C, W, Head, X>),
-        output: &mut Part<C, W, Head, X>,
+        part: &Part<C, W, Head, P>,
+        (weight, inverse): (&Gain<C, W, Head, P>, &RowOperand<C, W, Head, P>),
+        output: &mut Part<C, W, Head, P>,
     ) {
         map(
             device,
-            Map::<Part<C, W, Head, X>, Norm<Rows<C, W, Head>, Head>>::fours(|x| {
+            Map::<Part<C, W, Head, P>, Norm<Rows<C, W, Head>, Head>>::fours(|x| {
                 x.mul(inverse).mul1(weight)
             }),
             (part.view(), output.view_mut()),

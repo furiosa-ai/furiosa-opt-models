@@ -106,7 +106,7 @@ impl<
     's,
     'c,
     'e,
-    X,
+    I,
     L,
     H,
     R,
@@ -125,11 +125,11 @@ impl<
     Recurrence,
     Gate,
     Output,
-> Module<(&X, &'e L, &'s mut &'c mut Ssm<H, R>)>
+> Module<(&I, &'e L, &'s mut &'c mut Ssm<H, R>)>
     for Mamba2<Projection, Time, Convolution, Recurrence, Gate, Output>
 where
-    Projection: for<'x> Module<&'x X, Output = (Y, G)>,
-    Time: for<'x> Module<&'x X, Output = T>,
+    Projection: for<'x> Module<&'x I, Output = (Y, G)>,
+    Time: for<'x> Module<&'x I, Output = T>,
     Convolution: for<'a, 'b> Module<(&'a Y, &'e L, &'b mut H), Output = (Z, B, C)>,
     Recurrence: for<'a, 'b> Module<((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R), Output = V>,
     Gate: for<'a, 'b> Module<(&'a V, &'b G), Output = W>,
@@ -140,7 +140,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, segments, state): (&X, &'e L, &'s mut &'c mut Ssm<H, R>),
+        (input, segments, state): (&I, &'e L, &'s mut &'c mut Ssm<H, R>),
     ) -> O {
         let (hidden, gate) = self.projection.forward(&mut *device, input);
         let time = self.time.forward(&mut *device, input);

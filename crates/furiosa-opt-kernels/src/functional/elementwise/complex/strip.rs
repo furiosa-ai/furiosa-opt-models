@@ -9,29 +9,29 @@ use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::{dm, hbm, live::Live, prelude::*, view};
 
 type Lines<Width, Head> = m![{ tiles::T<Width, Head> } % ({ tiles::D<Width, Head> })];
-type TileCoefficients<Width, Head, Chips> = VrfTensor<
+type TileCoefficients<Width, Head, P> = VrfTensor<
     f32,
-    Chips,
+    P,
     tiles::Half<Width, Head>,
     tiles::Slices<Width, Head>,
     m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
 >;
-type Landed<Width, Head, Chips> = DmTensor<
+type Landed<Width, Head, P> = DmTensor<
     bf16,
-    Chips,
+    P,
     tiles::Half<Width, Head>,
     tiles::Slices<Width, Head>,
     m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
 >;
 
 /// The heads of rows in HBM, each row times its own coefficients.
-impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mul
+impl<R: AxisName, Width: AxisName, Head: AxisName, P: M> Mul
     for (
-        &HbmTensor<bf16, Chips, m![R, Width]>,
-        [&Coefficients<R, Head, Chips>; 2],
+        &HbmTensor<bf16, P, m![R, Width]>,
+        [&Coefficients<R, Head, P>; 2],
     )
 {
-    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+    type Output = HbmTensor<bf16, P, m![R, Width]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -48,13 +48,13 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mul
 }
 
 /// The heads of head-major rows in HBM, each row times its own coefficients.
-impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mul
+impl<R: AxisName, Width: AxisName, Head: AxisName, P: M> Mul
     for (
-        &tiles::Major<R, Width, Head, Chips>,
-        [&Coefficients<R, Head, Chips>; 2],
+        &tiles::Major<R, Width, Head, P>,
+        [&Coefficients<R, Head, P>; 2],
     )
 {
-    type Output = tiles::Major<R, Width, Head, Chips>;
+    type Output = tiles::Major<R, Width, Head, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -72,19 +72,19 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mul
 
 /// The live query and key rows times their coefficients, written to the last operand: each tile
 /// lands while the one before it is multiplied. The rows outside the live tiles keep their values.
-impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
+impl<Head: AxisName, Width: AxisName, R: AxisName, P: M> Mul
     for (
         Live<
             (
-                &HbmTensor<bf16, Chips, m![R, Width]>,
-                &HbmTensor<bf16, Chips, m![R, Width]>,
+                &HbmTensor<bf16, P, m![R, Width]>,
+                &HbmTensor<bf16, P, m![R, Width]>,
             ),
             R,
         >,
-        [&Coefficients<R, Head, Chips>; 2],
+        [&Coefficients<R, Head, P>; 2],
         (
-            &mut HbmTensor<bf16, Chips, m![R, Width]>,
-            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &mut HbmTensor<bf16, P, m![R, Width]>,
+            &mut HbmTensor<bf16, P, m![R, Width]>,
         ),
     )
 {
@@ -105,9 +105,9 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
         }
         let (query, key) = *input.value();
         let table = |device: &mut Device,
-                     coefficients: &Coefficients<R, Head, Chips>,
+                     coefficients: &Coefficients<R, Head, P>,
                      at: usize,
-                     landed: &mut Landed<Width, Head, Chips>| {
+                     landed: &mut Landed<Width, Head, P>| {
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -120,7 +120,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
                         view::relabel::<
                             HbmTensorView<
                                 _,
-                                Chips,
+                                P,
                                 m![{ tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
                             >,
                             _,
@@ -131,7 +131,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
                 ),
             );
         };
-        let land = |device: &mut Device, at: usize, landing: &mut Landing<Width, Head, Chips>| {
+        let land = |device: &mut Device, at: usize, landing: &mut Landing<Width, Head, P>| {
             Strip::<Width, Head>::stage(device, query, at, &mut landing.0.0);
             Strip::<Width, Head>::stage(device, key, at, &mut landing.0.1);
             table(device, low, at, &mut landing.1.0);
@@ -139,8 +139,8 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
         };
         let multiply =
             |device: &mut Device,
-             landing: &Landing<Width, Head, Chips>,
-             outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>)| {
+             landing: &Landing<Width, Head, P>,
+             outputs: &mut (Tile<Width, Head, P>, Tile<Width, Head, P>)| {
                 let coefficients = (
                     Strip::<Width, Head>::registers(device, &landing.1.0),
                     Strip::<Width, Head>::registers(device, &landing.1.1),
@@ -150,15 +150,15 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
             };
         let (rotated_query, rotated_key) = output;
         let mut store = |device: &mut Device,
-                         rotated: &(Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
+                         rotated: &(Tile<Width, Head, P>, Tile<Width, Head, P>),
                          at: usize| {
             Strip::<Width, Head>::store(device, &rotated.0, rotated_query, at);
             Strip::<Width, Head>::store(device, &rotated.1, rotated_key, at);
         };
-        let mut first: Landing<Width, Head, Chips> = ((dm(), dm()), (dm(), dm()));
-        let mut second: Landing<Width, Head, Chips> = ((dm(), dm()), (dm(), dm()));
-        let mut kept: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) = (dm(), dm());
-        let mut held: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) = (dm(), dm());
+        let mut first: Landing<Width, Head, P> = ((dm(), dm()), (dm(), dm()));
+        let mut second: Landing<Width, Head, P> = ((dm(), dm()), (dm(), dm()));
+        let mut kept: (Tile<Width, Head, P>, Tile<Width, Head, P>) = (dm(), dm());
+        let mut held: (Tile<Width, Head, P>, Tile<Width, Head, P>) = (dm(), dm());
         land(device, first_tile, &mut first);
         if count > 1 {
             land(device, first_tile + 1, &mut second);
@@ -183,11 +183,11 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
 impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
     /// The heads of every tile from `stage`, times their rows' coefficients, to `store`.
     #[inline(always)]
-    fn product<R: AxisName, Chips: M, Q: Cells>(
+    fn product<R: AxisName, P: M, Q: Cells>(
         device: &mut Device,
-        coefficients: [&Coefficients<R, Head, Chips>; 2],
-        stage: impl Fn(&mut Device, usize, &mut tiles::Tile<bf16, Width, Head, Chips, Q>),
-        store: impl FnMut(&mut Device, &tiles::Tile<bf16, Width, Head, Chips, Q>, usize),
+        coefficients: [&Coefficients<R, Head, P>; 2],
+        stage: impl Fn(&mut Device, usize, &mut tiles::Tile<bf16, Width, Head, P, Q>),
+        store: impl FnMut(&mut Device, &tiles::Tile<bf16, Width, Head, P, Q>, usize),
     ) {
         Self::sweep(
             device,
@@ -203,24 +203,24 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 
     /// The coefficients `(low, high)` of tile `at`'s rows.
     #[inline(always)]
-    fn coefficients<R: AxisName, Chips: M>(
+    fn coefficients<R: AxisName, P: M>(
         device: &mut Device,
-        [low, high]: [&Coefficients<R, Head, Chips>; 2],
+        [low, high]: [&Coefficients<R, Head, P>; 2],
         at: usize,
     ) -> (
-        TileCoefficients<Width, Head, Chips>,
-        TileCoefficients<Width, Head, Chips>,
+        TileCoefficients<Width, Head, P>,
+        TileCoefficients<Width, Head, P>,
     ) {
-        let rows = |device: &mut Device, table: &Coefficients<R, Head, Chips>| {
+        let rows = |device: &mut Device, table: &Coefficients<R, Head, P>| {
             let rows = view::relabel::<
                 HbmTensorView<
                     _,
-                    Chips,
+                    P,
                     m![ { tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } ],
                 >,
                 _,
             >(table.view());
-            let in_dm = contramap::<Landed<Width, Head, Chips>, { Transport::Tdma }, (), _>(
+            let in_dm = contramap::<Landed<Width, Head, P>, { Transport::Tdma }, (), _>(
                 device,
                 view::tile::<
                     m![{ tiles::S<R, Width, Head> }],
@@ -236,12 +236,12 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 
     /// One input half's coefficients of a tile's rows, in the registers.
     #[inline(always)]
-    fn registers<Chips: M>(
+    fn registers<P: M>(
         device: &mut Device,
-        landed: &Landed<Width, Head, Chips>,
-    ) -> TileCoefficients<Width, Head, Chips> {
+        landed: &Landed<Width, Head, P>,
+    ) -> TileCoefficients<Width, Head, P> {
         contramap::<
-            TileCoefficients<Width, Head, Chips>,
+            TileCoefficients<Width, Head, P>,
             { Transport::Direct(Tu::Sub) },
             Sixteens<m![{ Lines<Width, Head> }, OutputHalf], Symbol<Row<Head>>>,
             _,
@@ -250,19 +250,19 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
 
     /// One tile's heads times its rows' coefficients `(low, high)`.
     #[inline(always)]
-    fn multiply<Chips: M, Q: Cells>(
+    fn multiply<P: M, Q: Cells>(
         device: &mut Device,
-        rows: &tiles::Tile<bf16, Width, Head, Chips, Q>,
+        rows: &tiles::Tile<bf16, Width, Head, P, Q>,
         (low, high): &(
-            TileCoefficients<Width, Head, Chips>,
-            TileCoefficients<Width, Head, Chips>,
+            TileCoefficients<Width, Head, P>,
+            TileCoefficients<Width, Head, P>,
         ),
-        output: &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+        output: &mut tiles::Tile<bf16, Width, Head, P, Q>,
     ) {
         let halves = view::relabel::<
             DmTensorView<
                 _,
-                Chips,
+                P,
                 tiles::Half<Width, Head>,
                 tiles::Slices<Width, Head>,
                 m![{ Q }, InputHalf, { Symbol<Row<Head>> }],
@@ -272,7 +272,7 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
         let rotated = view::relabel::<
             DmTensorViewMut<
                 _,
-                Chips,
+                P,
                 tiles::Half<Width, Head>,
                 tiles::Slices<Width, Head>,
                 m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
@@ -284,7 +284,7 @@ impl<Width: AxisName, Head: AxisName> Strip<Width, Head> {
             ZipWith::<
                 DmTensor<
                     bf16,
-                    Chips,
+                    P,
                     tiles::Half<Width, Head>,
                     tiles::Slices<Width, Head>,
                     m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],

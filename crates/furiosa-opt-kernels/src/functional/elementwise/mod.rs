@@ -103,34 +103,33 @@ type BatchMut<S> = m![
 ];
 pub(super) type Slices<S> = m![{ Width<S> } % ({ Extent<S> }) / ({ Segment<S> }) # 256];
 pub(super) type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
-pub(crate) type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices<S>, Elements<S>>;
-pub(super) type Registers<S, Chips = m![1]> =
-    VrfTensor<f32, Chips, m![1 # 2], Slices<S>, Elements<S>>;
+pub(crate) type Rows<D, S, P = m![1]> = DmTensor<D, P, m![1 # 2], Slices<S>, Elements<S>>;
+pub(super) type Registers<S, P = m![1]> = VrfTensor<f32, P, m![1 # 2], Slices<S>, Elements<S>>;
 
 impl<S: Cells> Window<S> {
     /// `input` through `formula` window by window, computed in FP32 in DM and rounded once to `D`
     /// on its way back; a single element pads to a vector of eight.
-    pub(in crate::functional) fn map<D: Float, Chips: M>(
+    pub(in crate::functional) fn map<D: Float, P: M>(
         device: &mut Device,
-        input: &HbmTensor<D, Chips, S>,
-        formula: impl Fn(&mut Device, Rows<D, S, Chips>) -> Rows<f32, S, Chips>,
-    ) -> HbmTensor<D, Chips, S> {
+        input: &HbmTensor<D, P, S>,
+        formula: impl Fn(&mut Device, Rows<D, S, P>) -> Rows<f32, S, P>,
+    ) -> HbmTensor<D, P, S> {
         if const { S::SIZE == 1 } {
             // Padded to a part (eight cells here) rather than to 8: this branch is instantiated for
             // every `S`, and the reshape below asserts equal sizes for each.
             type Padded<S> = m![{ Symbol<Flat<S>> } = 1 # ({ Segment<S> })];
             let input =
-                view::relabel::<HbmTensorView<_, Chips, m![{ Symbol<Flat<S>> }]>, _>(input.view());
+                view::relabel::<HbmTensorView<_, P, m![{ Symbol<Flat<S>> }]>, _>(input.view());
             let input = contramap::<
-                DmTensor<D, Chips, m![1 # 2], m![1 # 256], Padded<S>>,
+                DmTensor<D, P, m![1 # 2], m![1 # 256], Padded<S>>,
                 { Transport::Tdma },
                 (),
                 _,
             >(device, view::pad::<Padded<S>, _>(input));
-            let input: Rows<D, S, Chips> = view::relabel(input);
-            let mut result = hbm::<D, Chips, m![{ Symbol<Flat<S>> }]>();
+            let input: Rows<D, S, P> = view::relabel(input);
+            let mut result = hbm::<D, P, m![{ Symbol<Flat<S>> }]>();
             let output = formula(&mut *device, input);
-            let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
+            let output = map(&mut *device, Map::<Rows<D, S, P>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -147,19 +146,17 @@ impl<S: Cells> Window<S> {
             return view::relabel(result);
         }
 
-        let mut result = hbm::<D, Chips, m![{ Symbol<Flat<S>> }]>();
+        let mut result = hbm::<D, P, m![{ Symbol<Flat<S>> }]>();
         for index in 0..S::SIZE / Window::<Width<S>>::SIZE {
-            let input = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
+            let input = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
                 device,
                 view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, Chips, m![{ Symbol<Flat<S>> }]>, _>(
-                        input.view(),
-                    ),
+                    view::relabel::<HbmTensorView<_, P, m![{ Symbol<Flat<S>> }]>, _>(input.view()),
                     index,
                 ),
             );
             let output = formula(&mut *device, input);
-            let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
+            let output = map(&mut *device, Map::<Rows<D, S, P>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -174,41 +171,37 @@ impl<S: Cells> Window<S> {
         view::relabel(result)
     }
 
-    pub(in crate::functional) fn combine<D: Float, const MULTIPLY: bool, Chips: M>(
+    pub(in crate::functional) fn combine<D: Float, const MULTIPLY: bool, P: M>(
         device: &mut Device,
-        lhs: &HbmTensor<D, Chips, S>,
-        rhs: &HbmTensor<D, Chips, S>,
-    ) -> HbmTensor<D, Chips, S> {
-        let mut result = hbm::<D, Chips, m![{ Width<S> }]>();
+        lhs: &HbmTensor<D, P, S>,
+        rhs: &HbmTensor<D, P, S>,
+    ) -> HbmTensor<D, P, S> {
+        let mut result = hbm::<D, P, m![{ Width<S> }]>();
         for index in 0..S::SIZE / Window::<S>::SIZE {
-            let lhs = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
+            let lhs = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
                 device,
                 view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, Chips, m![{ Width<S> }]>, _>(lhs.view()),
+                    view::relabel::<HbmTensorView<_, P, m![{ Width<S> }]>, _>(lhs.view()),
                     index,
                 ),
             );
-            let rhs = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
+            let rhs = contramap::<Rows<D, S, P>, { Transport::Tdma }, (), _>(
                 device,
                 view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
-                    view::relabel::<HbmTensorView<_, Chips, m![{ Width<S> }]>, _>(rhs.view()),
+                    view::relabel::<HbmTensorView<_, P, m![{ Width<S> }]>, _>(rhs.view()),
                     index,
                 ),
             );
-            let rhs = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            let rhs = contramap::<Registers<S, P>, { Transport::Direct(Tu::Sub) }, (), _>(
                 &mut *device,
                 rhs.view(),
             );
             let output = zip_with(
                 &mut *device,
-                ZipWith::<Rows<f32, S, Chips>>::on(
-                    |x, y| {
-                        if MULTIPLY { x.mul(y) } else { x.add(y) }
-                    },
-                ),
+                ZipWith::<Rows<f32, S, P>>::on(|x, y| if MULTIPLY { x.mul(y) } else { x.add(y) }),
                 (lhs.view(), &rhs),
             );
-            let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
+            let output = map(&mut *device, Map::<Rows<D, S, P>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -250,14 +243,14 @@ pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
 
 /// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.
 #[inline(always)]
-pub fn clamp<D: Float, S: Cells, Chips: M, const LOWER: usize, const UPPER: usize>(
+pub fn clamp<D: Float, S: Cells, P: M, const LOWER: usize, const UPPER: usize>(
     device: &mut Device,
-    (input, lower, upper): (&HbmTensor<D, Chips, S>, F32<LOWER>, F32<UPPER>),
-) -> HbmTensor<D, Chips, S> {
+    (input, lower, upper): (&HbmTensor<D, P, S>, F32<LOWER>, F32<UPPER>),
+) -> HbmTensor<D, P, S> {
     Window::<S>::map(device, input, |device, input| {
         map(
             device,
-            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
+            Map::<Rows<f32, S, P>, Own<Elements<S>>>::on(|x| {
                 x.max(f32::from(lower)).min(f32::from(upper))
             }),
             input.view(),

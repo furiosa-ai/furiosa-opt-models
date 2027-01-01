@@ -8,15 +8,15 @@ use crate::tensor::{memory::Transfer, prelude::*};
 pub struct Residual<Norm, Branch, Add>(pub Norm, pub Branch, pub Add);
 
 // --8<-- [start:residual]
-impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
+impl<I, Y, Z, O, Norm, Branch, Add> Module<&I> for Residual<Norm, Branch, Add>
 where
-    Norm: for<'x> Module<&'x X, Output = Y>,
+    Norm: for<'x> Module<&'x I, Output = Y>,
     Branch: for<'y> Module<&'y Y, Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
+    Add: for<'x, 'z> Module<(&'x I, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, input: &X) -> O {
+    fn forward(&self, device: &mut Device, input: &I) -> O {
         let normalized = self.0.forward(&mut *device, input);
         let branch = self.1.forward(&mut *device, &normalized);
         self.2.forward(device, (input, &branch))
@@ -24,30 +24,30 @@ where
 }
 // --8<-- [end:residual]
 
-impl<X, Y, Z, O, Ctx, Norm, Branch, Add> Module<(X, Ctx)> for Residual<Norm, Branch, Add>
+impl<I, Y, Z, O, Ctx, Norm, Branch, Add> Module<(I, Ctx)> for Residual<Norm, Branch, Add>
 where
-    Norm: for<'x> Module<&'x X, Output = Y>,
+    Norm: for<'x> Module<&'x I, Output = Y>,
     Branch: for<'y> Module<(&'y Y, Ctx), Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
+    Add: for<'x, 'z> Module<(&'x I, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+    fn forward(&self, device: &mut Device, (input, ctx): (I, Ctx)) -> O {
         let normalized = self.0.forward(&mut *device, &input);
         let branch = self.1.forward(&mut *device, (&normalized, ctx));
         self.2.forward(device, (&input, &branch))
     }
 }
 
-impl<X, Y, Z, O, Env, S, Norm, Branch, Add> Module<(X, Env, S)> for Residual<Norm, Branch, Add>
+impl<I, Y, Z, O, Env, S, Norm, Branch, Add> Module<(I, Env, S)> for Residual<Norm, Branch, Add>
 where
-    Norm: for<'x> Module<&'x X, Output = Y>,
+    Norm: for<'x> Module<&'x I, Output = Y>,
     Branch: for<'y> Module<(&'y Y, Env, S), Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
+    Add: for<'x, 'z> Module<(&'x I, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, env, state): (X, Env, S)) -> O {
+    fn forward(&self, device: &mut Device, (input, env, state): (I, Env, S)) -> O {
         let normalized = self.0.forward(&mut *device, &input);
         let branch = self.1.forward(&mut *device, (&normalized, env, state));
         self.2.forward(device, (&input, &branch))

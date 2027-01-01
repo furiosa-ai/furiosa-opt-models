@@ -7,10 +7,10 @@ use crate::tensor::{memory::Transfer, prelude::*};
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Identity;
 
-impl<X> Module<X> for Identity {
-    type Output = X;
+impl<I> Module<I> for Identity {
+    type Output = I;
 
-    fn forward(&self, _: &mut Device, input: X) -> X {
+    fn forward(&self, _: &mut Device, input: I) -> I {
         input
     }
 }

@@ -7,22 +7,21 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::{BroadcastClusters as Cluster, Single};
 use crate::tensor::{dm, prelude::*, scalar::Float, view};
 
-type Table<Slice, Count, Row, Chips> =
-    DmTensor<bf16, Chips, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
+type Table<S, Count, Row, P> = DmTensor<bf16, P, Cluster, S, m![{ Count }, OutputHalf, Row]>;
 
 /// Whole heads within each slice.
-type HeadTile<Heads, Head, D, Chips> = DmTensor<D, Chips, Cluster, m![{Heads} # 256], m![Head]>;
+type HeadTile<Heads, Head, D, P> = DmTensor<D, P, Cluster, m![{Heads} # 256], m![Head]>;
 
 /// Head rows times coefficients that every row shares: the first `Rotated / 2` pairs of a head
 /// turn, the others keep their values, and all are written to the last operand.
-impl<Head: AxisName, Rotated: AxisName, Chip: M, Heads: Cells, Out: Float> Mul
+impl<Head: AxisName, Rotated: AxisName, P: M, Heads: Cells, Out: Float> Mul
     for (
-        &HbmTensor<bf16, Chip, m![{ Heads }, Head]>,
-        [&Coefficients<Single, Rotated, Chip>; 2],
-        &mut HbmTensor<Out, Chip, m![{ Heads }, Head]>,
+        &HbmTensor<bf16, P, m![{ Heads }, Head]>,
+        [&Coefficients<Single, Rotated, P>; 2],
+        &mut HbmTensor<Out, P, m![{ Heads }, Head]>,
     )
 where
-    HeadTile<Heads, Head, bf16, Chip>: Cast<HeadTile<Heads, Head, Out, Chip>>,
+    HeadTile<Heads, Head, bf16, P>: Cast<HeadTile<Heads, Head, Out, P>>,
 {
     type Output = ();
 
@@ -39,21 +38,21 @@ where
         }
         type HeadSlices<Heads> = m![{Heads} # 256];
         let heads = contramap::<
-            DmTensor<bf16, Chip, Cluster, HeadSlices<Heads>, m![Head]>,
+            DmTensor<bf16, P, Cluster, HeadSlices<Heads>, m![Head]>,
             { Transport::Tdma },
             (),
             _,
         >(device, input);
         let heads: DmTensor<
             bf16,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![InputHalf, {Symbol<Row<Head>>}],
         > = view::relabel(heads);
         let mut prefix: DmTensor<
             bf16,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![InputHalf, {Symbol<Row<Head>>} = (Rotated / 2)],
@@ -72,39 +71,39 @@ where
         );
         let prefix: DmTensor<
             bf16,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, InputHalf, {Symbol<Row<Rotated>>}],
         > = view::relabel(prefix);
         let mut output: DmTensor<
             Out,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
         > = dm();
         let (low, high) = (
-            view::relabel::<HbmTensorView<_, Chip, m![Rotated]>, _>(low.view()),
-            view::relabel::<HbmTensorView<_, Chip, m![Rotated]>, _>(high.view()),
+            view::relabel::<HbmTensorView<_, P, m![Rotated]>, _>(low.view()),
+            view::relabel::<HbmTensorView<_, P, m![Rotated]>, _>(high.view()),
         );
         let low = contramap::<
-            DmTensor<bf16, Chip, Cluster, m![256], m![Rotated]>,
+            DmTensor<bf16, P, Cluster, m![256], m![Rotated]>,
             { Transport::Tdma },
             (),
             _,
         >(device, low);
         let high = contramap::<
-            DmTensor<bf16, Chip, Cluster, m![256], m![Rotated]>,
+            DmTensor<bf16, P, Cluster, m![256], m![Rotated]>,
             { Transport::Tdma },
             (),
             _,
         >(device, high);
-        let low: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = view::relabel(low);
-        let high: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = view::relabel(high);
+        let low: Table<HeadSlices<Heads>, m![1], Row<Rotated>, P> = view::relabel(low);
+        let high: Table<HeadSlices<Heads>, m![1], Row<Rotated>, P> = view::relabel(high);
         let mut factors: DmTensor<
             bf16,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, OutputHalf, InputHalf, {Symbol<Row<Rotated>>}],
@@ -137,7 +136,7 @@ where
         let factors = contramap::<
             VrfTensor<
                 f32,
-                Chip,
+                P,
                 Cluster,
                 HeadSlices<Heads>,
                 m![1, 1, OutputHalf, InputHalf, {Symbol<Row<Rotated>>}],
@@ -148,7 +147,7 @@ where
         >(&mut *device, factors.view());
         let mut values: DmTensor<
             bf16,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![1, 1, OutputHalf, InputHalf, {Symbol<Row<Rotated>>}],
@@ -159,7 +158,7 @@ where
             Map::<
                 DmTensor<
                     bf16,
-                    Chip,
+                    P,
                     Cluster,
                     HeadSlices<Heads>,
                     m![1, 1, OutputHalf, InputHalf, {Symbol<Row<Rotated>>}],
@@ -173,7 +172,7 @@ where
             ZipWith::<
                 DmTensor<
                     Out,
-                    Chip,
+                    P,
                     Cluster,
                     HeadSlices<Heads>,
                     m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
@@ -184,16 +183,16 @@ where
         );
         let output: DmTensor<
             Out,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![InputHalf, {Symbol<Row<Head>>} = (Rotated / 2)],
         > = view::relabel(output);
-        let heads: HeadTile<Heads, Head, bf16, Chip> = view::relabel(heads);
-        let heads: HeadTile<Heads, Head, Out, Chip> = cast(device, heads);
+        let heads: HeadTile<Heads, Head, bf16, P> = view::relabel(heads);
+        let heads: HeadTile<Heads, Head, Out, P> = cast(device, heads);
         let mut heads: DmTensor<
             Out,
-            Chip,
+            P,
             Cluster,
             HeadSlices<Heads>,
             m![InputHalf, {Symbol<Row<Head>>}],
@@ -210,7 +209,7 @@ where
                 >(heads.view_mut(), 0),
             ),
         );
-        let heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Head]> = view::relabel(heads);
+        let heads: DmTensor<Out, P, Cluster, HeadSlices<Heads>, m![Head]> = view::relabel(heads);
         contramap::<_, { Transport::Tdma }, (), _>(device, (heads.view(), rows.view_mut()));
     }
 }

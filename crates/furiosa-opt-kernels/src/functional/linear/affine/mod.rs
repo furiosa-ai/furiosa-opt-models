@@ -28,7 +28,7 @@ impl<A: AxisName> AxisName for Outputs<A> {
 }
 
 /// One contiguous input-width FP32 weight row for each runtime output column.
-pub type Weights<In> = Slice<HbmTensor<f32, m![1], m![In]>>;
+pub type Weights<I> = Slice<HbmTensor<f32, m![1], m![I]>>;
 
 /// Per-output FP32 bias at element zero of each four-element padded row.
 pub type Bias = Slice<HbmTensor<f32, m![1], m![4]>>;
@@ -46,19 +46,19 @@ impl AxisName for Columns {
 }
 
 /// One output column of every row, among the columns the other weight rows write.
-type Column<Rows> = m![Rows, Columns = 1 #{!} Columns];
+type Column<R> = m![R, Columns = 1 #{!} Columns];
 
 /// Each row's FP32 sum, held by every slice of both clusters.
-type Sums<Rows> = DmTensor<f32, m![1], Cluster, m![256], m![Rows, 1 # 8]>;
+type Sums<R> = DmTensor<f32, m![1], Cluster, m![256], m![R, 1 # 8]>;
 
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
-impl<X: Readable, In: AxisName, Rows: AxisName> Linear
+impl<D: Readable, I: AxisName, R: AxisName> Linear
     for (
-        &HbmTensor<X, m![1], m![Rows, In]>,
-        &Weights<In>,
+        &HbmTensor<D, m![1], m![R, I]>,
+        &Weights<I>,
         &Bias,
-        &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
+        &mut HbmTensor<f32, m![1], m![R, Columns]>,
     )
 {
     type Output = ();
@@ -66,28 +66,27 @@ impl<X: Readable, In: AxisName, Rows: AxisName> Linear
     #[inline(always)]
     fn forward(self, device: &mut Device) {
         let (input, weight, bias, output) = self;
-        type Chunk<In> = Symbol<normalization::Chunk<In>>;
+        type Chunk<I> = Symbol<normalization::Chunk<I>>;
         let input = contramap::<
-            DmTensor<X, m![1], Cluster, FeatureSlices<In>, m![Rows, In % ({ Chunk<In> })]>,
+            DmTensor<D, m![1], Cluster, FeatureSlices<I>, m![R, I % ({ Chunk<I> })]>,
             { Transport::Tdma },
             (),
             _,
         >(device, input);
         let store = |device: &mut Device,
-                     sums: Sums<Rows>,
-                     column: HbmTensorViewMut<'_, f32, m![1], Column<Rows>>| {
-            let sums: DmTensor<f32, m![1], m![1 # 2], m![1 # 256], m![Rows, 1 # 8]> =
+                     sums: Sums<R>,
+                     column: HbmTensorViewMut<'_, f32, m![1], Column<R>>| {
+            let sums: DmTensor<f32, m![1], m![1 # 2], m![1 # 256], m![R, 1 # 8]> =
                 view::relabel(sums);
-            let padded =
-                contramap::<HbmTensor<f32, m![1], m![Rows, 1 # 4]>, { Transport::Tdma }, (), _>(
-                    device, &sums,
-                );
+            let padded = contramap::<HbmTensor<f32, m![1], m![R, 1 # 4]>, { Transport::Tdma }, (), _>(
+                device, &sums,
+            );
             contramap::<_, { Transport::Tdma }, (), _>(device, (padded.view(), column));
         };
         for index in 0..COLUMNS {
             if index < weight.len() {
                 let weight = contramap::<
-                    DmTensor<f32, m![1], Cluster, FeatureSlices<In>, m![In % ({ Chunk<In> })]>,
+                    DmTensor<f32, m![1], Cluster, FeatureSlices<I>, m![I % ({ Chunk<I> })]>,
                     { Transport::Tdma },
                     (),
                     _,
@@ -96,24 +95,23 @@ impl<X: Readable, In: AxisName, Rows: AxisName> Linear
                     f32,
                     m![1],
                     Cluster,
-                    FeatureSlices<In>,
-                    m![In % ({ Chunk<In> })],
+                    FeatureSlices<I>,
+                    m![I % ({ Chunk<I> })],
                 > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
                     weight.view(),
                 );
-                type Order<In, Rows> = Packets<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>;
-                let sums: Sums<Rows> = reduce(
+                type Order<I, R> = Packets<m![R, I % ({ Chunk<I> }) / 8], m![I % 8]>;
+                let sums: Sums<R> = reduce(
                     device,
                     Reduce::<
                         { ReduceOp::Sum },
-                        Sums<Rows>,
-                        Along<In, Order<In, Rows>, m![Rows], m![1 # 8], true>,
+                        Sums<R>,
+                        Along<I, Order<I, R>, m![R], m![1 # 8], true>,
                     >::on(|x| x.fours().mul(&weight), |sum| sum.pad()),
                     input.view(),
                 );
-                let column =
-                    view::tile::<m![Columns], 1, Column<Rows>, _>(output.view_mut(), index);
+                let column = view::tile::<m![Columns], 1, Column<R>, _>(output.view_mut(), index);
                 if index < bias.len() {
                     let bias =
                         view::relabel::<HbmTensorView<_, m![1], m![1 # 4]>, _>(bias[index].view());
@@ -132,7 +130,7 @@ impl<X: Readable, In: AxisName, Rows: AxisName> Linear
                         device,
                         bias.view(),
                     );
-                    let biased: Sums<Rows> = zip_with(
+                    let biased: Sums<R> = zip_with(
                         device,
                         ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, bias| {
                             x.plain().first().add(bias).pad()
@@ -222,13 +220,13 @@ mod tests {
             .collect()
     }
 
-    async fn check<X: Exact>(
+    async fn check<D: Exact>(
         device: &mut Device,
         features: &[f32],
         (weights, bias): (&[f32], &[f32]),
     ) {
         let labels = weights.len() / Width::SIZE;
-        let input = upload::<m![{ Symbol<Envelope> }, Width], X>(device, features).await;
+        let input = upload::<m![{ Symbol<Envelope> }, Width], D>(device, features).await;
         let padded: Vec<f32> = bias
             .iter()
             .flat_map(|&offset| [offset, 0.0, 0.0, 0.0])
@@ -252,7 +250,7 @@ mod tests {
             .await
             .unwrap()
             .into_vec();
-        let form = any::type_name::<X>();
+        let form = any::type_name::<D>();
         for row in 0..Envelope::SIZE {
             for label in 0..labels {
                 let expected = features[row * Width::SIZE..][..Width::SIZE]
@@ -270,10 +268,10 @@ mod tests {
         }
     }
 
-    /// Fixtures for `X` features: FP32 values carry bits BF16 drops in every bias and in exactly
+    /// Fixtures for `D` features: FP32 values carry bits BF16 drops in every bias and in exactly
     /// one factor of each product, the features when they are FP32, else the coefficients.
-    fn fixtures<X: Exact>(labels: usize) -> [Vec<f32>; 3] {
-        let fine = X::BITS == 32;
+    fn fixtures<D: Exact>(labels: usize) -> [Vec<f32>; 3] {
+        let fine = D::BITS == 32;
         [
             values(Envelope::SIZE * Width::SIZE, 0x2545_f491_4f6c_dd1d, fine),
             values(
@@ -286,11 +284,11 @@ mod tests {
     }
 
     /// Every label count from one to the compiled columns, with and without a bias.
-    async fn forms<X: Exact>(device: &mut Device) {
+    async fn forms<D: Exact>(device: &mut Device) {
         for labels in [1, 2, 3, 255, 256] {
-            let [features, weights, bias] = fixtures::<X>(labels);
+            let [features, weights, bias] = fixtures::<D>(labels);
             for bias in [&bias[..], &[]] {
-                check::<X>(device, &features, (&weights, bias)).await;
+                check::<D>(device, &features, (&weights, bias)).await;
             }
         }
     }

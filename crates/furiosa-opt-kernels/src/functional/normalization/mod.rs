@@ -28,11 +28,11 @@ pub trait LayerNorm {
 }
 
 /// A gain of ones is read as the parameter that holds them.
-impl<'p, X, P, const EPSILON: usize> RmsNorm for (X, &'p Ones<P>, F32<EPSILON>)
+impl<'p, I, P, const EPSILON: usize> RmsNorm for (I, &'p Ones<P>, F32<EPSILON>)
 where
-    (X, &'p P, F32<EPSILON>): RmsNorm,
+    (I, &'p P, F32<EPSILON>): RmsNorm,
 {
-    type Output = <(X, &'p P, F32<EPSILON>) as RmsNorm>::Output;
+    type Output = <(I, &'p P, F32<EPSILON>) as RmsNorm>::Output;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -75,17 +75,17 @@ pub(crate) type Part<Width> = m![Width / ({ Symbol<Chunk<Width>> })];
 pub(crate) type Offset<Width> = m![Width % ({ Symbol<Chunk<Width>> })];
 
 /// Each row's contiguous features within one chunk.
-pub type Element<Width, Rows> = m![Rows, Width % ({ Symbol<Chunk<Width>> })];
+pub type Element<Width, R> = m![R, Width % ({ Symbol<Chunk<Width>> })];
 
 /// Launch buffers keep each hidden row contiguous.
-pub type RowMajor<Width, Rows> = m![Rows, Width];
+pub type RowMajor<Width, R> = m![R, Width];
 
 /// Launch rows stored a feature chunk at a time: each block holds those features of every row.
-pub(crate) type Blocked<Width, Rows> = m![{ Part<Width> }, Rows, { Offset<Width> }];
+pub(crate) type Blocked<Width, R> = m![{ Part<Width> }, R, { Offset<Width> }];
 
 /// Hidden rows share the feature placement of the following projections.
-pub type Spread<Width, Rows, Chips = m![1]> =
-    DmTensor<bf16, Chips, Cluster, FeatureSlices<Width>, Element<Width, Rows>>;
+pub type Spread<Width, R, P = m![1]> =
+    DmTensor<bf16, P, Cluster, FeatureSlices<Width>, Element<Width, R>>;
 
 /// Slices a row of `W` features spans when a norm over HBM rows keeps `V` FP32 vectors of the
 /// features in its registers.
@@ -122,18 +122,18 @@ pub(crate) type TilePart<W, const V: usize> = m![W % (W / ({ Symbol<TileParts<W,
 
 /// A tile of rows of `R`, every row a group of [`TileParts`] slices of a cluster, each slice one
 /// contiguous part of the row's features, so every transfer moves kilobyte runs.
-pub(crate) type Tile<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = DmTensor<
+pub(crate) type Tile<D, R, W, const V: usize, P, E = TilePart<W, V>> = DmTensor<
     D,
-    Chips,
+    P,
     m![R % ({ Symbol<TileRows<W, V>> }) / ({ Lines<W, V> })],
     m![R % ({ Lines<W, V> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
     E,
 >;
 
 /// A [`Tile`]'s values in the registers of its slices.
-pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = VrfTensor<
+pub(crate) type Operand<D, R, W, const V: usize, P, E = TilePart<W, V>> = VrfTensor<
     D,
-    Chips,
+    P,
     m![R % ({ Symbol<TileRows<W, V>> }) / ({ Lines<W, V> })],
     m![R % ({ Lines<W, V> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
     E,

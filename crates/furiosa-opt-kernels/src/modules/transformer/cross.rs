@@ -19,7 +19,7 @@ pub struct CrossLayer<Attention, Cross, FeedForward, Norm, Add> {
 /// its own state slot.
 impl<
     's,
-    X,
+    I,
     AttentionEnv,
     CrossEnv,
     AttentionState,
@@ -31,28 +31,28 @@ impl<
     Add,
 >
     Module<(
-        X,
+        I,
         (AttentionEnv, CrossEnv),
         &'s mut (AttentionState, CrossState),
     )> for CrossLayer<Attention, Cross, FeedForward, Norm, Add>
 where
-    Attention: for<'x> Module<(&'x X, AttentionEnv, &'s mut AttentionState), Output = X>,
-    Cross: for<'x> Module<(&'x X, CrossEnv, &'s mut CrossState), Output = X>,
-    FeedForward: for<'x> Module<&'x X, Output = X>,
-    Norm: for<'x> Module<&'x X, Output = X>,
-    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
+    Attention: for<'x> Module<(&'x I, AttentionEnv, &'s mut AttentionState), Output = I>,
+    Cross: for<'x> Module<(&'x I, CrossEnv, &'s mut CrossState), Output = I>,
+    FeedForward: for<'x> Module<&'x I, Output = I>,
+    Norm: for<'x> Module<&'x I, Output = I>,
+    Add: for<'a, 'b> Module<(&'a I, &'b I), Output = I>,
 {
-    type Output = X;
+    type Output = I;
 
     fn forward(
         &self,
         device: &mut Device,
         (hidden, (attention, cross), (first, second)): (
-            X,
+            I,
             (AttentionEnv, CrossEnv),
             &'s mut (AttentionState, CrossState),
         ),
-    ) -> X {
+    ) -> I {
         let hidden = Residual(&self.norms[0], &self.attention, &self.add)
             .forward(&mut *device, (hidden, attention, first));
         let hidden = Residual(&self.norms[1], &self.cross, &self.add)
@@ -62,23 +62,23 @@ where
 }
 
 /// Self-attention and cross-attention write and read one shared storage, in that order.
-impl<'s, X, AttentionEnv, CrossEnv, S, Attention, Cross, FeedForward, Norm, Add>
-    Module<(X, (AttentionEnv, CrossEnv), (&'s mut S,))>
+impl<'s, I, AttentionEnv, CrossEnv, S, Attention, Cross, FeedForward, Norm, Add>
+    Module<(I, (AttentionEnv, CrossEnv), (&'s mut S,))>
     for CrossLayer<Attention, Cross, FeedForward, Norm, Add>
 where
-    Attention: for<'x, 't> Module<(&'x X, AttentionEnv, &'t mut S), Output = X>,
-    Cross: for<'x, 't> Module<(&'x X, CrossEnv, &'t mut S), Output = X>,
-    FeedForward: for<'x> Module<&'x X, Output = X>,
-    Norm: for<'x> Module<&'x X, Output = X>,
-    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
+    Attention: for<'x, 't> Module<(&'x I, AttentionEnv, &'t mut S), Output = I>,
+    Cross: for<'x, 't> Module<(&'x I, CrossEnv, &'t mut S), Output = I>,
+    FeedForward: for<'x> Module<&'x I, Output = I>,
+    Norm: for<'x> Module<&'x I, Output = I>,
+    Add: for<'a, 'b> Module<(&'a I, &'b I), Output = I>,
 {
-    type Output = X;
+    type Output = I;
 
     fn forward(
         &self,
         device: &mut Device,
-        (hidden, (attention, cross), (storage,)): (X, (AttentionEnv, CrossEnv), (&'s mut S,)),
-    ) -> X {
+        (hidden, (attention, cross), (storage,)): (I, (AttentionEnv, CrossEnv), (&'s mut S,)),
+    ) -> I {
         let hidden = Residual(&self.norms[0], &self.attention, &self.add)
             .forward(&mut *device, (hidden, attention, &mut *storage));
         let hidden = Residual(&self.norms[1], &self.cross, &self.add)

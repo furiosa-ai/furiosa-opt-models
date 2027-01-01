@@ -28,8 +28,8 @@ impl<Head: AxisName> AxisName for Row<Head> {
     const SIZE: usize = Head::SIZE / 2;
 }
 
-/// One input half's coefficients of each of `Rows`, over the channels of a head.
-pub type Coefficients<Rows, Head, Chips = Chip> = HbmTensor<bf16, Chips, m![Rows, Head]>;
+/// One input half's coefficients of each of `R`, over the channels of a head.
+pub type Coefficients<R, Head, P = Chip> = HbmTensor<bf16, P, m![R, Head]>;
 
 /// The rows whose coefficients a gather moves at once.
 pub(crate) type Tile = live::Rows<128>;
@@ -38,8 +38,7 @@ pub(crate) type Tile = live::Rows<128>;
 pub(crate) type Gathered<S, Half> = HbmTensor<bf16, Chip, m![S, Tile, OutputHalf, InputHalf, Half]>;
 
 /// Coefficients of `F` tiles: a slice holds those of the rows it projects.
-pub(crate) type Turns<Chips, C, S, F, T, Head> =
-    DmTensor<bf16, Chips, C, S, m![{ F }, T % 8, Head]>;
+pub(crate) type Turns<P, C, S, F, T, Head> = DmTensor<bf16, P, C, S, m![{ F }, T % 8, Head]>;
 
 /// Rows `Outer` of BF16 values `Width`, sixteen a fetch.
 type Sixteens<Outer, Width> = Packets<
@@ -52,13 +51,13 @@ type Sixteens<Outer, Width> = Packets<
 
 /// The rows whose coefficients a slice's registers hold at once.
 #[derive(Clone, Debug)]
-struct Registers<Rows, Width>(PhantomData<(Rows, Width)>);
+struct Registers<R, Width>(PhantomData<(R, Width)>);
 
-impl<Rows: M + 'static, Width: M + 'static> AxisName for Registers<Rows, Width> {
+impl<R: M + 'static, Width: M + 'static> AxisName for Registers<R, Width> {
     const NAME: Ident = Ident::new("Registers");
     const SIZE: usize = {
-        let mut step = Rows::SIZE;
-        while step * Width::SIZE * 8 + 1024 > 8192 || !Rows::SIZE.is_multiple_of(step) {
+        let mut step = R::SIZE;
+        while step * Width::SIZE * 8 + 1024 > 8192 || !R::SIZE.is_multiple_of(step) {
             step /= 2;
             assert!(step > 0, "the coefficients of one row exceed the registers");
         }
@@ -68,28 +67,20 @@ impl<Rows: M + 'static, Width: M + 'static> AxisName for Registers<Rows, Width> 
 
 /// Every row times the coefficients `(low, high)` of its own row, which lie beside it in data
 /// memory, on `UNIT`.
-impl<
-    const UNIT: Tu,
-    Head: AxisName,
-    Chips: M,
-    C: M,
-    CCoeff: M,
-    S: Cells,
-    SCoeff: Cells,
-    RowElem: Cells,
-> Mul
+impl<const UNIT: Tu, Head: AxisName, P: M, C: M, CCoeff: M, S: Cells, SCoeff: Cells, RowElem: Cells>
+    Mul
     for (
         Unit<UNIT>,
         (
-            &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
-            &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
-            &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+            &DmTensor<bf16, P, C, S, m![{ RowElem }, Head]>,
+            &DmTensor<bf16, P, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+            &DmTensor<bf16, P, CCoeff, SCoeff, m![{ RowElem }, Head]>,
         ),
     )
 where
     Device: AsMut<TuContext<UNIT>>,
 {
-    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+    type Output = DmTensor<bf16, P, C, S, m![{ RowElem }, Head]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -101,8 +92,8 @@ where
             );
         }
         let (low, high) = (
-            view::relabel::<DmTensorView<_, Chips, C, S, m![{ RowElem }, Head]>, _>(low.view()),
-            view::relabel::<DmTensorView<_, Chips, C, S, m![{ RowElem }, Head]>, _>(high.view()),
+            view::relabel::<DmTensorView<_, P, C, S, m![{ RowElem }, Head]>, _>(low.view()),
+            view::relabel::<DmTensorView<_, P, C, S, m![{ RowElem }, Head]>, _>(high.view()),
         );
         const {
             assert!(
@@ -118,7 +109,7 @@ where
         let low = view::relabel::<
             DmTensorView<
                 _,
-                Chips,
+                P,
                 C,
                 S,
                 m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -128,7 +119,7 @@ where
         let high = view::relabel::<
             DmTensorView<
                 _,
-                Chips,
+                P,
                 C,
                 S,
                 m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -139,14 +130,14 @@ where
                            rows: DmTensorView<
             '_,
             bf16,
-            Chips,
+            P,
             C,
             S,
             m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
         >|
          -> VrfTensor<
             f32,
-            Chips,
+            P,
             C,
             S,
             m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -154,7 +145,7 @@ where
             contramap::<
                 VrfTensor<
                     f32,
-                    Chips,
+                    P,
                     C,
                     S,
                     m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -167,7 +158,7 @@ where
         let halves = view::relabel::<
             DmTensorView<
                 _,
-                Chips,
+                P,
                 C,
                 S,
                 m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, InputHalf, { Symbol<Row<Head>> }],
@@ -176,7 +167,7 @@ where
         >(input.view());
         let mut output: DmTensor<
             bf16,
-            Chips,
+            P,
             C,
             S,
             m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -184,7 +175,7 @@ where
         let run_sub = |device: &mut Device,
                        output: &mut DmTensor<
             bf16,
-            Chips,
+            P,
             C,
             S,
             m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -194,7 +185,7 @@ where
                              table: DmTensorView<
                 '_,
                 bf16,
-                Chips,
+                P,
                 C,
                 S,
                 m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
@@ -212,7 +203,7 @@ where
             zip_with(
                 device,
                 ZipWith::<
-                    DmTensor<bf16, Chips, C, S, Place<RowElem, Head>>,
+                    DmTensor<bf16, P, C, S, Place<RowElem, Head>>,
                     Interleave<
                         m![{ Chunk<RowElem, Head> }, OutputHalf],
                         m![{ Symbol<Row<Head>> } / 16],
@@ -246,14 +237,14 @@ where
     }
 }
 
-impl<Head: AxisName, Chips: M, C: M, CCoeff: M, S: Cells, SCoeff: Cells, RowElem: Cells> Mul
+impl<Head: AxisName, P: M, C: M, CCoeff: M, S: Cells, SCoeff: Cells, RowElem: Cells> Mul
     for (
-        &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
-        &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
-        &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        &DmTensor<bf16, P, C, S, m![{ RowElem }, Head]>,
+        &DmTensor<bf16, P, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        &DmTensor<bf16, P, CCoeff, SCoeff, m![{ RowElem }, Head]>,
     )
 {
-    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+    type Output = DmTensor<bf16, P, C, S, m![{ RowElem }, Head]>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {

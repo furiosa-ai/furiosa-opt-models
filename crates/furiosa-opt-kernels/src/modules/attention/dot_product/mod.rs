@@ -166,24 +166,24 @@ impl<
     Head: AxisName,
     Queries: AxisName,
     D: Scalar,
-    Chips: M,
+    P: M,
     const SCALE: usize,
 >
     Module<(
-        &HbmTensor<bf16, Chips, m![Queries, Head]>,
-        &Blocks<KvHeads, Head, Block, D, Chips>,
-        &Read<'_, Chips>,
+        &HbmTensor<bf16, P, m![Queries, Head]>,
+        &Blocks<KvHeads, Head, Block, D, P>,
+        &Read<'_, P>,
     )> for DotProduct<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>
 {
-    type Output = HbmTensor<bf16, Chips, m![Queries, Head]>;
+    type Output = HbmTensor<bf16, P, m![Queries, Head]>;
 
     fn forward(
         &self,
         _: &mut Device,
         _: (
-            &HbmTensor<bf16, Chips, m![Queries, Head]>,
-            &Blocks<KvHeads, Head, Block, D, Chips>,
-            &Read<'_, Chips>,
+            &HbmTensor<bf16, P, m![Queries, Head]>,
+            &Blocks<KvHeads, Head, Block, D, P>,
+            &Read<'_, P>,
         ),
     ) -> Self::Output {
         const { assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE) }

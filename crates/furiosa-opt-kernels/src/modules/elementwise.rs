@@ -12,67 +12,55 @@ use crate::tensor::{layout::Single, live::Live, memory::Transfer, prelude::*};
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Add;
 
-impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
+impl<'a, 'b, P: M, C: M, S: M, E: M + 'static>
     Module<(
-        DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
-        DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
+        DmTensorView<'a, f32, P, C, S, E>,
+        DmTensorView<'b, f32, P, C, S, E>,
     )> for Add
 {
-    type Output = DmTensor<f32, Chips, Cluster, Slice, E>;
+    type Output = DmTensor<f32, P, C, S, E>;
 
     fn forward(
         &self,
         device: &mut Device,
         (left, right): (
-            DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
-            DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
+            DmTensorView<'a, f32, P, C, S, E>,
+            DmTensorView<'b, f32, P, C, S, E>,
         ),
     ) -> Self::Output {
         add(device, (left, right))
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add {
-    type Output = Rows<D, S, Chips>;
+impl<D: Float, S: M + 'static, P: M> Module<&(Rows<D, S, P>, Rows<D, S, P>)> for Add {
+    type Output = Rows<D, S, P>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &(Rows<D, S, Chips>, Rows<D, S, Chips>),
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &(Rows<D, S, P>, Rows<D, S, P>)) -> Self::Output {
         add(device, input)
     }
 }
 
-impl<D: Float, S: Cells, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
-    for Add
-{
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M> Module<(&HbmTensor<D, P, S>, &HbmTensor<D, P, S>)> for Add {
+    type Output = HbmTensor<D, P, S>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+        (left, right): (&HbmTensor<D, P, S>, &HbmTensor<D, P, S>),
     ) -> Self::Output {
         add(device, (left, right))
     }
 }
 
-impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<(
-        &'x Spread<Hidden, Rows, Chips>,
-        &'y Spread<Hidden, Rows, Chips>,
-    )> for Add
+impl<'x, 'y, Hidden: AxisName, R: AxisName, P: M + 'static>
+    Module<(&'x Spread<Hidden, R, P>, &'y Spread<Hidden, R, P>)> for Add
 {
-    type Output = Spread<Hidden, Rows, Chips>;
+    type Output = Spread<Hidden, R, P>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (lhs, rhs): (
-            &'x Spread<Hidden, Rows, Chips>,
-            &'y Spread<Hidden, Rows, Chips>,
-        ),
+        (lhs, rhs): (&'x Spread<Hidden, R, P>, &'y Spread<Hidden, R, P>),
     ) -> Self::Output {
         add(device, (lhs, rhs))
     }
@@ -80,20 +68,20 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
 
 /// Both terms are the same rows of one launch, all of them or one span; the sum keeps their live
 /// rows.
-impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
+impl<'x, 'y, Hidden: AxisName, R: AxisName, P: M + 'static>
     Module<(
-        &'x Live<Spread<Hidden, Rows, Chips>, Rows>,
-        &'y Live<Spread<Hidden, Rows, Chips>, Rows>,
+        &'x Live<Spread<Hidden, R, P>, R>,
+        &'y Live<Spread<Hidden, R, P>, R>,
     )> for Add
 {
-    type Output = Live<Spread<Hidden, Rows, Chips>, Rows>;
+    type Output = Live<Spread<Hidden, R, P>, R>;
 
     fn forward(
         &self,
         device: &mut Device,
         (lhs, rhs): (
-            &'x Live<Spread<Hidden, Rows, Chips>, Rows>,
-            &'y Live<Spread<Hidden, Rows, Chips>, Rows>,
+            &'x Live<Spread<Hidden, R, P>, R>,
+            &'y Live<Spread<Hidden, R, P>, R>,
         ),
     ) -> Self::Output {
         lhs.with(self.forward(device, (lhs.value(), rhs.value())))
@@ -160,22 +148,22 @@ impl<D: Scalar, W: AxisName, R: AxisName>
 }
 
 /// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out.
-impl<W: AxisName, R: AxisName, Chips: M>
+impl<W: AxisName, R: AxisName, P: M>
     Module<(
-        &HbmTensor<f32, Chips, m![R, W]>,
-        &HbmTensor<bf16, Chips, m![R, W]>,
-        &HbmTensor<f32, Chips, m![Single, W]>,
+        &HbmTensor<f32, P, m![R, W]>,
+        &HbmTensor<bf16, P, m![R, W]>,
+        &HbmTensor<f32, P, m![Single, W]>,
     )> for Add
 {
-    type Output = HbmTensor<f32, Chips, m![R, W]>;
+    type Output = HbmTensor<f32, P, m![R, W]>;
 
     fn forward(
         &self,
         device: &mut Device,
         (input, branch, gate): (
-            &HbmTensor<f32, Chips, m![R, W]>,
-            &HbmTensor<bf16, Chips, m![R, W]>,
-            &HbmTensor<f32, Chips, m![Single, W]>,
+            &HbmTensor<f32, P, m![R, W]>,
+            &HbmTensor<bf16, P, m![R, W]>,
+            &HbmTensor<f32, P, m![Single, W]>,
         ),
     ) -> Self::Output {
         addcmul(device, (input, branch, gate))
@@ -187,55 +175,41 @@ impl<W: AxisName, R: AxisName, Chips: M>
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Multiply;
 
-impl<D: Float, S: Cells, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
-    for Multiply
-{
-    type Output = HbmTensor<D, Chips, S>;
+impl<D: Float, S: Cells, P: M> Module<(&HbmTensor<D, P, S>, &HbmTensor<D, P, S>)> for Multiply {
+    type Output = HbmTensor<D, P, S>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+        (left, right): (&HbmTensor<D, P, S>, &HbmTensor<D, P, S>),
     ) -> Self::Output {
         mul(device, (left, right))
     }
 }
 
-impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
-    Module<(
-        &HbmTensor<D, Chips, m![Rows, Width]>,
-        &HbmTensor<D, Chips, m![Rows]>,
-    )> for Multiply
+impl<D: Scalar, R: AxisName, Width: AxisName, P: M + 'static>
+    Module<(&HbmTensor<D, P, m![R, Width]>, &HbmTensor<D, P, m![R]>)> for Multiply
 {
-    type Output = HbmTensor<D, Chips, m![Rows, Width]>;
+    type Output = HbmTensor<D, P, m![R, Width]>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: (
-            &HbmTensor<D, Chips, m![Rows, Width]>,
-            &HbmTensor<D, Chips, m![Rows]>,
-        ),
+        _: (&HbmTensor<D, P, m![R, Width]>, &HbmTensor<D, P, m![R]>),
     ) -> Self::Output {
         todo!("NPU multiplication by one scalar per row")
     }
 }
 
-impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
-    Module<(
-        &'x Live<Spread<W, R, Chips>, R>,
-        &'y Live<Spread<W, R, Chips>, R>,
-    )> for Multiply
+impl<'x, 'y, W: AxisName, R: AxisName, P: M + 'static>
+    Module<(&'x Live<Spread<W, R, P>, R>, &'y Live<Spread<W, R, P>, R>)> for Multiply
 {
-    type Output = Live<Spread<W, R, Chips>, R>;
+    type Output = Live<Spread<W, R, P>, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (left, right): (
-            &'x Live<Spread<W, R, Chips>, R>,
-            &'y Live<Spread<W, R, Chips>, R>,
-        ),
+        (left, right): (&'x Live<Spread<W, R, P>, R>, &'y Live<Spread<W, R, P>, R>),
     ) -> Self::Output {
         mul(device, (left, right))
     }

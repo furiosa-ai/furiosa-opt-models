@@ -14,21 +14,19 @@ mod rows;
 pub(crate) type Table<Position, Half> =
     HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
 
-/// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
+/// Each of `R` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
 /// half and `[-sin | cos]` for the second.
-pub type Rotation<Rotated, Chips = Chip, Rows = Single> = (
-    Coefficients<Rows, Rotated, Chips>,
-    Coefficients<Rows, Rotated, Chips>,
-);
+pub type Rotation<Rotated, P = Chip, R = Single> =
+    (Coefficients<R, Rotated, P>, Coefficients<R, Rotated, P>);
 
 /// Cosine and sine for adjacent feature pairs, in token order.
-type Phases<Rows, Head> = (
-    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
-    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+type Phases<R, Head> = (
+    HbmTensor<f32, m![1], m![R, Head / 2]>,
+    HbmTensor<f32, m![1], m![R, Head / 2]>,
 );
 
-type Dense<Width, Rows> = HbmTensor<f32, m![1], m![Rows, Width]>;
-type Qkv<Width, Rows> = (Dense<Width, Rows>, Dense<Width, Rows>, Dense<Width, Rows>);
+type Dense<Width, R> = HbmTensor<f32, m![1], m![R, Width]>;
+type Qkv<Width, R> = (Dense<Width, R>, Dense<Width, R>, Dense<Width, R>);
 
 /// Rotate the first Rotated/2 pairs across the two Head/2 halves by each row's rotation; `D` is
 /// the element type of the rotated key output and `Table` holds any precomputed frequency table.
@@ -38,22 +36,20 @@ pub struct Rotary<
     Head: AxisName,
     Rotated: AxisName = Head,
     D: Scalar = bf16,
-    Chips: M = Chip,
+    P: M = Chip,
     Table = (),
 > {
     pub table: Table,
-    pub head: PhantomData<(Head, Rotated, D, Chips)>,
+    pub head: PhantomData<(Head, Rotated, D, P)>,
 }
 
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Rotary<Head, Rotated, D, Chips, ()> {
+impl<Head: AxisName, Rotated: AxisName, D: Scalar, P: M> Rotary<Head, Rotated, D, P, ()> {
     pub const fn new() -> Self {
         Self::with(())
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M, Table>
-    Rotary<Head, Rotated, D, Chips, Table>
-{
+impl<Head: AxisName, Rotated: AxisName, D: Scalar, P: M, Table> Rotary<Head, Rotated, D, P, Table> {
     pub const fn with(table: Table) -> Self {
         Self {
             table,
@@ -77,7 +73,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M, Table>
     }
 }
 
-impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
+impl<Head: AxisName, P: M> Rotary<Head, Head, bf16, P> {
     /// Write rotated Q/K into caller-owned HBM storage. Only tiles intersecting the live
     /// interval are written; all other rows retain their bytes. The edge-padding contract
     /// is the same as the HBM Live `Module` implementation. Input tiles and their coefficient
@@ -88,24 +84,24 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
         (input, rotation): (
             Live<
                 (
-                    &HbmTensor<bf16, Chips, m![R, Width]>,
-                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                    &HbmTensor<bf16, P, m![R, Width]>,
+                    &HbmTensor<bf16, P, m![R, Width]>,
                 ),
                 R,
             >,
-            &Rotation<Head, Chips, R>,
+            &Rotation<Head, P, R>,
         ),
         output: (
-            &mut HbmTensor<bf16, Chips, m![R, Width]>,
-            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+            &mut HbmTensor<bf16, P, m![R, Width]>,
+            &mut HbmTensor<bf16, P, m![R, Width]>,
         ),
     ) -> Live<(), R> {
         mul(device, (input, [&rotation.0, &rotation.1], output))
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Default
-    for Rotary<Head, Rotated, D, Chips, ()>
+impl<Head: AxisName, Rotated: AxisName, D: Scalar, P: M> Default
+    for Rotary<Head, Rotated, D, P, ()>
 {
     fn default() -> Self {
         Self::new()

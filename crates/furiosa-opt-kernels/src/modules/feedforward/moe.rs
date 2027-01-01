@@ -14,13 +14,13 @@ use std::marker::PhantomData;
 /// so one integer maximum finds the largest logit and the lower of equal ones.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
-pub struct TopK<Experts, Selected, C = Chip, Ranks = HbmTensor<i32, C, m![Experts]>> {
+pub struct TopK<Experts, Selected, P = Chip, Ranks = HbmTensor<i32, P, m![Experts]>> {
     /// `Experts - 1 - expert` for every expert, on every chip.
     pub ranks: Ranks,
-    pub experts: PhantomData<fn() -> (Experts, Selected, C)>,
+    pub experts: PhantomData<fn() -> (Experts, Selected, P)>,
 }
 
-impl<Experts, Selected, C, Ranks> TopK<Experts, Selected, C, Ranks> {
+impl<Experts, Selected, P, Ranks> TopK<Experts, Selected, P, Ranks> {
     pub const fn new(ranks: Ranks) -> Self {
         Self {
             ranks,
@@ -29,16 +29,16 @@ impl<Experts, Selected, C, Ranks> TopK<Experts, Selected, C, Ranks> {
     }
 }
 
-impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
-    Module<&HbmTensor<bf16, C, m![R, Experts]>> for TopK<Experts, Selected, C>
+impl<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>
+    Module<&HbmTensor<bf16, P, m![R, Experts]>> for TopK<Experts, Selected, P>
 {
-    type Output = (Indices<R, Selected, C>, Probabilities<R, Selected, C>);
+    type Output = (Indices<R, Selected, P>, Probabilities<R, Selected, P>);
 
     fn forward(
         &self,
         device: &mut Device,
-        logits: &HbmTensor<bf16, C, m![R, Experts]>,
+        logits: &HbmTensor<bf16, P, m![R, Experts]>,
     ) -> Self::Output {
-        routing::topk::<Experts, Selected, R, C>(device, logits, &self.ranks)
+        routing::topk::<Experts, Selected, R, P>(device, logits, &self.ranks)
     }
 }

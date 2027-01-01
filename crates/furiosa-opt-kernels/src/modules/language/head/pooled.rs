@@ -11,10 +11,10 @@ pub struct Pooler<Body, Head> {
     pub head: Head,
 }
 
-impl<BodyArgs, C, X, O, Body, Head> Module<(BodyArgs, C)> for Pooler<Body, Head>
+impl<BodyArgs, C, I, O, Body, Head> Module<(BodyArgs, C)> for Pooler<Body, Head>
 where
-    Body: Module<BodyArgs, Output = X>,
-    Head: for<'b> Module<(&'b X, C), Output = O>,
+    Body: Module<BodyArgs, Output = I>,
+    Head: for<'b> Module<(&'b I, C), Output = O>,
 {
     type Output = O;
 
@@ -25,10 +25,10 @@ where
 }
 
 /// A borrowed input and pooling operand.
-impl<I, C, X, O, Body, Head> Module<&(I, C)> for Pooler<Body, Head>
+impl<I, C, H, O, Body, Head> Module<&(I, C)> for Pooler<Body, Head>
 where
-    Body: for<'x> Module<&'x I, Output = X>,
-    Head: for<'a, 'b> Module<(&'a X, &'b C), Output = O>,
+    Body: for<'x> Module<&'x I, Output = H>,
+    Head: for<'a, 'b> Module<(&'a H, &'b C), Output = O>,
 {
     type Output = O;
 
@@ -39,10 +39,10 @@ where
 }
 
 /// An exclusively borrowed input, such as one with caller-owned captures, and pooling operand.
-impl<I, C, X, O, Body, Head> Module<&mut (I, C)> for Pooler<Body, Head>
+impl<I, C, H, O, Body, Head> Module<&mut (I, C)> for Pooler<Body, Head>
 where
-    Body: for<'i> Module<&'i mut I, Output = X>,
-    Head: for<'a, 'b> Module<(&'a X, &'b C), Output = O>,
+    Body: for<'i> Module<&'i mut I, Output = H>,
+    Head: for<'a, 'b> Module<(&'a H, &'b C), Output = O>,
 {
     type Output = O;
 

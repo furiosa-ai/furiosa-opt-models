@@ -6,30 +6,30 @@ use crate::tensor::layout::Single;
 use crate::tensor::{Chip, cache::Block, prelude::*};
 
 /// Byte offset from the source allocation or tensor base.
-pub type Offset<Chips = m![1]> = HbmTensor<i32, Chips, m![Single]>;
+pub type Offset<P = m![1]> = HbmTensor<i32, P, m![Single]>;
 
 pub type KeyValue<T> = (T, T);
 
-pub(crate) type Offsets<Count, Chips = Chip> = KeyValue<HbmTensor<i32, Chips, m![Count]>>;
+pub(crate) type Offsets<Count, P = Chip> = KeyValue<HbmTensor<i32, P, m![Count]>>;
 
-pub(crate) type Length<Chips = Chip> = HbmTensor<i32, Chips, m![1]>;
+pub(crate) type Length<P = Chip> = HbmTensor<i32, P, m![1]>;
 
-pub(crate) type Access<Width, Rows, D = f32, Chips = Chip> = (
-    KeyValue<RowStorage<Width, D, Chips>>,
-    (Offsets<Rows, Chips>, Length<Chips>),
+pub(crate) type Access<Width, R, D = f32, P = Chip> = (
+    KeyValue<RowStorage<Width, D, P>>,
+    (Offsets<R, P>, Length<P>),
 );
 
 /// What an indexed attention read takes, borrowed from wherever the call keeps it, so layers can read
 /// one count or bias: the rows to read, their key and value byte offsets in logical row order, and
 /// the query-major additive mask over them.
-pub type Read<'a, Chips = Chip> = (
-    &'a Length<Chips>,
-    &'a Selection<Chips>,
-    &'a Slice<HbmTensor<f32, Chips, m![1]>>,
+pub type Read<'a, P = Chip> = (
+    &'a Length<P>,
+    &'a Selection<P>,
+    &'a Slice<HbmTensor<f32, P, m![1]>>,
 );
 
 /// Key and value byte offsets of selected rows, one scalar per row.
-pub type Selection<Chips = Chip> = KeyValue<Slice<HbmTensor<i32, Chips, m![1]>>>;
+pub type Selection<P = Chip> = KeyValue<Slice<HbmTensor<i32, P, m![1]>>>;
 
 /// The cache blocks of a 512-token window.
 #[derive(Clone, Debug)]

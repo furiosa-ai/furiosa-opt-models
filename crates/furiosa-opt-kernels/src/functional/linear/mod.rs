@@ -20,11 +20,11 @@ pub trait Linear {
 }
 
 /// A module's caller hands the output over beside the features.
-impl<'w, 'b, 'o, X, W, B, O> Linear for ((X, &'o mut O), &'w W, &'b B)
+impl<'w, 'b, 'o, I, W, B, O> Linear for ((I, &'o mut O), &'w W, &'b B)
 where
-    (X, &'w W, &'b B, &'o mut O): Linear,
+    (I, &'w W, &'b B, &'o mut O): Linear,
 {
-    type Output = <(X, &'w W, &'b B, &'o mut O) as Linear>::Output;
+    type Output = <(I, &'w W, &'b B, &'o mut O) as Linear>::Output;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
@@ -33,8 +33,8 @@ where
     }
 }
 
-/// The lane groups of `Rows`, spelled as a mapping so that a row type naming them names `Rows`.
-pub(crate) type Groups<Rows> = m![Rows / ({ Symbol<Lanes<Rows>> })];
+/// The lane groups of `R`, spelled as a mapping so that a row type naming them names `R`.
+pub(crate) type Groups<R> = m![R / ({ Symbol<Lanes<R>> })];
 
 /// The first token of the highest score, in every row.
 #[inline(always)]

@@ -38,86 +38,82 @@ pub trait Scatter {
     fn forward(self, device: &mut Device) -> Self::Output;
 }
 
-/// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
-/// `Rows` are ignored.
-pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
+/// The ids of `R` tokens, a packet of eight per row group as the DMA moves them; the lanes past
+/// `R` are ignored.
+pub type Ids<R, P = Chip> = HbmTensor<i32, P, Packets<R>>;
 
 // Keep row axes visible: associated mappings hide Rows from inference between composed modules.
-pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
+pub type Vectors<Hidden, R, P = Chip> = DmTensor<
     bf16,
-    Chips,
-    m![Rows / ({ Symbol<Lanes<Rows>> }) % ({ Symbol<Clusters<Rows>> }) # 2],
-    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, Hidden % { FEATURES } / 16],
+    P,
+    m![R / ({ Symbol<Lanes<R>> }) % ({ Symbol<Clusters<R>> }) # 2],
+    m![R % ({ Symbol<Lanes<R>> }) # 8, Hidden % { FEATURES } / 16],
     m![
         Hidden / { FEATURES },
-        Rows / ({ Symbol<Lanes<Rows>> }) / ({ Symbol<Clusters<Rows>> }),
+        R / ({ Symbol<Lanes<R>> }) / ({ Symbol<Clusters<R>> }),
         Hidden % 16
     ],
 >;
 
 /// Select one embedding row by its byte offset.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<HbmTensor<bf16, Chips, m![Hidden]>>
-    for (
-        &Offset<Chips>,
-        &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
-    )
+impl<Vocabulary: AxisName, Hidden: AxisName, P: M> Embedding<HbmTensor<bf16, P, m![Hidden]>>
+    for (&Offset<P>, &HbmTensor<bf16, P, m![Vocabulary, Hidden]>)
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> HbmTensor<bf16, Chips, m![Hidden]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, P, m![Hidden]> {
         let (offset, weight) = self;
-        let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
+        let weight: &HbmTensor<bf16, P, m![Vocabulary, Hidden]> = weight;
         let row = flat_map::<
-            DmTensor<bf16, Chips, m![1 # 2], m![1 # 256], m![Hidden]>,
+            DmTensor<bf16, P, m![1 # 2], m![1 # 256], m![Hidden]>,
             Keyed<m![Vocabulary], m![Hidden]>,
             _,
         >(device, (weight, offset));
-        contramap::<HbmTensor<bf16, Chips, m![Hidden]>, { Transport::Tdma }, (), _>(device, &row)
+        contramap::<HbmTensor<bf16, P, m![Hidden]>, { Transport::Tdma }, (), _>(device, &row)
     }
 }
 
 /// The rows of `weight` at each token ID, in the slices a decoder's first layer reads.
-impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Embedding<Vectors<Hidden, Rows, Chips>>
+impl<Vocabulary: AxisName, Hidden: AxisName, R: AxisName, P: M + 'static>
+    Embedding<Vectors<Hidden, R, P>>
     for (
-        &HbmTensor<i32, Chips, Packets<Rows>>,
-        &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+        &HbmTensor<i32, P, Packets<R>>,
+        &HbmTensor<bf16, P, m![Vocabulary, Hidden]>,
     )
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
+    fn forward(self, device: &mut Device) -> Vectors<Hidden, R, P> {
         let (ids, weight) = self;
         let offsets = mul(
             &mut *device,
             (ids, const { (Hidden::SIZE * size_of::<bf16>()) as i32 }),
         );
-        let offsets = contramap::<HbmTensor<i32, Chips, m![Rows]>, { Transport::Tdma }, (), _>(
-            device, &offsets,
-        );
+        let offsets =
+            contramap::<HbmTensor<i32, P, m![R]>, { Transport::Tdma }, (), _>(device, &offsets);
         embedding(device, (weight, &offsets))
     }
 }
 
 /// The table's rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
 /// the table at the rows' own offsets.
-impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, O: M, Chips: M + 'static>
-    Embedding<Vectors<Hidden, Rows, Chips>>
+impl<Vocabulary: AxisName, Hidden: AxisName, R: AxisName, O: M, P: M + 'static>
+    Embedding<Vectors<Hidden, R, P>>
     for (
-        &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
-        &HbmTensor<i32, Chips, O>,
+        &HbmTensor<bf16, P, m![Vocabulary, Hidden]>,
+        &HbmTensor<i32, P, O>,
     )
 {
     #[inline(always)]
-    fn forward(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
+    fn forward(self, device: &mut Device) -> Vectors<Hidden, R, P> {
         let (weight, offsets) = self;
         let mut output = dm();
         for tile in 0..(Hidden::SIZE / FEATURES) {
             let gathered = flat_map::<
                 DmTensor<
                     bf16,
-                    Chips,
-                    m![{ Layout<Rows>::Spatial } # 2],
-                    m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
-                    m![{ Layout<Rows>::Serial }, Hidden % 16],
+                    P,
+                    m![{ Layout<R>::Spatial } # 2],
+                    m![{ Layout<R>::Lanes } # 8, Hidden % { FEATURES } / 16],
+                    m![{ Layout<R>::Serial }, Hidden % 16],
                 >,
                 Keyed<
                     m![Vocabulary],
@@ -143,7 +139,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, O: M, Chips: M + 's
                     view::tile::<
                         m![Hidden / { FEATURES }],
                         1,
-                        m![ 1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16 ],
+                        m![ 1 #{!} (Hidden / { FEATURES }), { Layout<R>::Serial }, Hidden % 16 ],
                         _,
                     >(output.view_mut(), tile),
                 ),
@@ -155,14 +151,14 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, O: M, Chips: M + 's
 
 /// The live rows' features, written in the rows given: whole spans of whole rows, then blocks of feature tiles, then a last
 /// short gather, at the lengths of the specialized embedding gathers.
-impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'static> Embedding<()>
+impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, P: M + 'static> Embedding<()>
     for (
         (
-            &Ids<Capacity, Chips>,
+            &Ids<Capacity, P>,
             Live<(), Capacity>,
-            &mut HbmTensor<bf16, Chips, Blocked<Hidden, Capacity>>,
+            &mut HbmTensor<bf16, P, Blocked<Hidden, Capacity>>,
         ),
-        &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
+        &HbmTensor<bf16, P, m![Vocabulary, Hidden]>,
     )
 {
     #[inline(always)]
@@ -173,7 +169,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
         type Rest = live::Rows<REST>;
 
         // Rows per slice of a span's half: at least two, over a power-of-two slice count.
-        const P: usize = {
+        const SHARE: usize = {
             let mut slices = 1;
             while slices < 256
                 && (SPAN / 2).is_multiple_of(2 * slices)
@@ -187,11 +183,10 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             &mut *device,
             (ids, const { (Hidden::SIZE * size_of::<bf16>()) as i32 }),
         );
-        let offsets =
-            contramap::<HbmTensor<i32, Chips, Packets<Capacity>>, { Transport::Tdma }, (), _>(
-                device, &offsets,
-            );
-        let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
+        let offsets = contramap::<HbmTensor<i32, P, Packets<Capacity>>, { Transport::Tdma }, (), _>(
+            device, &offsets,
+        );
+        let weight: &HbmTensor<bf16, P, m![Vocabulary, Hidden]> = weight;
         let live = count.rows();
         for span in 0..live / SPAN {
             let offset =
@@ -203,10 +198,10 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             let whole = flat_map::<
                 DmTensor<
                     bf16,
-                    Chips,
+                    P,
                     m![Span / (Span / 2)],
-                    m![Span % (Span / 2) / { P } # 256],
-                    m![Span % { P }, Hidden],
+                    m![Span % (Span / 2) / { SHARE } # 256],
+                    m![Span % { SHARE }, Hidden],
                 >,
                 Keyed<m![Vocabulary], m![Hidden]>,
                 _,
@@ -215,14 +210,14 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             let embedded = contramap::<
                 DmTensor<
                     bf16,
-                    Chips,
+                    P,
                     m![Span / (Span / 2)],
-                    m![Span % (Span / 2) / { P } # 256],
-                    m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> }],
+                    m![Span % (Span / 2) / { SHARE } # 256],
+                    m![{ Part<Hidden> }, Span % { SHARE }, { normalization::Offset<Hidden> }],
                 >,
                 { Transport::Direct(Tu::Main) },
                 primitives::order::Packets<
-                    m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> } / 16],
+                    m![{ Part<Hidden> }, Span % { SHARE }, { normalization::Offset<Hidden> } / 16],
                     m![Hidden % 16],
                 >,
                 _,
@@ -230,7 +225,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
             // Each cluster's half of the rows, a chunk of features a slice.
             let mut rows = dm::<
                 bf16,
-                Chips,
+                P,
                 m![Span / (Span / 2)],
                 FeatureSlices<Hidden>,
                 m![Span % (Span / 2), { normalization::Offset<Hidden> }],
@@ -262,11 +257,10 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
                 _,
                 _,
             >(&offsets, block);
-            let embedded: Vectors<Hidden, Block, Chips> =
-                embedding(&mut *device, (weight, &*offset));
+            let embedded: Vectors<Hidden, Block, P> = embedding(&mut *device, (weight, &*offset));
             let mut rows: DmTensor<
                 bf16,
-                Chips,
+                P,
                 m![Capacity % Block / (Block / 2)],
                 m![{ Part<Hidden> } # 256],
                 m![Capacity % (Block / 2), { normalization::Offset<Hidden> }],
@@ -296,11 +290,10 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
                 _,
                 _,
             >(&offsets, block);
-            let embedded: Vectors<Hidden, Rest, Chips> =
-                embedding(&mut *device, (weight, &*offset));
+            let embedded: Vectors<Hidden, Rest, P> = embedding(&mut *device, (weight, &*offset));
             let mut rows: DmTensor<
                 bf16,
-                Chips,
+                P,
                 m![1 # 2],
                 m![{ Part<Hidden> } # 256],
                 m![Capacity % Rest, { normalization::Offset<Hidden> }],
@@ -322,17 +315,15 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
     }
 }
 
-impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Live<Vectors<Hidden, Rows, Chips>, Rows>
-{
+impl<Hidden: AxisName, R: AxisName, P: M + 'static> Live<Vectors<Hidden, R, P>, R> {
     /// Places the live embedding rows in a decoder's feature mapping: every row in one copy when every
     /// packet is live, else each serial step of the gathered rows that holds a live row; a later step's
     /// rows are left unwritten.
     #[inline(always)]
-    pub(crate) fn reorder(self, device: &mut Device) -> Live<Spread<Hidden, Rows, Chips>, Rows> {
+    pub(crate) fn reorder(self, device: &mut Device) -> Live<Spread<Hidden, R, P>, R> {
         let live = self.with(());
         let value = self.into_value();
-        if live.count::<Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
+        if live.count::<Lanes<R>>() == <Groups<R> as M>::SIZE {
             return live.with(contramap::<
                 DmTensor<_, _, _, _, _>,
                 { Transport::Tdma },
@@ -342,8 +333,8 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
         }
         // Gathered rows split each step of `Lanes * Clusters` rows over clusters and slices, so a
         // step is the smallest copy.
-        let step = Lanes::<Rows>::SIZE * Clusters::<Rows>::SIZE;
-        let mut output: Spread<Hidden, Rows, Chips> = dm();
+        let step = Lanes::<R>::SIZE * Clusters::<R>::SIZE;
+        let mut output: Spread<Hidden, R, P> = dm();
         #[expect(
             clippy::manual_div_ceil,
             reason = "a loop over a sum is allocated for exactly the envelope's trips"
@@ -353,15 +344,15 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
                 device,
                 (
                     view::tile::<
-                        Layout<Rows>::Serial,
+                        Layout<R>::Serial,
                         1,
-                        m![ Hidden / 512, { Layout<Rows>::Serial } = 1 # ({ Layout<Rows>::Serial }), Hidden % 16 ],
+                        m![ Hidden / 512, { Layout<R>::Serial } = 1 # ({ Layout<R>::Serial }), Hidden % 16 ],
                         _,
                     >(value.view(), serial),
                     view::tile::<
-                        Layout<Rows>::Serial,
+                        Layout<R>::Serial,
                         1,
-                        m![ { Layout<Rows>::Serial } = 1 #{!} ({ Layout<Rows>::Serial }), { Layout<Rows>::Spatial }, { Layout<Rows>::Lanes }, Hidden % ({ Symbol<Chunk<Hidden>> }) ],
+                        m![ { Layout<R>::Serial } = 1 #{!} ({ Layout<R>::Serial }), { Layout<R>::Spatial }, { Layout<R>::Lanes }, Hidden % ({ Symbol<Chunk<Hidden>> }) ],
                         _,
                     >(output.view_mut(), serial),
                 ),
@@ -409,11 +400,11 @@ mod tests {
     type Capacity = crate::tensor::live::Rows<1024>;
 
     #[device(chip = 1)]
-    fn forward<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName>(
+    fn forward<Vocabulary: AxisName, Hidden: AxisName, R: AxisName>(
         device: &mut Device,
         embedding: &Embedding<Vocabulary, Hidden>,
-        ids: &Ids<Rows>,
-        output: &mut HbmTensor<bf16, m![1], RowMajor<Hidden, Rows>>,
+        ids: &Ids<R>,
+        output: &mut HbmTensor<bf16, m![1], RowMajor<Hidden, R>>,
     ) {
         let rows = Module::forward(embedding, &mut *device, ids);
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut()));
@@ -493,11 +484,11 @@ mod tests {
     }
 
     #[device(chip = 2)]
-    fn forward_two<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName>(
+    fn forward_two<Vocabulary: AxisName, Hidden: AxisName, R: AxisName>(
         device: &mut Device,
         embedding: &Embedding<Vocabulary, Hidden, Two>,
-        ids: &Ids<Rows, Two>,
-        output: &mut HbmTensor<bf16, Two, RowMajor<Hidden, Rows>>,
+        ids: &Ids<R, Two>,
+        output: &mut HbmTensor<bf16, Two, RowMajor<Hidden, R>>,
     ) {
         let rows = Module::forward(embedding, &mut *device, ids);
         contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut()));

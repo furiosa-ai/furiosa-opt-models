@@ -15,11 +15,11 @@ pub struct Backbone<Embedding, Body, Norm = ()> {
 }
 
 /// A borrowed input embeds, passes the layers, and is normalized by `norm`.
-impl<'x, I, X, Y, Z, BodyState, Embedding, Body, Norm, Env> Module<(&'x I, Env, BodyState)>
+impl<'x, I, H, Y, Z, BodyState, Embedding, Body, Norm, Env> Module<(&'x I, Env, BodyState)>
     for Backbone<Embedding, Body, Norm>
 where
-    Embedding: Module<&'x I, Output = X>,
-    Body: Module<(X, Env, BodyState), Output = Y>,
+    Embedding: Module<&'x I, Output = H>,
+    Body: Module<(H, Env, BodyState), Output = Y>,
     Norm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
@@ -32,11 +32,11 @@ where
 }
 
 /// An input pair embeds, passes the layers, and is normalized by `norm`.
-impl<K, I, X, Y, Z, BodyState, Embedding, Body, Norm, Env> Module<((K, I), Env, BodyState)>
+impl<K, I, H, Y, Z, BodyState, Embedding, Body, Norm, Env> Module<((K, I), Env, BodyState)>
     for Backbone<Embedding, Body, Norm>
 where
-    Embedding: Module<(K, I), Output = X>,
-    Body: Module<(X, Env, BodyState), Output = Y>,
+    Embedding: Module<(K, I), Output = H>,
+    Body: Module<(H, Env, BodyState), Output = Y>,
     Norm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
@@ -49,10 +49,10 @@ where
 }
 
 /// Context-free layers followed by final normalization.
-impl<'x, I, X, Y, Z, Embedding, Body, Norm> Module<&'x I> for Backbone<Embedding, Body, Norm>
+impl<'x, I, H, Y, Z, Embedding, Body, Norm> Module<&'x I> for Backbone<Embedding, Body, Norm>
 where
-    Embedding: Module<&'x I, Output = X>,
-    Body: Module<X, Output = Y>,
+    Embedding: Module<&'x I, Output = H>,
+    Body: Module<H, Output = Y>,
     Norm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
@@ -65,11 +65,11 @@ where
 }
 
 /// Context-bearing layers without mutable state, followed by final normalization.
-impl<'x, I, Env, X, Y, Z, Embedding, Body, Norm> Module<(&'x I, Env)>
+impl<'x, I, Env, H, Y, Z, Embedding, Body, Norm> Module<(&'x I, Env)>
     for Backbone<Embedding, Body, Norm>
 where
-    Embedding: Module<&'x I, Output = X>,
-    Body: Module<(X, Env), Output = Y>,
+    Embedding: Module<&'x I, Output = H>,
+    Body: Module<(H, Env), Output = Y>,
     Norm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;

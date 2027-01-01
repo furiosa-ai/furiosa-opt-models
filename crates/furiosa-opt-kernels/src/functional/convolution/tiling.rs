@@ -16,27 +16,27 @@ const MEMORY: usize = 384 * 1024;
 
 /// Input channels a slice reduces: all of them up to sixteen.
 #[derive(Clone, Debug)]
-pub(crate) struct Narrow<In>(PhantomData<In>);
+pub(crate) struct Narrow<I>(PhantomData<I>);
 
-impl<In: AxisName> AxisName for Narrow<In> {
+impl<I: AxisName> AxisName for Narrow<I> {
     const NAME: Ident = Ident::new("Narrow");
     const SIZE: usize = {
-        assert!(In::SIZE == 8 || In::SIZE.is_multiple_of(16));
-        if In::SIZE < 16 { In::SIZE } else { 16 }
+        assert!(I::SIZE == 8 || I::SIZE.is_multiple_of(16));
+        if I::SIZE < 16 { I::SIZE } else { 16 }
     };
 }
 
-/// Output channels a slice computes: the most, in eights dividing `Out`, whose weights for one
+/// Output channels a slice computes: the most, in eights dividing `O`, whose weights for one
 /// part of the input channels fit the tensor register file.
 #[derive(Clone, Debug)]
-pub(crate) struct Outputs<Out, Tap>(PhantomData<(Out, Tap)>);
+pub(crate) struct Outputs<O, Tap>(PhantomData<(O, Tap)>);
 
-impl<Out: AxisName, Tap: AxisName> AxisName for Outputs<Out, Tap> {
+impl<O: AxisName, Tap: AxisName> AxisName for Outputs<O, Tap> {
     const NAME: Ident = Ident::new("Outputs");
     const SIZE: usize = {
-        assert!(Out::SIZE.is_multiple_of(8));
-        let mut block = Out::SIZE;
-        while block * Tap::SIZE * 16 > REGISTER || Out::SIZE % block != 0 {
+        assert!(O::SIZE.is_multiple_of(8));
+        let mut block = O::SIZE;
+        while block * Tap::SIZE * 16 > REGISTER || O::SIZE % block != 0 {
             block -= 8;
         }
         block
@@ -46,12 +46,12 @@ impl<Out: AxisName, Tap: AxisName> AxisName for Outputs<Out, Tap> {
 /// Rows a slice computes: the fewest dividing the span that the slices left by the output blocks
 /// and input parts cover.
 #[derive(Clone, Debug)]
-pub(crate) struct Group<In, Out, Tap, S>(PhantomData<(In, Out, Tap, S)>);
+pub(crate) struct Group<I, O, Tap, S>(PhantomData<(I, O, Tap, S)>);
 
-impl<In: AxisName, Out: AxisName, Tap: AxisName, S: AxisName> AxisName for Group<In, Out, Tap, S> {
+impl<I: AxisName, O: AxisName, Tap: AxisName, S: AxisName> AxisName for Group<I, O, Tap, S> {
     const NAME: Ident = Ident::new("Group");
     const SIZE: usize = {
-        let others = Out::SIZE / Outputs::<Out, Tap>::SIZE * (In::SIZE / Narrow::<In>::SIZE);
+        let others = O::SIZE / Outputs::<O, Tap>::SIZE * (I::SIZE / Narrow::<I>::SIZE);
         assert!(
             others <= SLICES,
             "the output blocks and input parts take more than a cluster"
@@ -67,17 +67,17 @@ impl<In: AxisName, Out: AxisName, Tap: AxisName, S: AxisName> AxisName for Group
 /// Output slabs a slice computes one after another: the fewest whose results and weights fit the
 /// slice's device memory beside the columns, which every slab reads.
 #[derive(Clone, Debug)]
-pub(crate) struct Slabs<D, In, Out, Tap, S>(PhantomData<(D, In, Out, Tap, S)>);
+pub(crate) struct Slabs<D, I, O, Tap, S>(PhantomData<(D, I, O, Tap, S)>);
 
-impl<D: Scalar, In: AxisName, Out: AxisName, Tap: AxisName, S: AxisName> AxisName
-    for Slabs<D, In, Out, Tap, S>
+impl<D: Scalar, I: AxisName, O: AxisName, Tap: AxisName, S: AxisName> AxisName
+    for Slabs<D, I, O, Tap, S>
 {
     const NAME: Ident = Ident::new("Slabs");
     const SIZE: usize = {
         let (part, block, rows) = (
-            Narrow::<In>::SIZE,
-            Outputs::<Out, Tap>::SIZE,
-            Group::<In, Out, Tap, S>::SIZE,
+            Narrow::<I>::SIZE,
+            Outputs::<O, Tap>::SIZE,
+            Group::<I, O, Tap, S>::SIZE,
         );
         let columns = rows * Tap::SIZE * part * mem::size_of::<D>();
         let per = rows * 4 + Tap::SIZE * part * 2;
