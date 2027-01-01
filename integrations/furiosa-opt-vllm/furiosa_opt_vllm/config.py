@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import entry_points
-from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Generic, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Generic, Literal, Self, TypeVar, cast
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -242,6 +242,37 @@ class Section(BaseModel):
 
     # Where the draft model loads; by default on the target's chips.
     draft_placement: Placement | None = None
+    # The order a chip evicts cached blocks in: vLLM's, least recently used first; or `resume`,
+    # which keeps a finished request's resume tails as long as its history and evicts first the
+    # tails a resumed request passed and the blocks past its last resume position.
+    eviction: Literal["lru", "resume"] = "lru"
+    # The most rows a request counts toward its chip's load when the scheduler places it: its rows
+    # a step on a decode server; none counts its whole uncomputed prompt.
+    owner_rows: Annotated[int, Field(strict=True, ge=1)] | None = None
+    # When a chip's share of a step's rows (--max-num-scheduled-tokens / chips) binds: while
+    # decode runs, a chip's prompt rows taking at least `floor`; or `always`, a prefill server's
+    # choice, since the engine runs a step past its rows in several launches.
+    cap: Literal["decode", "always"] = "decode"
+    # The prompt rows a chip still takes a step while its decode rows reach its share.
+    floor: Annotated[int, Field(strict=True, ge=0)] = 32
+    # The most prompt rows a chip takes a step while decode runs; none caps them by its share alone.
+    pieces: Annotated[int, Field(strict=True, ge=1)] | None = None
+    borrow: Borrow | None = None
+    # When prompts may leave the wave the decode rows run; none keeps them to it until they waited.
+    burst: Burst | None = None
+    # Steps a new request waits for the chip that holds its prefix before another chip restores
+    # it; none waits until that chip has room.
+    holder: Annotated[int, Field(strict=True, ge=0)] | None = None
+    # Steps a placed hand-off waits for its chip's blocks before another chip takes it; none waits
+    # until its chip frees them.
+    replace: Annotated[int, Field(strict=True, ge=0)] | None = None
+    # Whether hand-offs and prompts of few rows left go ahead of longer prompts, a decode
+    # server's order.
+    tails: bool = False
+    # The collections a step runs once its calls are submitted, in place of Python's own: the
+    # youngest generation each step (`young`), and also the next one every <n> steps; none keeps
+    # Python's own.
+    collect: Literal["young"] | Annotated[int, Field(strict=True, ge=1)] | None = None
 
     @classmethod
     def parse(cls, config: VllmConfig) -> Section:
@@ -291,3 +322,27 @@ class Placement(BaseModel):
     def engine(self) -> engine.Placement:
         """These chips and PEs as the engine's placement."""
         return engine.Placement(list(self.chips), range(*self.pes))
+
+
+class Borrow(BaseModel):
+    """Total fresh rows per chip at or below a maximum decode width."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+    rows: Annotated[int, Field(strict=True, ge=1)]
+    decode: Annotated[int, Field(strict=True, ge=1)]
+
+
+class Burst(BaseModel):
+    """The first `active` of every `period` steps give each chip's prompts its whole share, while at
+    least `waiting` requests wait."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+    active: Annotated[int, Field(strict=True, ge=1)]
+    period: Annotated[int, Field(strict=True, ge=1)]
+    waiting: Annotated[int, Field(strict=True, ge=1)]
+
+    @model_validator(mode="after")
+    def ordered(self) -> Burst:
+        if self.active > self.period:
+            raise PydanticCustomError("ordered", "Input should have active <= period")
+        return self

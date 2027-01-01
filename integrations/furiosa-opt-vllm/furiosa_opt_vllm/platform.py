@@ -4,7 +4,7 @@ does not serve."""
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, ClassVar, final
 
 import psutil
 import torch
@@ -40,6 +40,9 @@ class Platform(interface.Platform):
     ray_device_key: str = ""
     # The runtime's mask of the chips a process may open, which vLLM's local ranks index.
     device_control_env_var: str = "FURIOSA_VISIBLE_CHIPS"
+    # Whether the configured decoder draws tokens on the device: vLLM validates a request without
+    # the configuration.
+    draws: ClassVar[bool] = False
 
     @classmethod
     @override
@@ -81,9 +84,12 @@ class Platform(interface.Platform):
         # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive a
         # fork: a forked engine core would crash in its first parallel region.
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # Its idle threads sleep instead of spinning on the cores the scheduler and server use.
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
+        decoder.fill(vllm_config)
         _ = config.Section.parse(vllm_config)
         if (transfer := offloading.offloading_transfer(vllm_config)) is not None:
             vllm_config.kv_transfer_config = transfer
@@ -113,9 +119,15 @@ class Platform(interface.Platform):
 
                 verify(vllm_config)
             else:
-                decoder.verify(vllm_config)
+                spec = decoder.verify(vllm_config).spec
+                cls.draws = request.draws(spec)
+                decoder.fit_context(vllm_config, spec.window)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.Worker"
+        scheduler = vllm_config.scheduler_config
+        if scheduler.scheduler_cls is None:
+            kind = "AsyncScheduler" if scheduler.async_scheduling else "Scheduler"
+            scheduler.scheduler_cls = f"furiosa_opt_vllm.decoder.scheduler.{kind}"
 
     @classmethod
     @override
@@ -186,4 +198,4 @@ class Platform(interface.Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        request.validate_request(processed_inputs, params)
+        request.validate_request(processed_inputs, params, draws=cls.draws)

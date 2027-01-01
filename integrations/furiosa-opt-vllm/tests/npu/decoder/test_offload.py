@@ -13,8 +13,9 @@ from support.metrics import PREEMPTED, counter
 from tests.integrations.inventory import INVENTORY
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import OffloadingConnectorWorker
 from vllm.inputs import TokensPrompt
+
+from furiosa_opt_vllm.decoder.cache import offload
 
 if TYPE_CHECKING:
     from http.client import HTTPResponse
@@ -205,15 +206,15 @@ def test_reuses_blocks_once_their_store_ends(
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(torch.accelerator, "empty_host_cache", lambda: None)
     pending: list[int] = []
-    flush = OffloadingConnectorWorker.handle_preemptions
+    handle = offload.Worker.handle_preemptions
 
-    def spy(self: OffloadingConnectorWorker, metadata: OffloadingConnectorMetadata) -> None:
+    def spy(self: offload.Worker, metadata: OffloadingConnectorMetadata) -> None:
         deferred = self._unsubmitted_store_jobs  # pyright: ignore[reportPrivateUsage]
-        unsubmitted = {job_id for job_id, *_ in deferred}.union(metadata.store_jobs)
+        unsubmitted = {job_id for job_id, *_ in deferred} | metadata.store_jobs.keys()
         pending.append(len((metadata.jobs_to_flush or set()) & unsubmitted))
-        flush(self, metadata)
+        handle(self, metadata)
 
-    monkeypatch.setattr(OffloadingConnectorWorker, "handle_preemptions", spy)
+    monkeypatch.setattr(offload.Worker, "handle_preemptions", spy)
     with sequential(1) as llm:
         params = [
             SamplingParams(temperature=0, max_tokens=1),

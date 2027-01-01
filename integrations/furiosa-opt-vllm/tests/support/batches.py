@@ -54,4 +54,6 @@ def scheduled(
     requests: Sequence[CachedRequestState], drafts: Mapping[str, list[int]] | None = None
 ) -> State:
     """The host state of a step that schedules `requests` in order."""
-    return State(batch(requests, drafts), {request.req_id: request for request in requests})
+    return State(
+        batch(requests, drafts), requests={request.req_id: request for request in requests}
+    )
