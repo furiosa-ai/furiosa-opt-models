@@ -84,7 +84,7 @@ class Decoder:
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
-        return type(self.model)(self.source.open(), **self.options)
+        return root(self.source.open(), self.options)
 
     def reload(self, source: Root[engine.host.Storage]) -> Decoder:
         """This decoder awake with the weights of `source`. The device must have room for them, so

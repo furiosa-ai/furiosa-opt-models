@@ -12,6 +12,7 @@ the token operands and calls the engine runs them in.
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Final, TypeVar, assert_never, final
@@ -28,6 +29,7 @@ from vllm.v1.worker.cpu.sampler import CPUSampler, CPUWatermarkSampler
 from vllm.v1.worker.cpu.states import CPURequestState
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder.cache import Entries
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -40,12 +42,16 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
+    from furiosa_opt_vllm.decoder.cache import Layout
     from furiosa_opt_vllm.decoder.model import Decoder
 
 Key = TypeVar("Key")
 
 # vLLM's draft at a scheduled position it has no draft for, which rejection refuses.
 PLACEHOLDER: Final = -1
+
+# The rows a call returns of a sequence that selects one token.
+LAST: Final = engine.decoder.Keep.Last()
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,10 +69,7 @@ class Step:
         """Append each request's scheduled tokens to the caches in one engine call, past which its
         computed tokens advance. Returns the output rows that select a token, those past a request's
         known tokens but the last, or `every` row, and the request of each."""
-        model, device, requests = self.decoder.active, self.decoder.device, self.state.requests
-        if not self.caches:
-            raise RuntimeError("initialize_kv_cache must precede paged execution")
-        scheduled = self.scheduler.num_scheduled_tokens
+        requests, scheduled = self.state.requests, self.scheduler.num_scheduled_tokens
         sequences: list[engine.decoder.Sequence] = []
         tokens: list[int | Token] = []
         kept: list[str] = []
@@ -74,23 +77,91 @@ class Step:
             request = requests[req_id]
             start = request.num_computed_tokens
             first = 0 if every else min(max(request.num_tokens - 1 - start, 0), count)
-            sequences.append(
-                engine.decoder.Sequence(
-                    count,
-                    start,
-                    [engine.decoder.cache.Table.Paged(blocks) for blocks in request.block_ids],
-                    keep=engine.decoder.Keep.Range(first, count),
-                    adapter=self.adapters.get(req_id),
-                )
-            )
+            keep = engine.decoder.Keep.Range(first, count)
+            sequences.append(self._sequence(request, count, keep, draws=first < count))
             tokens += [self._token(request, start + offset) for offset in range(count)]
             kept += [req_id] * (count - first)
-        metadata = model.metadata(sequences, self.caches).to_device(device)
-        operand = engine.decoder.Input.ids(self._operand(tokens))
-        output = model.forward(device, operand, metadata, self.caches)
+        output = self._forward(self._operand(tokens), sequences)
         for req_id, count in scheduled.items():
             requests[req_id].num_computed_tokens += count
         return output, kept
+
+    def steady(self) -> Steady | None:
+        """What the step shares with the last one when it decodes one row of each request, whose
+        output selects its next token; none otherwise."""
+        state, scheduled = self.state, self.scheduler.num_scheduled_tokens
+        if (
+            state.mirrored
+            or self.scheduler.scheduled_spec_decode_tokens
+            or sum(scheduled.values()) != len(scheduled)
+        ):
+            return None
+        held = state.steady
+        if held is not None and held.rows.keys() == scheduled.keys():
+            return held
+        requests = [state.requests[req_id] for req_id in scheduled]
+        if any(request.num_computed_tokens + 1 < request.num_tokens for request in requests):
+            return None
+        rows = {req_id: row for row, req_id in enumerate(scheduled)}
+        prompts = [request.num_prompt_tokens for request in requests]
+        state.steady = Steady(rows, requests, prompts)
+        return state.steady
+
+    def repeat(self, steady: Steady) -> Single:
+        """Run the step's call, each row taking its token from the last one's output where the host
+        knows none."""
+        state, single = self.state, self.state.single
+        known: dict[int, int] = {}
+        sequences: list[engine.decoder.Sequence] = []
+        for row, (request, prompt) in enumerate(zip(steady.requests, steady.prompts, strict=True)):
+            start = request.num_computed_tokens
+            if start < prompt + len(request.output_token_ids):
+                known[row] = request.get_token_id(start)
+            sequences.append(self._sequence(request, 1, LAST, draws=True))
+        if single is not None and single.rows is steady.rows and not known:
+            # The last call's output holds the rows' tokens in their order.
+            tokens = single.output
+        else:
+            state.materialize()
+            tokens = self._operand(
+                [
+                    known[row] if row in known else state.selecting[req_id]
+                    for req_id, row in steady.rows.items()
+                ]
+            )
+        output = self._forward(tokens, sequences)
+        for request in steady.requests:
+            request.num_computed_tokens += 1
+        return Single(output, steady.rows)
+
+    def _sequence(
+        self, request: CachedRequestState, count: int, keep: engine.decoder.Keep, *, draws: bool
+    ) -> engine.decoder.Sequence:
+        """The part of the call that runs the next `count` rows of `request`, one of which `draws`
+        its next token."""
+        req_id, state, start = request.req_id, self.state, request.num_computed_tokens
+        # A draw takes one variate, so a call that selects none leaves the request's stream.
+        draw = state.draws.get(req_id) if draws else None
+        return engine.decoder.Sequence(
+            count,
+            start,
+            state.entries.named(request, start, start + count),
+            keep=keep,
+            adapter=self.adapters.get(req_id),
+            sampling=None if draw is None else draw.next(),
+        )
+
+    def _forward(
+        self,
+        tokens: engine.Tensor[engine.device.Dram],
+        sequences: Sequence[engine.decoder.Sequence],
+    ) -> engine.Tensor[engine.device.Dram]:
+        """The decoder's output of the kept rows of `sequences`, which take `tokens` in turn."""
+        model, device = self.decoder.active, self.decoder.device
+        if not self.caches:
+            raise RuntimeError("initialize_kv_cache must precede paged execution")
+        metadata = model.metadata(sequences, self.caches).to_device(device)
+        return model.forward(device, engine.decoder.Input.ids(tokens), metadata, self.caches)
 
     def _token(self, request: CachedRequestState, position: int) -> int | Token:
         """The token of `request` at `position`: one the host knows or drafted, else the one an
@@ -113,7 +184,10 @@ class Step:
         known = Token.upload(ids, decoder.vocabulary, decoder.device)
         if fed:
             _ = decoder.device.copy(
-                [(token.operand(), known[row : row + 1]) for row, token in fed.items()]
+                [
+                    (token.output[token.row : token.row + length], known[row : row + length])
+                    for row, token, length in Token.runs(fed.items())
+                ]
             )
         return known
 
@@ -123,50 +197,76 @@ class State:
     """The live requests by ID, beside the `batch` whose rows vLLM's samplers and proposers read."""
 
     batch: InputBatch
+    # Whether anything reads the batch's rows: a causal model whose calls select every token leaves
+    # them unread, and so unfilled.
+    mirrored: bool = True
+    # The cache entries each request holds.
+    entries: Entries = field(default_factory=Entries)
     requests: dict[str, CachedRequestState] = field(default_factory=dict)
     # The logprobs of fixed token IDs a request asks for at its prompt rows.
     prompt_scores: dict[str, TokenScores] = field(default_factory=dict)
     # The uncollected call output that selects a request's next token.
     selecting: dict[str, Token] = field(default_factory=dict)
+    # The latest step's selection while one call holds it, before `materialize` lists it above.
+    single: Single | None = None
+    # The last steady step, until a request joins or leaves.
+    steady: Steady | None = None
+    # How the device draws each request it selects tokens for, or none for one it picks greedily.
+    draws: dict[str, Draw | None] = field(default_factory=dict)
+    # The stream every request without a seed draws from.
+    stream: random.Random = field(default_factory=random.Random)
 
     @classmethod
-    def allocate(cls, config: VllmConfig) -> State:
-        """No requests, in a batch sized for `config`."""
-        model = config.model_config
+    def allocate(cls, config: VllmConfig, layout: Layout, *, mirrored: bool) -> State:
+        """No requests, in a batch sized for `config` over caches paged as `layout` says."""
+        model, seats = config.model_config, config.scheduler_config.max_num_seqs
         batch = InputBatch(
-            max_num_reqs=config.scheduler_config.max_num_seqs,
+            max_num_reqs=seats,
             max_model_len=model.max_model_len,
             vocab_size=model.get_vocab_size(),
             vllm_config=config,
             is_pooling_model=model.runner_type == "pooling",
         )
-        return cls(batch)
+        return cls(batch, mirrored, Entries(layout, seats))
 
     def update(self, scheduler: SchedulerOutput) -> set[str]:
         """Bring the requests and the batch to the scheduler's step; returns the requests that
         ended or whose tokens or blocks changed owner, which caches keyed by request ID forget."""
-        if scheduler.kv_cache_block_copies:
-            raise RuntimeError("startup refuses every configuration that copies cache blocks")
         ended = scheduler.finished_req_ids | (scheduler.preempted_req_ids or set())
         for req_id in ended:
             _ = self.requests.pop(req_id, None)
             _ = self.selecting.pop(req_id, None)
         # A set orders strings by a per-process hash, and slots are taken in the order they free.
         retired = ended | self.resent(scheduler)
+        if retired:
+            self.steady = None
         for req_id in sorted(retired):
-            _ = self.batch.remove_request(req_id)
+            if self.mirrored:
+                _ = self.batch.remove_request(req_id)
+            self.entries.retire(req_id)
             _ = self.prompt_scores.pop(req_id, None)
+            _ = self.draws.pop(req_id, None)
         for new in scheduler.scheduled_new_reqs:
             self._admit(new)
         cached = scheduler.scheduled_cached_reqs
-        for index, req_id in enumerate(cached.req_ids):
+        for req_id, computed, outputs, blocks in zip(
+            cached.req_ids,
+            cached.num_computed_tokens,
+            cached.num_output_tokens,
+            cached.new_block_ids,
+            strict=True,
+        ):
             request = self.requests[req_id]
-            request.num_computed_tokens = cached.num_computed_tokens[index]
-            del request.output_token_ids[cached.num_output_tokens[index] :]
-            if (blocks := cached.new_block_ids[index]) is not None:
+            request.num_computed_tokens = computed
+            if len(request.output_token_ids) > outputs:
+                del request.output_token_ids[outputs:]
+            if blocks is not None and any(blocks):
                 for existing, added in zip(request.block_ids, blocks, strict=True):
                     existing.extend(added)
-        self._fill(scheduler)
+                self.entries.grow(request, blocks)
+        self.batch.set_scheduled(scheduler.num_scheduled_tokens)
+        if self.mirrored:
+            self._fill(scheduler)
         return retired
 
     @staticmethod
@@ -176,13 +276,20 @@ class State:
         return {request.req_id for request in scheduler.scheduled_new_reqs}
 
     def extend(self, request: CachedRequestState, tokens: Sequence[int]) -> None:
-        """Append `tokens` to `request`'s output and to its batch row; the batch copies earlier
-        tokens when it admits a request."""
+        """Append `tokens` to `request`'s output and to its batch row, if the batch is `mirrored`;
+        the batch copies earlier tokens when it admits a request."""
         if (index := self.batch.req_id_to_index.get(request.req_id)) is not None:
             start = request.num_tokens
             self.batch.token_ids_cpu[index, start : start + len(tokens)] = tokens
             self.batch.num_tokens_no_spec[index] = start + len(tokens)
         request.output_token_ids.extend(tokens)
+
+    def materialize(self) -> None:
+        """List the latest step's `single` selection by request in `selecting`."""
+        if (single := self.single) is not None:
+            self.single = None
+            for req_id, row in single.rows.items():
+                self.selecting[req_id] = Token(single.output, row)
 
     def report(self, sampled: Mapping[str, list[int]]) -> ModelRunnerOutput:
         """Report step output in request order; the first token releases completed prompt scores."""
@@ -260,13 +367,13 @@ class State:
         self.requests[new.req_id] = request
         if (scores := TokenScores.requested(request)) is not None:
             self.prompt_scores[new.req_id] = scores
-        _ = self.batch.add_request(request)
+        if self.mirrored:
+            _ = self.batch.add_request(request)
 
     def _fill(self, scheduler: SchedulerOutput) -> None:
         """Give each scheduled request's batch row its known tokens and this step's drafts."""
-        batch, scheduled = self.batch, scheduler.num_scheduled_tokens
-        batch.set_scheduled(scheduled)
-        for req_id in scheduled:
+        batch = self.batch
+        for req_id in scheduler.num_scheduled_tokens:
             request, index = self.requests[req_id], batch.req_id_to_index[req_id]
             batch.num_tokens_no_spec[index] = request.num_tokens
             batch.num_computed_tokens_cpu[index] = request.num_computed_tokens
@@ -438,22 +545,38 @@ class Token:
     output: engine.Tensor[engine.device.Dram]
     row: int
 
-    def operand(self) -> engine.Tensor[engine.device.Dram]:
-        return self.output[self.row : self.row + 1]
+    @staticmethod
+    def runs(fed: Iterable[tuple[int, Token]]) -> list[tuple[int, Token, int]]:
+        """The rows `fed` tokens as `(row, token, length)` runs that each move in one copy: rows of
+        a call that step by one with the rows of one output they take."""
+        runs: list[tuple[int, Token, int]] = []
+        for row, token in fed:
+            if runs:
+                start, first, length = runs[-1]
+                if (
+                    token.output is first.output
+                    and token.row == first.row + length
+                    and row == start + length
+                ):
+                    runs[-1] = start, first, length + 1
+                    continue
+            runs.append((row, token, 1))
+        return runs
 
     @staticmethod
     def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engine.device.Dram]:
         """The selected `tokens` in order as a call's I32 input, without a copy through the host;
         consecutive rows of one output are a view of it."""
-        first = tokens[0]
-        if all(
-            token.output is first.output and token.row == first.row + offset
-            for offset, token in enumerate(tokens)
-        ):
-            return first.output[first.row : first.row + len(tokens)]
+        runs = Token.runs(enumerate(tokens))
+        if len(runs) == 1:
+            ((_, first, length),) = runs
+            return first.output[first.row : first.row + length]
         joined = engine.Tensor.empty([len(tokens)], "int32", device=device)
         _ = device.copy(
-            [(token.operand(), joined[row : row + 1]) for row, token in enumerate(tokens)]
+            [
+                (token.output[token.row : token.row + length], joined[row : row + length])
+                for row, token, length in runs
+            ]
         )
         return joined
 
@@ -477,6 +600,48 @@ class Token:
             key: [int(hosts[id(token.output)][token.row]) for token in rows]
             for key, rows in tokens.items()
         }
+
+
+@dataclass(frozen=True, slots=True)
+class Single:
+    """The one call that selects every token of a step: its `output`, and each request's row
+    there."""
+
+    output: engine.Tensor[engine.device.Dram]
+    rows: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class Steady:
+    """What a step that decodes one row of each request shares with the next while the same requests
+    decode: the requests in row order, each one's row, and their prompts' lengths."""
+
+    rows: dict[str, int]
+    requests: list[CachedRequestState]
+    prompts: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class Draw:
+    """How the device draws a request's tokens: the parameters of each draw, and the `stream` its
+    variates come from."""
+
+    temperature: float
+    top_k: int
+    top_p: float
+    stream: random.Random
+
+    @classmethod
+    def of(cls, params: SamplingParams, shared: random.Random) -> Draw:
+        """The draws `params` ask for, of their seed's own stream or else from the `shared` one."""
+        stream = shared if params.seed is None else random.Random(params.seed)
+        return cls(params.temperature, max(0, params.top_k), params.top_p, stream)
+
+    def next(self) -> engine.decoder.Sampling:
+        """The parameters of the next token's draw."""
+        # A variate takes the bits a float32 holds, so none rounds up to 1.
+        uniform = self.stream.getrandbits(24) / (1 << 24)
+        return engine.decoder.Sampling(self.temperature, self.top_k, self.top_p, uniform)
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast, final
+import gc
+import os
+from typing import TYPE_CHECKING, Final, cast, final
 
+import torch
 from typing_extensions import override
 from vllm.distributed import (
     ensure_model_parallel_initialized,
@@ -46,6 +49,9 @@ if TYPE_CHECKING:
 
     from furiosa_opt_vllm.decoder.lora import Adapters
 
+# Python's collection thresholds, raised so that few of its pauses fall between two steps.
+GC_THRESHOLDS: Final = (50_000, 50, 50)
+
 
 @final
 class Worker(WorkerBase):
@@ -76,6 +82,9 @@ class Worker(WorkerBase):
         if (chips := self.parallel_config.assigned_physical_gpu_ids) is not None:
             set_assigned_physical_gpu_ids(chips)
         set_random_seed(self.model_config.seed)
+        # Host sampling's threads, bounded so that they leave cores to the server's.
+        torch.set_num_threads(min(16, len(os.sched_getaffinity(0))))
+        gc.set_threshold(*GC_THRESHOLDS)
         if (
             self.vllm_config.kv_transfer_config is not None
             or self.vllm_config.ec_transfer_config is not None
@@ -119,6 +128,9 @@ class Worker(WorkerBase):
         self._runner().load_model(load_dummy_weights=load_dummy_weights)
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
+        # The loaded model lives as long as the process, so no later collection scans it.
+        _ = gc.collect()
+        gc.freeze()
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         runner, config = self._runner(), self.model_config

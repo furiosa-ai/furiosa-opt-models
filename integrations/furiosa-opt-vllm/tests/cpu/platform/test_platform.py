@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from importlib.metadata import EntryPoint, EntryPoints
 from pathlib import Path
 from typing import Final, Literal, TypedDict, get_args
@@ -31,6 +32,7 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.config import LOGITSPROCS_GROUP
 from furiosa_opt_vllm.decoder import speculative
+from furiosa_opt_vllm.decoder.config.request import validate_request
 from furiosa_opt_vllm.decoder.speculative import Method
 from furiosa_opt_vllm.platform import Platform
 
@@ -68,6 +70,37 @@ def test_refuses_unserved_requests(
     with pytest.raises(Refused) as error:
         Platform.validate_request(inputs, params)
     assert error.value.option == option
+
+
+HANDED: Final = {"kv_transfer_params": {"do_remote_prefill": True}}
+
+
+@pytest.mark.parametrize(
+    ("params", "draws", "served"),
+    [
+        (SamplingParams(temperature=1.0, top_p=0.8, top_k=1000), True, True),
+        (SamplingParams(temperature=0.7, seed=42, min_tokens=60, max_tokens=60), True, True),
+        (SamplingParams(temperature=1.0, extra_args=HANDED), True, True),
+        (
+            SamplingParams(temperature=0, ignore_eos=True, min_tokens=9, extra_args=HANDED),
+            False,
+            True,
+        ),
+        (SamplingParams(temperature=1.0), False, False),
+        (SamplingParams(temperature=0, min_tokens=9), False, False),
+        (SamplingParams(temperature=0, extra_args={"other": 1}), True, False),
+        (SamplingParams(temperature=1.0, min_p=0.1), True, False),
+        (SamplingParams(temperature=1.0, logprobs=1), True, False),
+        (SamplingParams(temperature=1.0, repetition_penalty=1.1), True, False),
+        (SamplingParams(temperature=1.0, logit_bias={1: 0.5}), True, False),
+    ],
+)
+def test_admits_draws_a_decoder_makes(params: SamplingParams, draws: bool, served: bool) -> None:
+    """A decoder that draws on the device takes a temperature, top k, top p and seed; no decoder
+    changes a score or reports one."""
+    refusing = nullcontext() if served else pytest.raises(Refused, match="serves only|draws")
+    with refusing:
+        validate_request(tokens_input([1, 2]), params, draws=draws)
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))

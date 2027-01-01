@@ -1,14 +1,30 @@
+from __future__ import annotations
+
+import random
 from collections.abc import Mapping
 from dataclasses import replace
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast, final
 
 import numpy as np
 import pytest
 import torch
+from typing_extensions import override
 from vllm import PoolingParams, SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.worker.cpu.kv_connector import NO_OP_KV_CONNECTOR
 
-from furiosa_opt_vllm.decoder.inputs import InputBatch, State
+import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder.cache import Entries, Layout
+from furiosa_opt_vllm.decoder.causal import Collected
+from furiosa_opt_vllm.decoder.inputs import Draw, InputBatch, Single, State, Token
+from furiosa_opt_vllm.decoder.runner import Loaded, Ready, Runner
 from furiosa_opt_vllm.decoder.sampling import Sampling
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+    from furiosa_opt_vllm.decoder.model import Decoder
 
 
 @pytest.fixture
@@ -278,3 +294,230 @@ def test_restores_pending(state: State) -> None:
         state.report(drawn)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]
+
+
+PARTITIONED = Layout(groups=(None, 0), recurrent=(False, False), roles=((1, 0), None))
+
+
+def test_extends_tables_in_place(state: State) -> None:
+    """The entries a request's calls name follow its block table: a partitioned cache's table takes
+    each role's new blocks, a paged one's the whole table, and neither changes for an empty one."""
+    state.entries = Entries(PARTITIONED)
+    step = resent({"a": ([1, 2], [])}, SamplingParams(temperature=0))
+    step.scheduled_new_reqs[0].block_ids = ([10], [20])
+    _ = state.update(step)
+    request = state.requests["a"]
+    partitioned, paged = state.entries.named(request, 0, 2)
+
+    def grown(*added: list[int]) -> list[engine.decoder.cache.Table]:
+        decode = schedule(state, {}, {"a": 1}, {})
+        decode.scheduled_cached_reqs.new_block_ids = [added]
+        _ = state.update(decode)
+        return state.entries.named(request, 2, 3)
+
+    assert grown([], []) == [partitioned, paged]
+    named = grown([], [21])
+    assert named[0] is partitioned and named[1] is paged
+    assert isinstance(partitioned, engine.decoder.cache.Table.Partitioned)
+    assert partitioned.tables == [[20, 21], [10]]
+    named = grown([11], [])
+    assert named[0] is partitioned and partitioned.tables == [[20, 21], [10, 11]]
+    assert isinstance(named[1], engine.decoder.cache.Table.Paged)
+    assert named[1].blocks == [10, 11]
+    assert request.block_ids == ([10, 11], [20, 21])
+
+
+def test_forgets_a_resent_request(state: State) -> None:
+    """What the host keeps of a request's draws and entries goes when vLLM ends or resends
+    it, and stays for the others."""
+    params = SamplingParams(temperature=0.7, top_p=0.9, seed=3)
+    state.entries = Entries(Layout((0,), (False,), (None,)))
+    _ = state.update(resent({"a": ([1, 2], []), "b": ([3, 4], [])}, params))
+    for name in ("a", "b"):
+        state.draws[name] = Draw.of(params, state.stream)
+        _ = state.entries.named(state.requests[name], 0, 2)
+
+    _ = state.update(resent({"a": ([1, 2], [5])}, params))
+    assert state.draws.keys() == state.entries.tables.keys() == {"b"}
+
+    _ = state.update(replace(SchedulerOutput.make_empty(), finished_req_ids={"b"}))
+    assert not state.draws and not state.entries.tables
+
+
+def test_draws_by_the_requests_seed() -> None:
+    """Requests of one seed draw the same variates, whatever the others draw."""
+    shared, params = random.Random(0), SamplingParams(temperature=0.5, top_k=-1, seed=3)
+    first, second = Draw.of(params, shared), Draw.of(params, shared)
+    drawn = [first.next() for _ in range(4)]
+    _ = Draw.of(SamplingParams(temperature=1), shared).next()
+    assert [second.next() for _ in range(4)] == drawn
+    assert (drawn[0].temperature, drawn[0].top_k, drawn[0].top_p) == (0.5, 0, 1.0)
+    assert len({draw.uniform for draw in drawn}) == 4 and all(0 <= d.uniform < 1 for d in drawn)
+
+
+@final
+class Selection:
+    """A call's output on the device, which counts its copies to the host."""
+
+    def __init__(self, tokens: list[int]) -> None:
+        self.tokens: NDArray[np.int32] = np.array(tokens, dtype=np.int32)
+        self.copies = 0
+
+    def to_host(self, _device: object) -> Selection:
+        self.copies += 1
+        return self
+
+    def numpy(self) -> NDArray[np.int32]:
+        return self.tokens
+
+
+def selection(tokens: list[int]) -> tuple[Selection, engine.Tensor[engine.device.Dram]]:
+    output = Selection(tokens)
+    return output, cast("engine.Tensor[engine.device.Dram]", cast("object", output))
+
+
+def test_moves_adjacent_tokens_together() -> None:
+    """Rows that take consecutive rows of one output move in one copy."""
+    (_, first), (_, second) = selection([0] * 8), selection([0] * 2)
+    fed = {
+        0: (first, 2),
+        1: (first, 3),
+        2: (first, 4),
+        3: (first, 6),
+        5: (first, 7),
+        6: (second, 0),
+    }
+    runs = Token.runs((row, Token(*taken)) for row, taken in fed.items())
+    assert [(row, token.row, length) for row, token, length in runs] == [
+        (0, 2, 3),
+        (3, 6, 1),
+        (5, 7, 1),
+        (6, 0, 1),
+    ]
+
+
+def test_queues_the_read_behind_its_step(state: State) -> None:
+    """A step's tokens start for the host as its output is made, so that reading them waits for no
+    later step, and a token a later step selects stays."""
+    _ = state.update(schedule(state, {"a": [1, 2], "b": [3]}, {}, {}))
+    device = cast("engine.Device", cast("object", None))
+    output, tensor = selection([11, 22])
+    rows = {"a": 0, "b": 1}
+    later = Token(selection([33])[1], 0)
+    state.selecting = {"a": Token(tensor, 0), "b": later}
+    heard: list[Collected] = []
+
+    step = Collected(state, device, Single(tensor, rows), None, heard.append)
+    assert output.copies == 1 and step.selects("a") and not step.selects("c")
+    assert step.get_output().sampled_token_ids == [[11], [22]]
+    assert step.get_output() is step.output
+
+    assert output.copies == 1 and heard == [step]
+    assert state.selecting == {"b": later}
+    assert state.requests["a"].output_token_ids == [11]
+
+
+@pytest.mark.parametrize(
+    ("sync_error", "expected", "chained"),
+    [
+        (
+            RuntimeError(
+                "device error: rank 12 failed a launch: the launch ran past its time limit"
+            ),
+            "device error: rank 12 failed a launch: the launch ran past its time limit",
+            True,
+        ),
+        (
+            RuntimeError("device: the memory is unavailable after a device failure"),
+            "device: the memory is unavailable after a device failure",
+            False,
+        ),
+        (
+            None,
+            "device: the memory is unavailable after a device failure",
+            False,
+        ),
+    ],
+    ids=["distinct-primary", "same-message", "no-device-error"],
+)
+def test_collected_surfaces_primary_device_error(
+    state: State,
+    sync_error: RuntimeError | None,
+    expected: str,
+    chained: bool,
+) -> None:
+    """Reading a step's output surfaces a distinct primary error from `device.synchronize()`."""
+    _ = state.update(schedule(state, {"a": [1, 2]}, {}, {}))
+    secondary = RuntimeError("device: the memory is unavailable after a device failure")
+
+    class FailingHost:
+        def numpy(self) -> object:
+            raise secondary
+
+    class FailingTensor:
+        def to_host(self, _device: object) -> FailingHost:
+            return FailingHost()
+
+    class FailingDevice:
+        def synchronize(self) -> None:
+            if sync_error is not None:
+                raise sync_error
+
+    device = cast("engine.Device", cast("object", FailingDevice()))
+    tensor = cast("engine.Tensor[engine.device.Dram]", cast("object", FailingTensor()))
+    step = Collected(state, device, Single(tensor, {"a": 0}), None, lambda _step: None)
+
+    with pytest.raises(RuntimeError) as caught:
+        _ = step.get_output()
+    assert str(caught.value) == expected
+    if chained:
+        assert caught.value.__cause__ is secondary
+    else:
+        assert caught.value is secondary and caught.value.__cause__ is None
+
+
+def test_execute_model_surfaces_primary_device_error(state: State) -> None:
+    """`Runner.execute_model` surfaces a distinct primary error from `device.synchronize()`."""
+    primary = RuntimeError(
+        "device error: rank 10 failed a launch: the launch ran past its time limit"
+    )
+    secondary = RuntimeError("device: the memory is unavailable after a device failure")
+
+    class FailingDevice:
+        def synchronize(self) -> None:
+            raise primary
+
+    @final
+    class DummyRunner(Runner):
+        @override
+        def check(self, decoder: Decoder) -> None:
+            _ = decoder
+
+        @override
+        def forward(self, step: object) -> None:
+            _ = step
+            raise secondary
+
+    runner = object.__new__(DummyRunner)
+    runner.collect = None
+    runner.steps = 0
+    decoder = SimpleNamespace(device=FailingDevice())
+    loaded = cast(
+        "Loaded",
+        cast("object", SimpleNamespace(decoder=decoder, selection=None, adapters=None)),
+    )
+    runner.stage = Ready(
+        loaded=loaded,
+        state=state,
+        blocks=0,
+        caches=[],
+        counts=[],
+        connector=NO_OP_KV_CONNECTOR,
+        offloading=None,
+    )
+
+    scheduler = schedule(state, {"a": [1, 2]}, {}, {})
+    with pytest.raises(RuntimeError) as caught:
+        _ = runner.execute_model(scheduler)
+    assert caught.value is primary
+    assert caught.value.__cause__ is secondary
