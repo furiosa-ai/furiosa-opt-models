@@ -289,7 +289,7 @@ def main() -> int:
         subprocess.run(
             [
                 sys.executable,
-                str(ROOT / "scripts/prepare_python_license_sdist_metadata.py"),
+                str(ROOT / "scripts/prepare_python_license_metadata_wheels.py"),
                 "--output",
                 str(runner_temp / "python-license-metadata-wheels"),
                 *metadata_packages,

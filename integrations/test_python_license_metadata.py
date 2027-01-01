@@ -27,9 +27,9 @@ def metadata(monkeypatch: pytest.MonkeyPatch):
 def sdist_metadata(monkeypatch: pytest.MonkeyPatch):
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
-    import prepare_python_license_sdist_metadata
+    import prepare_python_license_metadata_wheels
 
-    return prepare_python_license_sdist_metadata
+    return prepare_python_license_metadata_wheels
 
 
 def wheel_bytes(path: str = "package.dist-info/LICENSE", text: bytes = b"license\n") -> bytes:

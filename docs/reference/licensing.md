@@ -4,12 +4,11 @@ Use this page as the repository's source of truth for commercial use and redistr
 rules to the exact code, dependencies, models, and binaries in each delivery. The repository source
 is licensed under Apache-2.0; third-party components keep their own terms.
 
-CI audits Rust and Python dependencies. The Rust audit covers the checked-in Cargo dependency
-graph; the Python audit covers each plugin wheel's resolved base, each declared runtime extra, the
-combined deployment extras, and test profiles across supported Python versions. The plugin wheels
-do not declare vLLM or SGLang; separately installed framework releases and their transitive runtime
-dependencies are outside this repository's dependency audit. A release bundle that includes either
-framework must run a separate composed-release SBOM and license review. The plugin profiles'
+CI audits the repository's Rust dependency graph, direct Python declarations, and plugin wheel
+profiles; exact profile coverage and limits are described below. The plugin wheels do not declare
+vLLM or SGLang; separately installed framework releases and their transitive runtime dependencies
+are outside this repository's dependency audit. A release bundle that includes either framework
+must run a separate composed-release SBOM and license review. The plugin profiles'
 combined observed license union includes Apache-2.0 (the
 Python aggregate includes
 `Apache-2.0 WITH LLVM-exception`), BSD-2-Clause, BSD-3-Clause (including BSD-3-Clause-Open-MPI),
@@ -41,15 +40,17 @@ license before shipment when a release includes an unlisted license family.
 
 ## Audit coverage and limits
 
-CI checks the Rust dependency graph, repository Python declarations, and resolved plugin base,
-extra, combined deployment, and test profiles. Source-only direct dependencies are resolved from
-pinned sdist metadata and their declared license files without running package build hooks. The
-matrix does not install separately distributed framework releases; audit their transitive
-dependencies in a composed-release SBOM whenever a release bundle includes them. A finite scanner
-covers selected native or embedded components
-in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache TVM FFI; it does not discover
-native components in arbitrary Python wheels. PyTorch receives an aggregate SPDX expression check
-and an exact check of its SLEEF BSL-1.0 license text, not a component-level native inventory. CI
+CI checks the Rust dependency graph, direct repository Python declarations, and resolved plugin
+base, each runtime extra, and combined deployment profiles at each profile's supported Python
+versions, subject to upstream extra constraints. It checks the plugin test extras in one CPython
+3.11 development profile. Source-only direct dependencies are resolved from pinned sdist metadata
+and their declared license files without running package build hooks. The matrix does not install
+separately distributed framework releases; audit their transitive dependencies in a
+composed-release SBOM whenever a release bundle includes them. A finite scanner covers selected
+native or embedded components in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache
+TVM FFI; it does not discover native components in arbitrary Python wheels. PyTorch receives an
+aggregate SPDX expression check and an exact check of its SLEEF BSL-1.0 license text, not a
+component-level native inventory. CI
 also inventories npm packages bundled by the development-only `basedpyright` tool. The engine wheel
 retains a generated Rust license inventory, and Python wheels retain the repository `LICENSE` and
 `NOTICE`.
