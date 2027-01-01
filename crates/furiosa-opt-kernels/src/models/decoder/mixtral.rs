@@ -4,7 +4,7 @@
 
 use crate::Module;
 use crate::functional::activation::swiglu;
-use crate::functional::attention::{Strategy, geometry};
+use crate::functional::attention::geometry;
 use crate::functional::routing;
 use crate::functional::routing::Probabilities;
 use crate::models::decoder::ProjectedHeads;
@@ -127,11 +127,7 @@ type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, 
 
 type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-type Attend = DotProduct<
-    PhantomData<(Heads, Groups, Head)>,
-    F32<{ geometry::scale(Head::SIZE) }>,
-    { Strategy::Windows },
->;
+type Attend = DotProduct<PhantomData<(Heads, Groups, Head)>, F32<{ geometry::scale(Head::SIZE) }>>;
 
 type Router = NormalizedRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 

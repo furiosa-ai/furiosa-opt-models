@@ -7,7 +7,7 @@
 
 use crate::Module;
 use crate::functional::activation::swiglu;
-use crate::functional::attention::{geometry, latent};
+use crate::functional::attention::geometry;
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::activation::Silu;
 use crate::modules::attention::KeyValue as Cache;
@@ -227,7 +227,7 @@ type Projection = LatentProjection<
 
 type Query = SplitQuery<
     Linear<Hidden, QueryWidth>,
-    m![Heads,{Symbol<latent::Combined<Content,Rotary>>}],
+    m![Heads,{Symbol<compressed::Combined<Content,Rotary>>}],
     Content,
     Rotary,
 >;
@@ -235,7 +235,7 @@ type Query = SplitQuery<
 type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type KeyValue =
-    SplitKeyValue<Hidden, Matrix<Hidden, latent::Combined<Latent, Rotary>>, Latent, Rotary>;
+    SplitKeyValue<Hidden, Matrix<Hidden, compressed::Combined<Latent, Rotary>>, Latent, Rotary>;
 
 type Matrix<I, O> =
     linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
@@ -306,14 +306,67 @@ axes![
 ];
 
 pub mod compressed {
-    //! The leaves of latent attention: its up-projections, its cache write and its attention.
+    //! Latent attention, whose cache holds one latent vector and a rotary key per token: its
+    //! operands, its up-projections, its cache write and its attention.
 
     use crate::Module;
-    use crate::functional::attention::latent::{
-        Bias, History, LatentKeyValue, ProjectionWidth, Query, Rows, Slot, Table,
-    };
-    use crate::tensor::{layout::Single, prelude::*};
+    use crate::tensor::{cache::Block, layout::Single, prelude::*};
     use std::marker::PhantomData;
+
+    /// Concatenated latent and rotary dimensions.
+    #[derive(Clone, Debug)]
+    pub struct Combined<L, R>(PhantomData<(L, R)>);
+
+    impl<L: AxisName, R: AxisName> AxisName for Combined<L, R> {
+        const NAME: Ident = Ident::new("Combined");
+        const SIZE: usize = L::SIZE + R::SIZE;
+    }
+
+    /// Packed per-head nonrotary key and value projection width.
+    #[derive(Clone, Debug)]
+    pub struct ProjectionWidth<H, N, V>(PhantomData<(H, N, V)>);
+
+    impl<H: AxisName, N: AxisName, V: AxisName> AxisName for ProjectionWidth<H, N, V> {
+        const NAME: Ident = Ident::new("ProjectionWidth");
+        const SIZE: usize = H::SIZE * (N::SIZE + V::SIZE);
+    }
+
+    pub type Rows<H, D> = HbmTensor<bf16, m![1], m![H, D]>;
+
+    /// Latent and rotary query channels, with one row per query head.
+    pub type Query<H, L, R> = (Rows<H, L>, Rows<H, R>);
+
+    /// Logical token slot within blocked latent storage.
+    pub type Slot = HbmTensor<i32, m![1], m![Single]>;
+
+    /// The first L channels are both the latent key and value; the last R contain the rotary key.
+    #[derive(DeviceSend)]
+    pub struct LatentKeyValue<L: AxisName, R: AxisName> {
+        pub blocks: Slice<HbmTensor<bf16, m![1], m![Block, { Symbol<Combined<L, R>> }]>>,
+    }
+
+    /// Additive attention bias per logical history token.
+    pub type Bias = Slice<HbmTensor<f32, m![1], m![Single]>>;
+
+    /// Block IDs of a history of at most `T` tokens.
+    #[derive(Clone, Debug)]
+    pub struct Table<T>(PhantomData<fn() -> T>);
+
+    impl<T: AxisName> AxisName for Table<T> {
+        const NAME: Ident = Ident::new("Table");
+        const SIZE: usize = T::SIZE.div_ceil(Block::SIZE);
+    }
+
+    /// Block IDs, token count and optional additive mask for a latent attention history.
+    #[derive(DeviceSend)]
+    pub struct History<Blocks: AxisName, B = ()> {
+        /// Physical block IDs in logical history order; those past the visible tokens are unread.
+        pub blocks: HbmTensor<i32, m![1], m![Blocks]>,
+        /// Number of logical tokens visible to attention.
+        pub length: Slot,
+        /// Per-token additive mask, or `()` for an unmasked history.
+        pub bias: B,
+    }
 
     /// Multiply each query's nonrotary channels by the corresponding key up-projection.
     #[derive(DeviceSend)]

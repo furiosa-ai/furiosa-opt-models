@@ -8,8 +8,8 @@
 use crate::Module;
 use crate::functional::attention::gqa::Read;
 use crate::functional::attention::table::Offset;
-use crate::functional::rotary::Rotation;
 use crate::modules::indexing::Gather;
+use crate::modules::rotary::Rotation;
 use crate::modules::shape::Reshape;
 use crate::modules::{attention, language};
 use crate::tensor::cache::{Block, Blocks};

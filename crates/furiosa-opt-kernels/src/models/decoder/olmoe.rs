@@ -4,7 +4,7 @@
 //!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
 use crate::functional::activation::swiglu;
-use crate::functional::attention::{Strategy, geometry};
+use crate::functional::attention::geometry;
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
 use crate::models::decoder::{HeadNorm, ProjectedHeads};
 use crate::modules::activation::Silu;
@@ -55,11 +55,7 @@ type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
-type Attend = DotProduct<
-    PhantomData<(Heads, Groups, Head)>,
-    F32<{ geometry::scale(Head::SIZE) }>,
-    { Strategy::Windows },
->;
+type Attend = DotProduct<PhantomData<(Heads, Groups, Head)>, F32<{ geometry::scale(Head::SIZE) }>>;
 
 type Router = TopKRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 

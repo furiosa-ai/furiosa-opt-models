@@ -2,9 +2,6 @@ src/modules/attention/dot_product/mod.rs: const FLASH: Flash x4
 src/modules/attention/dot_product/mod.rs: const STRATEGY: Strategy x2
 src/modules/attention/dot_product/paged.rs: FnMut
 src/modules/attention/dot_product/paged.rs: boundary x2
-src/modules/diffusion/pipeline.rs: struct Pipeline
-src/modules/diffusion/trajectory.rs: struct Guider
-src/modules/diffusion/trajectory.rs: struct Sampler
 src/modules/multimodal/media.rs: trait Audio
 src/modules/multimodal/media.rs: trait RowEncoder
 src/modules/multimodal/media.rs: trait Vision

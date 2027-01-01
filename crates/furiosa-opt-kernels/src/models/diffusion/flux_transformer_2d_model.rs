@@ -9,17 +9,15 @@ use crate::Module;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::image::{ChannelFirst, ChannelLast, Grid, Image};
 use crate::functional::convolution::{Double, image};
-use crate::functional::elementwise::lerp::Weight;
 use crate::functional::linear::affine::{Inputs, Outputs};
-use crate::functional::rotary;
 use crate::functional::shape::{Sum, reshape};
 use crate::models::diffusion::autoencoder_kl;
 use crate::models::encoder::clip::text_model;
 use crate::models::encoder_decoder::t5;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::DotProduct;
-use crate::modules::diffusion::{AdaptiveNorm, Values, guidance};
-use crate::modules::elementwise::{Add, Denormalize, Scale};
+use crate::modules::diffusion::AdaptiveNorm;
+use crate::modules::elementwise::{Add, Denormalize};
 use crate::modules::identity::First;
 use crate::modules::image::Unpatch;
 use crate::modules::normalization::head::HeadNorm;
@@ -270,7 +268,13 @@ impl<A: AxisName, B: AxisName> Module<&(Hidden<A>, Hidden<B>)> for Join {
 pub type Sample<R = Patches> = Rows<f32, R, Latent>;
 
 /// Rotary phases for text rows followed by image rows.
-pub type Phases<I, T> = rotary::Phases<Sum<T, I>, Head>;
+pub type Phases<I, T> = Angles<Sum<T, I>, Head>;
+
+/// Cosine and sine for each adjacent feature pair of a head, in row order.
+pub type Angles<R, Head> = (
+    HbmTensor<f32, m![1], m![R, Head / 2]>,
+    HbmTensor<f32, m![1], m![R, Head / 2]>,
+);
 
 type Hidden<R> = Rows<f32, R, Width<3072>>;
 
@@ -325,41 +329,6 @@ const SINGLE_LAYERS: usize = 38;
 
 /// Features of a head the stream, row and column coordinates rotate: `axes_dims_rope`.
 const AXES: [usize; 3] = [16, 56, 56];
-
-/// Encodes each conditioning branch independently using the shared encoder.
-#[derive(Clone, DeviceSend)]
-pub struct ConditionBatch<Encoder>(pub Encoder);
-
-impl<I, O, Encoder, const N: usize> Module<[I; N]> for ConditionBatch<Encoder>
-where
-    Encoder: Module<I, Output = O>,
-{
-    type Output = [O; N];
-
-    fn forward(&self, device: &mut Device, inputs: [I; N]) -> [O; N] {
-        inputs.map(|input| self.0.forward(&mut *device, input))
-    }
-}
-
-impl<'s, I, O, Encoder, EncoderState, const N: usize, Env: Copy>
-    Module<([I; N], Env, &'s mut [EncoderState; N])> for ConditionBatch<Encoder>
-where
-    Encoder: Module<(I, Env, &'s mut EncoderState), Output = O>,
-{
-    type Output = [O; N];
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (inputs, env, state): ([I; N], Env, &'s mut [EncoderState; N]),
-    ) -> [O; N] {
-        let mut slots = state.iter_mut();
-        inputs.map(|input| {
-            let slot = slots.next().expect("one slot for each input");
-            self.0.forward(&mut *device, (input, env, slot))
-        })
-    }
-}
 
 /// Runs two streams, joins them for a shared body and selects output using the retained spans.
 #[derive(DeviceSend)]
@@ -842,20 +811,7 @@ where
     }
 }
 
-// # Generation
-
-/// CLIP pooled features, T5 token features and rotary phases condition a guided flow-matching
-/// denoiser, whose latents then decode.
-/// Source: vLLM-Omni `vllm_omni/diffusion/models/flux/pipeline_flux.py`.
-pub type FluxPipeline<const GUIDED: bool> = diffusion::Pipeline<
-    ConditionBatch<encode::Model>,
-    Prepare,
-    diffusion::Sampler<
-        diffusion::Guider<predict::Model<GUIDED>, guidance::Combine<SampleShape, SampleShape>>,
-        Update,
-    >,
-    Decode,
->;
+// # Conditioning and decoding
 
 /// Pooled text, token text, and coordinate-dependent rotary conditioning.
 pub mod encode {
@@ -962,66 +918,6 @@ pub mod encode {
     }
 }
 
-/// Packs each 2×2 latent patch into one feature row.
-#[derive(DeviceSend)]
-pub struct Prepare(pub Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>);
-
-impl<N, C, O> Module<(N, C)> for Prepare
-where
-    Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>: for<'n> Module<&'n N, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (noise, _): (N, C)) -> O {
-        self.0.forward(device, &noise)
-    }
-}
-
-/// Latent velocity prediction with learned guidance scaled to training units.
-pub mod predict {
-    use super::*;
-
-    /// Transformer plus learned-guidance conversion to training-timestep units.
-    #[derive(DeviceSend)]
-    pub struct Model<const GUIDED: bool> {
-        /// Joint text/image latent predictor.
-        pub transformer: FluxTransformer2DModel<Patches, Text, GUIDED>,
-        /// Multiplier converting learned guidance into embedding units.
-        pub guidance: Scale,
-    }
-
-    /// Per-step training time and the learned-guidance value.
-    #[derive(DeviceSend)]
-    pub struct Context<const GUIDED: bool> {
-        /// Training timestep (1000 * sigma); the schedule chooses sigma.
-        pub time: Scalar<f32>,
-        /// Learned guidance, distinct from classifier-free guidance.
-        pub guidance: Guidance<Scalar<f32>, GUIDED>,
-    }
-
-    /// Packed latent patches with reusable conditioning and per-step values.
-    #[derive(DeviceSend)]
-    pub struct Input<const GUIDED: bool> {
-        /// Current packed latent patches.
-        pub sample: Sample,
-        /// Text features and joint rotary phases.
-        pub condition: Condition,
-        /// Training time and learned guidance for this prediction.
-        pub context: Context<GUIDED>,
-    }
-}
-
-/// Deterministic Euler step of a velocity field along an explicit sigma schedule.
-#[derive(DeviceSend)]
-pub struct Update;
-
-/// The sigmas a step integrates between.
-#[derive(DeviceSend)]
-pub struct Timestep {
-    pub current: Values<m![1]>,
-    pub next: Values<m![1]>,
-}
-
 /// Unpacks patches, reverses latent scaling/shift, and decodes clipped RGB pixels.
 #[derive(DeviceSend)]
 pub struct Decode {
@@ -1081,12 +977,6 @@ pub type Patches = Grid<LatentHeight, LatentWidth, Width<2>, Width<2>>;
 /// Padded token count of the T5 conditioning sequence.
 pub type Text = Tokens<512>;
 
-/// Packed patch rows and their 64 features.
-pub type SampleShape = m![{Symbol<Patches>}, {Symbol<Width<64>>}];
-
-/// Caller-supplied starting noise in channel, row, column order.
-pub type Noise = Image<autoencoder_kl::Channels<16>, LatentHeight, LatentWidth>;
-
 /// Decoded RGB image clipped to [0, 1].
 pub type Pixels = Image<
     autoencoder_kl::Channels<3>,
@@ -1096,10 +986,6 @@ pub type Pixels = Image<
 
 /// Text features paired with rotary phases in text-then-image order.
 pub type Condition<T = Text, P = Patches> = (Encoded<T>, Phases<P, T>);
-
-/// Prediction conditions and classifier-free scale paired with a sigma update.
-pub type Step<const GUIDED: bool, const N: usize> =
-    (([predict::Context<GUIDED>; N], Weight), Timestep);
 
 /// Rotary base for the three coordinate axes.
 pub const THETA: f32 = 10000.0;
@@ -1120,9 +1006,6 @@ impl<S: M> Module<&HbmTensor<f32, m![1], S>> for Rescale {
         todo!("NPU elementwise input * scale + shift with scalar broadcast")
     }
 }
-
-/// Training timesteps per scheduler sigma or learned-guidance unit.
-pub const TIMESTEPS: f32 = 1000.0;
 
 /// Number of token or patch rows in a compiled stage.
 #[derive(Clone, Debug)]
@@ -1196,7 +1079,7 @@ pub struct Axial<Head, First, Second, Third> {
 impl<Head: AxisName, First: AxisName, Second: AxisName, Third: AxisName, R: AxisName>
     Module<&HbmTensor<f32, m![1], m![R, 3]>> for Axial<Head, First, Second, Third>
 {
-    type Output = rotary::Phases<R, Head>;
+    type Output = Angles<R, Head>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![R, 3]>) -> Self::Output {
         const {

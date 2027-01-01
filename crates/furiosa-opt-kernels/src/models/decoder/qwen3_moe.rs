@@ -5,7 +5,7 @@
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
 use crate::functional::activation::swiglu;
-use crate::functional::attention::{Strategy, geometry};
+use crate::functional::attention::geometry;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
 use crate::modules::activation::Silu;
@@ -77,11 +77,8 @@ type Projection<H, Width, Count> = ProjectedHeads<Linear<H, Width>, m![Count, He
 
 type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-type Attend<Q, K> = DotProduct<
-    PhantomData<(K, Groups<Q, K>, Head)>,
-    F32<{ geometry::scale(Head::SIZE) }>,
-    { Strategy::Windows },
->;
+type Attend<Q, K> =
+    DotProduct<PhantomData<(K, Groups<Q, K>, Head)>, F32<{ geometry::scale(Head::SIZE) }>>;
 
 type Router<H, const E: usize, const S: usize> =
     NormalizedRouter<H, Gate<H, E>, TopK<ExpertCount<E>, Selected<S>>>;
