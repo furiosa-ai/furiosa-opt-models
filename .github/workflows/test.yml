@@ -196,7 +196,7 @@ jobs:
           filter=()
           case "$RUST_SCOPE" in
             all) filter=(-E 'not (package(furiosa-opt-models) & binary(=cpu_config))') ;;
-            models) filter=(-E '(package(furiosa-opt-models) & (kind(lib) | binary(=npu_llama) | binary(=npu_qwen3) | binary(=npu_benchmark))) | package(furiosa-opt-python)') ;;
+            models) filter=(-E '(package(furiosa-opt-models) & (kind(lib) | binary(=npu_llama) | binary(=npu_qwen3) | binary(=npu_benchmark))) | package(furiosa-opt-python) | (package(furiosa-opt-kernels) & binary(=architecture))') ;;
             python) filter=(-E 'package(furiosa-opt-python)') ;;
             *) echo "::error::Invalid rust scope '$RUST_SCOPE'." >&2; exit 1 ;;
           esac
