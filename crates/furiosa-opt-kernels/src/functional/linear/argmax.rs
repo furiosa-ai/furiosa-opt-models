@@ -100,7 +100,7 @@ impl<V: AxisName, P: M> Argmax for (&HbmTensor<bf16, P, m![V]>, &HbmTensor<i32, 
         type Whole<V> = Along<V, Order<V>, m![1], m![1 # 8], true>;
         let maximum = reduce(
             &mut *device,
-            Reduce::<{ ReduceOp::Max }, Reduced<f32, P>, Whole<V>>::on(
+            Reduce::<{ ReduceOp::Max }, DmTensor<f32, P, Cluster, m![256], m![1 # 8]>, Whole<V>>::on(
                 |logit| logit.fours(),
                 |maximum| maximum.pad(),
             ),
