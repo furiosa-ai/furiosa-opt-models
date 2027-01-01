@@ -58,7 +58,7 @@ The [model inventory](inventory.json) feeds these tables, the checkpoints CI dow
 {% if nightly_run -%}
 ## Latest nightly
 
-From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ nightly_run.commit[:9] }}`](https://github.com/furiosa-ai/furiosa-opt-models/commit/{{ nightly_run.commit }}):
+As of the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }}. A checkpoint that run did not need to measure keeps its last results, so each row links the run and the commit that measured it:
 {% for w in inventory.tasks.text.serving.nightly %}
 {%- set measured = nightly_run.serving | selectattr("scenario", "equalto", scenario(w)) | list %}
 {%- if measured %}
@@ -74,8 +74,10 @@ From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ 
 
 ## How availability is kept
 
-- <span class="scope">PR</span> runs select affected build, test, and benchmark surfaces and checkpoints from the diff via static Rust module reverse-dependency analysis and the inventory's ownership metadata. Add the `bench` label to measure affected forward tests and a serving smoke test of {{ sweep(inventory.tasks.text.serving.pr[0]) }}.
-- <span class="scope">Nightly</span> runs test and measure the whole inventory on main, including the long text workloads.
+- <span class="scope">PR</span> runs build and test what the diff can affect. Add the `bench` label to measure the forward tests of the checkpoints it changes and a serving smoke test of {{ sweep(inventory.tasks.text.serving.pr[0]) }}.
+- <span class="scope">Nightly</span> runs test the whole inventory on main and measure the checkpoints with a `nightly` cadence in the inventory, including the long text workloads.
+- <span class="scope">Weekly</span> runs, the nightly ones that start on a Sunday (UTC), measure the checkpoints of both cadences. A checkpoint without a `cadence` is weekly.
+- Each skips a checkpoint whose [kernel, runtime and specification are unchanged](../develop/testing.md#skipped-checkpoints), and the scheduled ones keep its last results.
 - Each family's dashboard keeps the history of its checkpoints: {% for d in dashboards.values() %}[{{ d.title }}]({{ d.share }}){{ ", " if not loop.last }}{% endfor %}. A model page embeds its checkpoint's.
 
 ### Regression gate

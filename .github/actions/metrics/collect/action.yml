@@ -1,5 +1,5 @@
 name: collect
-description: Download benchmark artifacts, extract metric records, and optionally summarize nightly serving runs.
+description: Download benchmark artifacts, extract metric records, and optionally update the nightly serving summary.
 
 inputs:
   run-id:
@@ -111,11 +111,28 @@ runs:
 
         echo "path=$out" >> "$GITHUB_OUTPUT"
 
+    - name: Download previous nightly summary
+      if: inputs.summary == 'true'
+      uses: actions/download-artifact@v4
+      with:
+        pattern: previous-summary
+        merge-multiple: true
+        path: previous
+
+    - name: Download fingerprints
+      if: inputs.summary == 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: serving-fingerprints
+
+    # A checkpoint this run skipped keeps its rows, and the run and fingerprints that measured them.
     - name: Summarize nightly serving results
       if: inputs.summary == 'true'
       shell: bash
       run: |
         shopt -s nullglob
+        previous=previous/nightly.json
+        [[ -s $previous ]] || previous=/dev/null
 
         for summary in sweep/*/*/*/summary.json; do
           IFS=/ read -r _ slug scenario _ <<< "$summary"
@@ -129,7 +146,21 @@ runs:
           }' "$summary"
         done | jq -s --arg date "$(date -u +%F)" --arg commit "$GITHUB_SHA" \
           --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-          '{date: $date, commit: $commit, run: $run, serving: .}' > nightly.json
+          --slurpfile inv docs/models/inventory.json --slurpfile previous "$previous" \
+          --slurpfile fingerprints fingerprints.json '
+            . as $fresh | $previous[0] as $last | {$date, $commit, $run} as $now |
+            def measured($rows; $at):
+              [$inv[0].models[].id | select(ascii_downcase | IN($rows[].model)) | {(.): $at}] | add // {};
+
+            measured($last.serving // []; $last | {date, commit, run}) as $carried |
+            ($carried | with_entries(.value = ($last.measured[.key] // .value)))
+              + (measured($fresh; $now) | with_entries(.value += $fingerprints[0][.key])) |
+            . as $measured |
+            $now + {$measured, serving: ($fresh + [
+              $last.serving[]? | select(.model | IN($measured | keys[] | ascii_downcase))
+              | select(.model | IN($fresh[].model) | not)
+            ])}
+          ' > nightly.json
 
     - name: Upload nightly summary
       if: inputs.summary == 'true'

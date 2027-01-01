@@ -12,6 +12,12 @@ on:
   workflow_dispatch:
     inputs:
       pipeline: {type: choice, options: [pr, schedule], default: pr}
+      cadence:
+        description: Checkpoints the schedule pipeline measures; weekly covers all, auto follows the weekday.
+        type: choice
+        options: [auto, nightly, weekly]
+        default: auto
+      force_all: {description: Measure checkpoints no change reaches too., type: boolean, default: false}
 
 # A label other than `bench` starts a run that does nothing; it must not cancel the running one.
 concurrency:
@@ -41,6 +47,9 @@ jobs:
     if: github.event_name == 'schedule' || inputs.pipeline == 'schedule'
     uses: ./.github/workflows/schedule.yml
     permissions: {actions: read, contents: write, packages: read, pages: write, id-token: write}
+    with:
+      cadence: ${{ inputs.cadence || 'auto' }}
+      force-all: ${{ inputs.force_all || false }}
     secrets: inherit
 
   # GitHub validates all nested jobs in release.yml statically; wheel itself requests only actions: read and contents: write.

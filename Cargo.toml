@@ -9,9 +9,11 @@ members = [
 
 # The one place the kernel compiler's revision is named: the tip of furiosa-opt-preview's default
 # branch `next`. CI and the install guide install the tip with `cargo binstall --git`, which takes no
-# revision, so a snapshot cut to `next` and the bump of this pin land together.
+# revision, so a snapshot cut to `next` and the bump of this pin land together. The runtime comes from
+# the same snapshot, so both lines name one revision.
 [workspace.dependencies]
 furiosa-opt-std = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "00f8a95b8cf561d0829a2baa53926e453543c859" }
+furiosa-opt-rt = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "00f8a95b8cf561d0829a2baa53926e453543c859" }
 
 # The models crate's monomorphized debug info overflows the linker's 4 GiB debug sections.
 [profile.dev.package.furiosa-opt-models]

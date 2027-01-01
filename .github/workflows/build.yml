@@ -176,6 +176,19 @@ jobs:
           cargo furiosa-opt nextest archive -p furiosa-opt-kernels -p furiosa-opt-models \
             -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
 
+      # Hashes the kernels inside the archive; it opens no device.
+      - name: Fingerprint kernels
+        if: inputs.suites
+        run: |
+          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
+          cargo nextest run --archive-file rust.tar.zst --workspace-remap . --run-ignored only \
+            -E 'binary(=forward) & test(=fingerprints)'
+
+      - name: Upload kernel fingerprints
+        if: inputs.suites
+        uses: actions/upload-artifact@v4
+        with: {name: kernel-fingerprints, path: crates/furiosa-opt-models/trace/fingerprints.json, overwrite: true, if-no-files-found: error, retention-days: 7}
+
       - name: Run Rust doc tests
         if: inputs.suites
         run: cargo furiosa-opt test -p furiosa-opt-models -p furiosa-opt-kernels --release --doc --locked

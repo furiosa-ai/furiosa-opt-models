@@ -5,9 +5,12 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      base: {description: 'Base commit to diff a pull request against.', type: string, default: ''}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       run-forward: {description: Measure Rust forward benchmarks., type: boolean, default: true}
       run-serving: {description: Measure vLLM serving benchmarks., type: boolean, default: true}
+      cadence: {description: 'Checkpoints a `nightly` scope covers (`nightly`, `weekly` for all, or `auto` by weekday).', type: string, default: auto}
+      force-all: {description: Measure checkpoints no change reaches too., type: boolean, default: false}
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
@@ -28,36 +31,47 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-latest
+    permissions: {actions: read, contents: read}
     outputs:
       served: ${{ steps.plan.outputs.served }}
       forward-filter: ${{ steps.plan.outputs.forward-filter }}
     steps:
+      # A pull request is compared with its base commit.
       - name: Check out inventory
         uses: actions/checkout@v4
-        with: {ref: '${{ inputs.ref }}'}
+        with: {ref: '${{ inputs.ref }}', fetch-depth: 0}
+
+      # The build uploads none when it built no Rust tests, and then no kernel changed.
+      - name: Download kernel fingerprints
+        uses: actions/download-artifact@v4
+        with: {pattern: kernel-fingerprints, merge-multiple: true, path: kernels}
+
+      # Only trusted scheduled runs say what was measured; without one, every eligible checkpoint is.
+      - name: Download previous nightly summary
+        run: |
+          for run in $(gh run list --workflow ci.yml --event schedule --branch main --status completed \
+            --limit 10 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$run" --name nightly-summary --dir previous; then
+              break
+            fi
+          done
+
+      # The report carries skipped checkpoints over from the summary that skipped them.
+      - name: Upload previous nightly summary
+        if: inputs.scope == 'nightly'
+        uses: actions/upload-artifact@v4
+        with: {name: previous-summary, path: previous/, overwrite: true, if-no-files-found: ignore, retention-days: 7}
 
       - name: Select benchmark checkpoints
         id: plan
-        env:
-          SCOPE: ${{ inputs.scope }}
-          RUN_FORWARD: ${{ inputs.run-forward }}
-          RUN_SERVING: ${{ inputs.run-serving }}
-        run: |
-          [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
+        env: {INPUTS: '${{ toJSON(inputs) }}'}
+        run: python3 integrations/bench.py >> "$GITHUB_OUTPUT"
 
-          jq -re --arg scope "$SCOPE" --argjson forward "$RUN_FORWARD" --argjson serving "$RUN_SERVING" '
-            (.models | INDEX(.id)) as $by_id | . as $inv |
-            (if $serving then
-              [.models[] | select((($inv.tasks[.task].serving[$scope] // []) | length) > 0
-                and (.measured_as == null or $by_id[.measured_as].task != .task)) | .id]
-             else [] end) as $served |
-            (if $forward then
-              [.models[] | .forward // empty | "test(=\(.))"] |
-              if length > 0 then "binary(=forward) & (\(join(" | ")))" else "" end
-             else "" end) as $filter |
-            "served=\($served | tojson)",
-            "forward-filter=\($filter)"
-          ' docs/models/inventory.json >> "$GITHUB_OUTPUT"
+      # The report records them with the results, for the next run to compare.
+      - name: Upload fingerprints
+        if: inputs.scope == 'nightly'
+        uses: actions/upload-artifact@v4
+        with: {name: serving-fingerprints, path: fingerprints.json, overwrite: true, if-no-files-found: error, retention-days: 7}
 
   engine:
     needs: plan

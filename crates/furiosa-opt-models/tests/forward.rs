@@ -9,9 +9,12 @@
 //! - A case's measured calls are `forward` spans of its `case` and `step`, in
 //!   `trace/<org>--<name>/forward.json`; kernel spans join them under `FURIOSA_OPT_PROFILE`.
 
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use furiosa_opt_models::checkpoint;
 use furiosa_opt_models::decoder::{self, Cache, Input, Keep, Mask, Position, Sequence, cache};
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, host};
 use furiosa_opt_std::prelude::Topology;
@@ -46,10 +49,47 @@ forward! {
         ("mistralai/Mistral-7B-v0.3", "caa1feb0e54d415e2df31207e5f4e273e33509b1");
 }
 
+/// Writes the SHA-256 of the kernel each checkpoint of the inventory launches to
+/// `trace/fingerprints.json`, which the bench workflow compares between runs.
+#[test]
+#[ignore = "reads the hub for the bench workflow; needs no device"]
+fn fingerprints() {
+    let inventory = inventory();
+    let digests: BTreeMap<&str, String> = (inventory["models"].as_array().unwrap().iter())
+        .map(|row| {
+            let [id, revision, architecture] =
+                ["id", "revision", "architecture"].map(|key| row[key].as_str().unwrap());
+            let configs = checkpoint::configs(snapshot((id, revision), &["config.json"])).unwrap();
+            let source = Checkpoint {
+                configs,
+                ..Default::default()
+            };
+            let options = decoder::Options::new().architecture(architecture);
+            (id, sha256(decoder::kernel(&source, &options).unwrap()))
+        })
+        .collect();
+    std::fs::create_dir_all("trace").unwrap();
+    let digests = serde_json::to_string_pretty(&digests).unwrap();
+    std::fs::write("trace/fingerprints.json", digests).unwrap();
+}
+
+/// The SHA-256 of `bytes` in hex.
+fn sha256(bytes: &[u8]) -> String {
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let printed = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    printed.split_whitespace().next().unwrap().into()
+}
+
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let checkpoint = Checkpoint::open(snapshot((repo, revision))).unwrap();
+    let checkpoint =
+        Checkpoint::open(snapshot((repo, revision), &["*.json", "*.safetensors"])).unwrap();
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
     let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new())
         .unwrap()
@@ -143,14 +183,18 @@ fn measure((repo, revision): (&str, &str)) {
     });
 }
 
+fn inventory() -> serde_json::Value {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/models/inventory.json"
+    )))
+    .unwrap()
+}
+
 /// The nightly serving workloads of the inventory: each one's input and output tokens, and the
 /// concurrencies it runs.
 fn workloads() -> Vec<(usize, usize, Vec<usize>)> {
-    let inventory = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/models/inventory.json"
-    ));
-    let inventory: serde_json::Value = serde_json::from_str(inventory).unwrap();
+    let inventory = inventory();
     let size = |value: &serde_json::Value| value.as_u64().unwrap() as usize;
     let nightly = &inventory["tasks"]["text"]["serving"]["nightly"];
     (nightly.as_array().unwrap().iter())
@@ -186,13 +230,13 @@ fn trace(
     )
 }
 
-/// The directory of the weights and configs of hub checkpoint `repo` at `revision`, fetched into
-/// the hub cache once.
-fn snapshot((repo, revision): (&str, &str)) -> PathBuf {
+/// The directory of hub checkpoint `repo` at `revision`, its files that match `patterns` fetched
+/// into the hub cache once.
+fn snapshot((repo, revision): (&str, &str), patterns: &[&str]) -> PathBuf {
     let mut command = Command::new("uvx");
     command.args(["--from", "huggingface-hub", "hf", "download"]);
     command.args([repo, "--revision", revision, "--quiet"]);
-    command.args(["--include", "*.json", "--include", "*.safetensors"]);
+    command.args(patterns.iter().flat_map(|pattern| ["--include", pattern]));
     let output = command
         .stderr(Stdio::inherit())
         .output()

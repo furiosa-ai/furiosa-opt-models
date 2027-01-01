@@ -21,6 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_path_to_error = "0.1"
 tracing = "0.1"
 furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0" }
+furiosa-opt-rt = { workspace = true }
 furiosa-opt-std = { workspace = true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = { version = "1", features = ["rt", "sync"] }
