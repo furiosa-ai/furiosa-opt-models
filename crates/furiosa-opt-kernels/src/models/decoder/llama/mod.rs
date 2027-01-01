@@ -1303,7 +1303,7 @@ pub type Terms<const C: Config, X> = Projections<
     Factors<Rank<1>, Hidden<C>, HeadWidth<KvHeads, Head>, X>,
     Factors<Rank<1>, Hidden<C>, HeadWidth<KvHeads, Head>, X>,
     Factors<Rank<1>, QueryWidth<C>, Hidden<C>, X>,
-    lora::GateUp<Factors<Rank<2>, Hidden<C>, GateUp<Intermediate<C>>, X>>,
+    Factors<Rank<2>, Hidden<C>, GateUp<Intermediate<C>>, X>,
     Factors<Rank<1>, Intermediate<C>, Hidden<C>, X>,
 >;
 

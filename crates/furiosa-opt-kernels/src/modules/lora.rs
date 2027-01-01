@@ -6,7 +6,9 @@
 //!   configuration once, folds the scale into `lora_B`, zero-pads the rank, and uploads.
 //! - In a call that runs adapters, their rank columns follow one another ([`Ranks`]), and each row
 //!   keeps the columns of the adapter it runs with; the model's schedule multiplies by them.
-//! - [`GateUp`] is the update of a feed-forward's packed gate and up projections.
+//! - A feed-forward computes its gate and up rows at once, and one term updates both: its rank
+//!   holds the gate's columns, then the up projection's ([`Rank`]), and an output row reads the
+//!   columns of its own part.
 
 use crate::modules::linear::Linear;
 use crate::tensor::{memory::Transfer, prelude::*};
@@ -32,20 +34,6 @@ impl<const N: usize> AxisName for Rank<N> {
 pub struct Term<A, B> {
     pub lora_a: Linear<A, ()>,
     pub lora_b: Linear<B, ()>,
-}
-
-/// The update of a feed-forward's projection computing its gate and up rows at once, packed as
-/// the gate's rows then the up's: its rank holds the gate's, then the up's, and each output row
-/// reads only its own part's.
-#[derive(DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct GateUp<T>(pub T);
-
-impl<T> GateUp<T> {
-    /// The term, in the packed projection's output order.
-    pub fn term(&self) -> &T {
-        &self.0
-    }
 }
 
 /// The rank columns of a call's `N` adapters, each adapter's in turn.

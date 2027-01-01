@@ -1027,7 +1027,7 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize,
         let mut land = |update: &mut GateUpdate<C, Dense<C, H, EPSILON>, Self>, term: usize| {
             #[unroll]
             for slot in 0..N {
-                let factors = self.terms[slot].gate_up.term();
+                let factors = &self.terms[slot].gate_up;
                 let a: HbmTensorView<'_, bf16, Chip, Inputs<C, N, m![Term]>> =
                     view::relabel(factors.lora_a.weight.view());
                 let b: HbmTensorView<'_, bf16, Chip, GateUpSource<C, m![Part, { Columns<N> }]>> =

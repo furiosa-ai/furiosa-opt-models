@@ -209,7 +209,7 @@ const CANONICAL_MODULES: &[(&str, &[&str])] = &[
     ("language/head/mod.rs", &["Readout"]),
     ("language/head/pooled.rs", &["Pooler"]),
     ("linear/dense.rs", &["Linear"]),
-    ("lora.rs", &["GateUp", "Layer", "Term"]),
+    ("lora.rs", &["Layer", "Term"]),
     ("multimodal/cross.rs", &["EncoderDecoder"]),
     ("normalization/layer_norm.rs", &["LayerNorm"]),
     ("normalization/rms_norm.rs", &["RmsNorm"]),

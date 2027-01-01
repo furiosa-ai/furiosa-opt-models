@@ -274,7 +274,7 @@ mod tests {
     use furiosa_opt_kernels::modules::feedforward::Mlp;
     use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Readout};
     use furiosa_opt_kernels::modules::linear::{Joint, Linear};
-    use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
+    use furiosa_opt_kernels::modules::lora::{Rank, Term};
     use furiosa_opt_kernels::modules::normalization::{Replicated, RmsNorm};
     use furiosa_opt_kernels::tensor::Weight;
     use furiosa_opt_kernels::tensor::memory::{Dram, Visit};
@@ -296,7 +296,6 @@ mod tests {
         Head = 64,
         Width = 128,
         Half = 64,
-        Rank = 64,
         Joined = 256
     ];
 
@@ -384,6 +383,8 @@ mod tests {
         Ok(digest.0)
     }
 
+    /// The rank columns of a LoRA term for `N` modules.
+    type Columns<const N: usize> = Symbol<Rank<N>>;
     type Leaf<D, E, C = Chip> = HbmTensor<D, C, E>;
     const NVFP4: Quantization = Quantization::nvfp4(Activations::Bf16, ScalePoint::Late);
     const EARLY: Quantization = Quantization::nvfp4(Activations::Bf16, ScalePoint::Early);
@@ -801,14 +802,37 @@ mod tests {
             ),
             (
                 "LoRA term",
-                digest::<Term<Leaf<bf16, m![Rank, Hidden]>, Leaf<bf16, m![Inner, Rank]>>>(
+                digest::<
+                    Term<
+                        Leaf<bf16, m![{ Columns<1> }, Hidden]>,
+                        Leaf<bf16, m![Inner, { Columns<1> }]>,
+                    >,
+                >(
                     plain(),
                     &[
                         ("lora_A.weight", &[4, 128], FP32, Values),
                         ("lora_B.weight", &[256, 4], FP32, Values),
                     ],
                 ),
-                0xfd7b_5589_eea9_689f,
+                0x327f_41ad_5009_839f,
+            ),
+            (
+                "LoRA term of two modules",
+                digest::<
+                    Term<
+                        Leaf<bf16, m![{ Columns<2> }, Hidden]>,
+                        Leaf<bf16, m![Inner, { Columns<2> }]>,
+                    >,
+                >(
+                    plain(),
+                    &[
+                        ("gate_proj.lora_A.weight", &[4, 128], FP32, Values),
+                        ("gate_proj.lora_B.weight", &[128, 4], FP32, Values),
+                        ("up_proj.lora_A.weight", &[8, 128], FP32, Values),
+                        ("up_proj.lora_B.weight", &[128, 8], FP32, Values),
+                    ],
+                ),
+                0xb744_e373_0a83_624c,
             ),
             (
                 "video gate",
@@ -851,7 +875,6 @@ mod tests {
                 0xad9c_918b_efcb_93e1,
             ),
         ];
-        let _ = (RANK, std::mem::size_of::<GateUp<()>>());
         let mut wrong = Vec::new();
         for (name, found, expected) in cases {
             match found {
