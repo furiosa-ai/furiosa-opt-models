@@ -151,7 +151,7 @@ cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
 
 #### Framework generation
 
-Each frontend runs one opt-in full-generation case with the same text prompt, seed, 50 denoising steps, shift settings, and output profile. The cases check the generated video/audio container rather than compare numerical values.
+Each frontend runs one opt-in full-generation case with the same text prompt, seed, 50 denoising steps, shift settings, and output profile. In `furiosa-opt-serve`, the seed initializes a deterministic host-side noise stream. It does not promise byte-identical noise or media across serving engines. The cases check the generated video/audio container rather than compare numerical values.
 
 === "vLLM-Omni"
 

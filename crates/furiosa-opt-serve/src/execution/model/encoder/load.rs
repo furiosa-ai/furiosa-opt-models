@@ -1,0 +1,111 @@
+//! Resolve and load the public vision and audio roots for one media group.
+use crate::{ServeError, checkpoint::CheckpointSnapshot, topology::ModelTopology};
+use furiosa_opt_models::{Audio, Checkpoint, Tensor, Vision, encoder, host};
+use furiosa_opt_std::prelude::Device;
+use std::io;
+
+pub(crate) struct LoadedEncoder {
+    vision: Option<Vision>,
+    audio: Option<Audio>,
+}
+pub struct MediaEncoderLoadPlan {
+    vision: Option<Vision<host::Storage>>,
+    audio: Option<Audio<host::Storage>>,
+}
+
+impl MediaEncoderLoadPlan {
+    pub fn resolve(
+        snapshot: &CheckpointSnapshot,
+        topology: ModelTopology,
+    ) -> Result<Self, ServeError> {
+        let checkpoint = snapshot.open()?;
+        Self::from_checkpoint(
+            &checkpoint,
+            encoder::Options::default().chips(topology.chips()),
+        )
+    }
+    pub(crate) fn from_checkpoint(
+        checkpoint: &Checkpoint,
+        options: encoder::Options,
+    ) -> Result<Self, ServeError> {
+        let vision = Vision::<host::Storage>::new(checkpoint, options.clone());
+        let audio = Audio::<host::Storage>::new(checkpoint, options);
+        if vision.is_err() && audio.is_err() {
+            return Err(ServeError::Unsupported(format!(
+                "checkpoint serves neither vision ({}) nor audio ({})",
+                vision.unwrap_err(),
+                audio.unwrap_err()
+            )));
+        }
+        Ok(Self {
+            vision: vision.ok(),
+            audio: audio.ok(),
+        })
+    }
+    pub(crate) fn spec(&self) -> &encoder::Spec {
+        if let Some(vision) = &self.vision {
+            vision.spec()
+        } else {
+            self.audio
+                .as_ref()
+                .expect("one encoder root was selected")
+                .spec()
+        }
+    }
+    pub(crate) fn load(self, device: &mut Device) -> Result<Box<LoadedEncoder>, ServeError> {
+        let vision = self
+            .vision
+            .map(|model| model.to_host()?.to_device(device))
+            .transpose()?;
+        let audio = self
+            .audio
+            .map(|model| model.to_host()?.to_device(device))
+            .transpose()?;
+        Ok(Box::new(LoadedEncoder { vision, audio }))
+    }
+}
+
+impl LoadedEncoder {
+    pub async fn vision(
+        &self,
+        device: &mut Device,
+        images: &[encoder::Image],
+    ) -> io::Result<Vec<Tensor>> {
+        let model = self.vision.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "checkpoint has no vision encoder",
+            )
+        })?;
+        let metadata = model
+            .metadata(images)
+            .map_err(io::Error::other)?
+            .to_device(device)
+            .await
+            .map_err(io::Error::other)?;
+        let rows = model
+            .forward(device, images, &metadata)
+            .map_err(io::Error::other)?;
+        for row in &rows {
+            row.ready().await.map_err(io::Error::other)?;
+        }
+        Ok(rows)
+    }
+    pub async fn audio(
+        &self,
+        device: &mut Device,
+        clips: &[encoder::Clip],
+    ) -> io::Result<Vec<Tensor>> {
+        let model = self.audio.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "checkpoint has no audio encoder",
+            )
+        })?;
+        let rows = model.forward(device, clips).map_err(io::Error::other)?;
+        for row in &rows {
+            row.ready().await.map_err(io::Error::other)?;
+        }
+        Ok(rows)
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "request": {
+    "model": "fixture-classifier",
+    "input": ["first input", "second input"],
+    "use_activation": false,
+    "user": "tenant-a"
+  },
+  "expected": {
+    "model": "fixture-classifier",
+    "inputs": ["first input", "second input"],
+    "use_activation": false,
+    "tenant": "tenant-a"
+  }
+}

@@ -168,6 +168,7 @@ nav:
       - design/ci.md
   - Reference:
       - reference/models.md
+      - reference/serve.md
       - reference/kernels.md
       - serving/vllm.md
       - serving/sglang.md

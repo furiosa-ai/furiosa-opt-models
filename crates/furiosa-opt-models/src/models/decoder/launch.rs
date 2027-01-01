@@ -208,7 +208,11 @@ where
     let blocks = blocks(&mut caches)?;
     let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
     let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
-    kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
+    accepted_output(kept::<T, Row, Selected>(
+        device,
+        place,
+        call.metadata.layout().kept,
+    ))
 }
 
 /// Launches a call whose rows may run with adapters, each layer's projections passed their terms
@@ -261,7 +265,16 @@ where
             submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
         }
     };
-    kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
+    accepted_output(kept::<T, Row, Selected>(
+        device,
+        place,
+        call.metadata.layout().kept,
+    ))
+}
+
+/// Mark host-side result handling as post-accept so callers never roll back live cache writes.
+fn accepted_output<T>(result: Result<T, Error>) -> Result<T, Error> {
+    result.map_err(|error| Error::AfterAccept(Box::new(error)))
 }
 
 /// The outputs of the `count` rows a call returns, which lead `place`.
@@ -290,6 +303,15 @@ mod tests {
     use super::*;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn output_handling_failure_is_marked_post_accept() {
+        let error = accepted_output::<()>(Err(Error::Internal("output mapping failed".into())))
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::AfterAccept(source) if matches!(*source, Error::Internal(_)))
+        );
+    }
 
     /// Keeping no row releases the launch envelope even while its empty result remains alive;
     /// useful rows continue to share the envelope until their result is dropped.
