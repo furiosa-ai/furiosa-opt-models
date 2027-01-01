@@ -62,7 +62,7 @@ def python_versions(requirement: str) -> list[str]:
 
 def profile_python_versions(framework: str, profile: str, versions: list[str]) -> list[str]:
     """Keep optional runtime profiles within their upstream framework's Python range."""
-    if framework == "vllm" and profile in {"omni", "deployment"}:
+    if framework == "vllm" and profile == "omni":
         # The pinned vllm-omni 0.31.0rc1 package declares Requires-Python <3.14.
         return [version for version in versions if version != "3.14"]
     return versions
@@ -89,20 +89,17 @@ def selected_frameworks() -> tuple[str, ...]:
 def profile_metadata(
     framework: str, profile: str, optional_dependencies: dict[str, list[str]]
 ) -> dict[str, object]:
-    """Define each profile's extras, source requirement, and audit scope once."""
+    """Define each plugin profile's extras and audit scope once."""
     if profile == "base":
         extras: list[str] = []
     elif profile == "test":
         extras = sorted(optional_dependencies)
-    elif profile == "deployment":
-        extras = sorted(extra for extra in optional_dependencies if extra != "test")
     elif profile in optional_dependencies:
         extras = [profile]
     else:
         raise ValueError(f"unknown {framework} license profile: {profile}")
     return {
         "extras": extras,
-        "source_required": profile in {"deployment", "test"},
         "scope": "development" if profile == "test" else "product",
     }
 
@@ -116,7 +113,7 @@ def matrix_rows(frameworks: tuple[str, ...] | None = None) -> list[dict[str, obj
         versions = python_versions(project["requires-python"])
         optional_dependencies = project.get("optional-dependencies", {})
         runtime_profiles = ["base", *sorted(set(optional_dependencies) - {"test"})]
-        for profile in [*runtime_profiles, "deployment"]:
+        for profile in runtime_profiles:
             rows.extend(
                 {
                     "framework": framework,

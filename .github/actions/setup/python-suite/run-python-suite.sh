@@ -5,11 +5,6 @@
 set -euo pipefail
 
 [[ $SUITE =~ ^(cpu|npu|license)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu, npu, or license)." >&2; exit 1; }
-license_source_required=${PYTHON_LICENSE_SOURCE_REQUIRED:-false}
-[[ $license_source_required =~ ^(true|false)$ ]] || {
-  echo "::error::PYTHON_LICENSE_SOURCE_REQUIRED must be true or false." >&2
-  exit 1
-}
 read -ra frameworks <<< "$FRAMEWORKS"
 (( ${#frameworks[@]} > 0 )) || { echo "::error::Expected at least one framework." >&2; exit 1; }
 if (( ${#frameworks[@]} > 1 )) && [[ $SUITE != npu ]]; then
@@ -64,34 +59,24 @@ PY
     framework_version=${framework_config[0]}
     framework_extras=${framework_config[1]}
     [[ $framework_extras != - ]] || framework_extras=""
-    if [[ $SUITE != license || $license_source_required == true ]]; then
-      # Source-backed profiles install the exact pinned framework dependency closure.
+    if [[ $SUITE != license ]]; then
+      # Runtime test suites install the separately pinned framework source.
       if [[ $fw == vllm ]]; then
         # Build in the target environment so vLLM's dynamic requirements
         # use CPU PyTorch and VLLM_TARGET_DEVICE=empty.
         uv pip install --python "$venv/bin/python" --torch-backend cpu \
           "cmake>=3.26.1" ninja "packaging>=24.2" "setuptools>=77,<81" \
           "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "torch==2.13.0" wheel jinja2
-        local vllm_source
-        if [[ $SUITE == license ]]; then
-          vllm_source=${PYTHON_LICENSE_SOURCE_CHECKOUT:?missing pinned vLLM source worktree}
-        else
-          vllm_source="$RUNNER_TEMP/vllm-$framework_version"
-          git clone --quiet --depth 1 --branch "v$framework_version" \
-            https://github.com/vllm-project/vllm.git "$vllm_source"
-        fi
+        local vllm_source="$RUNNER_TEMP/vllm-$framework_version"
+        git clone --quiet --depth 1 --branch "v$framework_version" \
+          https://github.com/vllm-project/vllm.git "$vllm_source"
         VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE="$framework_version" \
           uv pip install --python "$venv/bin/python" --torch-backend cpu \
           --no-build-isolation "$vllm_source"
       else
-        local sglang_source
-        if [[ $SUITE == license ]]; then
-          sglang_source=${PYTHON_LICENSE_SOURCE_CHECKOUT:?missing pinned SGLang source worktree}
-        else
-          sglang_source="$RUNNER_TEMP/sglang-$framework_version"
-          git clone --quiet --depth 1 --branch "v$framework_version" \
-            https://github.com/sgl-project/sglang.git "$sglang_source"
-        fi
+        local sglang_source="$RUNNER_TEMP/sglang-$framework_version"
+        git clone --quiet --depth 1 --branch "v$framework_version" \
+          https://github.com/sgl-project/sglang.git "$sglang_source"
         cp "$sglang_source/python/pyproject_other.toml" "$sglang_source/python/pyproject.toml"
         RUSTUP_TOOLCHAIN=1.92.0 uv pip install --python "$venv/bin/python" --torch-backend cpu \
           -e "$sglang_source/python[srt_empty]"
@@ -101,7 +86,14 @@ PY
     if [[ -n $framework_extras ]]; then
       plugin_spec="${wheel}[$framework_extras]"
     fi
-    uv pip install --python "$venv/bin/python" \
+    local install_options=()
+    if [[ $SUITE == license ]]; then
+      install_options+=(--no-build)
+      if [[ -n ${PYTHON_LICENSE_METADATA_WHEELHOUSE:-} ]]; then
+        install_options+=(--find-links "$PYTHON_LICENSE_METADATA_WHEELHOUSE")
+      fi
+    fi
+    uv pip install --python "$venv/bin/python" "${install_options[@]}" \
       products/furiosa_opt_models-*.whl "$plugin_spec"
     target="integrations/furiosa-opt-${fw}/tests/$SUITE"
     packages=(furiosa_opt_models "furiosa_opt_${fw}")
@@ -192,13 +184,8 @@ if [[ $SUITE == license ]]; then
   "$GITHUB_WORKSPACE/.venv/bin/python" "$GITHUB_WORKSPACE/scripts/audit_python_environment.py" \
     "${audit_args[@]}" || audit_status=$?
   profile_status=0
-  if [[ $license_source_required == true ]]; then
-    "$venv/bin/python" scripts/audit_python_artifacts.py \
-      --environment "$fw" || profile_status=$?
-  else
-    "$venv/bin/python" scripts/audit_python_artifacts.py \
-      --product-environment "$fw" || profile_status=$?
-  fi
+  "$venv/bin/python" scripts/audit_python_artifacts.py \
+    --product-environment "$fw" || profile_status=$?
   if (( audit_status != 0 || profile_status != 0 )); then
     exit 1
   fi

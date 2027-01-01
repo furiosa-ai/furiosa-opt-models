@@ -5,16 +5,19 @@ rules to the exact code, dependencies, models, and binaries in each delivery. Th
 is licensed under Apache-2.0; third-party components keep their own terms.
 
 CI audits Rust and Python dependencies. The Rust audit covers the checked-in Cargo dependency
-graph; the Python audit covers resolved product profiles used by the plugins. Their combined
-observed license union includes Apache-2.0 (the Python aggregate includes
+graph; the Python audit covers each plugin wheel's resolved base, declared extra, and test profiles
+across supported Python versions. The plugin wheels do not declare vLLM or SGLang; separately
+installed framework releases and runtime extras not selected by those plugin profiles need a
+separate release-specific audit. Their combined observed license union includes Apache-2.0 (the
+Python aggregate includes
 `Apache-2.0 WITH LLVM-exception`), BSD-2-Clause, BSD-3-Clause (including BSD-3-Clause-Open-MPI),
 ISC, MIT (including MIT-CMU), Zlib, PSF-2.0, Unicode-3.0, Unicode-DFS-2016, CNRI-Python,
 Python-2.0.1, MPL-2.0, LGPL variants, and GPL-3.0 with GCC-exception-3.1. Python profiles also
 include 0BSD, MIT-0, CC0-1.0, Unlicense, BSL-1.0, and the custom `LicenseRef-Supervisor-4.3.0`
-term. Unlicense is observed in vLLM deployment and Omni product profiles; profile reports
-distinguish product from development scope. This union does not mean every profile contains every
-term; inspect the exact profile report and component license for the artifact being shipped. The
-allowlist in `deny.toml` is policy, not evidence that a license occurs in a release.
+term. Unlicense is observed in vLLM Omni product profiles and development-only test profiles;
+profile reports distinguish product from development scope. This union does not mean every profile
+contains every term; inspect the exact profile report and component license for the artifact being
+shipped. The allowlist in `deny.toml` is policy, not evidence that a license occurs in a release.
 
 ### Obligations by observed license family
 
@@ -36,8 +39,11 @@ license before shipment when a release includes an unlisted license family.
 
 ## Audit coverage and limits
 
-CI checks the Rust dependency graph, repository Python declarations, and resolved Python profiles
-used to build and test the plugins. A finite scanner covers selected native or embedded components
+CI checks the Rust dependency graph, repository Python declarations, and resolved plugin base,
+extra, and test profiles. Source-only direct dependencies are resolved from pinned sdist metadata
+and their declared license files without running package build hooks. Framework releases may be
+installed separately from plugin wheels; audit their transitive dependencies for each release. A
+finite scanner covers selected native or embedded components
 in NumPy, SciPy, SoundFile, SymPy, OpenCV, ONNX Runtime, and Apache TVM FFI; it does not discover
 native components in arbitrary Python wheels. PyTorch receives an aggregate SPDX expression check
 and an exact check of its SLEEF BSL-1.0 license text, not a component-level native inventory. CI

@@ -331,9 +331,7 @@ def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.Mo
 
     versions = ["3.11", "3.12", "3.13", "3.14"]
     assert profile_python_versions("vllm", "omni", versions) == versions[:3]
-    assert profile_python_versions("vllm", "deployment", versions) == versions[:3]
     assert profile_python_versions("vllm", "base", versions) == versions
-    assert profile_python_versions("sglang", "deployment", versions) == versions
 
 
 def test_matrix_python_minor_range_comes_from_requires_python_upper_bound(
@@ -350,30 +348,30 @@ def test_matrix_python_minor_range_comes_from_requires_python_upper_bound(
 def test_license_matrix_has_each_exact_framework_python_profile_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The consolidated audit still covers all 29 resolved dependency profiles."""
+    """Audit every declared plugin base, extra, and test dependency profile."""
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     from audit_python_license_matrix import matrix_rows
-    from run_python_license_matrix import source_profile_rows
 
     rows = matrix_rows(("vllm", "sglang"))
     keys = [(row["framework"], row["python"], row["profile"]) for row in rows]
 
-    assert len(keys) == 29
+    assert len(keys) == 23
     assert len(keys) == len(set(keys))
     assert {row["framework"] for row in rows} == {"vllm", "sglang"}
-    assert {
-        (row["framework"], row["python"], row["profile"]) for row in source_profile_rows(rows)
-    } == {
-        ("vllm", "3.11", "test"),
-        ("vllm", "3.11", "deployment"),
-        ("vllm", "3.12", "deployment"),
-        ("vllm", "3.13", "deployment"),
-        ("sglang", "3.11", "test"),
-        ("sglang", "3.11", "deployment"),
-        ("sglang", "3.12", "deployment"),
-        ("sglang", "3.13", "deployment"),
+    assert {row["profile"] for row in rows if row["framework"] == "vllm"} == {
+        "base",
+        "diffusion",
+        "omni",
+        "suffix",
+        "test",
     }
-    assert all(row["source_required"] for row in source_profile_rows(rows))
+    assert {row["profile"] for row in rows if row["framework"] == "sglang"} == {
+        "base",
+        "diffusion",
+        "test",
+    }
+    assert not any("deployment" in row for row in rows)
+    assert all("source_required" not in row for row in rows)
     assert all(
         row["scope"] == ("development" if row["profile"] == "test" else "product") for row in rows
     )

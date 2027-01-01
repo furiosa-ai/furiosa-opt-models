@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -22,10 +23,37 @@ def metadata(monkeypatch: pytest.MonkeyPatch):
     return audit_python_license_metadata
 
 
+@pytest.fixture
+def sdist_metadata(monkeypatch: pytest.MonkeyPatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import prepare_python_license_sdist_metadata
+
+    return prepare_python_license_sdist_metadata
+
+
 def wheel_bytes(path: str = "package.dist-info/LICENSE", text: bytes = b"license\n") -> bytes:
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as wheel:
         wheel.writestr(path, text)
+    return archive.getvalue()
+
+
+def sdist_bytes() -> bytes:
+    archive = io.BytesIO()
+    pkg_info = (
+        b"Metadata-Version: 2.4\nName: example-source\nVersion: 1.0\n"
+        b"Requires-Dist: dependency>=2\nLicense-File: LICENSE\n\n"
+    )
+    with tarfile.open(fileobj=archive, mode="w:gz") as source:
+        for name, content in (
+            ("example_source-1.0/PKG-INFO", pkg_info),
+            ("example_source-1.0/example_source.egg-info/PKG-INFO", pkg_info),
+            ("example_source-1.0/LICENSE", b"example license\n"),
+        ):
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            source.addfile(member, io.BytesIO(content))
     return archive.getvalue()
 
 
@@ -71,6 +99,71 @@ def test_pypi_json_cache_uses_exact_endpoint_across_profile_processes(
     assert metadata._pypi_json(first) == {"endpoint": first}
     assert metadata._pypi_json(second) == {"endpoint": second}
     assert calls == [first, second]
+
+
+def test_metadata_only_sdist_wheel_preserves_metadata_and_verified_license(
+    sdist_metadata, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    archive = sdist_bytes()
+    artifact_url = "https://example.test/example_source-1.0.tar.gz"
+    evidence_sha256 = hashlib.sha256(b"example license\n").hexdigest()
+    clarification = {
+        ("example-source", "1.0"): {
+            "name": "example-source",
+            "version": "1.0",
+            "metadata-only-sdist": True,
+            "artifact-url": artifact_url,
+            "artifact-sha256": hashlib.sha256(archive).hexdigest(),
+            "evidence-file": "example_source-1.0/LICENSE",
+            "evidence-sha256": evidence_sha256,
+        }
+    }
+    monkeypatch.setattr(sdist_metadata, "load_clarifications", lambda: clarification)
+    monkeypatch.setattr(
+        sdist_metadata.urllib.request,
+        "urlopen",
+        lambda url, timeout: io.BytesIO(archive),
+    )
+
+    wheel_path = sdist_metadata.prepare_one("example-source", tmp_path / "wheelhouse")
+
+    with zipfile.ZipFile(wheel_path) as wheel:
+        metadata_path = next(name for name in wheel.namelist() if name.endswith("/METADATA"))
+        wheel_metadata = wheel.read(metadata_path)
+        assert b"Requires-Dist: dependency>=2" in wheel_metadata
+        assert (
+            f"X-Furiosa-License-Source-SHA256: {hashlib.sha256(archive).hexdigest()}".encode()
+            in wheel_metadata
+        )
+        license_path = next(name for name in wheel.namelist() if name.endswith("/licenses/LICENSE"))
+        assert wheel.read(license_path) == b"example license\n"
+        assert any(name.endswith("/RECORD") for name in wheel.namelist())
+
+
+def test_metadata_only_sdist_rejects_changed_archive_digest(
+    sdist_metadata, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    archive = sdist_bytes()
+    monkeypatch.setattr(
+        sdist_metadata,
+        "load_clarifications",
+        lambda: {
+            ("example-source", "1.0"): {
+                "metadata-only-sdist": True,
+                "artifact-url": "https://example.test/example_source-1.0.tar.gz",
+                "artifact-sha256": "0" * 64,
+                "evidence-file": "example_source-1.0/LICENSE",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        sdist_metadata.urllib.request,
+        "urlopen",
+        lambda url, timeout: io.BytesIO(archive),
+    )
+
+    with pytest.raises(ValueError, match="source artifact digest changed"):
+        sdist_metadata.prepare_one("example-source", tmp_path)
 
 
 @pytest.mark.parametrize(

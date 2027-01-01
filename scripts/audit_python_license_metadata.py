@@ -60,6 +60,7 @@ PythonLicenseClarification = TypedDict(
         "release-wheel-sha256": NotRequired[str],
         "release-license-classifier": NotRequired[str],
         "source-provenance-note": NotRequired[str],
+        "metadata-only-sdist": NotRequired[bool],
         "additional_license_evidence": NotRequired[list[AdditionalLicenseEvidence]],
     },
     total=False,
@@ -391,6 +392,7 @@ def load_clarifications() -> dict[tuple[str, str], PythonLicenseClarification]:
         "release-wheel-sha256",
         "release-license-classifier",
         "source-provenance-note",
+        "metadata-only-sdist",
         "additional_license_evidence",
     }
     nested_required = {"name", "expression", "applies-to", "evidence-url", "evidence-sha256"}
@@ -406,9 +408,17 @@ def load_clarifications() -> dict[tuple[str, str], PythonLicenseClarification]:
         key = normalized(item["name"]), item["version"]
         if key in clarifications:
             raise ValueError(f"duplicate Python license clarification for {key[0]}=={key[1]}")
-        for field in optional_fields - {"additional_license_evidence"}:
+        for field in optional_fields - {"additional_license_evidence", "metadata-only-sdist"}:
             if field in item and (not isinstance(item[field], str) or not item[field].strip()):
                 raise ValueError(f"{context} field {field!r} must be a non-empty string")
+        if "metadata-only-sdist" in item and not isinstance(item["metadata-only-sdist"], bool):
+            raise ValueError(f"{context} field 'metadata-only-sdist' must be a boolean")
+        if item.get("metadata-only-sdist") and not all(
+            field in item for field in ("artifact-url", "artifact-sha256", "evidence-file")
+        ):
+            raise ValueError(
+                f"{context} metadata-only sdist requires its artifact and license file evidence"
+            )
         if "source-provenance-note" in item and not item["source-provenance-note"].strip():
             raise ValueError(f"{context} field 'source-provenance-note' must not be empty")
         if item.get("scope", "direct") not in {"direct", "environment"}:

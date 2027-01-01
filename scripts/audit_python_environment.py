@@ -87,6 +87,14 @@ def audit_distribution(
     source_reviewed = False
     legacy_expression = False
     legacy_source = None
+    source_archive_url = distribution.metadata.get("X-Furiosa-License-Source-Artifact")
+    source_archive_sha256 = distribution.metadata.get("X-Furiosa-License-Source-SHA256")
+    source_archive_detail = ""
+    if source_archive_url and source_archive_sha256:
+        source_archive_detail = (
+            f"; metadata/license files from source archive {source_archive_url} "
+            f"(SHA-256 {source_archive_sha256}); no build hook ran"
+        )
 
     if not expression or (clarification and clarification.get("release-wheel-filename")):
         _, info, error = pypi_info(key[0], {f"{name} [installed environment]: =={version}"})
@@ -135,14 +143,25 @@ def audit_distribution(
                 detail += f"; {metadata_context}"
             if not any(is_license_material_name(path.name) for path in distribution.files or ()):
                 detail += "; installed wheel has no discoverable LICENSE/NOTICE file"
+            detail += source_archive_detail
             return name, version, "Unresolved", detail
 
     try:
         parsed = licensing.parse(expression, validate=True)
     except Exception as error:
-        return name, version, "Unresolved", f"invalid SPDX expression {expression!r}: {error}"
+        return (
+            name,
+            version,
+            "Unresolved",
+            f"invalid SPDX expression {expression!r}: {error}{source_archive_detail}",
+        )
     if not expression_is_allowed(parsed, allowed):
-        return name, version, "SPDX mismatch", f"{expression} has no choice in deny.toml"
+        return (
+            name,
+            version,
+            "SPDX mismatch",
+            f"{expression} has no choice in deny.toml{source_archive_detail}",
+        )
     status = "Source-reviewed" if source_reviewed else "SPDX match"
     detail = expression
     if legacy_expression:
@@ -161,6 +180,7 @@ def audit_distribution(
         metadata_context = license_metadata_context(info)
         if metadata_context:
             detail += f"; {metadata_context}"
+    detail += source_archive_detail
     return name, version, status, detail
 
 
@@ -804,7 +824,9 @@ def main() -> int:
         f"Audit scope: `{arguments.scope}`. {scope_note}",
         "On-prem release clearance: `Not evaluated`; this is not the customer release bundle.",
         "",
-        "This report scans every installed distribution in the exact isolated environment.",
+        "This report scans every resolved distribution in the exact isolated profile. Packages "
+        "marked source-only use metadata and license files from their pinned sdist; no package "
+        "build hook runs for those entries.",
         "License expressions come from installed/PyPI metadata or exact source-reviewed"
         " clarifications. Accepted expressions identify terms; they do not clear an on-prem "
         "release.",

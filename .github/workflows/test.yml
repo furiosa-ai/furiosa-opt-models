@@ -223,11 +223,6 @@ jobs:
         uses: actions/download-artifact@v4
         with: {name: build-wheel, path: products}
 
-      - name: Install Rust 1.92 for SGLang source profiles
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.92.0
-
       - name: Install repository Rust toolchain for inventory
         uses: dtolnay/rust-toolchain@master
         with:
