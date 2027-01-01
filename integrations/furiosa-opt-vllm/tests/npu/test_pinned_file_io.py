@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 
 import pytest
@@ -58,14 +59,15 @@ def test_vllm_selected_o_direct_uses_engine_host_buffer_view(tmp_path, monkeypat
 
 
 @pytest.mark.feature("KV cache offloading")
+@pytest.mark.xdist_group("native-page-routes")
 def test_native_page_export_fences_dma_on_the_shared_allocation() -> None:
     from integrations.conftest import Device
 
     import furiosa_opt_models as engine
     from furiosa_opt_models.cache_transfer import PageCopies, PagePool
 
-    with Device.open(1) as lease:
-        device = engine.Device(engine.Placement(lease.chips, range(8)))
+    with Device.open(1) as lease, lease.bind():
+        device = engine.Device(engine.Placement.visible([0], range(8)))
         spec = engine.decoder.cache.Spec.Paged([0], 1, 16)
         cache = engine.decoder.Cache(spec, device, 2)
         host = PagePool(16, 2)
@@ -77,17 +79,20 @@ def test_native_page_export_fences_dma_on_the_shared_allocation() -> None:
             copies.copy_out([(1, [(0, 1)])], host).wait()
         finally:
             copies.shutdown()
+            del copies, host, cache, device
+            _ = gc.collect()
 
 
 @pytest.mark.feature("KV cache offloading")
+@pytest.mark.xdist_group("native-page-routes")
 def test_storage_pages_round_trip_multiple_native_cache_structures() -> None:
     from integrations.conftest import Device
 
     import furiosa_opt_models as engine
     from furiosa_opt_models.cache_transfer import PageCopies, PageLayout, PagePool
 
-    with Device.open(1) as lease:
-        device = engine.Device(engine.Placement(lease.chips, range(8)))
+    with Device.open(1) as lease, lease.bind():
+        device = engine.Device(engine.Placement.visible([0], range(8)))
         specs = [
             engine.decoder.cache.Spec.Paged([0], 1, 16),
             engine.decoder.cache.Spec.Paged([1], 1, 16, engine.decoder.cache.Window.Sliding(3)),
@@ -111,9 +116,12 @@ def test_storage_pages_round_trip_multiple_native_cache_structures() -> None:
                 assert bytes(page) == expected
         finally:
             copies.shutdown()
+            del copies, host, caches, layout, device
+            _ = gc.collect()
 
 
 @pytest.mark.feature("KV cache offloading")
+@pytest.mark.xdist_group("native-page-routes")
 def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> None:
     from integrations.conftest import Device
 
@@ -122,8 +130,9 @@ def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> N
 
     if len(Device.installed()) < 2:
         pytest.skip("asymmetric chip-order contract needs two RNGD chips")
-    with Device.open(2) as lease:
-        device = engine.Device(engine.Placement(lease.chips, range(8)))
+    with Device.open(2) as lease, lease.bind():
+        _ = gc.collect()
+        device = engine.Device(engine.Placement.visible(range(2), range(8)))
         caches = [
             engine.decoder.Cache(engine.decoder.cache.Spec.Paged([3, 0], 1, 16), device, 4),
             engine.decoder.Cache(engine.decoder.cache.Spec.Recurrent([2], 16), device, 5),
@@ -132,6 +141,7 @@ def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> N
         with pytest.raises(ValueError, match="distinct cache objects"):
             PageCopies([caches[0], caches[0]], device)
         host = PagePool(copies.layout.buffer_bytes, 4)
+        witness = PagePool(32, 1)
         routes = [(2, [(1, 4), (0, 3)]), (0, [(0, 1), (1, 2)])]
         expected = {}
         try:
@@ -153,7 +163,6 @@ def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> N
             copies.copy_in(routes, host).wait()
             # Read each device entry independently: a symmetric round trip could hide a
             # swapped chip/layer order in both the upload and download planner.
-            witness = PagePool(32, 1)
             for (group, layer, entry), value in expected.items():
                 tensor = caches[group].layer(layer)
                 assert tensor is not None
@@ -175,3 +184,6 @@ def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> N
                             )
         finally:
             copies.shutdown()
+            tensor = None
+            del copies, host, witness, caches, device
+            _ = gc.collect()
