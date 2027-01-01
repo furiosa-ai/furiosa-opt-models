@@ -75,7 +75,7 @@ jobs:
         timeout-minutes: 10
         run: |
           cargo nextest run --profile ci --archive-file rust.tar.zst --workspace-remap . \
-            -E 'package(furiosa-opt-models) & binary(=cpu_config)'
+            -E 'package(furiosa-opt-models) & binary(=config)'
           echo "completed=true" >> "$GITHUB_OUTPUT"
 
       - name: Download wheels
@@ -195,8 +195,8 @@ jobs:
 
           filter=()
           case "$RUST_SCOPE" in
-            all) filter=(-E 'not (package(furiosa-opt-models) & binary(=cpu_config))') ;;
-            models) filter=(-E '(package(furiosa-opt-models) & (kind(lib) | binary(=npu_llama) | binary(=npu_qwen3) | binary(=npu_benchmark))) | package(furiosa-opt-python) | (package(furiosa-opt-kernels) & binary(=architecture))') ;;
+            all) filter=(-E 'not (package(furiosa-opt-models) & binary(=config))') ;;
+            models) filter=(-E '(package(furiosa-opt-models) & (kind(lib) | binary(=llama) | binary(=qwen3) | binary(=benchmark))) | package(furiosa-opt-python) | (package(furiosa-opt-kernels) & binary(=architecture))') ;;
             python) filter=(-E 'package(furiosa-opt-python)') ;;
             *) echo "::error::Invalid rust scope '$RUST_SCOPE'." >&2; exit 1 ;;
           esac

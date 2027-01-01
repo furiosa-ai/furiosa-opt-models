@@ -39,17 +39,17 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [[test]]
-name = "cpu_config"
+name = "config"
 path = "tests/cpu/config.rs"
 
 [[test]]
-name = "npu_llama"
+name = "llama"
 path = "tests/npu/llama.rs"
 
 [[test]]
-name = "npu_qwen3"
+name = "qwen3"
 path = "tests/npu/qwen3.rs"
 
 [[test]]
-name = "npu_benchmark"
+name = "benchmark"
 path = "tests/npu/benchmark.rs"
