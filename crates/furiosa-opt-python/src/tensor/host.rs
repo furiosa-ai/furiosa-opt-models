@@ -10,15 +10,15 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Context, Poll, Waker};
 
 /// A range of an allocation of host memory. A slice shares the allocation, so one holds the bytes
 /// of many copies.
 ///
-/// Exporting waits for the copies already submitted on the bytes, and only for those. A copy
-/// through any view of the memory is refused until every export is released.
+/// Exporting waits for the copies already submitted on the bytes, and only for those. Python may
+/// write exported bytes, so until the release a read or another export of them is refused, and so
+/// is a copy through any view of the memory.
 #[derive(Clone)]
 pub(crate) struct HostView {
     pub(super) memory: Arc<HostAllocation>,
@@ -33,21 +33,24 @@ impl From<prelude::HostBuffer> for HostView {
             memory: Arc::new(HostAllocation {
                 bytes: Mutex::new(memory),
                 copies: Mutex::default(),
-                exports: AtomicUsize::new(0),
+                exports: Mutex::default(),
             }),
         }
     }
 }
 
 impl HostView {
-    /// Runs `read` on the bytes without the GIL, once no copy writes them.
+    /// Runs `read` on the bytes without the GIL, once no copy writes them; refused while Python
+    /// holds an export of any of them.
     pub(super) fn read<T: Send>(
         &self,
         py: Python<'_>,
         read: impl FnOnce(&[u8]) -> T + Send,
     ) -> Result<T, Error> {
         py.detach(|| {
+            // An export begins under this lock, so none begins before `read` ends.
             let memory = self.memory.lock();
+            self.check_exports("read")?;
             let view = memory.slice(self.bytes.clone())?;
             let bytes = view.bytes()?;
             Ok(read(&bytes))
@@ -69,16 +72,25 @@ impl HostView {
     }
 
     /// Begin an export of the bytes at the returned address, once the copies writing or reading
-    /// them ended; transfers of the memory are refused until [`HostAllocation::release`] ends it.
+    /// them ended, until [`HostView::release`] ends it; refused while Python holds another export
+    /// of any of them.
     pub(super) fn export(&self, py: Python<'_>) -> Result<*mut u8, Error> {
         let address = py.detach(|| {
             let mut memory = self.memory.lock();
+            self.check_exports("export")?;
             let mut bytes = memory.slice_mut(self.bytes.clone())?.into_bytes()?;
-            // Counted under the memory's lock, which a transfer takes to look for exports.
-            self.memory.exports.fetch_add(1, Ordering::AcqRel);
+            // Added under the memory's lock, which a read or a transfer takes to look for exports.
+            self.memory.exports().push(self.bytes.clone());
             Ok::<_, Error>(bytes.as_mut_ptr().expose_provenance())
         })?;
         Ok(std::ptr::with_exposed_provenance_mut(address))
+    }
+
+    /// End an export of the bytes that [`HostView::export`] began.
+    pub(super) fn release(&self) {
+        let mut exports = self.memory.exports();
+        let ended = exports.iter().position(|held| *held == self.bytes);
+        exports.swap_remove(ended.expect("an export began before its release"));
     }
 
     /// The view of `bytes`, a range of this one.
@@ -96,6 +108,18 @@ impl HostView {
 
     pub(super) fn is_pinned(&self, py: Python<'_>) -> bool {
         py.detach(|| self.memory.lock().is_pinned())
+    }
+
+    /// Refuses to `act` on the bytes while Python holds an export of any of them.
+    fn check_exports(&self, act: &str) -> PyResult<()> {
+        let overlaps =
+            |held: &Range<usize>| held.start < self.bytes.end && self.bytes.start < held.end;
+        if self.memory.exports().iter().any(overlaps) {
+            return Err(PyBufferError::new_err(format!(
+                "cannot {act} host memory while Python holds a writable export of it"
+            )));
+        }
+        Ok(())
     }
 
     /// The copies on these bytes that run or failed.
@@ -116,8 +140,8 @@ pub(super) struct HostAllocation {
     bytes: Mutex<prelude::HostBuffer>,
     /// Never locked while waiting for a copy or for the GIL.
     copies: Mutex<Copies>,
-    /// The exports Python holds.
-    exports: AtomicUsize,
+    /// The bytes of each export Python holds. Never locked while waiting for a copy or for the GIL.
+    exports: Mutex<Vec<Range<usize>>>,
 }
 
 impl HostAllocation {
@@ -130,7 +154,7 @@ impl HostAllocation {
     pub(super) fn lend(&self) -> PyResult<MutexGuard<'_, prelude::HostBuffer>> {
         // An export begins under this lock, so none begins before the transfer is submitted.
         let bytes = self.lock();
-        if self.exports.load(Ordering::Acquire) > 0 {
+        if !self.exports().is_empty() {
             return Err(PyBufferError::new_err(
                 "cannot transfer host memory while Python holds an export of it",
             ));
@@ -138,9 +162,8 @@ impl HostAllocation {
         Ok(bytes)
     }
 
-    /// End an export that [`HostView::export`] began, so transfers may use the memory again.
-    pub(super) fn release(&self) {
-        self.exports.fetch_sub(1, Ordering::AcqRel);
+    fn exports(&self) -> MutexGuard<'_, Vec<Range<usize>>> {
+        self.exports.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -286,7 +309,7 @@ mod tests {
     use furiosa_opt_models::Dtype;
     use furiosa_opt_std::runtime::DeviceError;
     use pyo3::exceptions::PyRuntimeError;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `done` returns `False` at once while a copy runs.
     #[test]
@@ -456,6 +479,40 @@ for exported in (data, data[:1]):
     assert data.done()
 ",
         );
+    }
+
+    /// Bytes Python holds an export of are neither read nor exported again until its release, while
+    /// the other bytes of the memory stay free.
+    #[test]
+    fn refuses_reads_and_exports_of_exported_bytes() {
+        run(c"
+def refused(action, *calls):
+    for call in calls:
+        try:
+            call()
+        except BufferError as error:
+            reason = f'cannot {action} host memory while Python holds a writable export of it'
+            assert str(error) == reason, error
+        else:
+            raise AssertionError(f'{action} of exported bytes must be refused')
+host = Tensor([1, 2, 3, 4], dtype='uint8')
+for exported in (host, host[:2]):
+    view = memoryview(exported)
+    refused('read', host.numpy, host[1:3].numpy, lambda: host.__dlpack__(copy=True))
+    refused('export', lambda: memoryview(host), lambda: memoryview(host[1:3]), host.__dlpack__)
+    view[0] += 1
+    view.release()
+    assert bytes(host) == bytes(host.numpy())
+assert host.numpy().tolist() == [3, 2, 3, 4]
+with memoryview(host[:2]) as head, memoryview(host[2:]) as tail:
+    head[0], tail[0] = 7, 8
+assert host.numpy().tolist() == [7, 2, 8, 4]
+array = np.from_dlpack(host)
+refused('read', host.numpy)
+refused('export', lambda: memoryview(host))
+del array
+assert memoryview(host).tolist() == [7, 2, 8, 4]
+");
     }
 
     /// `memoryview` writes a host tensor, only reads a stored one, and refuses a device one.

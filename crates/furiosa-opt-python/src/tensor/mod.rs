@@ -46,8 +46,8 @@ pub(super) use host::Submitted;
 /// `float8_e5m2`.
 ///
 /// `memoryview` and NumPy read the bytes of a tensor in host memory without a copy, and change those
-/// of one in `host.Dram`. A copy of its memory is refused with `BufferError` until every such export
-/// is released.
+/// of one in `host.Dram`. Until such an export is released, a copy of the memory is refused with
+/// `BufferError`, and so is `numpy` or another export of the exported bytes.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(super) struct Tensor(TensorMemory);
@@ -310,6 +310,7 @@ impl Tensor {
     ///
     /// Raises:
     ///     TypeError: This tensor is not in `host.Dram`.
+    ///     BufferError: A `memoryview` or another export of the values is held.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
     fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (view, shape, dtype) = self.as_host()?;
@@ -401,7 +402,8 @@ impl Tensor {
     ///
     /// Raises:
     ///     TypeError: This tensor is not in `host.Dram`.
-    ///     BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+    ///     BufferError: `stream` is not `None`, `dl_device` is not the host's memory, or another
+    ///         export of the values is held.
     ///     RuntimeError: A copy that wrote the values failed.
     #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
     #[gen_stub(override_return_type(type_repr = "typing_extensions.CapsuleType", imports = ("typing_extensions",)))]
@@ -482,7 +484,7 @@ impl Tensor {
         Err(error)
     }
 
-    /// End an export, so transfers may use the memory again.
+    /// End an export, so reads, other exports and transfers may use the bytes again.
     #[gen_stub(skip)]
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {
         self.release();
@@ -586,10 +588,10 @@ impl Tensor {
         })
     }
 
-    /// Ends an export of the bytes; only one of `host.Dram` holds transfers off.
+    /// Ends an export of the bytes; only one of `host.Dram` keeps others off them.
     fn release(&self) {
         if let TensorMemory::Host { view, .. } = &self.0 {
-            view.memory.release();
+            view.release();
         }
     }
 

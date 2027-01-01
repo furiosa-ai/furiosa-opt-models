@@ -1,7 +1,7 @@
 //! The `dlpack.h` C ABI: the copy of an exporter's capsule into a host tensor, and the capsule that
 //! shares a host tensor's memory with a consumer.
 
-use super::host::{HostAllocation, HostView};
+use super::host::HostView;
 use super::{Dtype, Element};
 use crate::Error;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -9,7 +9,6 @@ use pyo3::types::IntoPyDict;
 use pyo3::{ffi, prelude::*};
 use std::ffi::{CStr, c_void};
 use std::slice;
-use std::sync::Arc;
 
 /// `kDLCPU`, and its one device.
 pub(super) const HOST: (i32, i32) = (1, 0);
@@ -65,7 +64,7 @@ pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
 
 /// An export of a host tensor's memory, and the axes its capsule points at.
 pub(super) struct Export {
-    memory: Arc<HostAllocation>,
+    host: HostView,
     data: *const u8,
     dtype: [u8; 2],
     shape: Vec<i64>,
@@ -87,7 +86,7 @@ impl Export {
         let shape = shape.iter().copied().map(axis).collect::<PyResult<_>>()?;
         Ok(Self {
             data: host.export(py)?,
-            memory: Arc::clone(&host.memory),
+            host: host.clone(),
             dtype,
             shape,
             strides,
@@ -137,7 +136,7 @@ impl Export {
 
 impl Drop for Export {
     fn drop(&mut self) {
-        self.memory.release();
+        self.host.release();
     }
 }
 
@@ -549,9 +548,10 @@ class Host:
     def __dlpack__(self, **options):
         return self.exporter.__dlpack__(max_version=options.get('max_version'))
 
-shared, copied = np.from_dlpack(host), np.from_dlpack(Host(Fresh()))
-memoryview(host)[:] = np.array([4, 5, 6], dtype=np.int32).tobytes()
-assert (shared.tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
+copied, shared = np.from_dlpack(Host(Fresh())), np.from_dlpack(host)
+shared[:] = [4, 5, 6]
+del shared
+assert (host.numpy().tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
 ");
     }
 

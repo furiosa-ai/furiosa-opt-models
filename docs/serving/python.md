@@ -97,7 +97,7 @@ submitted.wait()
 2. `to_host` copies the first chip's values. The batched `device.to_host(pairs)` copies every chip's in turn, into a host tensor of `layer.nbytes` for each chip.
 
 `torch.from_dlpack(tensor)` or `np.from_dlpack(tensor)` shares the memory of a `Tensor` in `host.Dram`, and so does `memoryview(tensor)`: each reads and writes the bytes in place once the copies on them ended.
-While such an export is held, a copy from or into that memory raises `BufferError`; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
+While such an export is held, a copy from or into that memory raises `BufferError`, and so does `numpy()` or another export of the same bytes; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
 NumPy has no `bfloat16`, so `tensor.numpy()` copies those values as `float32` instead.
 `torch.frombuffer(host)` keeps no export, so give it `memoryview(host)` to have the tensor hold one.
 

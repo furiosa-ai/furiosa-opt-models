@@ -1050,8 +1050,8 @@ class Tensor(typing.Generic[_M]):
     `float8_e5m2`.
 
     `memoryview` and NumPy read the bytes of a tensor in host memory without a copy, and change those
-    of one in `host.Dram`. A copy of its memory is refused with `BufferError` until every such export
-    is released.
+    of one in `host.Dram`. Until such an export is released, a copy of the memory is refused with
+    `BufferError`, and so is `numpy` or another export of the exported bytes.
     """
     @property
     def shape(self) -> builtins.list[builtins.int]:
@@ -1214,6 +1214,7 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             TypeError: This tensor is not in `host.Dram`.
+            BufferError: A `memoryview` or another export of the values is held.
         """
     def detach(self: Tensor[host.Storage]) -> Tensor[host.Storage]:
         r"""
@@ -1239,7 +1240,8 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             TypeError: This tensor is not in `host.Dram`.
-            BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+            BufferError: `stream` is not `None`, `dl_device` is not the host's memory, or another
+                export of the values is held.
             RuntimeError: A copy that wrote the values failed.
         """
     def __dlpack_device__(self: Tensor[host.Dram]) -> tuple[builtins.int, builtins.int]:

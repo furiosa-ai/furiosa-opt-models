@@ -320,7 +320,8 @@ def test_torch_shares_engine_memory(dtype: str) -> None:
     host = engine.Tensor.from_dlpack(values)
     shared = torch.from_dlpack(host)
     assert shared.dtype == values.dtype and torch.equal(shared, values)
-    _ = shared.neg_()
+    shared[:] = -values
+    with pytest.raises(BufferError, match="Python holds a writable export"):
+        _ = host.numpy()
+    del shared
     assert host.numpy().tolist() == [[-1, 2], [-3, -4]]
-    memoryview(host).cast("B")[:] = bytes(values.nbytes)
-    assert not shared.any()
