@@ -198,8 +198,11 @@ def test_remote_prefill_matches_local_decode(
 
 @pytest.mark.feature("KV cache offloading")
 @pytest.mark.usefixtures("platform_env")
-def test_offloader_reloads_a_remote_prefill_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The native offloader stores and reloads pages after NIXL imports them."""
+@pytest.mark.parametrize("offloading_first", [False, True], ids=["remote-first", "offloader-first"])
+def test_offloader_reloads_a_remote_prefill_page(
+    offloading_first: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offloading and NIXL retain an imported page across sleep/wake in either child order."""
     model = INVENTORY.revisions[MODEL]
     common = [
         MODEL,
@@ -210,7 +213,7 @@ def test_offloader_reloads_a_remote_prefill_page(monkeypatch: pytest.MonkeyPatch
         "--num-gpu-blocks-override",
         "34",
     ]
-    transfer = {
+    nixl = {
         "kv_connector": "NixlConnector",
         "kv_buffer_device": "cpu",
         "kv_connector_extra_config": {"staging_buffer_size_mb": 64},
@@ -220,17 +223,40 @@ def test_offloader_reloads_a_remote_prefill_page(monkeypatch: pytest.MonkeyPatch
     with serve(common) as local:
         expected = output_ids(complete(local, ANSWER_TOKENS))
 
-    def connected(role: str, *, offload: bool = False):
+    def connected(role: str, *, offload: bool = False, offloading_first: bool = False):
         monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_HOST", "127.0.0.1")
         monkeypatch.setenv("VLLM_NIXL_SIDE_CHANNEL_PORT", str(get_open_port()))
-        config = transfer | {"kv_role": role}
         arguments = [*common]
-        if offload:
+        config = nixl | {"kv_role": role}
+        if offload and offloading_first:
+            from furiosa_opt_vllm.decoder.offloading import CONNECTOR, CONNECTOR_MODULE
+
+            config = {
+                "kv_connector": "MultiConnector",
+                "kv_role": role,
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": CONNECTOR,
+                            "kv_connector_module_path": CONNECTOR_MODULE,
+                            "kv_role": "kv_both",
+                            "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 30},
+                        },
+                        config
+                        | {"kv_connector_module_path": "furiosa_opt_vllm.disaggregation.nixl"},
+                    ]
+                },
+            }
+        elif offload:
             arguments += ["--kv-offloading-size", "1", "--kv-offloading-backend", "native"]
+        if offload:
+            arguments += ["--enable-sleep-mode"]
         arguments += ["--kv-transfer-config", json.dumps(config)]
         return serve(arguments)
 
-    with connected("kv_producer") as prefill, connected("kv_consumer", offload=True) as decode:
+    with connected("kv_producer") as prefill, connected(
+        "kv_consumer", offload=True, offloading_first=offloading_first
+    ) as decode:
         request_id = f"furiosa-opt-offload-{uuid4()}"
         prefill_request: Routed = {
             "request_id": request_id,
@@ -243,6 +269,13 @@ def test_offloader_reloads_a_remote_prefill_page(monkeypatch: pytest.MonkeyPatch
             "kv_transfer_params": dict(sent.kv_transfer_params),
         }
         assert output_ids(complete(decode, ANSWER_TOKENS, routed)) == expected
+
+        for path in ("/sleep?level=1", "/wake_up"):
+            response: HTTPResponse = urllib.request.urlopen(
+                urllib.request.Request(decode + path, method="POST"), timeout=300
+            )
+            with response:
+                assert response.status == 200
 
         filler = CompletionRequest.model_validate(
             {"model": MODEL, "prompt": FILLER, "max_tokens": 1, "temperature": 0}

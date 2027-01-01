@@ -17,6 +17,7 @@ from furiosa_opt_models.cache_transfer import PageLayout
 from furiosa_opt_models.serving.staging import (
     LayerPageRoutes,
     PageLease,
+    TransferKind,
 )
 from furiosa_opt_sglang.decoder.cache import Cache
 
@@ -98,7 +99,7 @@ class FuriosaNixlKVManager(NixlKVManager):
                 if staged is None:
                     continue
                 try:
-                    staged.buffer.lease_pool.finish(staged.reservation, transport=True)
+                    staged.buffer.lease_pool.finish(staged.reservation, TransferKind.TRANSPORT)
                     staged.buffer.lease_pool.release(staged.reservation)
                 except BaseException as error:
                     cleanup_errors.append(error)
@@ -267,10 +268,10 @@ class FuriosaNixlKVManager(NixlKVManager):
                 for storage in cache.storages
                 for layer in storage.spec.layers
             }
-            leases.begin(reservation, transport=False)
+            leases.begin(reservation, TransferKind.COPY)
             copy_started = True
             staging.copy_pages(routes, to_host=True).wait()
-            leases.finish(reservation, transport=False)
+            leases.finish(reservation, TransferKind.COPY)
             copy_started = False
             source_addresses = staging_page_addresses(
                 staging_buffer.get_ptr(),
@@ -279,7 +280,7 @@ class FuriosaNixlKVManager(NixlKVManager):
                 page_bytes,
                 host_pages,
             )
-            leases.begin(reservation, transport=True)
+            leases.begin(reservation, TransferKind.TRANSPORT)
             transport_started = True
             src_reqs = np.asarray(
                 [[address, page_bytes, 0] for address in source_addresses], dtype=np.int64
@@ -316,13 +317,13 @@ class FuriosaNixlKVManager(NixlKVManager):
             cleanup_errors = []
             if transport_started:
                 try:
-                    leases.finish(reservation, transport=True)
+                    leases.finish(reservation, TransferKind.TRANSPORT)
                 except BaseException as error:
                     cleanup_errors.append(error)
             if not cleanup_errors:
                 try:
                     if copy_started:
-                        leases.finish(reservation, transport=False)
+                        leases.finish(reservation, TransferKind.COPY)
                     leases.release(reservation)
                 except BaseException as error:
                     cleanup_errors.append(error)

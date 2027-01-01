@@ -13,7 +13,7 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule
 
 from furiosa_opt_models.cache_transfer import PageLayout
-from furiosa_opt_models.serving.staging import LayerPageRoutes
+from furiosa_opt_models.serving.staging import LayerPageRoutes, TransferKind
 from furiosa_opt_sglang.decoder.cache import Cache
 from furiosa_opt_sglang.disaggregation.staging import (
     STAGING_BRANCH_TP_SENTINEL,
@@ -268,10 +268,10 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
                 for storage in cache.storages
                 for layer in storage.spec.layers
             }
-            leases.begin(reservation, transport=False)
+            leases.begin(reservation, TransferKind.COPY)
             copy_started = True
             pool.copy_pages(pages_by_layer, to_host=True).wait()
-            leases.finish(reservation, transport=False)
+            leases.finish(reservation, TransferKind.COPY)
             copy_started = False
             source_addresses = staging_page_addresses(
                 staging_buffer.get_ptr(),
@@ -280,7 +280,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
                 host_block_bytes,
                 reservation.pages,
             )
-            leases.begin(reservation, transport=True)
+            leases.begin(reservation, TransferKind.TRANSPORT)
             transport_started = True
             transfers = [
                 (
@@ -293,7 +293,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             result = self._transfer_data(mooncake_session_id, transfers)
             if result != 0:
                 raise RuntimeError(f"Mooncake engine staging transfer failed with status {result}")
-            leases.finish(reservation, transport=True)
+            leases.finish(reservation, TransferKind.TRANSPORT)
             transport_started = False
             leases.release(reservation)
             return result
@@ -301,13 +301,13 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             cleanup_errors = []
             if transport_started:
                 try:
-                    leases.finish(reservation, transport=True)
+                    leases.finish(reservation, TransferKind.TRANSPORT)
                 except BaseException as error:
                     cleanup_errors.append(error)
             if not cleanup_errors:
                 try:
                     if copy_started:
-                        leases.finish(reservation, transport=False)
+                        leases.finish(reservation, TransferKind.COPY)
                     leases.release(reservation)
                 except BaseException as error:
                     cleanup_errors.append(error)

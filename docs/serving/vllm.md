@@ -36,7 +36,7 @@ The platform accepts these values:
 | `VLLM_BATCH_INVARIANT` | `0`, or `1` to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) |
 | `--kv-transfer-config` | NIXL or Mooncake TCP for disaggregated prefill, optionally composed with RNGD host offloading; see [Disaggregated KV transfer](disaggregated-kv-transfer.md) |
 | `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder furiosa-opt-models loads alone |
-| `--kv-offloading-size` | Native offloading through `RNGDOffloadingConnector` ([Offload the KV cache to host memory](index.md#offload-the-kv-cache-to-host-memory)), at tensor, pipeline and data parallel degrees 1, without sleep mode, for a model without recurrent state or encoder memory and not on an encoder-only instance; `--kv-transfer-config` beside it adds `kv_connector_extra_config` options of vLLM's CPU offloading |
+| `--kv-offloading-size` | Native offloading through `RNGDOffloadingConnector` ([Offload the KV cache to host memory](index.md#offload-the-kv-cache-to-host-memory)), at tensor, pipeline and data parallel degrees 1, with sleep/wake, for a model without recurrent state or encoder memory and not on an encoder-only instance; `--kv-transfer-config` beside it adds `kv_connector_extra_config` options of vLLM's CPU offloading |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
@@ -46,7 +46,7 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - `additional_config.furiosa.draft_placement` whose chips overlap the target without matching its full chip and PE placement.
 - Expert parallelism.
 - KV connectors other than this plugin's NIXL and Mooncake TCP adapters and `RNGDOffloadingConnector` (`--kv-transfer-config`), including vLLM's CUDA `OffloadingConnector`; an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`); and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
-- KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `TieringOffloadingSpec`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
+- KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `TieringOffloadingSpec`, `kv_load_failure_policy` `recompute`, or over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`).
 - Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 

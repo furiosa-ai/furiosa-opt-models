@@ -511,13 +511,14 @@ def connector(name: str, module: str | None = None) -> KVTransferConfig:
     ("ignored", "options"),
     [
         (Ignored(kv_offloading_size=1), {}),
+        (Ignored(kv_offloading_size=1, enable_sleep_mode=True), {}),
         (
             Ignored(kv_offloading_size=1, kv_transfer_config=extra(blocks_per_chunk=2)),
             {"blocks_per_chunk": 2},
         ),
         (Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", offload.__name__)), {}),
     ],
-    ids=["size", "size-and-options", "connector"],
+    ids=["size", "sleep", "size-and-options", "connector"],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_offloads_through_the_rngd_connector(
@@ -585,11 +586,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
             "data_parallel_size",
             "offloads at data_parallel_size=1: vLLM ranks each replica's worker among all replicas",
         ),
-        (
-            Ignored(kv_offloading_size=1, enable_sleep_mode=True),
-            "enable_sleep_mode",
-            "offloads the KV cache without sleep mode, which frees the cache its host tier copies",
-        ),
     ],
     ids=[
         "lmcache",
@@ -599,7 +595,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "recompute",
         "tp",
         "dp",
-        "sleep",
     ],
 )
 @pytest.mark.feature("KV cache offloading")

@@ -176,7 +176,7 @@ Both servers copy the cache blocks of computed prompts to host memory, and copy 
     Options of vLLM's CPU offloading, such as `blocks_per_chunk` and `eviction_policy`, go in `--kv-transfer-config '{"kv_connector_extra_config": {...}}'` beside the size.
     vLLM completes a transfer once the worker of each rank reports it, and one worker drives every chip, so offloading serves one chip a replica.
     It also serves one replica: with data parallelism vLLM ranks each replica's worker among all of them.
-    Sleep mode frees the cache storage the host cache copies, so startup refuses `--enable-sleep-mode` beside offloading.
+    Level-1 sleep drains in-flight host copies before releasing device cache pages; wake rebuilds the copy bridge against the replacement pages while preserving the host tier.
     The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count the bytes moved each way.
 
 === "SGLang"

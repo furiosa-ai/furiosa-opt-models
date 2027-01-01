@@ -147,6 +147,27 @@ def test_nixl_disaggregation_refuses_role_switch(monkeypatch: pytest.MonkeyPatch
     assert error.value.option == "enable_pd_role_switch"
 
 
+def test_disaggregation_refuses_tensor_parallel_page_layout() -> None:
+    """P/D transfer only admits a page layout shared by one tensor-parallel rank."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--tp-size",
+            "2",
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-transfer-backend",
+            "nixl",
+        ]
+    )
+
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+
+    assert error.value.option == "tp_size"
+
+
 def sidecar(directory: Path) -> None:
     """Moves config.json's quantization to ModelOpt's hf_quant_config.json beside it."""
     path = directory / "config.json"

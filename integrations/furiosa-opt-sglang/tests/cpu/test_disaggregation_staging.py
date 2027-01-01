@@ -9,15 +9,15 @@ import pytest
 
 
 def test_page_leases_cannot_be_reused_until_local_copy_finishes() -> None:
-    from furiosa_opt_models.serving.staging import PageLeasePool
+    from furiosa_opt_models.serving.staging import PageLeasePool, TransferKind
 
     leases = PageLeasePool(2)
     lease = leases.reserve([1])
     assert leases.try_acquire(2) is None
-    leases.begin(lease, transport=False)
+    leases.begin(lease, TransferKind.COPY)
     with pytest.raises(RuntimeError, match="active"):
         leases.release(lease)
-    leases.finish(lease, transport=False)
+    leases.finish(lease, TransferKind.COPY)
     leases.release(lease)
     assert leases.idle()
 
@@ -161,12 +161,13 @@ def test_manager_staging_closes_lease_admission_before_detaching() -> None:
 def test_staging_buffer_reuses_binding_within_one_cache_generation() -> None:
     from furiosa_opt_sglang.disaggregation.staging import StagingBuffer
 
-    host = SimpleNamespace(regions=lambda: ((0x1000, 16),))
+    host = SimpleNamespace(regions=lambda: ((0x1000, 8), (0x1008, 8)))
     staging = SimpleNamespace(
         capacity_pages=2,
         page_bytes=8,
         host=host,
         regions=host.regions,
+        region=lambda: (0x1000, 16),
     )
     group = SimpleNamespace(
         layout=SimpleNamespace(buffer_bytes=8),
@@ -187,12 +188,12 @@ def test_nixl_uncertain_submission_retains_lease_until_handle_settles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import furiosa_opt_sglang.disaggregation.nixl as nixl
-    from furiosa_opt_models.serving.staging import PageLeasePool
+    from furiosa_opt_models.serving.staging import PageLeasePool, TransferKind
 
     leases = PageLeasePool(1)
     reservation = leases.try_acquire(1)
     assert reservation is not None
-    leases.begin(reservation, transport=True)
+    leases.begin(reservation, TransferKind.TRANSPORT)
     handle = object()
     manager = object.__new__(nixl.FuriosaNixlKVManager)
     manager._staging_handles = {
@@ -335,7 +336,7 @@ def test_shared_staging_routes_page_copies_through_the_native_bridge(
             return 2
 
         def regions(self) -> tuple[tuple[int, int], ...]:
-            return ((0x1000, 32),)
+            return ((0x1000, 16), (0x1010, 16))
 
     class Copies:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -393,6 +394,63 @@ def test_staging_addresses_reject_pages_outside_the_registered_region() -> None:
         staging_page_addresses(0x1000, 16, 3, 8)
     with pytest.raises(ValueError, match="page IDs exceed"):
         staging_page_addresses(0x1000, 16, 1, 8, (2,))
+
+
+def test_page_staging_coalesces_native_per_page_regions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import furiosa_opt_models.serving.staging as staging_module
+    from furiosa_opt_models.serving.staging import PageStaging
+
+    class HostPool:
+        buffer_bytes = 16
+
+        def __len__(self) -> int:
+            return 2
+
+        def regions(self) -> tuple[tuple[int, int], ...]:
+            return ((0x1000, 16), (0x1010, 16))
+
+    monkeypatch.setattr(staging_module, "PagePool", lambda *_args: HostPool())
+    monkeypatch.setattr(staging_module, "PageCopies", lambda *_args, **_kwargs: object())
+    layout = SimpleNamespace(buffer_bytes=16, fingerprint="layout")
+    monkeypatch.setattr(
+        staging_module,
+        "PageLayout",
+        SimpleNamespace(from_specs=lambda *_args: layout),
+    )
+    cache = SimpleNamespace(spec=SimpleNamespace(layers=[0]), count=4)
+    device = SimpleNamespace(placement=SimpleNamespace(chips=(0,)))
+    staging = PageStaging([cache], device, 2, layout=layout)
+    assert staging.regions() == ((0x1000, 16), (0x1010, 16))
+    assert staging.region() == (0x1000, 32)
+
+
+def test_page_staging_rejects_nonadjacent_native_page_regions() -> None:
+    import furiosa_opt_models.serving.staging as staging_module
+    from furiosa_opt_models.serving.staging import PageStaging
+
+    class HostPool:
+        buffer_bytes = 16
+
+        def __len__(self) -> int:
+            return 2
+
+        def regions(self) -> tuple[tuple[int, int], ...]:
+            return ((0x1000, 16), (0x1020, 16))
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(staging_module, "PagePool", lambda *_args: HostPool())
+        monkeypatch.setattr(staging_module, "PageCopies", lambda *_args, **_kwargs: object())
+        layout = SimpleNamespace(buffer_bytes=16, fingerprint="layout")
+        monkeypatch.setattr(
+            staging_module,
+            "PageLayout",
+            SimpleNamespace(from_specs=lambda *_args: layout),
+        )
+        cache = SimpleNamespace(spec=SimpleNamespace(layers=[0]), count=4)
+        device = SimpleNamespace(placement=SimpleNamespace(chips=(0,)))
+        staging = PageStaging([cache], device, 2, layout=layout)
+        with pytest.raises(RuntimeError, match="not one adjacent allocation"):
+            staging.region()
 
 
 def test_invalid_page_routes_do_not_reserve_staging_pages() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum, auto
 from threading import Lock
 from typing import final
 
@@ -38,6 +39,13 @@ class LayerPageRoutes:
         object.__setattr__(self, "host_pages", host_pages)
 
 
+class TransferKind(Enum):
+    """The one active operation that keeps a staging lease from being released."""
+
+    COPY = auto()
+    TRANSPORT = auto()
+
+
 @final
 class PageLeasePool:
     """Track framework leases independently of local DMA and transport implementations."""
@@ -50,8 +58,7 @@ class PageLeasePool:
         self._free_heap = list(range(capacity))
         heapq.heapify(self._free_heap)
         self._active: dict[int, PageLease] = {}
-        self._copying: set[int] = set()
-        self._transport: set[int] = set()
+        self._transfers: dict[int, TransferKind] = {}
         self._next: int = 0
         self._lock: Lock = Lock()
         self._accepting: bool = True
@@ -92,7 +99,7 @@ class PageLeasePool:
     def release(self, lease: PageLease) -> None:
         with self._lock:
             pages = self._require_locked(lease)
-            if lease.identifier in self._copying or lease.identifier in self._transport:
+            if lease.identifier in self._transfers:
                 raise RuntimeError("cannot release staging pages while a transfer is active")
             del self._active[lease.identifier]
             self._free.update(pages)
@@ -102,23 +109,20 @@ class PageLeasePool:
                 self._free_heap = list(self._free)
                 heapq.heapify(self._free_heap)
 
-    def begin(self, lease: PageLease, *, transport: bool) -> tuple[int, ...]:
+    def begin(self, lease: PageLease, kind: TransferKind) -> tuple[int, ...]:
         with self._lock:
             pages = self._require_locked(lease)
-            current = self._transport if transport else self._copying
-            other = self._copying if transport else self._transport
-            if lease.identifier in current or lease.identifier in other:
+            if lease.identifier in self._transfers:
                 raise RuntimeError("staging lease already has an active transfer")
-            current.add(lease.identifier)
+            self._transfers[lease.identifier] = kind
             return pages
 
-    def finish(self, lease: PageLease, *, transport: bool) -> None:
+    def finish(self, lease: PageLease, kind: TransferKind) -> None:
         with self._lock:
             self._require_locked(lease)
-            active = self._transport if transport else self._copying
-            if lease.identifier not in active:
+            if self._transfers.get(lease.identifier) is not kind:
                 raise RuntimeError("staging lease has no matching active transfer")
-            active.remove(lease.identifier)
+            del self._transfers[lease.identifier]
 
     def idle(self) -> bool:
         with self._lock:
@@ -206,6 +210,19 @@ class PageStaging:
 
     def regions(self) -> tuple[tuple[int, int], ...]:
         return tuple(self.host.regions())
+
+    def region(self) -> tuple[int, int]:
+        """Return the complete contiguous allocation described by native per-page regions."""
+        regions = self.regions()
+        if len(regions) != self.capacity_pages:
+            raise RuntimeError("native page pool did not expose every allocated page")
+        base, first_size = regions[0]
+        if first_size != self.page_bytes:
+            raise RuntimeError("native page pool exposed an unexpected page size")
+        for page, (address, size) in enumerate(regions):
+            if size != self.page_bytes or address != base + page * self.page_bytes:
+                raise RuntimeError("native page pool pages are not one adjacent allocation")
+        return base, self.capacity_pages * self.page_bytes
 
     def copy_pages(
         self,

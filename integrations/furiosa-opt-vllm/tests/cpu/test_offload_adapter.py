@@ -85,6 +85,73 @@ def test_coalesced_loads_submit_once_in_order_and_record_requests() -> None:
     assert offloader.loads == {7: "request-a", 3: "request-b"}
 
 
+def test_offloader_rebinds_copies_across_cache_generations(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Copier:
+        def __init__(self, caches, _device, *, layout):
+            self.caches = tuple(caches)
+            self.layout = layout
+            self.closed = False
+
+        def shutdown(self) -> None:
+            self.closed = True
+
+    old = SimpleNamespace(fingerprint="same")
+    new = SimpleNamespace(fingerprint="same")
+    host = worker.Host.__new__(worker.Host)
+    host._cache_generation = (id(old),)
+    host._cache_count = 1
+    host._device = object()
+    host._chips = 1
+    host._selected_logical_groups = (0,)
+    host.layout = SimpleNamespace(fingerprint="same")
+    old_copier = Copier((old,), host._device, layout=host.layout)
+    host.copier = old_copier
+
+    monkeypatch.setattr(
+        worker,
+        "PageLayout",
+        SimpleNamespace(
+            of=lambda caches, _chips: SimpleNamespace(fingerprint=caches[0].fingerprint)
+        ),
+    )
+    monkeypatch.setattr(worker, "PageCopies", Copier)
+
+    host.release_caches((old,))
+    assert old_copier.closed
+    assert host.copier is None
+    host.restore_caches((new,))
+    assert host.copier is not None and host.copier.caches == (new,)
+
+    host.release_caches((new,))
+    with pytest.raises(ValueError, match="differs from the registered layout"):
+        host.restore_caches((SimpleNamespace(fingerprint="changed"),))
+    assert host.copier is None
+
+
+def test_offloader_drains_jobs_before_releasing_cache_generation() -> None:
+    events: list[object] = []
+
+    class Host:
+        jobs = SimpleNamespace(running={7: object()})
+
+        def wait(self, job_ids: set[int]) -> None:
+            events.append(("wait", job_ids))
+
+        def get_finished(self) -> list[object]:
+            events.append("finished")
+            self.jobs.running.clear()
+            return []
+
+        def release_caches(self, caches: Iterable[object]) -> None:
+            events.append(("release", tuple(caches)))
+
+    cache = object()
+    offloader = worker.Worker(Host())
+    offloader.release_caches((cache,))
+
+    assert events == [("wait", {7}), "finished", ("release", (cache,))]
+
+
 def test_canonical_mapping_uses_stable_cache_metadata() -> None:
     cache = SimpleNamespace(spec=SimpleNamespace(layers=[0], entry_bytes=8))
     spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=2, dtype=torch.uint8)

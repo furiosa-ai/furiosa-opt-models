@@ -65,10 +65,9 @@ class CacheStaging:
         self.staging = PageStaging(
             self.caches, self.device, self.capacity_pages, layout=self.layout
         )
-        regions = self.staging.regions()
-        if len(regions) != 1 or regions[0][1] != self.capacity_pages * self.layout.buffer_bytes:
+        address, size = self.staging.region()
+        if size != self.capacity_pages * self.layout.buffer_bytes:
             raise RuntimeError("staging requires one contiguous pinned page pool")
-        address, size = regions[0]
         owner = (ctypes.c_ubyte * size).from_address(address)
         self._host_owner = owner
         self.page_major = torch.frombuffer(owner, dtype=torch.uint8).view(

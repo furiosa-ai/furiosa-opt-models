@@ -8,7 +8,7 @@ import pytest
 
 
 def test_staged_request_tracks_framework_blocks_in_bounded_pages() -> None:
-    from furiosa_opt_models.serving.staging import PageLeasePool
+    from furiosa_opt_models.serving.staging import PageLeasePool, TransferKind
     from furiosa_opt_vllm.disaggregation.nixl import _map_page_ids, _StagedRequest
 
     leases = PageLeasePool(4)
@@ -32,10 +32,10 @@ def test_staged_request_tracks_framework_blocks_in_bounded_pages() -> None:
         [extended[1][0]],
     )
 
-    leases.begin(reservation, transport=True)
+    leases.begin(reservation, TransferKind.TRANSPORT)
     with pytest.raises(RuntimeError, match="active transfer"):
         leases.release(reservation)
-    leases.finish(reservation, transport=True)
+    leases.finish(reservation, TransferKind.TRANSPORT)
     leases.release(reservation)
     assert leases.idle()
 
@@ -108,6 +108,18 @@ def test_mooncake_page_lease_spans_copy_and_transport() -> None:
         leases.release(staged.reservation)
     staging.finish_send(staged)
     assert leases.idle()
+
+
+def test_vllm_staging_refuses_multichip_cache_layout() -> None:
+    from furiosa_opt_vllm.disaggregation.staging import CacheStaging
+
+    runner = SimpleNamespace(
+        loaded=SimpleNamespace(
+            decoder=SimpleNamespace(device=SimpleNamespace(placement=SimpleNamespace(chips=(0, 1))))
+        )
+    )
+    with pytest.raises(ValueError, match="requires one engine chip per worker"):
+        CacheStaging(runner, (object(),), SimpleNamespace(), 64)
 
 
 def test_nixl_page_conversion_matches_coordinate_encoded_layout() -> None:
@@ -212,6 +224,47 @@ def test_native_offloader_composes_with_one_remote_connector() -> None:
     assert connectors[0]["kv_connector_module_path"] == MOONCAKE_MODULE
     assert connectors[1]["kv_connector"] == "RNGDOffloadingConnector"
     assert supports_transfer(composed)
+    assert transfer.cache_config.kv_offloading_size is None
+
+
+def test_prepare_preserves_offloading_first_multi_connector_order() -> None:
+    from furiosa_opt_vllm.decoder.offloading import CONNECTOR, CONNECTOR_MODULE
+    from furiosa_opt_vllm.disaggregation.transfer import NIXL_MODULE, prepare, supports_transfer
+
+    config = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {
+                    "kv_connector": CONNECTOR,
+                    "kv_connector_module_path": CONNECTOR_MODULE,
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"cpu_bytes_to_use": 1},
+                },
+                {
+                    "kv_connector": "NixlConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_buffer_device": "cpu",
+                },
+            ]
+        },
+    }
+    transfer = SimpleNamespace(
+        kv_transfer_config=config,
+        cache_config=SimpleNamespace(kv_offloading_size=1, kv_offloading_backend="native"),
+    )
+
+    prepare(transfer)
+
+    connectors = config["kv_connector_extra_config"]["connectors"]
+    assert [connector["kv_connector"] for connector in connectors] == [
+        CONNECTOR,
+        "NixlConnector",
+    ]
+    assert connectors[1]["kv_connector_module_path"] == NIXL_MODULE
+    assert connectors[0]["kv_connector_extra_config"]["cpu_bytes_to_use"] == 1 << 30
+    assert supports_transfer(config)
     assert transfer.cache_config.kv_offloading_size is None
 
 

@@ -489,13 +489,6 @@ OFFLOADING: Final[tuple[Contract[VllmConfig], ...]] = (
         lambda c: not c.is_mm_encoder_only,
         "offloads the attention cache of a decoder, which an encoder-only instance does not run",
     ),
-    # Sleep mode frees the cache storage and allocates new storage on waking, while the host tier
-    # keeps copying the storage it was built over.
-    Contract(
-        "enable_sleep_mode",
-        lambda c: not (c.model_config and c.model_config.enable_sleep_mode),
-        "offloads the KV cache without sleep mode, which frees the cache its host tier copies",
-    ),
 )
 
 

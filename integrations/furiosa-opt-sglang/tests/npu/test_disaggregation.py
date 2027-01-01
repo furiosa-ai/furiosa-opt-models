@@ -379,6 +379,172 @@ def test_remote_prefill_can_reload_from_the_decode_host_tier(
     assert restored["output_ids"] == expected
 
 
+def test_remote_prefill_reloads_its_source_prefix_from_hicache(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """A prefill cache reloads its evicted prefix from HiCache before the remote send."""
+    from sglang.srt.utils.network import get_free_port
+
+    backend = "mooncake"
+    common = [*MODEL.get("serve", []), "--context-length", "512"]
+    env = {
+        "MC_FORCE_TCP": "1",
+        "SGLANG_DISAGG_STAGING_BUFFER": "1",
+        "SGLANG_DISAGG_STAGING_POOL_SIZE_MB": "32",
+    }
+    bootstrap = get_free_port()
+    first = " ".join(f"ink has detail {index}." for index in range(24))
+    others = [
+        " ".join(f"{topic} has detail {index}." for index in range(24))
+        for topic in ("salt", "wool", "paper")
+    ]
+    sampling = {"temperature": 0, "max_new_tokens": 16}
+
+    def row(flags: list[str]) -> dict[str, object]:
+        return MODEL | {"flags": flags, "env": env}
+
+    prefill_flags = [
+        *common,
+        "--max-total-tokens",
+        "192",
+        "--num-reserved-decode-tokens",
+        "16",
+        "--enable-hierarchical-cache",
+        "--hicache-ratio",
+        "2",
+        "--chunked-prefill-size",
+        "128",
+        "--disaggregation-mode",
+        "prefill",
+        "--disaggregation-transfer-backend",
+        backend,
+        "--disaggregation-bootstrap-port",
+        str(bootstrap),
+    ]
+    decode_flags = [
+        *common,
+        "--disaggregation-mode",
+        "decode",
+        "--disaggregation-transfer-backend",
+        backend,
+    ]
+
+    def transfer(prefill, decode, text: str) -> tuple[dict[str, object], dict[str, object]]:
+        request = {
+            "text": text,
+            "sampling_params": sampling,
+            "bootstrap_host": "127.0.0.1",
+            "bootstrap_port": bootstrap,
+            "bootstrap_room": uuid4().int & ((1 << 62) - 1),
+        }
+        with ThreadPoolExecutor(2) as clients:
+            sent = clients.submit(prefill, "/generate", request)
+            received = clients.submit(decode, "/generate", request)
+            with sent.result() as response:
+                sent_result = json.load(response)
+            with received.result() as response:
+                return sent_result, json.load(response)
+
+    with Chips().serve(tmp_path_factory, row(common)) as local:
+        with local("/generate", {"text": first, "sampling_params": sampling}) as response:
+            expected = json.load(response)["output_ids"]
+
+    with (
+        Chips().serve(tmp_path_factory, row(prefill_flags)) as prefill,
+        Chips().serve(tmp_path_factory, row(decode_flags)) as decode,
+    ):
+        _ = transfer(prefill, decode, first)
+        for text in others:
+            _ = transfer(prefill, decode, text)
+        with prefill("/flush_cache?timeout=10", {}) as response:
+            assert response.status == 200
+        sent, actual = transfer(prefill, decode, first)
+
+    details = sent["meta_info"].get("cached_tokens_details")
+    assert details is not None and details["host"] > 0, sent["meta_info"]
+    assert actual["output_ids"] == expected
+
+
+def test_remote_prefill_uses_decode_radix_cache_for_generated_prefix(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """A decode server reuses its locally generated prefix beyond pages sent by prefill."""
+    from sglang.srt.utils.network import get_free_port
+    from transformers import AutoTokenizer
+
+    backend = "mooncake"
+    common = [*MODEL.get("serve", []), "--context-length", "512"]
+    env = {
+        "MC_FORCE_TCP": "1",
+        "SGLANG_DISAGG_STAGING_BUFFER": "1",
+        "SGLANG_DISAGG_STAGING_POOL_SIZE_MB": "32",
+    }
+    bootstrap = get_free_port()
+    tokenizer = AutoTokenizer.from_pretrained(MODEL["id"], revision=MODEL["revision"])
+    first = tokenizer.encode(PROMPT, add_special_tokens=False)
+
+    def row(flags: list[str]) -> dict[str, object]:
+        return MODEL | {"flags": flags, "env": env}
+
+    prefill_flags = [
+        *common,
+        "--chunked-prefill-size",
+        "128",
+        "--disaggregation-mode",
+        "prefill",
+        "--disaggregation-transfer-backend",
+        backend,
+        "--disaggregation-bootstrap-port",
+        str(bootstrap),
+    ]
+    decode_flags = [
+        *common,
+        "--disaggregation-decode-enable-radix-cache",
+        "--disaggregation-mode",
+        "decode",
+        "--disaggregation-transfer-backend",
+        backend,
+    ]
+
+    def transfer(prefill, decode, ids: list[int], max_new_tokens: int):
+        request = {
+            "input_ids": ids,
+            "sampling_params": {"temperature": 0, "max_new_tokens": max_new_tokens},
+            "bootstrap_host": "127.0.0.1",
+            "bootstrap_port": bootstrap,
+            "bootstrap_room": uuid4().int & ((1 << 62) - 1),
+        }
+        with ThreadPoolExecutor(2) as clients:
+            sent = clients.submit(prefill, "/generate", request)
+            received = clients.submit(decode, "/generate", request)
+            with sent.result() as response:
+                sent_result = json.load(response)
+            with received.result() as response:
+                return sent_result, json.load(response)
+
+    with Chips().serve(tmp_path_factory, row(common)) as local:
+        with local(
+            "/generate",
+            {"input_ids": first, "sampling_params": {"temperature": 0, "max_new_tokens": 48}},
+        ) as response:
+            answer_ids = json.load(response)["output_ids"]
+        later = first + answer_ids + tokenizer.encode(" Name one more.", add_special_tokens=False)
+        with local(
+            "/generate", {"input_ids": later, "sampling_params": SAMPLING}
+        ) as response:
+            expected = json.load(response)["output_ids"]
+
+    with (
+        Chips().serve(tmp_path_factory, row(prefill_flags)) as prefill,
+        Chips().serve(tmp_path_factory, row(decode_flags)) as decode,
+    ):
+        _ = transfer(prefill, decode, first, 48)
+        sent, continued = transfer(prefill, decode, later, 16)
+
+    assert continued["meta_info"]["cached_tokens"] > sent["meta_info"]["cached_tokens"]
+    assert continued["output_ids"] == expected
+
+
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 @pytest.mark.parametrize("backend", ["nixl", "mooncake"])
 def test_standalone_draft_decodes_remote_prefill(

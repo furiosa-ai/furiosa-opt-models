@@ -35,6 +35,7 @@ from furiosa_opt_models.serving.staging import (
     LayerPageRoutes,
     PageLease,
     PageLeasePool,
+    TransferKind,
 )
 from furiosa_opt_vllm.decoder.cache import layer_spec
 from furiosa_opt_vllm.disaggregation.staging import (
@@ -131,7 +132,7 @@ class _CacheStaging:
         try:
             transfer.wait()
         except BaseException:
-            self.leases.finish(staged.reservation, transport=False)
+            self.leases.finish(staged.reservation, TransferKind.COPY)
             self.leases.release(staged.reservation)
             raise
         return staged
@@ -145,14 +146,14 @@ class _CacheStaging:
             return None
         copy_started = False
         try:
-            self.leases.begin(staged.reservation, transport=False)
+            self.leases.begin(staged.reservation, TransferKind.COPY)
             copy_started = True
             transfer = self.pool.copy_pages(staged.device_pages_by_layer, to_host=True)
         except BaseException as copy_error:
             cleanup_errors = []
             if copy_started:
                 try:
-                    self.leases.finish(staged.reservation, transport=False)
+                    self.leases.finish(staged.reservation, TransferKind.COPY)
                 except BaseException as error:
                     cleanup_errors.append(error)
             try:
@@ -168,7 +169,7 @@ class _CacheStaging:
         return staged, transfer
 
     def finish_copy(self, staged: _StagedPages) -> None:
-        self.leases.finish(staged.reservation, transport=False)
+        self.leases.finish(staged.reservation, TransferKind.COPY)
 
     def try_receive(self, pages_by_group: Sequence[Sequence[int]]) -> _StagedPages | None:
         """Reserve pages for incoming data, or return `None` when the pool is full."""
@@ -176,7 +177,7 @@ class _CacheStaging:
         if staged is None:
             return None
         try:
-            self.leases.begin(staged.reservation, transport=True)
+            self.leases.begin(staged.reservation, TransferKind.TRANSPORT)
         except BaseException:
             self.leases.release(staged.reservation)
             raise
@@ -219,24 +220,24 @@ class _CacheStaging:
             raise
 
     def begin_send(self, staged: _StagedPages) -> None:
-        self.leases.begin(staged.reservation, transport=True)
+        self.leases.begin(staged.reservation, TransferKind.TRANSPORT)
 
     def finish_send(self, staged: _StagedPages) -> None:
         """Release a send reservation after Mooncake reports transfer completion."""
-        self.leases.finish(staged.reservation, transport=True)
+        self.leases.finish(staged.reservation, TransferKind.TRANSPORT)
         self.leases.release(staged.reservation)
 
     def finish_receive(self, staged: _StagedPages, *, success: bool) -> BaseException | None:
         """Scatter a completed receive before releasing its staging pages."""
-        self.leases.finish(staged.reservation, transport=True)
+        self.leases.finish(staged.reservation, TransferKind.TRANSPORT)
         copy_error: BaseException | None = None
         try:
             if success and staged.device_pages_by_layer:
-                self.leases.begin(staged.reservation, transport=False)
+                self.leases.begin(staged.reservation, TransferKind.COPY)
                 try:
                     self.pool.copy_pages(staged.device_pages_by_layer, to_host=False).wait()
                 finally:
-                    self.leases.finish(staged.reservation, transport=False)
+                    self.leases.finish(staged.reservation, TransferKind.COPY)
         except BaseException as error:
             copy_error = error
         finally:

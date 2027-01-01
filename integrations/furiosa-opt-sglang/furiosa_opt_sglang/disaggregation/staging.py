@@ -20,6 +20,7 @@ from furiosa_opt_models.serving.staging import (
     PageLeasePool,
     PageStaging,
     PageStagingGroup,
+    TransferKind,
 )
 from furiosa_opt_sglang.decoder.cache import Cache
 
@@ -36,7 +37,6 @@ class StagingBuffer:
             raise ValueError("SGLang staging buffers must contain bytes")
         self._size_bytes = size_bytes
         self._register_memory: Callable[[int, int], None] | None = register_memory
-        self._registered_regions: set[tuple[int, int]] = set()
         self._staging: PageStaging | None = None
         self._group: PageStagingGroup | None = None
         self._host_pool = None
@@ -47,10 +47,7 @@ class StagingBuffer:
         return self._size_bytes
 
     def get_ptr(self) -> int:
-        regions = self._require_staging().regions()
-        if len(regions) != 1:
-            raise RuntimeError("SGLang staging requires one contiguous pinned region")
-        return regions[0][0]
+        return self._require_staging().region()[0]
 
     def get_size(self) -> int:
         return self.size_bytes
@@ -102,13 +99,10 @@ class StagingBuffer:
 
         register = self._register_memory
         if register is not None:
-            regions = staging.regions()
-            if len(regions) != 1 or regions[0][1] != self.size_bytes:
+            region = staging.region()
+            if region[1] != self.size_bytes:
                 raise ValueError("SGLang staging requires one region covering its ring")
-            for region in regions:
-                if region not in self._registered_regions:
-                    register(*region)
-                    self._registered_regions.add(region)
+            register(*region)
             self._register_memory = None
         return staging
 
@@ -314,14 +308,14 @@ def submit_packed_cache_pages(
     reservation = leases.reserve(host_pages)
     copy_started = False
     try:
-        leases.begin(reservation, transport=False)
+        leases.begin(reservation, TransferKind.COPY)
         copy_started = True
         transfer = staging.copy_pages(routes, to_host=to_host)
     except BaseException as copy_error:
         cleanup_errors = []
         if copy_started:
             try:
-                leases.finish(reservation, transport=False)
+                leases.finish(reservation, TransferKind.COPY)
             except BaseException as error:
                 cleanup_errors.append(error)
         try:
@@ -374,7 +368,7 @@ class _TransferBatch:
             except BaseException as error:
                 failures.append(error)
             try:
-                self._leases.finish(self._reservation, transport=False)
+                self._leases.finish(self._reservation, TransferKind.COPY)
                 self._leases.release(self._reservation)
             except BaseException as error:
                 failures.append(error)
