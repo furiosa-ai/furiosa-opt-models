@@ -43,6 +43,11 @@ forward! {
     llama3_8b_forward: ("NousResearch/Meta-Llama-3-8B", "315b20096dc791d381d514deb5f8bd9c8d6d3061");
     mistral_7b_v0_3_forward:
         ("mistralai/Mistral-7B-v0.3", "caa1feb0e54d415e2df31207e5f4e273e33509b1");
+    qwen3_5_forward: ("Qwen/Qwen3.8-27B-FP8", "c3a462cc3d38cf351f3b26cbd763469eeb74ef81");
+    qwen3_5_moe_forward:
+        ("Qwen/Qwen3.6-35B-A3B-FP8", "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2");
+    qwen4_exp_forward:
+        ("Qwen/Qwen3.8-Flash-Next-FP8", "236dfdf285828023ca3bcd3f37366c58a3469b13");
 }
 
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
@@ -56,11 +61,10 @@ fn measure((repo, revision): (&str, &str)) {
         quantization["quant_algo"] = "W4A16_NVFP4".into();
         quantization["config_groups"]["group_0"]["input_activations"] = serde_json::Value::Null;
     }
-    let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new())
-        .unwrap()
-        .to_device(&mut device)
-        .unwrap();
+    let stored = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
+    let chips = stored.spec().chips.try_into().unwrap();
+    let mut device = furiosa_opt_kernels::tests::open(Topology { chips, pes: 8 });
+    let model = stored.to_device(&mut device).unwrap();
     let limits = model.spec();
     let chunk = limits.rows;
     let spec = &limits.cache[0];
@@ -103,7 +107,17 @@ fn measure((repo, revision): (&str, &str)) {
     // Profiling attaches to functions as they load, at their first call.
     let _trace = trace(repo);
     runtime.block_on(async {
-        let mut cache = Cache::new(&device, spec, blocks * rows).unwrap();
+        // Entry 0 of a hybrid decoder's caches holds no request.
+        let mut caches: Vec<Cache> = (limits.cache.iter())
+            .map(|spec| {
+                let entries = match spec {
+                    cache::Spec::Paged { .. } => blocks * rows,
+                    cache::Spec::Recurrent { .. } => rows,
+                    other => panic!("unexpected cache spec {other:?}"),
+                };
+                Cache::new(&device, spec, entries + 1).unwrap()
+            })
+            .collect();
         let zeros = Tensor::<host::Dram>::empty(vec![chunk], Dtype::I32).unwrap();
         let ids = zeros.to_device(&mut device).await.unwrap();
         for (case, cached, tokens, count) in cases {
@@ -113,11 +127,20 @@ fn measure((repo, revision): (&str, &str)) {
                 .map(|row| Sequence {
                     len: tokens.try_into().unwrap(),
                     past: cached,
-                    cache: vec![cache::Table::Paged(
-                        (0..used(cached, tokens))
-                            .map(|block| (block + row * blocks) as u32)
-                            .collect(),
-                    )],
+                    cache: (limits.cache.iter())
+                        .map(|spec| match spec {
+                            cache::Spec::Paged { .. } => cache::Table::Paged(
+                                (0..used(cached, tokens))
+                                    .map(|block| (1 + block + row * blocks) as u32)
+                                    .collect(),
+                            ),
+                            cache::Spec::Recurrent { .. } => cache::Table::Recurrent {
+                                read: (cached > 0).then_some(row as u32 + 1),
+                                write: vec![row as u32 + 1],
+                            },
+                            other => panic!("unexpected cache spec {other:?}"),
+                        })
+                        .collect(),
                     position: Position::Sequential,
                     mask: Mask::Causal,
                     keep: Keep::Last,
@@ -125,7 +148,7 @@ fn measure((repo, revision): (&str, &str)) {
                 })
                 .collect();
             let metadata = model
-                .metadata(&sequences, &[&cache])
+                .metadata(&sequences, &caches)
                 .unwrap()
                 .to_device(&mut device)
                 .await
@@ -136,7 +159,7 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &input, &metadata, &mut [&mut cache])?;
+                    let _rows = model.forward(&mut device, &input, &metadata, &mut caches)?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(Error::from)

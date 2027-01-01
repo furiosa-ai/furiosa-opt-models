@@ -26,6 +26,7 @@
 
 mod adapters;
 pub mod cache;
+mod hybrid;
 mod metadata;
 mod model;
 
