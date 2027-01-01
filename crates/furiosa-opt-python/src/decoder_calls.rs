@@ -49,6 +49,7 @@ fn partition_paged<'py>(
 ///
 /// Raises:
 ///     ValueError: An ID is outside the vocabulary or signed-I32 operand.
+///     OverflowError: An ID does not fit signed I64 or the vocabulary does not fit unsigned usize.
 ///     RuntimeError: The device refuses the transfer.
 #[gen_stub_pyfunction(module = "furiosa_opt_models.decoder_calls")]
 #[pyfunction]
@@ -158,6 +159,13 @@ for ids, vocabulary in (([-1], 8), ([8], 8), ([2147483648], 4294967296)):
         assert device.available == before
     else:
         raise AssertionError(ids)
+for ids, vocabulary in (([1 << 63], 1 << 63), ([0], 1 << 64)):
+    try:
+        engine.decoder_calls.upload_token_ids(ids, vocabulary, device)
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError((ids, vocabulary))
 ",
         );
     }

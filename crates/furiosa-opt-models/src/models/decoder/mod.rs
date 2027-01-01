@@ -128,18 +128,17 @@ pub enum Input {
 
 /// Refuse IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
 pub fn validate_token_ids(ids: &[i64], vocabulary: usize) -> Result<(), Error> {
-    if ids
-        .iter()
-        .any(|&id| id < 0 || usize::try_from(id).map_or(true, |id| id >= vocabulary))
-    {
-        return Err(Error::InvalidInput(format!(
-            "token IDs must lie in the vocabulary of {vocabulary} tokens"
-        )));
-    }
-    if ids.iter().any(|&id| i32::try_from(id).is_err()) {
-        return Err(Error::InvalidInput(
-            "token IDs must fit the decoder's I32 operand".into(),
-        ));
+    for &id in ids {
+        if id < 0 || usize::try_from(id).map_or(true, |token| token >= vocabulary) {
+            return Err(Error::InvalidInput(format!(
+                "token ID {id} must lie in the vocabulary of {vocabulary} tokens"
+            )));
+        }
+        if i32::try_from(id).is_err() {
+            return Err(Error::InvalidInput(format!(
+                "token ID {id} does not fit the decoder's I32 operand"
+            )));
+        }
     }
     Ok(())
 }
@@ -303,10 +302,20 @@ mod tests {
     fn checks_ids_before_the_i32_cast() {
         assert!(validate_token_ids(&[], 0).is_ok());
         assert!(validate_token_ids(&[0, 7], 8).is_ok());
-        for ids in [[-1], [8]] {
-            assert!(validate_token_ids(&ids, 8).is_err());
+        for (id, vocabulary, reason) in [
+            (-1, 8, "token ID -1 must lie in the vocabulary"),
+            (8, 8, "token ID 8 must lie in the vocabulary"),
+            (
+                i64::from(i32::MAX) + 1,
+                usize::MAX,
+                "does not fit the decoder's I32 operand",
+            ),
+        ] {
+            assert!(matches!(
+                validate_token_ids(&[id], vocabulary),
+                Err(Error::InvalidInput(message)) if message.contains(reason)
+            ));
         }
-        assert!(validate_token_ids(&[i64::from(i32::MAX) + 1], usize::MAX).is_err());
     }
 
     /// Options match a decoder that meets each of them and none that misses one.

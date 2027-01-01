@@ -5,27 +5,16 @@ use crate::Error;
 use std::collections::HashSet;
 use std::ops::Range;
 
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+struct CacheBlock {
+    group: usize,
+    id: u32,
+}
+
 #[derive(Default)]
 struct Accesses {
-    read: HashSet<(usize, u32)>,
-    written: HashSet<(usize, u32)>,
-}
-
-impl Accesses {
-    fn conflicts(&self, other: &Self) -> bool {
-        !self.read.is_disjoint(&other.written)
-            || !self.written.is_disjoint(&other.read)
-            || !self.written.is_disjoint(&other.written)
-    }
-
-    fn extend(&mut self, other: Self) {
-        self.read.extend(other.read);
-        self.written.extend(other.written);
-    }
-}
-
-fn invalid(reason: &str) -> Error {
-    Error::InvalidInput(reason.into())
+    read: HashSet<CacheBlock>,
+    written: HashSet<CacheBlock>,
 }
 
 impl Spec {
@@ -36,6 +25,11 @@ impl Spec {
     /// writes, including partially cached blocks. Shared committed prefixes remain in one call.
     /// The ranges preserve input order; callers build each call's sequences from their rows.
     /// The framework must order a prefix writer before a reader that needs its new history.
+    ///
+    /// For a block size of four, sequences at `past=1` and `past=2` that both target block zero
+    /// split because they access the same partial block. Two sequences at `past=4` with tables
+    /// `[0, 1]` and `[0, 2]` can share a call: they both read committed block zero and write
+    /// different blocks.
     pub fn partition(&self, sequences: &[Sequence]) -> Result<Vec<Range<usize>>, Error> {
         let (rows, prompt_slots, cache) = (self.rows, self.prompt_slots, &self.cache);
         if sequences.is_empty() {
@@ -54,7 +48,7 @@ impl Spec {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut count = 0_usize;
-        for sequence in sequences {
+        for (sequence_index, sequence) in sequences.iter().enumerate() {
             count = count
                 .checked_add(sequence.len.get())
                 .ok_or_else(|| invalid("step row count overflows usize"))?;
@@ -63,15 +57,26 @@ impl Spec {
                 .checked_add(sequence.len.get())
                 .ok_or_else(|| invalid("sequence position overflows usize"))?;
             if sequence.cache.len() != blocks.len() {
-                return Err(invalid("sequence holds a table for each cache spec"));
+                return Err(invalid(format!(
+                    "sequence {sequence_index} has {} cache tables; expected {}",
+                    sequence.cache.len(),
+                    blocks.len()
+                )));
             }
-            for (table, &block) in sequence.cache.iter().zip(&blocks) {
+            for (group, (table, &block)) in sequence.cache.iter().zip(&blocks).enumerate() {
+                let needed = end.div_ceil(block);
                 match table {
-                    cache::Table::Paged(ids) if ids.len() >= end.div_ceil(block) => {}
+                    cache::Table::Paged(ids) if ids.len() >= needed => {}
+                    cache::Table::Paged(ids) => {
+                        return Err(invalid(format!(
+                            "sequence {sequence_index} cache {group} has {} blocks; needs {needed}",
+                            ids.len()
+                        )));
+                    }
                     _ => {
-                        return Err(invalid(
-                            "sequence has fewer paged blocks than its positions need",
-                        ));
+                        return Err(invalid(format!(
+                            "sequence {sequence_index} cache {group} is not paged"
+                        )));
                     }
                 }
             }
@@ -84,13 +89,15 @@ impl Spec {
                 let cache::Table::Paged(ids) = table else {
                     unreachable!("sequence cache tables were checked above")
                 };
-                access
-                    .read
-                    .extend(ids[..past.div_ceil(block)].iter().map(|&id| (group, id)));
+                access.read.extend(
+                    ids[..past.div_ceil(block)]
+                        .iter()
+                        .map(|&id| CacheBlock { group, id }),
+                );
                 access.written.extend(
                     ids[past / block..end.div_ceil(block)]
                         .iter()
-                        .map(|&id| (group, id)),
+                        .map(|&id| CacheBlock { group, id }),
                 );
             }
             access
@@ -113,7 +120,13 @@ impl Spec {
                     // A zero prompt budget still permits one-row work items.
                     len = 1;
                 }
-                let added = accesses(sequence, offset, len);
+                // A lone sequence cannot conflict with another sequence, so avoid rebuilding its
+                // entire committed-prefix read set at every row-limited call.
+                let added = if sequences.len() == 1 {
+                    Accesses::default()
+                } else {
+                    accesses(sequence, offset, len)
+                };
                 if end > start && access.conflicts(&added) {
                     break;
                 }
@@ -133,6 +146,23 @@ impl Spec {
         }
         Ok(calls)
     }
+}
+
+impl Accesses {
+    fn conflicts(&self, other: &Self) -> bool {
+        !self.read.is_disjoint(&other.written)
+            || !self.written.is_disjoint(&other.read)
+            || !self.written.is_disjoint(&other.written)
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.read.extend(other.read);
+        self.written.extend(other.written);
+    }
+}
+
+fn invalid(reason: impl Into<String>) -> Error {
+    Error::InvalidInput(reason.into())
 }
 
 #[cfg(test)]
@@ -188,6 +218,11 @@ mod tests {
             spec(4, None, &[]).partition(&sequences).unwrap(),
             [0..4, 4..7]
         );
+        let long = [sequence(9, 0, &[&[0, 1, 2]])];
+        assert_eq!(
+            spec(4, None, &[paged(4)]).partition(&long).unwrap(),
+            [0..4, 4..8, 8..9]
+        );
         assert_eq!(
             spec(4, Some(0), &[]).partition(&sequences).unwrap(),
             [0..1, 1..2, 2..3, 3..4, 4..5, 5..6, 6..7]
@@ -197,8 +232,25 @@ mod tests {
             spec(8, Some(1), &[]).partition(&prompts).unwrap(),
             [0..2, 2..4]
         );
-        assert!(spec(0, None, &[]).partition(&prompts).is_err());
+        assert!(matches!(
+            spec(0, None, &[]).partition(&prompts),
+            Err(Error::InvalidInput(_))
+        ));
         assert!(spec(0, None, &[]).partition(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_overflowing_row_counts_and_positions() {
+        let rows = [sequence(usize::MAX, 0, &[]), sequence(1, 0, &[])];
+        assert!(matches!(
+            spec(1, None, &[]).partition(&rows),
+            Err(Error::InvalidInput(_))
+        ));
+        let positions = [sequence(1, usize::MAX, &[])];
+        assert!(matches!(
+            spec(1, None, &[]).partition(&positions),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -244,7 +296,13 @@ mod tests {
                 .unwrap(),
             [0..1, 1..2]
         );
-        assert!(spec(8, None, &[paged(4)]).partition(&groups).is_err());
-        assert!(spec(8, None, &[paged(1)]).partition(&partial).is_err());
+        assert!(matches!(
+            spec(8, None, &[paged(4)]).partition(&groups),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            spec(8, None, &[paged(1)]).partition(&partial),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

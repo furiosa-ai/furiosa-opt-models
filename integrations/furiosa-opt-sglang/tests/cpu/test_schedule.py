@@ -109,6 +109,21 @@ def test_partitions_one_primitive_batch_before_building_calls(
         assert all(row[3] == engine.decoder.Keep.Last() for row in packed[1])
 
 
+def test_partitions_shared_prefix_dependencies_in_batch_order() -> None:
+    """SGLang's scheduled request order reaches Rust unchanged: the prefix writer runs first."""
+    from integrations.conftest import INVENTORY
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    ).to_dict()
+    spec = engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
+    writer = (1, 0, [[0]])
+    reader = (1, 1, [[0, 1]])
+
+    assert inputs.partition_paged(spec, [writer, reader]) == [range(0, 1), range(1, 2)]
+
+
 def test_uses_pool_pages_for_decoding_requests() -> None:
     """Draft block IDs use the validated Python page size without reading a native decoder spec."""
     runner = SimpleNamespace(

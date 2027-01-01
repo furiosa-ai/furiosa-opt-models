@@ -288,6 +288,8 @@ fn kept<T: Scalar, Row: M, Selected: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     /// Keeping no row releases the launch envelope even while its empty result remains alive;
     /// useful rows continue to share the envelope until their result is dropped.
@@ -302,11 +304,30 @@ mod tests {
         assert_eq!(useful.shape(), [1]);
         assert!(available - device.memory().usage().available >= bytes);
         drop(useful);
+
         let available = device.memory().usage().available;
-        let place = HbmBuffer::alloc(&device, bytes)?.try_into()?;
-        let empty = kept::<i32, m![1], Output>(&mut device, place, 0)?;
+        const LARGE_BYTES: usize = 8 * 1024 * 1024;
+        const LARGE_ROWS: usize = LARGE_BYTES / size_of::<i32>();
+        type LargeOutput = m![LARGE_ROWS];
+        let bytes = LARGE_BYTES;
+        let backing = HbmBuffer::alloc(&device, bytes)?;
+        let place = HbmTensor::<i32, m![1], LargeOutput>::try_from(backing.alias(..)?)?;
+        let source_bytes = vec![0x5a; bytes];
+        let source = HostBuffer::copy(&source_bytes)?;
+        let copy = source
+            .to_hbm(&mut device.pdma)
+            .output(backing.slice_mut(.., ..)?)
+            .submit();
+        let empty = kept::<i32, m![1], LargeOutput>(&mut device, place, 0)?;
         assert_eq!(empty.shape(), [0]);
+        let mut copy = pin!(copy);
+        assert!(matches!(
+            copy.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+        drop(backing);
         assert!(available - device.memory().usage().available < bytes);
+        assert_eq!(empty.shape(), [0]);
         Ok(())
     }
 }

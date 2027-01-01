@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, final
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.decoder_calls import prepare_paged
 from furiosa_opt_sglang.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
@@ -122,13 +123,6 @@ class _Run:
             for cache, (table, size) in enumerate(zip(self.plan.request.blocks, sizes, strict=True))
             for position in range(self.start, self.stop)
         }
-
-    def sequence(self, kept: int) -> engine.decoder.Sequence:
-        """This run in a call that returns its last `kept` rows."""
-        length = self.stop - self.start
-        tables = [engine.decoder.cache.Table.Paged(table) for table in self.plan.request.blocks]
-        keep = engine.decoder.Keep.Range(length - kept, length)
-        return engine.decoder.Sequence(length, self.start, tables, keep=keep)
 
 
 def _calls(
@@ -288,8 +282,12 @@ class DraftSession:
         drafted: Mapping[int, list[Token]],
     ) -> None:
         """Submit one call of the runs in `kept`, whose last rows are their plans' next drafts."""
-        sequences = [run.sequence(rows) for run, rows in kept]
-        metadata = model.metadata(sequences, self._caches).to_device(self._device)
+        sequences = []
+        for run, kept_rows in kept:
+            length = run.stop - run.start
+            keep = engine.decoder.Keep.Range(length - kept_rows, length)
+            sequences.append((length, run.start, run.plan.request.blocks, keep, None))
+        metadata = prepare_paged(model, self._device, sequences, self._caches)
         output = model.forward(
             self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
         )

@@ -16,6 +16,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 ///
 /// Raises:
 ///     ValueError: An ID is outside the vocabulary or the I32 operand.
+///     OverflowError: An ID does not fit signed I64.
 #[gen_stub_pyfunction(module = "furiosa_opt_models.decoder")]
 #[pyfunction]
 fn validate_token_ids(
@@ -145,6 +146,13 @@ for ids, vocabulary in (([-1], 8), ([8], 8), ([1 << 31], 1 << 32)):
         pass
     else:
         raise AssertionError(ids)
+for ids, vocabulary in (([1 << 63], 1 << 63), ([0], 1 << 64)):
+    try:
+        decoder.validate_token_ids(ids, vocabulary)
+    except OverflowError:
+        pass
+    else:
+        raise AssertionError((ids, vocabulary))
 ",
                 Some(&scope),
                 None,

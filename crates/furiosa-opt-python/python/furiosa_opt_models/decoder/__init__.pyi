@@ -345,4 +345,5 @@ def validate_token_ids(ids: collections.abc.Sequence[int], vocabulary: builtins.
 
     Raises:
         ValueError: An ID is outside the vocabulary or the I32 operand.
+        OverflowError: An ID does not fit signed I64.
     """

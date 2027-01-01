@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, final
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.decoder_calls import prepare_paged
 from furiosa_opt_vllm.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
@@ -232,13 +233,12 @@ class DraftSession:
         drafted: Mapping[int, list[Token]],
     ) -> None:
         """Submit `call`, whose output rows are the next drafts of its plans."""
-        sequences: list[engine.decoder.Sequence] = []
+        sequences = []
         for run in call:
             length = run.stop - run.start
-            tables = map(engine.decoder.cache.Table.Paged, plans[run.index].request.blocks)
             keep = engine.decoder.Keep.Range(length - run.kept, length)
-            sequences.append(engine.decoder.Sequence(length, run.start, list(tables), keep=keep))
-        metadata = model.metadata(sequences, self._caches).to_device(self._device)
+            sequences.append((length, run.start, plans[run.index].request.blocks, keep, None))
+        metadata = prepare_paged(model, self._device, sequences, self._caches)
         output = model.forward(
             self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
         )

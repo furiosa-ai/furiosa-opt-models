@@ -67,5 +67,6 @@ def upload_token_ids(
 
     Raises:
         ValueError: An ID is outside the vocabulary or signed-I32 operand.
+        OverflowError: An ID does not fit signed I64 or the vocabulary does not fit unsigned usize.
         RuntimeError: The device refuses the transfer.
     """
