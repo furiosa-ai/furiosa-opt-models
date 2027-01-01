@@ -231,13 +231,7 @@ impl H3DenoiseSchedule {
         prompt_tokens: &[i32],
         context: &RequestContext,
         cancel: &CancellationToken,
-    ) -> Result<
-        (
-            furiosa_opt_models::Tensor<furiosa_opt_models::host::Dram>,
-            furiosa_opt_models::Tensor<furiosa_opt_models::host::Dram>,
-        ),
-        EngineError,
-    > {
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         if prompt_tokens.is_empty() {
             return Err(EngineError::InvalidRequest(
                 "H3 prompt must contain at least one token".into(),
