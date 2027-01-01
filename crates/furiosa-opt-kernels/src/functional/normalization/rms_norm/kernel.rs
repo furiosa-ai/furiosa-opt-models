@@ -231,6 +231,47 @@ where
     }
 }
 
+/// The gain `SHIFT + w` of weights `w` stored around zero, from data memory.
+impl<const EPSILON: usize, const SHIFT: usize, D, Width, P, C, S, R, Part> RmsNorm
+    for (
+        &Parts<D, P, C, S, R, Width, Part>,
+        (
+            DmTensorView<'_, bf16, P, C, S, m![Width % ({ Part })]>,
+            F32<SHIFT>,
+        ),
+        F32<EPSILON>,
+    )
+where
+    D: Readable,
+    Width: AxisName,
+    P: M,
+    C: M,
+    S: SliceReduce<Width, Part>,
+    R: Cells,
+    Part: Count + 'static,
+{
+    type Output = Parts<bf16, P, C, S, R, Width, Part>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        let (rows, (offset, _), _) = self;
+        type OfGain<Width, Part> = Packets<m![Width % ({ Part }) / 8], m![Width % ({ Part }) % 8]>;
+        VrfRows::<R, m![Width % ({ Part })]>::normalize::<{ Tu::Main }, EPSILON, _, _, _, _>(
+            device,
+            rows,
+            |device| {
+                map(
+                    device,
+                    Map::<VrfTensor<f32, _, _, _, _>, OfGain<Width, Part>, { Tu::Sub }>::on(|x| {
+                        x.fp(|x| x.add(const { f32::from_bits(SHIFT as u32) }))
+                    }),
+                    offset,
+                )
+            },
+        )
+    }
+}
+
 impl<R: Cells, E: Cells> VrfRows<R, E> {
     /// `rows / sqrt(squares) * gain`, by as many rows at a time as a register holds the factors of.
     #[inline(always)]
