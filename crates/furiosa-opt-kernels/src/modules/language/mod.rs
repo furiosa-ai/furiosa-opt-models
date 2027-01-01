@@ -6,7 +6,6 @@ pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embedding};
 pub use head::argmax::Argmax;
 pub use head::{Classifier, FeatureHead, Greedy, Pooler, Readout, SelectRow, Selected};
-pub use layers::Stacked;
 
 mod backbone;
 mod embedding;

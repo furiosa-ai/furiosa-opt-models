@@ -1,8 +1,8 @@
 //! The decoders, one per size and stored form of its projections, the checkpoints each serves and
 //! the kernel that launches it.
 //!
-//! - A decoder runs as its schedule, [`Scheduled`]; none adds adapters, so a call that runs some
-//!   walks the tree, [`Sequential`], over the same parameters. This module alone chooses.
+//! - A decoder runs as its schedule, [`Scheduled`], which also adds the terms of the adapters a call
+//!   runs. This module alone chooses.
 
 use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::common::projections::Projections;
@@ -20,7 +20,7 @@ use furiosa_opt_kernels::models::decoder::{
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
-use furiosa_opt_kernels::{Module, Scheduled, Sequential};
+use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::sync::Arc;
@@ -362,18 +362,14 @@ where
     Row: M,
     Out: M,
     HbmTensor<T, Chip, Out>: DeviceOutput,
-    [decoder::Layer<()>; N]: DeviceSend,
-    for<'i, 'a, 's, 'b> Scheduled<D>: Module<
-            PagedArgs<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
-            Output = (),
-        >,
+    [(); N]: DeviceSend,
+    for<'i, 'a, 's, 'b> Scheduled<D>:
+        Module<PagedArgs<'i, 'a, 's, 'b, C, [(); N], HbmTensor<T, Chip, Out>>, Output = ()>,
 {
     Entry {
         architecture,
         size,
-        chips: <Scheduled<D> as Module<
-            PagedArgs<C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
-        >>::TOPOLOGY
+        chips: <Scheduled<D> as Module<PagedArgs<C, [(); N], HbmTensor<T, Chip, Out>>>>::TOPOLOGY
             .chips as usize,
         scope: "",
         check,
@@ -408,26 +404,23 @@ where
     Scheduled<D>: Transfer<In<Dram> = Scheduled<D>> + DeviceSend + Send + Sync + 'static,
     <Scheduled<D> as Transfer>::In<host::Storage>: Load + 'static,
     <Scheduled<D> as Transfer>::In<host::Dram>: Send + Sync + 'static,
-    Sequential<D>: DeviceSend,
     paged::Masks<decoder::Windows<C>>: Send + Sync + 'static,
     T: Scalar,
     Row: M,
     Out: M,
     HbmTensor<T, Chip, Out>: DeviceOutput,
-    [decoder::Layer<()>; N]: DeviceSend,
-    for<'i, 'a, 's, 'b> Scheduled<D>: Module<
-            PagedArgs<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
-            Output = (),
-        >,
-    for<'t> [decoder::Layer<decoder::Adapted<'t, C, SLOTS>>; N]: DeviceSend,
-    for<'i, 'a, 's, 'b, 't> Sequential<D>: Module<
+    [(); N]: DeviceSend,
+    for<'i, 'a, 's, 'b> Scheduled<D>:
+        Module<PagedArgs<'i, 'a, 's, 'b, C, [(); N], HbmTensor<T, Chip, Out>>, Output = ()>,
+    for<'t> [decoder::Adapted<'t, C, SLOTS>; N]: DeviceSend,
+    for<'i, 'a, 's, 'b, 't> Scheduled<D>: Module<
             PagedArgs<
                 'i,
                 'a,
                 's,
                 'b,
                 C,
-                [decoder::Layer<decoder::Adapted<'t, C, SLOTS>>; N],
+                [decoder::Adapted<'t, C, SLOTS>; N],
                 HbmTensor<T, Chip, Out>,
             >,
             Output = (),
@@ -453,13 +446,8 @@ where
             forward: |parameters, device, ids, metadata, caches| {
                 let (decoder, masks) =
                     typed::<(Scheduled<D>, Arc<paged::Masks<decoder::Windows<C>>>)>(parameters);
-                paged::forward_adapted::<Scheduled<D>, Sequential<D>, T, Row, Out, C, N>(
-                    (decoder, Sequential::of(&decoder.0)),
-                    masks,
-                    device,
-                    ids,
-                    metadata,
-                    caches,
+                paged::forward_adapted::<Scheduled<D>, T, Row, Out, C, N>(
+                    decoder, masks, device, ids, metadata, caches,
                 )
             },
             ..base.ops

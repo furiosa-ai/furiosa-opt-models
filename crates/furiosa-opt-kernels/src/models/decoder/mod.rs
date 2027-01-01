@@ -19,13 +19,13 @@ use crate::modules::elementwise::Multiply;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::linear::Linear;
 #[doc(inline)]
-pub use crate::modules::lora::{RANK, Rank};
+pub use crate::modules::lora::{RANK, Rank, Ranks};
 use crate::modules::shape::Reshape;
 use crate::tensor::{Chip, memory::Transfer, prelude::*, scalar::F32};
 #[doc(hidden)]
 pub use llama::{
-    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Rotations, Selection,
-    Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows, unadapted,
+    Adapted, Adapter, Body, Context, Operands, Over, Positions, Reach, Rotations, Selection,
+    Sequences, Stack, State, Terms, Waves, Work, rows,
 };
 pub use llama::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 use std::fmt;

@@ -4,22 +4,15 @@
 //! - One adapter's update of one projection is a [`Term`]: PEFT's `lora_A`, `[rank, inputs]`, and
 //!   `lora_B`, `[outputs, rank]`, each a linear. The host loader applies a PEFT checkpoint's
 //!   configuration once, folds the scale into `lora_B`, zero-pads the rank, and uploads.
-//! - In a call that runs adapters, a projection's state is its [`Adapters`]: each adapter's term and
-//!   its selection of the call's rows, one on the rows that run with it and zero on every other. The
-//!   projection adds each adapter's update of the rows it selects to its own output; a call without
-//!   adapters keeps the state `()`.
+//! - In a call that runs adapters, their rank columns follow one another ([`Ranks`]), and each row
+//!   keeps the columns of the adapter it runs with; the model's schedule multiplies by them.
 //! - [`GateUp`] is the update of a feed-forward's packed gate and up projections.
-//! - A projection adds each adapter's update to the rows it writes in HBM (`Adapters::add`).
-//!
-//! Numerics: `lora_A x` rounds to BF16, the selection keeps or zeroes it exactly, `lora_B` of it
-//! rounds to BF16, and its sum with the projection's BF16 output rounds once.
 
-use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::linear::Linear;
-use crate::tensor::{Chip, hbm, live::Live, memory::Transfer, prelude::*, view};
+use crate::tensor::{memory::Transfer, prelude::*};
 
-/// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
-/// a contraction part holds at least 32 inputs (`functional::linear::tiling`).
+/// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, as a
+/// contraction takes 32 inputs a packet.
 pub const RANK: usize = 32;
 
 /// The rank columns of a term adapting `N` modules at once: one, or the gate and up projections a
@@ -41,23 +34,6 @@ pub struct Term<A, B> {
     pub lora_b: Linear<B, ()>,
 }
 
-/// The `N` adapters of a call as one projection's state: each adapter's term, and its selection of
-/// the call's rows, `[rows, rank]` ones on the rows that run with it and zeros on every other.
-#[derive(DeviceSend)]
-pub struct Adapters<'a, T, S, const N: usize> {
-    pub terms: [&'a T; N],
-    pub selections: &'a [S; N],
-}
-
-/// Written out, as a derive would ask the term and the selection to be `Copy` too.
-impl<T, S, const N: usize> Clone for Adapters<'_, T, S, N> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T, S, const N: usize> Copy for Adapters<'_, T, S, N> {}
-
 /// The update of a feed-forward's projection computing its gate and up rows at once, packed as
 /// the gate's rows then the up's: its rank holds the gate's, then the up's, and each output row
 /// reads only its own part's.
@@ -72,70 +48,17 @@ impl<T> GateUp<T> {
     }
 }
 
-impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
-    Adapters<'a, Term<A, B>, HbmTensor<bf16, Chip, m![All, K]>, N>
-{
-    /// `lines`, a window of rows a projection wrote from launch row `start` on, the projection of
-    /// the live rows `live` of `input`, plus each adapter's update of those rows; `start` is a
-    /// multiple of the window's rows.
-    pub(crate) fn add<'i, Rows, Window, Out, I>(
-        &self,
-        device: &mut Device,
-        live: Live<(), Rows>,
-        input: &'i I,
-        start: usize,
-        mut lines: HbmTensor<bf16, Chip, m![Window, Out]>,
-    ) -> HbmTensor<bf16, Chip, m![Window, Out]>
-    where
-        Rows: AxisName,
-        Window: AxisName,
-        Out: AxisName,
-        Linear<A, ()>: for<'o> crate::Module<
-                (
-                    Live<&'i I, Rows>,
-                    &'o mut HbmTensor<bf16, Chip, m![Window, K]>,
-                ),
-                Output = (),
-            >,
-        Linear<B, ()>: for<'s, 'o> crate::Module<
-                (
-                    Live<&'s HbmTensor<bf16, Chip, m![Window, K]>, Window>,
-                    &'o mut HbmTensor<bf16, Chip, m![Window, Out]>,
-                ),
-                Output = (),
-            >,
-    {
-        let rows = Live::<(), Window>::all().subrange(0, live.rows());
-        #[unroll]
-        for slot in 0..N {
-            let term = self.terms[slot];
-            let mut shrunk = hbm();
-            crate::Module::forward(&term.lora_a, &mut *device, (live.with(input), &mut shrunk));
-            let selection = view::alias_tile::<
-                m![All / ({ Symbol<Window> })],
-                1,
-                m![All % ({ Symbol<Window> }), K],
-                m![Window, K],
-                _,
-                _,
-                _,
-            >(&self.selections[slot], start / Window::SIZE);
-            let selected = crate::Module::forward(&Multiply, &mut *device, (&shrunk, &*selection));
-            let mut update = hbm();
-            crate::Module::forward(
-                &term.lora_b,
-                &mut *device,
-                (rows.with(&selected), &mut update),
-            );
-            lines = crate::Module::forward(&Add, &mut *device, (&lines, &update));
-        }
-        lines
-    }
+/// The rank columns of a call's `N` adapters, each adapter's in turn.
+#[derive(Clone, Debug)]
+pub struct Ranks<const N: usize>;
+
+impl<const N: usize> AxisName for Ranks<N> {
+    const NAME: Ident = Ident::new("Ranks");
+    const SIZE: usize = N * RANK;
 }
 
-/// What each of a layer's projections holds, its adapters in a call or its terms of one adapter: its
-/// query, key, value and output projections' and its feed-forward's packed gate/up and down
-/// projections'.
+/// One adapter's terms of a layer: its query, key, value and output projections' and its
+/// feed-forward's packed gate/up and down projections'.
 #[derive(Clone, Copy, DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Layer<Q, K, V, O, G, D> {

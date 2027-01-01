@@ -4,18 +4,17 @@
 //!   (`decoder::Adapter`). Nothing changes it, so a call reads it where it lies: a framework makes
 //!   an adapter active by putting it in a slot of the list it calls with, without a copy.
 //! - A call holds at most [`SLOTS`] adapters, and each slot's update runs on every row: a slot no
-//!   request names reads another slot's adapter, its selection zero on every row.
-//! - A slot's selection of the call's rows, one on the rows of the requests that name the slot and
-//!   zero on every other, is packed with the call's metadata, once for each rank width.
+//!   request names reads another slot's adapter, selected on no row.
+//! - The selection of the call's rows, one on the rank columns of the slot that a row's request names
+//!   and zero on every other slot's, is packed with the call's metadata.
 //! - A decoder backend loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, transfer};
-use crate::models::arrays::Arrays;
 use crate::models::{Parameters, parameters};
-use crate::tensor::{Dtype, Memory, Tensor, alias, device, host};
-use furiosa_opt_kernels::models::decoder::RANK;
+use crate::tensor::{Dtype, Memory, Tensor, device, host};
+use furiosa_opt_kernels::models::decoder::{RANK, Ranks};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
@@ -328,37 +327,20 @@ impl Adapter<device::Dram> {
         )
     }
 
-    /// Each slot's selection of a call's rows as `[R, K]` BF16 values in I32 words, where `rows` hold
-    /// the slot of each row's adapter: a row's `K` values are one when it runs with the slot's adapter
-    /// and zero otherwise, and the rows past the call's are zero.
-    pub(super) fn selections<R: AxisName, K: AxisName>(
-        rows: &[Option<usize>],
-    ) -> [(Vec<i32>, usize); SLOTS] {
-        const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
-        std::array::from_fn(|slot| {
-            let values: Vec<bf16> = (0..R::SIZE)
-                .flat_map(|row| {
-                    let selected = rows.get(row).copied().flatten() == Some(slot);
-                    std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
-                })
-                .collect();
-            let words: Vec<i32> = bytemuck::pod_collect_to_vec(&bf16::to_buf(&values));
-            let capacity = words.len();
-            (words, capacity)
-        })
-    }
-
-    /// The selections that [`Self::selections`] packed, a slot's view of `K` rank columns each, which the
-    /// next of `views` hold.
-    pub(super) fn selected<R: AxisName, K: AxisName>(
-        views: &mut impl Iterator<Item = HbmBuffer>,
-    ) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
-        let views = (0..SLOTS)
-            .map(|_| Ok(alias(&Arrays::next(views)?, ..)?))
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok(views
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("a view a slot")))
+    /// `[R, Ranks]` BF16 row selection in I32 words: ones on each row's adapter columns and zeros
+    /// elsewhere, including past the live rows.
+    pub(super) fn selection<R: AxisName>(rows: &[Option<usize>]) -> (Vec<i32>, usize) {
+        let values: Vec<bf16> = (0..R::SIZE)
+            .flat_map(|row| {
+                let own = rows.get(row).copied().flatten();
+                (0..Ranks::<SLOTS>::SIZE)
+                    .map(move |rank| f32::from(u8::from(own == Some(rank / RANK))))
+            })
+            .map(bf16::from_f32)
+            .collect();
+        let words: Vec<i32> = bytemuck::pod_collect_to_vec(&bf16::to_buf(&values));
+        let capacity = words.len();
+        (words, capacity)
     }
 }
 

@@ -15,13 +15,15 @@
 //! - A stage of the tiled layer runs over the live tiles of [`Weights::Tile`] rows, which fill at
 //!   most one register bank, and each weight tile meets all of them before the next takes its place.
 //!   A tile's rows load while the tile before multiplies, once its register holds that tile's.
+//! - [`Updates`] is what a call's adapters add to the output of each weight tile; a call that runs
+//!   none adds nothing, and one that runs some takes the tiled layer at any size.
 //! - Every function that only a device runs is `#[inline]`, or the crate would generate host code
 //!   for it.
 
 use super::{
-    Base, Body, CONFIG, ClQ, Classifier, Dense, EPSILON, HeadGainDm, HeadNorm, HiddenHbm, Input,
-    Launch, LayerCache, LayerWork, Model, Norm, Operands, Outcome, RotHbm, SCALE, Scores, Stack,
-    State, Values, WeightScaled, normalize, run_body,
+    Adapted, Base, Body, CONFIG, ClQ, Classifier, Dense, EPSILON, HeadGainDm, HeadNorm, HiddenHbm,
+    Input, Launch, LayerCache, LayerWork, Model, Norm, Operands, Outcome, RotHbm, SCALE, Scores,
+    Stack, State, Values, WeightScaled, normalize, run_body,
 };
 use crate::functional::On;
 use crate::functional::activation::swiglu;
@@ -34,7 +36,8 @@ use crate::functional::normalization::rms_norm;
 use crate::functional::quantization::quantize;
 use crate::functional::rotary::rotate;
 use crate::models::decoder::{
-    self, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Reach,
+    self, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Rank, Ranks,
+    Reach,
 };
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::DotProduct;
@@ -69,13 +72,13 @@ use std::marker::ConstParamTy;
 pub type ChannelScaled = CodedLayer<CONFIG, CodedProjections<CONFIG>, EPSILON>;
 
 /// A causal model: the selected rows' greedy tokens.
-impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, const TIED: bool>
+impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, const TIED: bool, A>
     Module<(
         &'i mut Input<&'a Operands<C>>,
-        State<'s, C, Stack<'b, [decoder::Layer; N]>>,
+        State<'s, C, Stack<'b, [A; N]>>,
     )> for Scheduled<Model<C, L, N, E, TIED>>
 where
-    L: Program<C, E>,
+    L: Program<C, E, A>,
 {
     type Output = ();
 
@@ -85,7 +88,7 @@ where
         device: &mut Device,
         (input, (body, tokens)): (
             &'i mut Input<&'a Operands<C>>,
-            State<'s, C, Stack<'b, [decoder::Layer; N]>>,
+            State<'s, C, Stack<'b, [A; N]>>,
         ),
     ) {
         let decoder::ForCausalLM { model, lm_head } = &self.0;
@@ -95,13 +98,13 @@ where
 }
 
 /// A base model: the selected rows' hidden values.
-impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize>
+impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, A>
     Module<(
         &'i mut Input<&'a Operands<C>>,
-        State<'s, C, Stack<'b, [decoder::Layer; N]>, Values<C>>,
+        State<'s, C, Stack<'b, [A; N]>, Values<C>>,
     )> for Scheduled<Base<C, L, N, E>>
 where
-    L: Program<C, E>,
+    L: Program<C, E, A>,
 {
     type Output = ();
 
@@ -111,7 +114,7 @@ where
         device: &mut Device,
         (input, (body, values)): (
             &'i mut Input<&'a Operands<C>>,
-            State<'s, C, Stack<'b, [decoder::Layer; N]>, Values<C>>,
+            State<'s, C, Stack<'b, [A; N]>, Values<C>>,
         ),
     ) {
         let model = &self.0;
@@ -121,13 +124,13 @@ where
 }
 
 /// A sequence classifier: the selected rows' scores.
-impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize>
+impl<'i, 'a, 's, 'b, const C: Config, L, const N: usize, const E: usize, A>
     Module<(
         &'i mut Input<&'a Operands<C>>,
-        State<'s, C, Stack<'b, [decoder::Layer; N]>, Scores>,
+        State<'s, C, Stack<'b, [A; N]>, Scores>,
     )> for Scheduled<Classifier<C, L, N, E>>
 where
-    L: Program<C, E>,
+    L: Program<C, E, A>,
 {
     type Output = ();
 
@@ -137,7 +140,7 @@ where
         device: &mut Device,
         (input, (body, scores)): (
             &'i mut Input<&'a Operands<C>>,
-            State<'s, C, Stack<'b, [decoder::Layer; N]>, Scores>,
+            State<'s, C, Stack<'b, [A; N]>, Scores>,
         ),
     ) {
         let decoder::ForSequenceClassification { model, score } = &self.0;
@@ -146,81 +149,83 @@ where
     }
 }
 
-/// A layer as a launch runs all of them, its norms' epsilon `E`.
-pub(crate) trait Program<const C: Config, const E: usize>:
+/// A layer as a launch runs all of them, its norms' epsilon `E` and each layer's adapter slot `A`.
+pub(crate) trait Program<const C: Config, const E: usize, A>:
     Transfer<In<Dram> = Self>
 {
     /// Every layer of `stack` over a launch's live rows: the last layer's rows.
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        layers: (&Layers<Self, N>, &[A; N]),
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C>;
 }
 
 /// BF16 weights, the heads normed.
-impl<const C: Config, const E: usize> Program<C, E> for Dense<C, HeadNorm<E>, E> {
+impl<const C: Config, const E: usize, A: Updates<C, Self>> Program<C, E, A>
+    for Dense<C, HeadNorm<E>, E>
+{
     #[inline]
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        (stack, slots): (&Layers<Self, N>, &[A; N]),
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
         let heads = &stack.self_attn.qkv.projection;
         let norms = Some([&heads.q_norm, &heads.k_norm]);
-        forward::<C, Self, N, E>(device, stack, norms, hidden, launch)
+        forward::<C, Self, A, N, E>(device, (stack, slots), norms, hidden, launch)
     }
 }
 
 /// BF16 weights, the heads as projected.
-impl<const C: Config, const E: usize> Program<C, E> for Dense<C, (), E> {
+impl<const C: Config, const E: usize, A: Updates<C, Self>> Program<C, E, A> for Dense<C, (), E> {
     #[inline]
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        (stack, slots): (&Layers<Self, N>, &[A; N]),
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
-        forward::<C, Self, N, E>(device, stack, None, hidden, launch)
+        forward::<C, Self, A, N, E>(device, (stack, slots), None, hidden, launch)
     }
 }
 
 /// E4M3 weights under one scale an output channel, the heads normed.
-impl<const C: Config, const E: usize> Program<C, E> for WeightScaled<C, HeadNorm<E>, E> {
+impl<const C: Config, const E: usize> Program<C, E, ()> for WeightScaled<C, HeadNorm<E>, E> {
     #[inline]
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        (stack, slots): (&Layers<Self, N>, &[(); N]),
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
         let heads = &stack.self_attn.qkv.projection;
         let norms = Some([&heads.q_norm, &heads.k_norm]);
-        forward::<C, Self, N, E>(device, stack, norms, hidden, launch)
+        forward::<C, Self, (), N, E>(device, (stack, slots), norms, hidden, launch)
     }
 }
 
 /// NVFP4 weights.
-impl Program<CONFIG, EPSILON> for BlockScaled {
+impl Program<CONFIG, EPSILON, ()> for BlockScaled {
     #[inline]
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        (stack, slots): (&Layers<Self, N>, &[(); N]),
         hidden: HiddenHbm<CONFIG>,
         launch: Launch<'_, CONFIG>,
     ) -> HiddenHbm<CONFIG> {
-        forward::<CONFIG, Self, N, EPSILON>(device, stack, None, hidden, launch)
+        forward::<CONFIG, Self, (), N, EPSILON>(device, (stack, slots), None, hidden, launch)
     }
 }
 
 /// E4M3 weights and activations: the checkpoint's codes and channel scales run unchanged.
-impl<const C: Config, const E: usize> Program<C, E> for CodedLayer<C, CodedProjections<C>, E> {
+impl<const C: Config, const E: usize> Program<C, E, ()> for CodedLayer<C, CodedProjections<C>, E> {
     #[inline]
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        (stack, _): (&Layers<Self, N>, &[(); N]),
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
@@ -230,13 +235,13 @@ impl<const C: Config, const E: usize> Program<C, E> for CodedLayer<C, CodedProje
 }
 
 /// The same under the scales a load folded, the heads normed.
-impl<const C: Config, const E: usize> Program<C, E>
+impl<const C: Config, const E: usize> Program<C, E, ()>
     for CodedLayer<C, NormalizedQkv<CodedProjections<C>, Norm<Head, E>, Norm<Head, E>>, E>
 {
     #[inline]
     fn run<const N: usize>(
         device: &mut Device,
-        stack: &Layers<Self, N>,
+        (stack, _): (&Layers<Self, N>, &[(); N]),
         hidden: HiddenHbm<C>,
         launch: Launch<'_, C>,
     ) -> HiddenHbm<C> {
@@ -246,7 +251,14 @@ impl<const C: Config, const E: usize> Program<C, E>
     }
 }
 
-axes![Rows8 = 8, Rows16 = 16, Wide32 = 32, Wide64 = 64, Term = 2];
+axes![
+    Rows8 = 8,
+    Rows16 = 16,
+    Wide32 = 32,
+    Wide64 = 64,
+    Term = 2,
+    Part = 2
+];
 
 /// The layers `L` of a launch, stacked leaf by leaf.
 type Layers<L, const DEPTH: usize> = <L as Transfer>::In<(Depth<DEPTH>, Dram)>;
@@ -647,6 +659,46 @@ type GateTaken<'f, const C: Config, W, F> = <F as Form<C, W>>::Weight<
 
 type GateWeights<'f, const C: Config, W, F> = (GateTaken<'f, C, W, F>, GateTaken<'f, C, W, F>);
 
+type QueryUpdate<const C: Config, W, A> = <A as Updates<C, W>>::Tile<
+    ClQ,
+    <W as Weights<C>>::QueryS,
+    <W as Weights<C>>::QueryOut,
+    <W as Weights<C>>::HeadsInput,
+>;
+
+type KeyUpdate<const C: Config, W, A> = <A as Updates<C, W>>::Tile<
+    ClQ,
+    <W as Weights<C>>::KeyS,
+    m![Head],
+    <W as Weights<C>>::KeysInput,
+>;
+
+type OutputUpdate<const C: Config, W, A> = <A as Updates<C, W>>::Tile<
+    ClO<C>,
+    OutputS<C, W>,
+    m![{ Symbol<Hidden<C>> } % ({ Symbol<OPart<C, W>> })],
+    OutputInput<C, W>,
+>;
+
+type GateUpdate<const C: Config, W, A> = <A as Updates<C, W>>::Tile<
+    ClInter<C>,
+    GateS<C, W>,
+    m![{ Symbol<Intermediate<C>> } % ({ Symbol<InterTile<C, W>> })],
+    GateInput<C, W>,
+>;
+
+type DownUpdate<const C: Config, W, A> = <A as Updates<C, W>>::Tile<
+    ClO<C>,
+    DownWS<C, W>,
+    m![{ Symbol<Hidden<C>> } % ({ Symbol<DownTile<C, W>> })],
+    DownInput<C, W>,
+>;
+
+type HeadUpdates<const C: Config, W, A> =
+    (QueryUpdate<C, W, A>, KeyUpdate<C, W, A>, KeyUpdate<C, W, A>);
+
+type GateUpdates<const C: Config, W, A> = (GateUpdate<C, W, A>, GateUpdate<C, W, A>);
+
 /// The norms of every layer's query and key heads.
 type HeadNorms<'a, const DEPTH: usize, const EPSILON: usize> =
     [&'a Layers<HeadNorm<EPSILON>, DEPTH>; 2];
@@ -716,10 +768,11 @@ trait Weights<const C: Config>: Transfer<In<Dram> = Self> + Sized + 'static {
     fn fill_keys<R: AxisName>(device: &mut Device, keys: &Self::Keys<R>) -> Self::KeyRegister<R>;
 
     /// The query, key and value heads of a tile's rows.
-    fn project<F: Form<C, Self>, R: AxisName>(
+    fn project<F: Form<C, Self>, A: Updates<C, Self>, R: AxisName>(
         device: &mut Device,
-        rows: (&QueryTrf<C, Self, R>, &Self::KeyRegister<R>),
+        rows: ((&QueryTrf<C, Self, R>, &Self::KeyRegister<R>), usize),
         weights: &HeadWeights<'_, C, Self, F>,
+        updates: (&A, &HeadUpdates<C, Self, A>),
     ) -> (QStore<C, Self, R>, KvStore<C, Self, R>, KvStore<C, Self, R>);
 
     /// The place of the output projection's weights.
@@ -755,6 +808,325 @@ trait Weights<const C: Config>: Transfer<In<Dram> = Self> + Sized + 'static {
         weight: &Self::Landed<Cl, S, Out, In>,
         scale: (&Self::Scales, usize),
     ) -> DmTensor<bf16, Chip, Cl, To, Pair<L, Out>>;
+}
+
+/// What the layers of a launch add to the outputs of their projections: nothing, or the updates of the
+/// adapters its rows run with. An update lands as the rows start to multiply by its weight tile.
+trait Updates<const C: Config, W: Weights<C>>: Sized {
+    /// Whether an update adds anything. Its code leaves a task no room for the straight layers beside
+    /// the tiled one, and its factors leave a slice none for the next projection's weights.
+    const ADDS: bool;
+
+    /// The update of a tile of `Out` outputs of `In` inputs in each slice.
+    type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static>;
+
+    /// Those of the query, key and value heads.
+    fn heads(&self, device: &mut Device) -> HeadUpdates<C, W, Self>;
+
+    /// That of the output projection.
+    fn output(&self, device: &mut Device) -> OutputUpdate<C, W, Self>;
+
+    /// Those of output tile `tile` of the gate and of the up projection.
+    fn gate_up(&self, device: &mut Device, tile: usize) -> GateUpdates<C, W, Self>;
+
+    /// That of output tile `tile` of the down projection.
+    fn down(&self, device: &mut Device, tile: usize) -> DownUpdate<C, W, Self>;
+
+    /// `output`, the product of `rows` and the weights of a tile, and the tile's `update` of it; the
+    /// rows are row tile `.1` of the launch.
+    fn add<Cl, S, To, Lane, Group, Out, In>(
+        &self,
+        device: &mut Device,
+        output: DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>,
+        rows: (&TrfTensor<bf16, Chip, Cl, S, Lane, Pair<Group, In>>, usize),
+        update: &Self::Tile<Cl, S, Out, In>,
+    ) -> DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>
+    where
+        Cl: M + 'static,
+        S: M + 'static,
+        To: M + 'static,
+        Lane: M + 'static,
+        Group: M + 'static,
+        Out: M + 'static,
+        In: AxisFactor + 'static;
+}
+
+impl<const C: Config, W: Weights<C>> Updates<C, W> for () {
+    const ADDS: bool = false;
+
+    type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> = ();
+
+    #[inline]
+    fn heads(&self, _: &mut Device) -> ((), (), ()) {
+        ((), (), ())
+    }
+
+    #[inline]
+    fn output(&self, _: &mut Device) {}
+
+    #[inline]
+    fn gate_up(&self, _: &mut Device, _: usize) -> ((), ()) {
+        ((), ())
+    }
+
+    #[inline]
+    fn down(&self, _: &mut Device, _: usize) {}
+
+    #[inline]
+    fn add<Cl, S, To, Lane, Group, Out, In>(
+        &self,
+        _: &mut Device,
+        output: DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>,
+        _: (&TrfTensor<bf16, Chip, Cl, S, Lane, Pair<Group, In>>, usize),
+        (): &(),
+    ) -> DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>
+    where
+        Cl: M + 'static,
+        S: M + 'static,
+        To: M + 'static,
+        Lane: M + 'static,
+        Group: M + 'static,
+        Out: M + 'static,
+        In: AxisFactor + 'static,
+    {
+        output
+    }
+}
+
+/// The factors of a launch's `N` adapters for a weight tile, one adapter's rank columns after
+/// another's: `A`, whose inputs are the tile's, and `B`, whose outputs are.
+struct Factors<Cl: M, S: M, Out: M + 'static, In: M + 'static, const N: usize> {
+    a: DmTensor<bf16, Chip, Cl, S, Pair<Symbol<Ranks<N>>, In>>,
+    b: DmTensor<bf16, Chip, Cl, S, Pair<Out, Symbol<Ranks<N>>>>,
+}
+
+/// The rank columns of one of `N` adapters.
+type Columns<const N: usize> = m![{ Symbol<Ranks<N>> } % ({ Symbol<Rank<1>> })];
+
+/// The adapters, by the rank columns of each.
+type AdapterSlots<const N: usize> = m![{ Symbol<Ranks<N>> } / ({ Symbol<Rank<1>> })];
+
+impl<Cl: M, S: M, Out: M, In: M, const N: usize> Factors<Cl, S, Out, In, N> {
+    /// The place of the factors.
+    #[inline]
+    fn new() -> Self {
+        Self { a: dm(), b: dm() }
+    }
+
+    /// Writes the factors `A` and `B` of adapter `slot` in their place.
+    #[inline]
+    fn land<Inputs: M, Outputs: M>(
+        &mut self,
+        device: &mut Device,
+        slot: usize,
+        a: HbmTensorView<'_, bf16, Chip, Inputs>,
+        b: HbmTensorView<'_, bf16, Chip, Outputs>,
+    ) {
+        type Slot<const N: usize> =
+            m![{ AdapterSlots<N> } = 1 #{!} ({ AdapterSlots<N> }), { Columns<N> }];
+        let place =
+            view::tile::<AdapterSlots<N>, 1, m![{ Slot<N> }, { In }], _>(self.a.view_mut(), slot);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (a, place));
+        let place =
+            view::tile::<AdapterSlots<N>, 1, m![{ Out }, { Slot<N> }], _>(self.b.view_mut(), slot);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (b, place));
+    }
+}
+
+/// The update `B (A x)` of the adapter that each row runs with.
+impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize, const N: usize>
+    Updates<C, Dense<C, H, EPSILON>> for Adapted<'_, C, N>
+{
+    const ADDS: bool = true;
+
+    type Tile<Cl: M, S: M, Out: M + 'static, In: M + 'static> = Factors<Cl, S, Out, In, N>;
+
+    #[inline]
+    fn heads(&self, device: &mut Device) -> HeadUpdates<C, Dense<C, H, EPSILON>, Self> {
+        type Inputs<const C: Config, const N: usize> = m![{ Columns<N> }, { Symbol<Hidden<C>> }];
+        type KeySource<const N: usize> = m![KvHeads, Head, { Columns<N> }];
+        let (mut query, mut key, mut value) = (Factors::new(), Factors::new(), Factors::new());
+        #[unroll]
+        for slot in 0..N {
+            let term = &self.terms[slot].q_proj;
+            query.land::<Inputs<C, N>, QuerySource<C, Columns<N>>>(
+                device,
+                slot,
+                view::relabel(term.lora_a.weight.view()),
+                view::relabel(term.lora_b.weight.view()),
+            );
+            let term = &self.terms[slot].k_proj;
+            key.land::<Inputs<C, N>, KeySource<N>>(
+                device,
+                slot,
+                view::relabel(term.lora_a.weight.view()),
+                view::relabel(term.lora_b.weight.view()),
+            );
+            let term = &self.terms[slot].v_proj;
+            value.land::<Inputs<C, N>, KeySource<N>>(
+                device,
+                slot,
+                view::relabel(term.lora_a.weight.view()),
+                view::relabel(term.lora_b.weight.view()),
+            );
+        }
+        (query, key, value)
+    }
+
+    #[inline]
+    fn output(&self, device: &mut Device) -> OutputUpdate<C, Dense<C, H, EPSILON>, Self> {
+        let mut output = Factors::new();
+        #[unroll]
+        for slot in 0..N {
+            let term = &self.terms[slot].o_proj;
+            output.land::<m![{ Columns<N> }, { Symbol<QueryWidth<C>> }], m![{ Symbol<Hidden<C>> }, { Columns<N> }]>(
+                device,
+                slot,
+                view::relabel(term.lora_a.weight.view()),
+                view::relabel(term.lora_b.weight.view()),
+            );
+        }
+        output
+    }
+
+    #[inline]
+    fn gate_up(
+        &self,
+        device: &mut Device,
+        tile: usize,
+    ) -> GateUpdates<C, Dense<C, H, EPSILON>, Self> {
+        type Inputs<const C: Config, const N: usize, Part> =
+            m![{ Part }, { Columns<N> }, { Symbol<Hidden<C>> }];
+        let (mut gate, mut up) = (Factors::new(), Factors::new());
+        // The gate's rows read the first rank columns of a term, the up projection's the others.
+        let mut land = |update: &mut GateUpdate<C, Dense<C, H, EPSILON>, Self>, term: usize| {
+            #[unroll]
+            for slot in 0..N {
+                let factors = self.terms[slot].gate_up.term();
+                let a: HbmTensorView<'_, bf16, Chip, Inputs<C, N, m![Term]>> =
+                    view::relabel(factors.lora_a.weight.view());
+                let b: HbmTensorView<'_, bf16, Chip, GateUpSource<C, m![Part, { Columns<N> }]>> =
+                    view::relabel(factors.lora_b.weight.view());
+                update.land(
+                    device,
+                    slot,
+                    view::tile::<m![Term], 1, Inputs<C, N, m![Term = 1 # Term]>, _>(a, term),
+                    view::tile::<
+                        m![Part],
+                        1,
+                        GateUpTile<C, Dense<C, H, EPSILON>, m![Part = 1 # Part, { Columns<N> }]>,
+                        _,
+                    >(
+                        gate_up_tile::<C, Dense<C, H, EPSILON>, _, _>(b, term, tile),
+                        term,
+                    ),
+                );
+            }
+        };
+        land(&mut gate, 0);
+        land(&mut up, 1);
+        (gate, up)
+    }
+
+    #[inline]
+    fn down(&self, device: &mut Device, tile: usize) -> DownUpdate<C, Dense<C, H, EPSILON>, Self> {
+        let mut update = Factors::new();
+        #[unroll]
+        for slot in 0..N {
+            let term = &self.terms[slot].down_proj;
+            let b: HbmTensorView<'_, bf16, Chip, m![{ Symbol<Hidden<C>> }, { Columns<N> }]> =
+                view::relabel(term.lora_b.weight.view());
+            update.land::<m![{ Columns<N> }, { Symbol<Intermediate<C>> }], _>(
+                device,
+                slot,
+                view::relabel(term.lora_a.weight.view()),
+                view::tile::<
+                    DownTiles<C, Dense<C, H, EPSILON>>,
+                    1,
+                    DownRowsTile<C, Dense<C, H, EPSILON>, Columns<N>>,
+                    _,
+                >(b, tile),
+            );
+        }
+        update
+    }
+
+    /// `A x` rounds to BF16, the selection keeps or zeroes it exactly, `B` of it rounds to BF16, and
+    /// its sum with `output` rounds once.
+    #[inline]
+    fn add<Cl, S, To, Lane, Group, Out, In>(
+        &self,
+        device: &mut Device,
+        output: DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>,
+        (rows, tile): (&TrfTensor<bf16, Chip, Cl, S, Lane, Pair<Group, In>>, usize),
+        update: &Self::Tile<Cl, S, Out, In>,
+    ) -> DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>
+    where
+        Cl: M + 'static,
+        S: M + 'static,
+        To: M + 'static,
+        Lane: M + 'static,
+        Group: M + 'static,
+        Out: M + 'static,
+        In: AxisFactor + 'static,
+    {
+        type Reduced<Cl, To, Lane, const N: usize> =
+            DmTensor<bf16, Chip, Cl, To, Pair<Lane, Symbol<Ranks<N>>>>;
+        let reduced: Reduced<Cl, To, Lane, N> = contract(
+            device,
+            Contract::<DmTensor<_, _, _, _, _>>::new(),
+            (rows, &update.a),
+        );
+        let selection = contramap::<Reduced<Cl, To, Lane, N>, { Transport::Tdma }, (), _>(
+            device,
+            (self.selection, tile),
+        );
+        let selection = contramap::<
+            VrfTensor<f32, Chip, Cl, To, Pair<Lane, Symbol<Ranks<N>>>>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(device, &selection);
+        let selected = map(
+            device,
+            Map::<Reduced<Cl, To, Lane, N>>::on(|x| x.mul(&selection)),
+            reduced.view(),
+        );
+        let selected = contramap::<
+            TrfTensor<bf16, Chip, Cl, To, Lane, Pair<m![1], Symbol<Ranks<N>>>>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(device, &selected);
+        // SAFETY: every slice that shares an output's inputs holds the same `B`, whatever its
+        // coordinates are called.
+        let b = unsafe { (update.b.view()).reshape::<Chip, Cl, To, Pair<Out, Symbol<Ranks<N>>>>() };
+        let raised = contract(
+            device,
+            Contract::<
+                DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Packets<m![{ Out }, { Symbol<Ranks<N>> } / 16], m![{ Symbol<Ranks<N>> } % 16]>,
+                    Packets<m![{ Out }, { Symbol<Ranks<N>> } / 32], m![{ Symbol<Ranks<N>> } % 32]>,
+                    Packets<Out, m![1]>,
+                    Packets<Out, Lane, Turned<m![{ Out } / 4, { Lane }], m![{ Out } % 4]>>,
+                >,
+            >::new(LaneMode::Interleaved),
+            (b, &selected, ()),
+        );
+        let raised = contramap::<
+            VrfTensor<f32, Chip, Cl, To, Pair<Lane, Out>>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(device, &raised);
+        map(
+            device,
+            Map::<DmTensor<bf16, Chip, Cl, To, Pair<Lane, Out>>>::on(|x| x.add(&raised)),
+            output.view(),
+        )
+    }
 }
 
 /// What a landed weight is when rows meet it.
@@ -889,16 +1261,19 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize>
     }
 
     #[inline]
-    fn project<F: Form<C, Self>, R: AxisName>(
+    fn project<F: Form<C, Self>, A: Updates<C, Self>, R: AxisName>(
         device: &mut Device,
-        (query, key): (&QueryTrf<C, Self, R>, &Self::KeyRegister<R>),
+        ((query, key), tile): ((&QueryTrf<C, Self, R>, &Self::KeyRegister<R>), usize),
         (w_q, w_k, w_v): &HeadWeights<'_, C, Self, F>,
+        (updates, (u_q, u_k, u_v)): (&A, &HeadUpdates<C, Self, A>),
     ) -> (QStore<C, Self, R>, KvStore<C, Self, R>, KvStore<C, Self, R>) {
-        (
-            F::multiply(device, query, w_q),
-            F::multiply(device, key, w_k),
-            F::multiply(device, key, w_v),
-        )
+        let q = F::multiply(device, query, w_q);
+        let q = updates.add(device, q, (query, tile), u_q);
+        let k = F::multiply(device, key, w_k);
+        let k = updates.add(device, k, (key, tile), u_k);
+        let v = F::multiply(device, key, w_v);
+        let v = updates.add(device, v, (key, tile), u_v);
+        (q, k, v)
     }
 
     #[inline]
@@ -1024,16 +1399,19 @@ impl<const C: Config, H: Transfer<In<Dram> = H> + 'static, const EPSILON: usize>
     }
 
     #[inline]
-    fn project<F: Form<C, Self>, R: AxisName>(
+    fn project<F: Form<C, Self>, A: Updates<C, Self>, R: AxisName>(
         device: &mut Device,
-        (query, key): (&QueryTrf<C, Self, R>, &Self::KeyRegister<R>),
+        ((query, key), tile): ((&QueryTrf<C, Self, R>, &Self::KeyRegister<R>), usize),
         (w_q, w_k, w_v): &HeadWeights<'_, C, Self, F>,
+        (updates, (u_q, u_k, u_v)): (&A, &HeadUpdates<C, Self, A>),
     ) -> (QStore<C, Self, R>, KvStore<C, Self, R>, KvStore<C, Self, R>) {
-        (
-            F::multiply(device, query, w_q),
-            F::multiply(device, key, w_k),
-            F::multiply(device, key, w_v),
-        )
+        let q = F::multiply(device, query, w_q);
+        let q = updates.add(device, q, (query, tile), u_q);
+        let k = F::multiply(device, key, w_k);
+        let k = updates.add(device, k, (key, tile), u_k);
+        let v = F::multiply(device, key, w_v);
+        let v = updates.add(device, v, (key, tile), u_v);
+        (q, k, v)
     }
 
     #[inline]
@@ -1410,22 +1788,24 @@ mod blocks {
         fn fill_keys<R: AxisName>(_: &mut Device, (): &()) {}
 
         #[inline]
-        fn project<F: Form<CONFIG, Self>, R: AxisName>(
+        fn project<F: Form<CONFIG, Self>, A: Updates<CONFIG, Self>, R: AxisName>(
             device: &mut Device,
-            (rows, ()): (&QueryTrf<CONFIG, Self, R>, &()),
+            ((rows, ()), tile): ((&QueryTrf<CONFIG, Self, R>, &()), usize),
             (w_q, w_k, w_v): &HeadWeights<'_, CONFIG, Self, F>,
+            (updates, (u_q, u_k, u_v)): (&A, &HeadUpdates<CONFIG, Self, A>),
         ) -> (
             QStore<CONFIG, Self, R>,
             KvStore<CONFIG, Self, R>,
             KvStore<CONFIG, Self, R>,
         ) {
             let q: QProduct<R> = F::multiply(device, rows, w_q);
+            let q = updates.add(device, q, (rows, tile), u_q);
             let q = contramap::<QStore<CONFIG, Self, R>, { Transport::Tdma }, (), _>(device, &q);
-            (
-                q,
-                F::multiply(device, rows, w_k),
-                F::multiply(device, rows, w_v),
-            )
+            let k = F::multiply(device, rows, w_k);
+            let k = updates.add(device, k, (rows, tile), u_k);
+            let v = F::multiply(device, rows, w_v);
+            let v = updates.add(device, v, (rows, tile), u_v);
+            (q, k, v)
         }
 
         #[inline]
@@ -2653,19 +3033,19 @@ type Sums<X, C, S, Out, RowGroups, Lane> = DmTensor<f32, X, C, S, Pair<Out, Pair
 
 /// The rows of a launch through the base model, its layers as one program.
 #[inline]
-fn run<'a, 's, 'b, const C: Config, L: Program<C, E>, const N: usize, const E: usize>(
+fn run<'a, 's, 'b, const C: Config, L: Program<C, E, A>, const N: usize, const E: usize, A>(
     device: &mut Device,
     model: &Base<C, L, N, E>,
-    (input, ((embedded, (blocks, _)), ())): (
+    (input, ((embedded, (blocks, slots)), ())): (
         &mut Input<&'a Operands<C>>,
-        Body<'s, C, Stack<'b, [decoder::Layer; N]>>,
+        Body<'s, C, Stack<'b, [A; N]>>,
     ),
 ) -> Outcome<'a, C> {
     run_body::<C, _, N, E>(
         device,
         (&model.body, &model.rotary_emb),
         (input, embedded, blocks),
-        |device, stack, hidden, launch| L::run::<N>(device, stack, hidden, launch),
+        |device, stack, hidden, launch| L::run::<N>(device, (stack, slots), hidden, launch),
     )
 }
 
@@ -2721,16 +3101,26 @@ const fn share(config: Config, blocks: bool, part: Stage) -> usize {
 /// Every layer over a launch's live rows: the last layer's rows. A family without `norms` takes its
 /// query and key heads as projected.
 #[inline]
-fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: usize>(
+#[expect(
+    clippy::needless_range_loop,
+    reason = "a device loop runs over an index"
+)]
+fn forward<
+    const C: Config,
+    W: Weights<C>,
+    A: Updates<C, W>,
+    const DEPTH: usize,
+    const EPSILON: usize,
+>(
     device: &mut Device,
-    stack: &Layers<W, DEPTH>,
+    (stack, slots): (&Layers<W, DEPTH>, &[A; DEPTH]),
     norms: Option<HeadNorms<'_, DEPTH, EPSILON>>,
     input: HiddenHbm<C>,
     launch: Launch<'_, C>,
 ) -> HiddenHbm<C> {
-    if launch.rows <= Rows8::SIZE {
+    if const { !A::ADDS } && launch.rows <= Rows8::SIZE {
         straight::<C, W, W::Eight, Rows8, DEPTH, EPSILON>(device, stack, norms, input, launch)
-    } else if launch.rows <= Rows16::SIZE {
+    } else if const { !A::ADDS } && launch.rows <= Rows16::SIZE {
         straight::<C, W, W::More, Rows16, DEPTH, EPSILON>(device, stack, norms, input, launch)
     } else {
         let layer = |index: usize| Depth::<DEPTH>::tree::<W>(stack, index);
@@ -2759,17 +3149,19 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
             let x = rms_norm(device, (&x, &gain, F32::<EPSILON>));
             spread = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (spread, t, &x));
         }
-        let mut ahead = first.heads(device);
+        let mut ahead = const { !A::ADDS }.then(|| first.heads(device));
         for l in 0..DEPTH {
             let this = layer(l);
+            let updates = &slots[l];
             let next = layer((l + 1) % DEPTH);
             // Where the launch holds the tensor scale of this layer's weight of a kind.
             let scale = |kind: Kind| (&scales, kind as usize * DEPTH + l);
 
             // # Query, key and value heads
-            let weights = ahead;
+            let weights = ahead.unwrap_or_else(|| this.heads(device));
+            let u_heads = updates.heads(device);
             let gains = head_gains(device, norms, l);
-            let early = const { lands_early::<C, W>() }.then(|| landed(device, &*this));
+            let early = const { !A::ADDS && lands_early::<C, W>() }.then(|| landed(device, &*this));
             let weights: HeadWeights<'_, C, W, W::More> = (
                 W::More::take(device, scale(Kind::Query), weights.0),
                 W::More::take(device, scale(Kind::Key), weights.1),
@@ -2796,9 +3188,10 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                     (&spread, t + 1),
                 );
                 keys = W::keys::<W::Tile>(device, &spread, t + 1);
-                let (q, k, v) = turned::<C, W, W::More, W::Tile, EPSILON>(
+                let (q, k, v) = turned::<C, W, W::More, A, W::Tile, EPSILON>(
                     device,
                     ((&register, &key_register), &weights),
+                    (updates, &u_heads),
                     &gains,
                     (queries, rotation, t),
                 );
@@ -2812,9 +3205,10 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                     device, &query,
                 );
             let key_register = W::fill_keys::<W::Tile>(device, &keys);
-            let (q, k, v) = turned::<C, W, W::More, W::Tile, EPSILON>(
+            let (q, k, v) = turned::<C, W, W::More, A, W::Tile, EPSILON>(
                 device,
                 ((&register, &key_register), &weights),
+                (updates, &u_heads),
                 &gains,
                 (queries, rotation, last_rows),
             );
@@ -2832,6 +3226,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
             let attended = PagedAttn::<C>::default()
                 .forward(device, (&cache, (&q_hbm, &k_hbm, &v_hbm), work, l));
             let w_o = early.unwrap_or_else(|| landed(device, &*this));
+            let u_o = updates.output(device);
             let attended =
                 attended.relabel::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>();
 
@@ -2849,8 +3244,10 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
             );
             let attend = |device: &mut Device,
                           register: &OutputTrf<C, W, W::Tile>,
-                          residual: &Residual<C, W, W::Tile>| {
+                          residual: &Residual<C, W, W::Tile>,
+                          t: usize| {
                 let o: Projected<C, W, W::Tile> = W::More::multiply(device, register, &w_o);
+                let o = updates.add(device, o, (register, t), &u_o);
                 let o = contramap::<Act<C, W, W::Tile>, { Transport::Tdma }, (), _>(device, &o);
                 accumulate(device, residual, &o)
             };
@@ -2867,7 +3264,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                     device,
                     (&attended, t + 1),
                 );
-                let m = attend(device, &register, &residual);
+                let m = attend(device, &register, &residual, t);
                 middle = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(
                     device,
                     (middle, t, &m),
@@ -2884,7 +3281,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                 device,
                 (&x_hbm, last_rows),
             );
-            let m = attend(device, &register, &residual);
+            let m = attend(device, &register, &residual, last_rows);
             middle = contramap::<ResidualHbm<C>, { Transport::Tdma }, (), _>(
                 device,
                 (middle, last_rows, &m),
@@ -2900,20 +3297,34 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
             #[unroll]
             for tile in 0..const { InterPart::<C, W>::SIZE / InterTile::<C, W>::SIZE - 1 } {
                 let following = this.gate_up(device, tile + 1);
+                let u_gate_up = updates.gate_up(device, tile);
                 let weights = (
                     W::More::take(device, scale(Kind::Gate), pending.0),
                     W::More::take(device, scale(Kind::Up), pending.1),
                 );
-                gate_tiles::<C, W>(device, (&spread, last_rows), &weights, (&mut inter, tile));
+                gate_tiles::<C, W, A>(
+                    device,
+                    (&spread, last_rows),
+                    &weights,
+                    (updates, &u_gate_up),
+                    (&mut inter, tile),
+                );
                 pending = following;
             }
             let mut lowering = this.down(device, 0);
             let last = const { InterPart::<C, W>::SIZE / InterTile::<C, W>::SIZE - 1 };
+            let u_gate_up = updates.gate_up(device, last);
             let weights = (
                 W::More::take(device, scale(Kind::Gate), pending.0),
                 W::More::take(device, scale(Kind::Up), pending.1),
             );
-            gate_tiles::<C, W>(device, (&spread, last_rows), &weights, (&mut inter, last));
+            gate_tiles::<C, W, A>(
+                device,
+                (&spread, last_rows),
+                &weights,
+                (updates, &u_gate_up),
+                (&mut inter, last),
+            );
 
             // # Down projection
             let mut down = alloc::<DownOut<C, W, W::Tile, WideTiles<W::Tile>>>();
@@ -2927,6 +3338,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
             for tile in 0..const { DownPart::<C, W>::SIZE / DownTile::<C, W>::SIZE - 1 } {
                 let following = this.down(device, tile + 1);
                 let weight = W::More::take(device, scale(Kind::Down), lowering);
+                let u_down = updates.down(device, tile);
                 let mut rows = gated(device, 0);
                 for t in 0..last_rows {
                     let register =
@@ -2936,6 +3348,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                     rows = gated(device, t + 1);
                     let lowered: Lowered<C, W, W::Tile> =
                         W::More::multiply(device, &register, &weight);
+                    let lowered = updates.add(device, lowered, (&register, t), &u_down);
                     store_lowered(device, &lowered, &mut down, (t, tile));
                 }
                 let register =
@@ -2943,16 +3356,18 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                         device, &rows,
                     );
                 let lowered: Lowered<C, W, W::Tile> = W::More::multiply(device, &register, &weight);
+                let lowered = updates.add(device, lowered, (&register, last_rows), &u_down);
                 store_lowered(device, &lowered, &mut down, (last_rows, tile));
                 lowering = following;
             }
-            ahead = next.heads(device);
+            ahead = const { !A::ADDS }.then(|| next.heads(device));
             let gain = contramap::<NormGain<C, W, W::Tile>, { Transport::Tdma }, (), _>(
                 device,
                 next.norms()[0],
             );
             let last = const { DownPart::<C, W>::SIZE / DownTile::<C, W>::SIZE - 1 };
             let weight = W::More::take(device, scale(Kind::Down), lowering);
+            let u_down = updates.down(device, last);
             let mut rows = gated(device, 0);
             let mut register =
                 contramap::<DownTrf<C, W, W::Tile>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -2960,6 +3375,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
                 );
             rows = gated(device, 1);
             let lowered: Lowered<C, W, W::Tile> = W::More::multiply(device, &register, &weight);
+            let lowered = updates.add(device, lowered, (&register, 0), &u_down);
             store_lowered(device, &lowered, &mut down, (0, last));
             register = contramap::<DownTrf<C, W, W::Tile>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device, &rows,
@@ -2986,6 +3402,7 @@ fn forward<const C: Config, W: Weights<C>, const DEPTH: usize, const EPSILON: us
             for t in 0..last_rows {
                 rows = gated(device, t + 2);
                 let lowered: Lowered<C, W, W::Tile> = W::More::multiply(device, &register, &weight);
+                let lowered = updates.add(device, lowered, (&register, t + 1), &u_down);
                 let sum = fed(device, &down, t);
                 register = contramap::<DownTrf<C, W, W::Tile>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, &rows,
@@ -3083,9 +3500,10 @@ fn straight<
         let query =
             contramap::<QueryTrf<C, W, R>, { Transport::Direct(Tu::Sub) }, (), _>(device, &query);
         let keys = W::fill_keys::<R>(device, &keys);
-        let (q, k, v) = turned::<C, W, F, R, EPSILON>(
+        let (q, k, v) = turned::<C, W, F, (), R, EPSILON>(
             device,
             ((&query, &keys), &weights),
+            (&(), &((), (), ())),
             &gains,
             (queries, rotation, t),
         );
@@ -3157,7 +3575,13 @@ fn straight<
                 F::take(device, scale(Kind::Gate), pending.0),
                 F::take(device, scale(Kind::Up), pending.1),
             );
-            gate::<C, W, F, R, m![1]>(device, &rows, &weights, (&mut inter, t, tile));
+            gate::<C, W, F, (), R, m![1]>(
+                device,
+                &rows,
+                &weights,
+                (&(), &((), ())),
+                (&mut inter, t, tile),
+            );
             pending = following;
         }
         let mut lowering = this.down(device, 0);
@@ -3165,7 +3589,13 @@ fn straight<
             F::take(device, scale(Kind::Gate), pending.0),
             F::take(device, scale(Kind::Up), pending.1),
         );
-        gate::<C, W, F, R, m![1]>(device, &rows, &weights, (&mut inter, t, last));
+        gate::<C, W, F, (), R, m![1]>(
+            device,
+            &rows,
+            &weights,
+            (&(), &((), ())),
+            (&mut inter, t, last),
+        );
 
         // # Down projection, an output tile at a time
         let rows = contramap::<DownRows<C, W, R>, { Transport::Tdma }, (), _>(
@@ -3197,16 +3627,24 @@ fn straight<
 
 /// The heads of a tile's rows, the queries and keys normed where the family norms them and turned.
 #[inline]
-fn turned<const C: Config, W: Weights<C>, F: Form<C, W>, R: AxisName, const EPSILON: usize>(
+fn turned<
+    const C: Config,
+    W: Weights<C>,
+    F: Form<C, W>,
+    A: Updates<C, W>,
+    R: AxisName,
+    const EPSILON: usize,
+>(
     device: &mut Device,
     (rows, weights): (
         (&QueryTrf<C, W, R>, &W::KeyRegister<R>),
         &HeadWeights<'_, C, W, F>,
     ),
+    updates: (&A, &HeadUpdates<C, W, A>),
     (gain_q, gain_k): &HeadGains<C, W, R>,
     ((query_low, query_high), (low, high), tile): ((&RotHbm, &RotHbm), (&RotHbm, &RotHbm), usize),
 ) -> (QStore<C, W, R>, KvStore<C, W, R>, KvStore<C, W, R>) {
-    let (q, k, v) = W::project::<F, R>(device, rows, weights);
+    let (q, k, v) = W::project::<F, A, R>(device, (rows, tile), weights, updates);
     let q = normalize::<_, _, EPSILON>(device, q, gain_q);
     let q = Rotary::<Head, Head>::new().forward(device, (&q, query_low, query_high, tile));
     let k = normalize::<_, _, EPSILON>(device, k, gain_k);
@@ -3216,10 +3654,11 @@ fn turned<const C: Config, W: Weights<C>, F: Form<C, W>, R: AxisName, const EPSI
 
 /// The gated product of every live tile of the normed rows `spread`, of one output tile.
 #[inline]
-fn gate_tiles<const C: Config, W: Weights<C>>(
+fn gate_tiles<const C: Config, W: Weights<C>, A: Updates<C, W>>(
     device: &mut Device,
     (spread, last_rows): (&HiddenHbm<C>, usize),
     weights: &GateWeights<'_, C, W, W::More>,
+    updates: (&A, &GateUpdates<C, W, A>),
     (inter, tile): (&mut InterHbm<C, W::Tile, PaddedTiles<W::Tile>>, usize),
 ) {
     let mut rows =
@@ -3232,23 +3671,39 @@ fn gate_tiles<const C: Config, W: Weights<C>>(
             device,
             (spread, t + 1),
         );
-        gate::<C, W, W::More, _, _>(device, &register, weights, (&mut *inter, t, tile));
+        gate::<C, W, W::More, A, _, _>(device, &register, weights, updates, (&mut *inter, t, tile));
     }
     let register =
         contramap::<GateTrf<C, W, W::Tile>, { Transport::Direct(Tu::Sub) }, (), _>(device, &rows);
-    gate::<C, W, W::More, _, _>(device, &register, weights, (inter, last_rows, tile));
+    gate::<C, W, W::More, A, _, _>(
+        device,
+        &register,
+        weights,
+        updates,
+        (inter, last_rows, tile),
+    );
 }
 
 /// The gated product of a tile's rows into row tile `row` and output tile `tile` of `inter`.
 #[inline]
-fn gate<const C: Config, W: Weights<C>, F: Form<C, W>, R: AxisName, Tiles: M + Count + 'static>(
+fn gate<
+    const C: Config,
+    W: Weights<C>,
+    F: Form<C, W>,
+    A: Updates<C, W>,
+    R: AxisName,
+    Tiles: M + Count + 'static,
+>(
     device: &mut Device,
     rows: &GateTrf<C, W, R>,
     (w_gate, w_up): &GateWeights<'_, C, W, F>,
+    (updates, (u_gate, u_up)): (&A, &GateUpdates<C, W, A>),
     (inter, row, tile): (&mut InterHbm<C, R, Tiles>, usize, usize),
 ) {
     let gate: MlpOut<C, W, R> = F::multiply(device, rows, w_gate);
+    let gate = updates.add(device, gate, (rows, row), u_gate);
     let up: MlpOut<C, W, R> = F::multiply(device, rows, w_up);
+    let up = updates.add(device, up, (rows, row), u_up);
     let product = swiglu(device, (&gate, &up));
     let place = (inter.view_mut())
         .tile::<Tiles, 1, InterRow<C, R, Tiles>>(row)

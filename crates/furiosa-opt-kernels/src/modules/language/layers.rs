@@ -2,13 +2,9 @@
 //!
 //! - Stateful layers receive one state slot each (`&mut [S; N]`); stateless layers take the hidden
 //!   value and context alone.
-//! - [`Stacked`] layers are held leaf by leaf, each leaf one tensor of every layer, and run in the
-//!   same order.
 
 use crate::Module;
-use crate::tensor::memory::{Depth, Dram, Transfer};
 use crate::tensor::prelude::Device;
-use crate::tensor::view::Alias;
 
 impl<X, L, const N: usize, Ctx: Copy> Module<(X, Ctx)> for [L; N]
 where
@@ -46,49 +42,6 @@ where
             for (index, slot) in state.iter_mut().enumerate() {
                 hidden = self[index].forward(&mut *device, (hidden, env, slot));
             }
-        }
-        hidden
-    }
-}
-
-/// `N` layers `L` held as one tree whose every leaf stacks the layers' own; a layer runs as the view
-/// of its slice of each.
-pub struct Stacked<'m, L: Transfer, const N: usize>(pub &'m L::In<(Depth<N>, Dram)>);
-
-impl<L: Transfer<In<Dram> = L>, const N: usize> Stacked<'_, L, N> {
-    fn layer(&self, index: usize) -> Alias<'_, L> {
-        Depth::<N>::tree::<L>(self.0, index)
-    }
-}
-
-impl<X, L, const N: usize, Ctx: Copy> Module<(X, Ctx)> for Stacked<'_, L, N>
-where
-    L: Transfer<In<Dram> = L> + Module<(X, Ctx), Output = X>,
-{
-    type Output = X;
-
-    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
-        for index in 0..N {
-            hidden = self.layer(index).forward(&mut *device, (hidden, ctx));
-        }
-        hidden
-    }
-}
-
-impl<'s, X, LayerState, L, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
-    for Stacked<'_, L, N>
-where
-    L: Transfer<In<Dram> = L> + for<'l> Module<(X, Env, &'l mut LayerState), Output = X>,
-{
-    type Output = X;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
-    ) -> X {
-        for (index, slot) in state.iter_mut().enumerate() {
-            hidden = (self.layer(index)).forward(&mut *device, (hidden, env, slot));
         }
         hidden
     }

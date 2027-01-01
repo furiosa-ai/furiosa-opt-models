@@ -25,7 +25,7 @@ use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::paged::slots::{Run, Slot};
 use furiosa_opt_kernels::models::decoder::paged::wide::Decodes;
 use furiosa_opt_kernels::models::decoder::paged::{GroupTile, Items, Records, Tiled, WideTime64};
-use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, RANK, Rank};
+use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, RANK};
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::Selected;
 use furiosa_opt_kernels::tensor::Chip;
@@ -143,12 +143,7 @@ pub(crate) fn pack<const C: Config>(
         (part, &order, &batch_start), selected, batch_invariant
     )?);
     if !adapters.is_empty() {
-        arrays.extend(Adapter::selections::<decoder::Capacity, Rank<1>>(
-            &row_slots,
-        ));
-        arrays.extend(Adapter::selections::<decoder::Capacity, Rank<2>>(
-            &row_slots,
-        ));
+        arrays.push(Adapter::selection::<decoder::Capacity>(&row_slots));
     }
 
     let kept = (0..kept_count).map(|at| (at, returned + at)).collect();
@@ -176,11 +171,9 @@ where
     Row: M,
     Out: M,
     HbmTensor<T, Chip, Out>: DeviceOutput,
-    [decoder::Layer<()>; N]: DeviceSend,
-    for<'i, 'a, 's, 'b> D: Module<
-            Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
-            Output = (),
-        >,
+    [(); N]: DeviceSend,
+    for<'i, 'a, 's, 'b> D:
+        Module<Args<'i, 'a, 's, 'b, C, [(); N], HbmTensor<T, Chip, Out>>, Output = ()>,
 {
     run::<T, Row, Out, C>(
         masks,
@@ -189,14 +182,15 @@ where
         metadata,
         caches,
         |device, input, blocks, _, _| {
-            start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |_| Default::default())
+            start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |_| ())
         },
     )
 }
 
-/// Runs a 1-chip paged decoder that switches to `adapted` on batches carrying LoRA adapters.
-pub(crate) fn forward_adapted<D, A, T, Row, Out, const C: Config, const N: usize>(
-    (decoder, adapted): (&D, &A),
+/// Runs a 1-chip paged decoder over every batch of `metadata`, adding LoRA updates on batches with
+/// adapters.
+pub(crate) fn forward_adapted<D, T, Row, Out, const C: Config, const N: usize>(
+    decoder: &D,
     masks: &Masks<decoder::Windows<C>>,
     device: &mut Device,
     ids: &HbmBuffer,
@@ -205,21 +199,16 @@ pub(crate) fn forward_adapted<D, A, T, Row, Out, const C: Config, const N: usize
 ) -> Result<Tensor, Error>
 where
     D: DeviceSend,
-    A: DeviceSend,
     T: Scalar,
     Row: M,
     Out: M,
     HbmTensor<T, Chip, Out>: DeviceOutput,
-    [decoder::Layer<()>; N]: DeviceSend,
-    for<'i, 'a, 's, 'b> D: Module<
-            Args<'i, 'a, 's, 'b, C, [decoder::Layer<()>; N], HbmTensor<T, Chip, Out>>,
-            Output = (),
-        >,
-    for<'t> [decoder::Layer<Held<'t, C>>; N]: DeviceSend,
-    for<'i, 'a, 's, 'b, 't> A: Module<
-            Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], HbmTensor<T, Chip, Out>>,
-            Output = (),
-        >,
+    [(); N]: DeviceSend,
+    for<'i, 'a, 's, 'b> D:
+        Module<Args<'i, 'a, 's, 'b, C, [(); N], HbmTensor<T, Chip, Out>>, Output = ()>,
+    for<'t> [Held<'t, C>; N]: DeviceSend,
+    for<'i, 'a, 's, 'b, 't> D:
+        Module<Args<'i, 'a, 's, 'b, C, [Held<'t, C>; N], HbmTensor<T, Chip, Out>>, Output = ()>,
 {
     run::<T, Row, Out, C>(
         masks,
@@ -229,19 +218,14 @@ where
         caches,
         |device, input, blocks, adapters, mut views| {
             let Some(held) = Adapter::held::<decoder::Adapter<C, N, Dram>>(adapters)? else {
-                return start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |_| {
-                    Default::default()
-                });
+                return start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |_| ());
             };
-            let selections = (
-                Adapter::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
-                Adapter::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
-            );
-            let slot = |at| -> decoder::Layer<Held<'_, C>> {
-                let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
-                (Default::default(), states)
-            };
-            start::<A, T, Out, _, C, N>(adapted, device, input, blocks, slot)
+            // The selection follows every other array.
+            let selection = Bind::bind(&mut views)?;
+            start::<D, T, Out, _, C, N>(decoder, device, input, blocks, |layer| decoder::Adapted {
+                terms: held.map(|adapter| &adapter[layer]),
+                selection: &selection,
+            })
         },
     )
 }
