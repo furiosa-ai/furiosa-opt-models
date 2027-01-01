@@ -39,6 +39,8 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>
         device: &mut Device,
         logits: &HbmTensor<bf16, P, m![R, Experts]>,
     ) -> Self::Output {
-        routing::topk::<Experts, Selected, R, P>(device, logits, &self.ranks)
+        let (values, indices) = routing::topk(&mut *device, logits, &self.ranks);
+        let weights = routing::normalize(device, (&values, logits));
+        (indices, weights)
     }
 }

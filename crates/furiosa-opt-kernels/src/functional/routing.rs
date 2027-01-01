@@ -1,6 +1,6 @@
 //! The routing of a mixture of experts: the experts selected for each row and their probabilities.
 //!
-//! - A row selects its `K` most probable of `E` experts, best first; experts of an equal logit
+//! - A row selects its `K` largest of `E` logits, best first; experts of an equal logit
 //!   (`-0` and `+0` alike) go in ascending order.
 //! - Probabilities are FP32.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
@@ -12,6 +12,9 @@ use crate::primitives::reduce::Along;
 use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::{Chip, dm, layout::BroadcastClusters as Cluster, prelude::*, view};
+
+/// Each row's selected logits in FP32, best first, each in the first word of an eight-byte pair.
+pub type Logits<R, K, P = Chip> = HbmTensor<f32, P, m![R, K, 1 # 2]>;
 
 /// Each row's FP32 probabilities, paired with its selected experts, each in the first word of an
 /// eight-byte pair.
@@ -28,6 +31,8 @@ type PerSelection<D, R, K, P> = DmTensor<D, P, Cluster, m![R # 256], m![K, 1 # 2
 
 /// A row's experts, eight at a time.
 type OfExperts<E> = Packets<m![E / 8], m![E % 8]>;
+/// The reduction of a row's experts to one value.
+type OverExperts<E, Kept = m![1 # 8]> = Along<E, OfExperts<E>, m![1], Kept>;
 /// A row's selections, one a packet, stored as `Kept`.
 pub(crate) type OfSelection<K, Kept = m![1 # 2]> =
     Packets<m![{ K }], m![1 # 8], Kept, m![{ K }], m![1 # 2]>;
@@ -38,13 +43,107 @@ const MASKED: i32 = -(1 << 30);
 /// The logit's tag of a negative value.
 const NEGATIVE: Guard = Guard::set(0);
 
-/// Each row's `Selected` most likely experts and their probabilities.
+/// What each row's probabilities come from: [`normalize`].
+pub trait Normalize {
+    type Output;
+
+    fn forward(self, device: &mut Device) -> Self::Output;
+}
+
+/// The values, each divided by the sum of its row.
+impl<R: AxisName, K: AxisName, P: M> Normalize for Probabilities<R, K, P> {
+    type Output = Self;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        const { assert!(R::SIZE <= 256) };
+        let probabilities =
+            contramap::<PerSelection<f32, R, K, P>, { Transport::Tdma }, (), _>(device, &self);
+        let sum = primitives::reduce(
+            &mut *device,
+            primitives::Reduce::<
+                { ReduceOp::Sum },
+                PerRow<f32, R, P>,
+                Along<K, OfSelection<m![K]>, m![1]>,
+            >::on(|p| p.first(), |sum| sum.pad()),
+            probabilities.view(),
+        );
+        let sum =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                sum.view(),
+            );
+        let normalized = map(
+            &mut *device,
+            Map::<PerSelection<f32, R, K, P>, OfSelection<m![K]>>::on(|p| {
+                p.first().div(&sum).pad()
+            }),
+            probabilities.view(),
+        );
+        contramap::<Probabilities<R, K, P>, { Transport::Tdma }, (), _>(device, &normalized)
+    }
+}
+
+/// The chosen logits of each row as their softmax over all its logits.
+impl<Experts: AxisName, R: AxisName, K: AxisName, P: M> Normalize
+    for (&Logits<R, K, P>, &HbmTensor<bf16, P, m![R, Experts]>)
+{
+    type Output = Probabilities<R, K, P>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        const {
+            assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
+        };
+        let (values, logits) = self;
+        let values =
+            contramap::<PerSelection<f32, R, K, P>, { Transport::Tdma }, (), _>(device, values);
+        let logits =
+            contramap::<PerExpert<bf16, R, Experts, P>, { Transport::Tdma }, (), _>(device, logits);
+        let maximum = primitives::reduce(
+            &mut *device,
+            primitives::Reduce::<{ ReduceOp::Max }, PerRow<f32, R, P>, OverExperts<Experts>>::on(
+                |logit| logit.fours(),
+                |maximum| maximum.pad(),
+            ),
+            logits.view(),
+        );
+        let maximum =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                maximum.view(),
+            );
+        let total = primitives::reduce(
+            &mut *device,
+            primitives::Reduce::<{ ReduceOp::Sum }, PerRow<f32, R, P>, OverExperts<Experts>>::on(
+                |logit| logit.fours().sub(&maximum).exp(),
+                |total| total.pad(),
+            ),
+            logits.view(),
+        );
+        let total =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                total.view(),
+            );
+        let probabilities = map(
+            &mut *device,
+            Map::<PerSelection<f32, R, K, P>, OfSelection<m![K]>>::on(|value| {
+                value.first().sub(&maximum).exp().div(&total).pad()
+            }),
+            values.view(),
+        );
+        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &probabilities)
+    }
+}
+
+/// Each row's `Selected` largest logits, best first and `-0` as `+0`, and their indices.
 #[inline(always)]
 pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
     device: &mut Device,
     logits: &HbmTensor<bf16, P, m![R, Experts]>,
     ranks: &HbmTensor<i32, P, m![Experts]>,
-) -> (Indices<R, Selected, P>, Probabilities<R, Selected, P>) {
+) -> (Logits<R, Selected, P>, Indices<R, Selected, P>) {
     const {
         assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
         assert!(0 < Selected::SIZE && Selected::SIZE <= Experts::SIZE);
@@ -81,7 +180,6 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
     );
     type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
     type Largest<R, Selected, P> = DmTensor<i32, P, Cluster, m![R # 256], Choice<Selected>>;
-    type OverExperts<E, Kept = m![1 # 8]> = Along<E, OfExperts<E>, m![1], Kept>;
     let mut chosen: PerSelection<i32, R, Selected, P> = dm();
     primitives::reduce(
         &mut *device,
@@ -140,32 +238,6 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
             ),
         );
     }
-    let maximum = primitives::reduce(
-        &mut *device,
-        primitives::Reduce::<{ ReduceOp::Max }, PerRow<f32, R, P>, OverExperts<Experts>>::on(
-            |logit| logit.fours(),
-            |maximum| maximum.pad(),
-        ),
-        logits.view(),
-    );
-    let maximum =
-        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            maximum.view(),
-        );
-    let total = primitives::reduce(
-        &mut *device,
-        primitives::Reduce::<{ ReduceOp::Sum }, PerRow<f32, R, P>, OverExperts<Experts>>::on(
-            |logit| logit.fours().sub(&maximum).exp(),
-            |total| total.pad(),
-        ),
-        logits.view(),
-    );
-    let total =
-        contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-            device,
-            total.view(),
-        );
     let indices = map(
         &mut *device,
         Map::<PerSelection<i32, R, Selected, P>, OfSelection<m![Selected]>>::words(|key| {
@@ -174,7 +246,7 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
         chosen.view(),
     );
     // A key without its rank, shifted back and unflipped, is the logit's FP32 bits.
-    let probabilities = map(
+    let values = map(
         &mut *device,
         Map::<PerSelection<f32, R, Selected, P>, OfSelection<m![Selected]>>::tagged(
             [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
@@ -183,49 +255,20 @@ pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
                     .xor(tag::imm(NEGATIVE, 0x00ff_fe00))
                     .shl1(7)
                     .floats()
-                    .first()
-                    .sub(&maximum)
-                    .exp()
-                    .div(&total)
-                    .pad()
             },
         ),
         chosen.view(),
     );
     (
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &values),
         contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &indices),
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &probabilities),
     )
 }
 
-/// Each row's probabilities divided by their sum.
+/// Each row's values as probabilities.
 #[inline(always)]
-pub fn normalize<R: AxisName, K: AxisName, P: M>(
-    device: &mut Device,
-    probabilities: Probabilities<R, K, P>,
-) -> Probabilities<R, K, P> {
-    const { assert!(R::SIZE <= 256) };
-    let probabilities =
-        contramap::<PerSelection<f32, R, K, P>, { Transport::Tdma }, (), _>(device, &probabilities);
-    let sum = primitives::reduce(
-        &mut *device,
-        primitives::Reduce::<
-            { ReduceOp::Sum },
-            PerRow<f32, R, P>,
-            Along<K, OfSelection<m![K]>, m![1]>,
-        >::on(|p| p.first(), |sum| sum.pad()),
-        probabilities.view(),
-    );
-    let sum = contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
-        device,
-        sum.view(),
-    );
-    let normalized = map(
-        &mut *device,
-        Map::<PerSelection<f32, R, K, P>, OfSelection<m![K]>>::on(|p| p.first().div(&sum).pad()),
-        probabilities.view(),
-    );
-    contramap::<Probabilities<R, K, P>, { Transport::Tdma }, (), _>(device, &normalized)
+pub fn normalize<A: Normalize>(device: &mut Device, args: A) -> A::Output {
+    args.forward(device)
 }
 
 #[cfg(test)]
@@ -320,6 +363,15 @@ mod tests {
     }
 
     #[device(chip = 1)]
+    fn choose(
+        device: &mut Device,
+        logits: &HbmTensor<bf16, Chip, m![Rows, Experts]>,
+        ranks: &HbmTensor<i32, Chip, m![Experts]>,
+    ) -> (Logits<Rows, Selected>, Indices<Rows, Selected>) {
+        topk(device, logits, ranks)
+    }
+
+    #[device(chip = 1)]
     fn normalize(
         device: &mut Device,
         probabilities: Probabilities<Rows, Selected>,
@@ -377,7 +429,7 @@ mod tests {
     }
 
     /// Each row selects its eight most probable of 128 experts, best first and the lower of
-    /// equal logits first, with their FP32 softmax probabilities.
+    /// equal logits first: `topk` with their logits, the router with their FP32 probabilities.
     #[tokio::test(flavor = "current_thread")]
     async fn selects_the_most_probable_experts() {
         let _lease = DEVICE.lock().await;
@@ -394,6 +446,19 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
+        let (values, chosen) = launch(choose, (&mut device, &input, &router.ranks))
+            .await
+            .unwrap();
+        let values = values
+            .to_host::<m![Rows, Selected]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let chosen = chosen
+            .to_host::<m![Rows, Selected]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
         let (indices, probabilities) = launch(select, (&mut device, &router, &input))
             .await
             .unwrap();
@@ -411,6 +476,9 @@ mod tests {
             for (at, (expert, probability)) in reference(logits).into_iter().enumerate() {
                 let got = row * Selected::SIZE + at;
                 assert_eq!(indices[got], expert, "row {row} selection {at}");
+                assert_eq!(chosen[got], expert, "row {row} selection {at}");
+                let logit = logits[expert as usize].to_f32();
+                assert_eq!(values[got], logit, "row {row} selection {at}");
                 let error = (f64::from(probabilities[got]) - probability).abs();
                 assert!(
                     error <= 4e-7 * probability.max(1e-30),
