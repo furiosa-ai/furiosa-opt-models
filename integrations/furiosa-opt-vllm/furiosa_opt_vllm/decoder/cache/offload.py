@@ -176,7 +176,7 @@ class Jobs:
         try:
             for transfer in transfers:
                 submitted.append(transfer)
-        except RuntimeError:
+        except Exception:
             _ = Job(tuple(submitted), size, started).settle()
             raise
         self.running[job_id] = Job(tuple(submitted), size, started)
