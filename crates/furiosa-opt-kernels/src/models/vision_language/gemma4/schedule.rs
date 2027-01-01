@@ -8,13 +8,12 @@
 //!   crosses clusters once, on its way from the patch projection to the norms.
 
 use super::{
-    Coordinates, EPSILON, Embed, Embedders, Encoder, LargeRows, Offsets, Patch, Patches, Positions,
-    SmallRows, Table, Text,
+    Coordinates, EPSILON, Embed, Embedders, Encoder, Offsets, Patch, Patches, Positions, Table,
+    Text,
 };
 use crate::functional::On;
 use crate::functional::elementwise::add;
 use crate::functional::normalization::{layer_norm, rms_norm};
-use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::LayerNorm;
 use crate::primitives::contract::{LaneMode, Nest};
 use crate::primitives::contramap::SwitchConfig;
@@ -129,22 +128,6 @@ impl<S: SliceReduce<W, Part> + 'static, W: AxisName, Part: Count + 'static> Stan
             On::<{ Tu::Sub }, _>((rows.view(), (&weight, &bias, &epsilon), normed.view_mut())),
         );
         normed
-    }
-}
-
-impl multimodal::RowEncoder for Scheduled<Encoder<Dram>> {
-    type Text = Text;
-}
-
-impl multimodal::Vision for Scheduled<Encoder<Dram>> {
-    type SmallRows = SmallRows;
-    type LargeRows = LargeRows;
-    type Patch = Patch;
-    type Positions = Positions;
-    type VisionState = ((), ());
-
-    fn offset(position: usize, coordinate: Coordinate) -> i32 {
-        <Encoder<Dram> as multimodal::Vision>::offset(position, coordinate)
     }
 }
 

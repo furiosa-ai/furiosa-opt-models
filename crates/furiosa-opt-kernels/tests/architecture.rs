@@ -326,16 +326,7 @@ const BANNED_SUFFIXES: &[&str] = &[
 
 /// The traits that another crate implements.
 const BOUNDARIES: &[&str] = &[
-    "Audio",
-    "Build",
-    "Child",
-    "Memory",
-    "Module",
-    "Patch",
-    "RowEncoder",
-    "Transfer",
-    "Vision",
-    "Visit",
+    "Build", "Child", "Memory", "Module", "Patch", "Transfer", "Visit",
 ];
 
 /// Makes the sizes a span names the constant arguments of its views, which only the span's own

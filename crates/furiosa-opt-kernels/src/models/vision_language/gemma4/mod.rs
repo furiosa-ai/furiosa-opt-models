@@ -16,10 +16,8 @@ use crate::Module;
 use crate::modules::elementwise::Add;
 use crate::modules::indexing::Gather;
 use crate::modules::linear::Linear;
-use crate::modules::multimodal;
-use crate::modules::multimodal::Coordinate;
 use crate::modules::normalization::{LayerNorm, RmsNorm};
-use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
+use crate::tensor::memory::{Memory, Rows, Transfer};
 use crate::tensor::prelude::*;
 use crate::tensor::scalar::{F32, Float};
 use crate::tensor::{Chip, Ones, Parameter, Weight};
@@ -43,8 +41,7 @@ pub type Patches<R> = HbmTensor<bf16, Chip, m![R, Patch]>;
 /// Audio frames of 640 samples.
 pub type Frames<R> = HbmTensor<bf16, Chip, m![R, Samples]>;
 
-/// The byte offset of each patch's row in the factorized position table for one coordinate:
-/// [`offset`](multimodal::Vision::offset) of its x, or of its y.
+/// The byte offset of the [`Table`] row that one coordinate of each patch reads: its x, or its y.
 pub type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
 
 /// The factorized position table as stored, `[positions, coordinates, features]`: a table of rows
@@ -264,32 +261,6 @@ where
     ) {
         self.forward(device, input);
     }
-}
-
-/// Launches of 512 or 2304 rows; a patch's operand is the byte offset of the [`Table`] row its
-/// coordinate reads.
-impl multimodal::RowEncoder for Encoder<Dram> {
-    type Text = Text;
-}
-
-impl multimodal::Vision for Encoder<Dram> {
-    type SmallRows = SmallRows;
-    type LargeRows = LargeRows;
-    type Patch = Patch;
-    type Positions = Positions;
-    type VisionState = ((), ());
-
-    fn offset(position: usize, coordinate: Coordinate) -> i32 {
-        ((Coordinates::SIZE * position + coordinate.index()) * Embed::SIZE * size_of::<bf16>())
-            as i32
-    }
-}
-
-impl multimodal::Audio for Encoder<Dram> {
-    type SmallRows = SmallRows;
-    type LargeRows = LargeRows;
-    type Samples = Samples;
-    type AudioState = ();
 }
 
 // # The position of a patch on a two-dimensional grid
