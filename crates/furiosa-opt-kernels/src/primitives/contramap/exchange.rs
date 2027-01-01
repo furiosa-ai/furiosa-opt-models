@@ -14,7 +14,7 @@ pub(crate) struct ClusterSwap;
 /// Every chip takes what another holds, `ORDER[to] = from`: by `Tdma` in data memory, by `Pdma` in
 /// HBM.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Permute<const ORDER: &'static [usize]>;
+pub struct Permute<const ORDER: &'static [usize]>;
 
 impl<const ORDER: &'static [usize]> Permute<ORDER> {
     /// The source of each chip, or zeros where there are not `N` of them: the branch for `N` is
@@ -28,8 +28,8 @@ impl<const ORDER: &'static [usize]> Permute<ORDER> {
 
     const fn check(chips: usize) {
         assert!(
-            ORDER.len() == chips && (chips == 2 || chips == 4),
-            "a permutation names a source for each of two or four chips"
+            ORDER.len() == chips && matches!(chips, 2 | 4 | 8),
+            "a permutation names a source for each of two, four or eight chips"
         );
         let (mut to, mut taken) = (0, 0_usize);
         while to < chips {
@@ -96,10 +96,15 @@ where
                 .view()
                 .chip_shuffle(const { Permute::<ORDER>::sources::<2>() })
                 .to_dm(&mut device.tdma)
-        } else {
+        } else if const { ORDER.len() == 4 } {
             input
                 .view()
                 .chip_shuffle(const { Permute::<ORDER>::sources::<4>() })
+                .to_dm(&mut device.tdma)
+        } else {
+            input
+                .view()
+                .chip_shuffle(const { Permute::<ORDER>::sources::<8>() })
                 .to_dm(&mut device.tdma)
         }
     }
@@ -172,10 +177,15 @@ where
                 &mut device.pdma,
                 &const { Permute::<ORDER>::sources::<2>() },
             )
-        } else {
+        } else if const { ORDER.len() == 4 } {
             input.view().hbm_chip_shuffle::<4, { Dma::Pcie }>(
                 &mut device.pdma,
                 &const { Permute::<ORDER>::sources::<4>() },
+            )
+        } else {
+            input.view().hbm_chip_shuffle::<8, { Dma::Pcie }>(
+                &mut device.pdma,
+                &const { Permute::<ORDER>::sources::<8>() },
             )
         }
     }

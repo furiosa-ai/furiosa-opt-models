@@ -27,28 +27,34 @@ impl Guard {
     }
 
     pub const fn both_set(first: usize, second: usize) -> Self {
-        Self::both(first, second, BitReq::One)
+        Self::both((first, BitReq::One), (second, BitReq::One))
     }
 
     pub const fn both_clear(first: usize, second: usize) -> Self {
-        Self::both(first, second, BitReq::Zero)
+        Self::both((first, BitReq::Zero), (second, BitReq::Zero))
+    }
+
+    /// Those that pass comparison `set` and fail comparison `clear`.
+    pub const fn set_clear(set: usize, clear: usize) -> Self {
+        Self::both((set, BitReq::One), (clear, BitReq::Zero))
     }
 
     /// Written out, as the compiler of a kernel assigns to no element of a guard's array.
-    const fn both(first: usize, second: usize, value: BitReq) -> Self {
-        const fn at(bit: usize, (first, second): (usize, usize), value: BitReq) -> BitReq {
-            if bit == first || bit == second {
-                value
+    const fn both(first: (usize, BitReq), second: (usize, BitReq)) -> Self {
+        const fn at(bit: usize, first: (usize, BitReq), second: (usize, BitReq)) -> BitReq {
+            if bit == first.0 {
+                first.1
+            } else if bit == second.0 {
+                second.1
             } else {
                 BitReq::Ignore
             }
         }
-        let bits = (first, second);
         Self(TagGuard::matches([
-            at(0, bits, value),
-            at(1, bits, value),
-            at(2, bits, value),
-            at(3, bits, value),
+            at(0, first, second),
+            at(1, first, second),
+            at(2, first, second),
+            at(3, first, second),
         ]))
     }
 }

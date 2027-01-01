@@ -248,7 +248,7 @@ fn empty_prefill_finishes_before_cached_decode() {
     let mut device = device();
     let model = causal(&checkpoint, &mut device);
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], CACHED).unwrap();
         let last = QWEN.len() - 1;
         let prefix = batch(
             &mut device,
@@ -301,7 +301,7 @@ fn multi_launch_step_assembles_kept_rows_across_cache_conflict() {
     let mut device = device();
     let model = causal(&checkpoint, &mut device);
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], CACHED).unwrap();
         let split = 16;
         let requests: [(&[u32], _, _); 2] = [
             (&[0], (0, &QWEN[..split]), Keep::Last),
@@ -321,7 +321,7 @@ fn multi_launch_step_assembles_kept_rows_across_cache_conflict() {
             .collect();
         assert_eq!(tokens[1], QWEN3_0_6B.continuation[0]);
 
-        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], CACHED).unwrap();
         let mut alone = Vec::new();
         for request in requests {
             let step = batch(&mut device, &[request]).await;
@@ -369,7 +369,7 @@ fn a_call_of_requests_returns_each_alone() {
         assert!(agrees, "cosine {cosine}, relative L2 {relative}");
     };
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &body.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &body.spec().cache[0], CACHED).unwrap();
         let mut alone = Vec::new();
         for (tokens, .., blocks) in &requests {
             let mut rows = Vec::new();
@@ -385,7 +385,7 @@ fn a_call_of_requests_returns_each_alone() {
         let row = &alone[0][0];
         let doubled: Vec<f32> = row.iter().map(|value| 2.0 * value).collect();
         assert!(agreement(row, row).0 && !agreement(&doubled, row).0);
-        let mut cache = Cache::new(&device, &body.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &body.spec().cache[0], CACHED).unwrap();
         let mut entries = Vec::new();
         for (tokens, cached, appended, kept, blocks) in &requests {
             for position in 0..*cached {
@@ -433,7 +433,7 @@ fn dropping_a_model_frees_its_load() {
     let loaded = free - device.memory().usage().available;
     assert!(loaded > 0, "the weights take device memory");
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], CACHED).unwrap();
         greedy(&mut device, &model, &mut cache, 0..1).await;
         device.synchronize().await.unwrap();
         let serving = device.memory().usage().available;
@@ -451,7 +451,7 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let stored = CausalLM::<host::Storage>::new(&checkpoint, decoder::Options::new()).unwrap();
     runtime().block_on(async {
         let model = stored.to_device(&mut device).unwrap();
-        let mut cache = Cache::new(&device, &model.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], CACHED).unwrap();
         let prompt = QWEN.len() - 1;
         greedy(&mut device, &model, &mut cache, 0..prompt).await;
         drop(model);
@@ -483,12 +483,12 @@ fn qwen3_model_returns_the_body_rows() {
                 .unwrap()
                 .to_vec()
         };
-        let mut cache = Cache::new(&device, &base.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &base.spec().cache[0], CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
         let rows = run!(&base, &mut device, &mut cache, &call);
         let selected = read(&mut device, rows).await;
 
-        let mut cache = Cache::new(&device, &staged.spec().cache[0], CACHED).unwrap();
+        let mut cache = Cache::new(&mut device, &staged.spec().cache[0], CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
         let rows = run!(&staged, &mut device, &mut cache, &call);
         let direct = read(&mut device, rows).await;
@@ -606,7 +606,7 @@ fn batch_invariant_rows_keep_their_bits() {
     let tokens: Vec<i32> = (0..40).map(|at| 1000 + 37 * at).collect();
     let prompt: Vec<i32> = (0..20).map(|at| 5000 + 11 * at).collect();
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &model.spec().cache[0], 80).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], 80).unwrap();
         let mut call = async |device: &mut Device, batch: (Input, Vec<Sequence>)| {
             let rows = run!(&model, device, &mut cache, &batch);
             rows.to_host(device)
@@ -742,7 +742,7 @@ fn adapted_rows_match_merged_weights() {
         .map(|peft| lora_base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let mut cache = Cache::new(&device, &model.spec().cache[0], 4).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
         let rows = lora_run(
             &model,
             &mut device,
@@ -814,7 +814,7 @@ fn continues_the_prompt_quantized_at_load() {
         .to_device(&mut device)
         .unwrap();
         runtime().block_on(async {
-            let mut cache = Cache::new(&device, &model.spec().cache[0], 4).unwrap();
+            let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + QWEN3_0_6B.continuation.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
@@ -1056,7 +1056,7 @@ impl Peft {
         });
         let views: Vec<_> = views.map(|(name, view)| (name, view.unwrap())).collect();
         let file = directory.join("adapter_model.safetensors");
-        std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
+        std::fs::write(file, safetensors::serialize(views, None).unwrap()).unwrap();
         let config = directory.join("adapter_config.json");
         std::fs::write(config, self.config.to_string()).unwrap();
         Checkpoint::open(directory).unwrap()

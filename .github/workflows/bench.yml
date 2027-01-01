@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       served: ${{ steps.plan.outputs.served }}
-      forward-filter: ${{ steps.plan.outputs.forward-filter }}
+      forward: ${{ steps.plan.outputs.forward }}
     steps:
       - name: Check out inventory
         uses: actions/checkout@v4
@@ -46,23 +46,32 @@ jobs:
           [[ $SCOPE =~ ^(pr|nightly)$ ]] || { echo "::error::Invalid scope '$SCOPE' (expected pr or nightly)." >&2; exit 1; }
 
           jq -re --arg scope "$SCOPE" --argjson forward "$RUN_FORWARD" --argjson serving "$RUN_SERVING" '
+            def runner:
+              if (.chips // 1) > 4 then "furiosa-opt-models-rngd8-container"
+              else "furiosa-opt-models-rngd4-container" end;
             (.models | INDEX(.id)) as $by_id | . as $inv |
             (if $serving then
               [.models[] | select((($inv.tasks[.task].serving[$scope] // []) | length) > 0
-                and (.measured_as == null or $by_id[.measured_as].task != .task)) | .id]
+                and (.measured_as == null or $by_id[.measured_as].task != .task))
+               | {checkpoint: .id, runner: runner}]
              else [] end) as $served |
             (if $forward then
-              [.models[] | .forward // empty | "test(=\(.))"] |
-              if length > 0 then "binary(=npu_benchmark) & (\(join(" | ")))" else "" end
-             else "" end) as $filter |
+              [.models[] | select(.forward != null) | {runner: runner, case: "test(=\(.forward))"}]
+              | group_by(.runner)
+              | map({runner: .[0].runner, filter: "binary(=npu_benchmark) & (\(map(.case) | join(" | ")))"})
+             else [] end) as $forward_runs |
             "served=\($served | tojson)",
-            "forward-filter=\($filter)"
+            "forward=\($forward_runs | tojson)"
           ' docs/models/inventory.json >> "$GITHUB_OUTPUT"
 
   engine:
     needs: plan
-    if: needs.plan.outputs.forward-filter != ''
-    runs-on: furiosa-opt-models-rngd4-container
+    if: needs.plan.outputs.forward != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.forward) }}
+    runs-on: ${{ matrix.runner }}
     container:
       image: ${{ inputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
@@ -108,7 +117,7 @@ jobs:
 
       - name: Measure forward tests
         env:
-          CASES: ${{ needs.plan.outputs.forward-filter }}
+          CASES: ${{ matrix.filter }}
           FURIOSA_OPT_PROFILE: info
         run: |
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
@@ -124,7 +133,7 @@ jobs:
       - name: Upload forward traces
         uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
-        with: {name: measure-forward, path: crates/furiosa-opt-models/trace/, overwrite: true, if-no-files-found: error, retention-days: 7}
+        with: {name: 'measure-forward-${{ strategy.job-index }}', path: crates/furiosa-opt-models/trace/, overwrite: true, if-no-files-found: error, retention-days: 7}
 
   # A job per checkpoint so one failure keeps the others' numbers and sweeps run side by side.
   serving:
@@ -133,8 +142,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        checkpoint: ${{ fromJSON(needs.plan.outputs.served) }}
-    runs-on: furiosa-opt-models-rngd4-container
+        include: ${{ fromJSON(needs.plan.outputs.served) }}
+    runs-on: ${{ matrix.runner }}
     container:
       image: ${{ inputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}

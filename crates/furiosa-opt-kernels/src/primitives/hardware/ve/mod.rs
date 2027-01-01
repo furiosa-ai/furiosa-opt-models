@@ -6,8 +6,8 @@
 //! it returns. A pass has one unit for each operator, so it calls a method once.
 
 pub(in crate::primitives) use fetch::Order;
-pub use fetch::{Interleaved, Packets};
-pub(crate) use fetch::{Looked, Own, ReadAs, Routed};
+pub use fetch::{Interleaved, Packets, Routed};
+pub(crate) use fetch::{Looked, Own, ReadAs};
 pub use layout::{Dense, Turned};
 pub(crate) use layout::{Lays, Narrowed, Sink};
 pub(in crate::primitives) use stages::{

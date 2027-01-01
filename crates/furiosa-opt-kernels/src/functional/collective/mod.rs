@@ -27,7 +27,7 @@ impl<const N: usize> AxisName for Shard<N> {
     const NAME: Ident = Ident::new("Chips");
 
     const SIZE: usize = {
-        assert!(N == 2 || N == 4);
+        assert!(N == 2 || N == 4 || N == 8);
         N
     };
 }

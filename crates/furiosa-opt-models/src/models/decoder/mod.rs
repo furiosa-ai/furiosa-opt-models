@@ -28,6 +28,7 @@
 
 mod adapters;
 pub mod cache;
+pub(crate) mod deepseek_v4;
 mod metadata;
 mod model;
 
@@ -87,6 +88,8 @@ pub(crate) struct Ops {
     pub(crate) parameters: &'static parameters::Ops,
     /// How a call starts before `forward`; none when `forward` waits for no earlier launch.
     pub(crate) ahead: Option<Ahead>,
+    /// The same model in an entry whose calls hold more rows, if it has one.
+    pub(crate) wider: Option<&'static Entry>,
     /// Runs a call on its loaded parameters, its token IDs, its metadata and the caches its limits
     /// list, and returns the kept rows once the device accepted its launches.
     pub(crate) forward: fn(
@@ -125,6 +128,8 @@ pub(crate) struct Limits {
     pub cache: Vec<cache::Spec>,
     /// What adapters a call may run; none for a decoder whose projections take no adapter terms.
     pub adapters: Option<AdapterLimits>,
+    /// Whether the decoder draws tokens as a sequence's [`Sampling`] says.
+    pub samples: bool,
 }
 
 /// What LoRA adapters one call of a decoder may run.

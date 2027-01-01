@@ -8,7 +8,7 @@ use super::super::{Contramap, PktElem, PktTime};
 use super::PreTrans;
 use super::layout::Route;
 use crate::primitives::Command;
-use crate::primitives::hardware::engine::{TRF, Transport};
+use crate::primitives::hardware::engine::{Prefix, TRF, Transport};
 use crate::primitives::hardware::ve::Order;
 use crate::tensor::layout::{Packet, Switched};
 
@@ -271,6 +271,39 @@ where
             .switch::<To, O::Switched>(route)
             .collect::<O::Time, O::Packet>()
             .to_trf()
+    }
+}
+
+/// Fills the registers with the first `Row`s, a number known at run time. What they hold past those is
+/// unspecified.
+impl<'a, D, To: M, Lane: M, X: M, C: M, S: M, Source: M, Elem: M, Row: M, O>
+    Command<(
+        DmTensorView<'a, D, X, C, S, Source>,
+        SwitchConfig,
+        Prefix<Row>,
+    )> for Contramap<TrfTensor<D, X, C, To, Lane, Elem>, { Transport::Switch(Tu::Sub) }, O>
+where
+    D: MaterializableScalar,
+    O: Order<D, TrfTensor<D, X, C, To, Lane, Elem>>,
+{
+    type Output = TrfTensor<D, X, C, To, Lane, Elem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, route, count): (
+            DmTensorView<'a, D, X, C, S, Source>,
+            SwitchConfig,
+            Prefix<Row>,
+        ),
+    ) -> Self::Output {
+        device
+            .sub
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .switch::<To, O::Switched>(route)
+            .collect::<O::Time, O::Packet>()
+            .to_trf_prefix::<Row, _, _>(count.0)
     }
 }
 

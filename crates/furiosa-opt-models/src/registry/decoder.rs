@@ -8,11 +8,15 @@ use crate::checkpoint::config::PREFIX;
 use crate::checkpoint::config::common::projections::Projections;
 use crate::checkpoint::config::decoder as config;
 use crate::checkpoint::{Load, Transfer};
-use crate::models::decoder::{Adapter, Check, Entry, Kind, Ops, SLOTS, paged, windowed};
+use crate::models::decoder::{
+    Adapter, Ahead, Check, Entry, Kind, Ops, SLOTS, deepseek_v4, paged, windowed,
+};
 use crate::models::{parameters, typed};
 use crate::tensor::{Dtype, host};
 use furiosa_opt_kernels::models::decoder::{
-    self, Config, Input, gemma4, llama, mistral, mistral3, muse_glimmer,
+    self, Config, Input,
+    deepseek_v4::{Chips, Decode, DeepseekV4ForCausalLM, FLASH, Prefill},
+    gemma4, llama, mistral, mistral3, muse_glimmer,
     qwen3::{
         self, ChannelScaled, Dense as Bf16, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled,
     },
@@ -23,7 +27,7 @@ use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, Scale
 use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The NVFP4 form of Llama's published checkpoint.
 const LLAMA_NVFP4: Quantization = Quantization::nvfp4(Activations::Bf16, ScalePoint::Late);
@@ -38,6 +42,12 @@ type HiddenRow<const C: Config> = m![{ Symbol<decoder::Hidden<C>> }];
 type HiddenOut<const C: Config> = m![{ Symbol<decoder::Capacity> }, { Symbol<decoder::Hidden<C>> }];
 type ScoreRow = m![{ Symbol<decoder::Columns> }];
 type ScoreOut = m![{ Symbol<decoder::Capacity> }, { Symbol<decoder::Columns> }];
+
+/// The decoder of DeepSeek-V4-Flash for prompts, whose calls hold more rows than the listed one's.
+static DEEPSEEK_V4_PREFILL: Entry = partitioned::<
+    DeepseekV4ForCausalLM<{ FLASH }, { Quantization::FP8_BLOCK }, Dram, Prefill>,
+    Prefill,
+>(None);
 
 pub(crate) static DECODERS: &[Entry] = &[
     dense::<
@@ -110,6 +120,10 @@ pub(crate) static DECODERS: &[Entry] = &[
         config::mistral3::check,
     )
     .scoped("language_model"),
+    partitioned::<
+        DeepseekV4ForCausalLM<{ FLASH }, { Quantization::FP8_BLOCK }, Dram, Decode>,
+        Decode,
+    >(Some(&DEEPSEEK_V4_PREFILL)),
     windowed_gemma::<gemma4::Gemma4ForCausalLM>(
         "Gemma4ForConditionalGeneration",
         "31B",
@@ -384,6 +398,7 @@ where
                 &parameters::Ops::tree::<Scheduled<D>, paged::Masks<decoder::Windows<C>>>()
             },
             ahead: None,
+            wider: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (decoder, masks) =
                     typed::<(Scheduled<D>, Arc<paged::Masks<decoder::Windows<C>>>)>(parameters);
@@ -489,6 +504,7 @@ where
             pack: paged::tp2::pack,
             parameters: const { &parameters::Ops::tree::<Scheduled<M>, ()>() },
             ahead: None,
+            wider: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (kernel, _) = typed::<(Scheduled<M>, Arc<()>)>(parameters);
                 paged::tp2::forward(kernel, device, ids, metadata, caches)
@@ -525,6 +541,7 @@ where
             pack: windowed::muse_glimmer::pack,
             parameters: const { &parameters::Ops::tree::<Scheduled<M>, ()>() },
             ahead: None,
+            wider: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (kernel, _) = typed::<(Scheduled<M>, Arc<()>)>(parameters);
                 windowed::muse_glimmer::forward(kernel, device, ids, metadata, caches)
@@ -561,9 +578,57 @@ where
             pack: windowed::gemma4::pack,
             parameters: const { &parameters::Ops::tree::<Scheduled<M>, ()>() },
             ahead: None,
+            wider: None,
             forward: |parameters, device, ids, metadata, caches| {
                 let (kernel, _) = typed::<(Scheduled<M>, Arc<()>)>(parameters);
                 windowed::gemma4::forward(kernel, device, ids, metadata, caches)
+            },
+        },
+    }
+}
+
+/// The same model as `wider`, if it has one, whose calls hold the rows of phase `P`.
+const fn partitioned<M, P>(wider: Option<&'static Entry>) -> Entry
+where
+    P: deepseek_v4::Served,
+    deepseek_v4::Runtime<P>: Send,
+    Scheduled<M>: Transfer<In<Dram> = Scheduled<M>> + deepseek_v4::Steps<P> + Send + Sync + 'static,
+    <Scheduled<M> as Transfer>::In<host::Storage>: Load + 'static,
+    <Scheduled<M> as Transfer>::In<host::Dram>: Send + Sync + 'static,
+{
+    Entry {
+        architecture: "DeepseekV4ForCausalLM",
+        size: "Flash",
+        chips: Chips::SIZE,
+        scope: "",
+        check: config::deepseek_v4::check,
+        quantizes: false,
+        ops: Ops {
+            kind: Kind::Tokens,
+            kv_cache: Dtype::F8E4M3,
+            limits: deepseek_v4::limits::<P>,
+            adapter: None,
+            pack: deepseek_v4::pack::<P>,
+            parameters: const {
+                &parameters::Ops::tree::<Scheduled<M>, Mutex<deepseek_v4::Runtime<P>>>()
+            },
+            ahead: Some(Ahead {
+                prepare: |parameters, device, ids, metadata, caches| {
+                    let (_, runtime) =
+                        typed::<(Scheduled<M>, Arc<Mutex<deepseek_v4::Runtime<P>>>)>(parameters);
+                    deepseek_v4::prepare(runtime, device, ids, metadata, caches)
+                },
+                settle: |parameters| {
+                    let (_, runtime) =
+                        typed::<(Scheduled<M>, Arc<Mutex<deepseek_v4::Runtime<P>>>)>(parameters);
+                    Box::pin(deepseek_v4::settle(runtime))
+                },
+            }),
+            wider,
+            forward: |parameters, device, ids, metadata, caches| {
+                let (kernel, runtime) =
+                    typed::<(Scheduled<M>, Arc<Mutex<deepseek_v4::Runtime<P>>>)>(parameters);
+                deepseek_v4::forward(kernel, runtime, device, ids, metadata, caches)
             },
         },
     }
@@ -574,14 +639,14 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::checkpoint::Checkpoint;
-    use crate::models::decoder::{Kind, Options};
+    use crate::models::decoder::{CausalLM, Kind, Options};
     use crate::registry::select;
     use crate::{Dtype, Tensor, host};
     use furiosa_opt_std::prelude::AxisName;
     use serde_json::{Value, json};
 
     /// Every decoder of an architecture returns the rows that architecture names, on one chip but
-    /// for Mistral-NeMo.
+    /// for Mistral-NeMo and DeepSeek-V4.
     #[test]
     fn serves_the_kind_of_its_architecture() {
         for listed in DECODERS {
@@ -590,10 +655,10 @@ mod tests {
                 "Qwen3ForSequenceClassification" => Kind::Scores,
                 _ => Kind::Tokens,
             };
-            let chips = if listed.size == "Mistral-Nemo-12B" {
-                2
-            } else {
-                1
+            let chips = match listed.size {
+                "Mistral-Nemo-12B" => 2,
+                "Flash" => 8,
+                _ => 1,
             };
             assert_eq!(
                 (listed.ops.kind, listed.chips),
@@ -672,6 +737,29 @@ mod tests {
             };
             assert_eq!(refusal, expected);
         }
+    }
+
+    /// A DeepSeek-V4-Flash checkpoint opens the decoder whose calls hold the rows the options ask for.
+    #[test]
+    fn selects_the_decoder_that_holds_the_rows() {
+        let mut config = config::deepseek_v4::tests::published();
+        config["architectures"] = json!(["DeepseekV4ForCausalLM"]);
+        let source = Checkpoint {
+            configs: [("config.json".into(), config)].into(),
+            ..Default::default()
+        };
+        for (options, rows) in [
+            (Options::new(), 4096),
+            (Options::new().rows(4096), 4096),
+            (Options::new().rows(4097), 8192),
+        ] {
+            let model = CausalLM::<host::Storage>::new(&source, options).unwrap();
+            let spec = model.spec();
+            assert_eq!((spec.chips, spec.rows), (8, rows));
+            assert_eq!(spec.precision, Dtype::F8E4M3);
+        }
+        let more = CausalLM::<host::Storage>::new(&source, Options::new().rows(8193));
+        assert!(matches!(more, Err(Error::Unsupported { name, .. }) if name == "rows"));
     }
 
     /// The pinned ModelOpt checkpoint opens NVFP4 Llama 3.1 8B, batch invariant or not.

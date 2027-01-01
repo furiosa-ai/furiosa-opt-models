@@ -1,3 +1,6 @@
+src/models/decoder/deepseek_v4/schedule.rs: .alias x23
+src/models/decoder/deepseek_v4/schedule.rs: .reshape x23
+src/models/decoder/deepseek_v4/schedule.rs: unsafe x55
 src/models/decoder/gemma4/schedule.rs: .relabel x6
 src/models/decoder/gemma4/schedule.rs: .reshape
 src/models/decoder/gemma4/schedule.rs: .tile x21

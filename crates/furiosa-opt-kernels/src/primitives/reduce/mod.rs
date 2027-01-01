@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use crate::tensor::layout::{Cells, SizeOf, has_copies};
-pub use intra::{Along, Down};
+pub use intra::{Along, Down, DownFirst};
 pub use slices::Slices;
 
 mod around;
@@ -20,7 +20,7 @@ mod slices;
 /// `Over` is what the reduction removes, and the order that it reads:
 ///
 /// - [`Along`]: an axis of a slice, the lanes of a packet too;
-/// - [`Down`]: an axis of a slice, in every lane by itself;
+/// - [`Down`]: an axis of a slice, in every lane by itself, or [`DownFirst`] in the first four;
 /// - [`Slices`]: the slices that `Dst` does not tell apart, and then an axis, if an [`Along`] follows.
 ///
 /// `F` is what opens the stream, then the functions before and after: `(opening, f, g)` within a

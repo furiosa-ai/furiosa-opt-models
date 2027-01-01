@@ -41,6 +41,42 @@ where
     }
 }
 
+/// Scatters where a part of the offsets names.
+impl<'a, D, Chip, Table, Row, Width, Index, Cluster, Slice, Elem>
+    Command<(
+        HbmTensorViewMut<'a, D, Chip, Table>,
+        HbmTensorView<'a, i32, Chip, Index>,
+        DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
+    )> for FlatMap<HbmTensor<D, Chip, Table>, Keyed<Row, Width>>
+where
+    D: MaterializableScalar,
+    Chip: M,
+    Table: M,
+    Row: M,
+    Width: M,
+    Index: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+{
+    type Output = ();
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (table, offsets, updates): (
+            HbmTensorViewMut<'a, D, Chip, Table>,
+            HbmTensorView<'a, i32, Chip, Index>,
+            DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
+        ),
+    ) {
+        table
+            .scatter::<Row, Width>()
+            .by_byte_offsets::<Index>(offsets)
+            .from_dm_view(&mut device.tdma, updates);
+    }
+}
+
 /// Scatters into every table of a stack.
 impl<'a, D, Chip, Table, Row, Width, Index, Cluster, Slice, Elem>
     Command<(

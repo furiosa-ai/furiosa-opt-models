@@ -13,15 +13,17 @@
 //! - A `Layout` is those places alone: the bytes a block takes of a page of each layer, and the
 //!   chips that hold it.
 
+use super::deepseek_v4;
 use crate::Error;
 use crate::tensor::{Bounds, Dtype, Running, Tensor, accepted, device, share};
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_std::prelude::{AxisName, Chips, Device, HbmBuffer, HostBufferSlice};
 use furiosa_opt_std::runtime::{HbmBufferSlice, Submitted};
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The bytes of a layer that a device table's I32 byte offsets reach.
 const REACH: usize = 1 << 31;
@@ -183,6 +185,10 @@ pub struct Cache {
     spec: Spec,
     /// The decoder's own type of views; none before its first call.
     views: Option<Box<dyn Any + Send + Sync>>,
+    /// The one allocation of the layers, unless the caller made them.
+    whole: Option<Tensor>,
+    /// The record that holds the latest sums of each open block.
+    versions: Mutex<HashMap<u32, u8>>,
 }
 
 impl fmt::Debug for Cache {
@@ -201,7 +207,7 @@ impl Cache {
     ///
     /// The layers are slices of one allocation in spec order, so each starts `count` entries after
     /// the one before it.
-    pub fn new(device: &Device, spec: &Spec, count: usize) -> Result<Self, Error> {
+    pub fn new(device: &mut Device, spec: &Spec, count: usize) -> Result<Self, Error> {
         spec.admit(count)?;
         let entries = (count.checked_mul(spec.layers().len()))
             .ok_or_else(|| Error::invalid("cache size overflows usize"))?;
@@ -211,7 +217,13 @@ impl Cache {
             .step_by(count)
             .map(|start| backing.slice(start..start + count))
             .collect::<Result<Vec<_>, _>>()?;
-        Self::build(spec, layers)
+        if matches!(spec, Spec::Partitioned { .. }) {
+            deepseek_v4::initialize(device, spec, backing.buffer())?;
+        }
+        Ok(Self {
+            whole: Some(backing),
+            ..Self::build(spec, layers)?
+        })
     }
 
     /// A cache on the caller's storage: `layers` holds a U8 `[count, entry_bytes]` tensor for each
@@ -262,6 +274,8 @@ impl Cache {
             count,
             spec: spec.clone(),
             views: None,
+            whole: None,
+            versions: Mutex::default(),
         })
     }
 
@@ -305,9 +319,7 @@ impl Cache {
     /// them names a layout that holds the records of all.
     pub fn page_layout(&self, group: usize) -> Result<Layout, Error> {
         match &self.spec {
-            Spec::Partitioned { .. } => Err(unsupported(
-                "no model lays out a partitioned cache of this spec",
-            )),
+            Spec::Partitioned { .. } => deepseek_v4::layout(&self.spec, group),
             Spec::Paged { .. } | Spec::Recurrent { .. } if group == 0 => {
                 let lanes = self.layers.iter().map(|_| self.spec.entry_bytes());
                 Ok(Layout::plain(lanes, self.count, Copies::All))
@@ -326,8 +338,12 @@ impl Cache {
     /// Which of its two records each of `blocks` holds its latest sums in, for a partitioned cache
     /// that sums into open blocks: the one the last submitted call wrote or [`Self::commit`] named,
     /// none for a block neither did.
-    pub fn committed(&self, _blocks: &[u32]) -> Result<Vec<Option<u8>>, Error> {
-        Err(unsupported("the cache sums into no open block"))
+    pub fn committed(&self, blocks: &[u32]) -> Result<Vec<Option<u8>>, Error> {
+        let versions = self.sums()?;
+        Ok(blocks
+            .iter()
+            .map(|block| versions.get(block).copied())
+            .collect())
     }
 
     /// Makes record `versions[i]`, 0 or 1, the one that holds the latest sums of `blocks[i]`, as
@@ -339,7 +355,24 @@ impl Cache {
         if versions.iter().any(|&version| version > 1) {
             return Err(Error::invalid("a block's version is 0 or 1"));
         }
-        Err(unsupported("the cache sums into no open block"))
+        (self.sums()?).extend(blocks.iter().copied().zip(versions.iter().copied()));
+        Ok(())
+    }
+
+    fn sums(&self) -> Result<MutexGuard<'_, HashMap<u32, u8>>, Error> {
+        match self.spec {
+            Spec::Partitioned { .. } => {
+                Ok(self.versions.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+            Spec::Paged { .. } | Spec::Recurrent { .. } => {
+                Err(unsupported("the cache sums into no open block"))
+            }
+        }
+    }
+
+    /// The memory of every layer, one after another, if [`Self::new`] allocated it.
+    pub(super) fn whole(&self) -> Option<&HbmBuffer> {
+        self.whole.as_ref().map(Tensor::buffer)
     }
 
     /// The blocks that `bind` splits every layer's storage into: the first call that asks for blocks of
@@ -656,9 +689,9 @@ mod tests {
     /// Layers of whole entries follow one another in memory, each found by its model index.
     #[test]
     fn allocates_every_layer() -> Result<(), Error> {
-        let device = device();
+        let mut device = device();
         for spec in [paged(64, 2..5), recurrent(32, 2..5)] {
-            let cache = Cache::new(&device, &spec, 3)?;
+            let cache = Cache::new(&mut device, &spec, 3)?;
             let size = 3 * spec.entry_bytes();
             assert_eq!((cache.count(), cache.bytes()), (3, 3 * size));
             assert_eq!(cache.spec(), &spec);
@@ -681,7 +714,7 @@ mod tests {
     /// Each rule refuses a cache that breaks only it, with its own message.
     #[test]
     fn refuses_unallocatable_caches() {
-        let device = device();
+        let mut device = device();
         let tokenless = Spec::Paged {
             layers: vec![0],
             block_size: 0,
@@ -697,7 +730,7 @@ mod tests {
             (paged(64, 0..1), (1 << 25) + 1, past),
             (recurrent(64, 0..1), usize::MAX, past),
         ] {
-            let error = Cache::new(&device, &spec, count).expect_err(message);
+            let error = Cache::new(&mut device, &spec, count).expect_err(message);
             assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
         }
         assert!(paged(64, 0..1).admit(1 << 25).is_ok());
@@ -746,7 +779,7 @@ mod tests {
     /// A partitioned cache allocates exactly the pages its spec lists, on storage of its own.
     #[test]
     fn allocates_the_pages_of_a_partitioned_cache() -> Result<(), Error> {
-        let device = device();
+        let mut device = device();
         let spec = Spec::Partitioned {
             layers: vec![0, 1],
             page_bytes: 64,
@@ -760,11 +793,11 @@ mod tests {
                 halves: true,
             }],
         };
-        let cache = Cache::new(&device, &spec, 4)?;
+        let cache = Cache::new(&mut device, &spec, 4)?;
         assert_eq!((cache.run(), cache.bytes()), (5, 2 * 4 * 64));
         assert!(matches!(cache.pages(0), Err(Error::Unsupported { .. })));
         for refused in [
-            Cache::new(&device, &spec, 3),
+            Cache::new(&mut device, &spec, 3),
             Cache::from_layers(&spec, cache.layers().to_vec()),
         ] {
             assert!(matches!(refused, Err(Error::InvalidInput(_))));
@@ -775,7 +808,7 @@ mod tests {
     /// A paged cache's one table holds a page of every layer on every chip, and no versions.
     #[test]
     fn lays_out_a_paged_cache() -> Result<(), Error> {
-        let cache = Cache::new(&device(), &paged(64, 2..5), 3)?;
+        let cache = Cache::new(&mut device(), &paged(64, 2..5), 3)?;
         assert_eq!(cache.run(), 3);
         let layout = cache.page_layout(0)?;
         assert_eq!((layout.copies, layout.block_bytes()), (Copies::All, 3 * 64));

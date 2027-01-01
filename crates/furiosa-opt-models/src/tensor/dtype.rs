@@ -21,6 +21,7 @@ pub enum Dtype {
     I64,
     F8E4M3,
     F8E5M2,
+    F8E8M0,
     F16,
     Bf16,
     F32,
@@ -31,7 +32,7 @@ impl Dtype {
     /// Bytes one element spans.
     pub const fn size(self) -> usize {
         match self {
-            Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 | Self::F8E5M2 | Self::F8E8M0 => 1,
             Self::U16 | Self::I16 | Self::F16 | Self::Bf16 => 2,
             Self::U32 | Self::I32 | Self::F32 => 4,
             Self::U64 | Self::I64 | Self::F64 => 8,
@@ -66,6 +67,7 @@ impl Dtype {
             safetensors::Dtype::I64 => Self::I64,
             safetensors::Dtype::F8_E4M3 => Self::F8E4M3,
             safetensors::Dtype::F8_E5M2 => Self::F8E5M2,
+            safetensors::Dtype::F8_E8M0 => Self::F8E8M0,
             safetensors::Dtype::F16 => Self::F16,
             safetensors::Dtype::BF16 => Self::Bf16,
             safetensors::Dtype::F32 => Self::F32,
@@ -120,6 +122,7 @@ impl fmt::Display for Dtype {
             Self::I64 => "I64",
             Self::F8E4M3 => "F8_E4M3",
             Self::F8E5M2 => "F8_E5M2",
+            Self::F8E8M0 => "F8_E8M0",
             Self::F16 => "F16",
             Self::Bf16 => "BF16",
             Self::F32 => "F32",
@@ -138,11 +141,12 @@ mod tests {
     fn reads_every_safetensors_dtype() -> io::Result<()> {
         use safetensors::Dtype::*;
         for stored in [
-            BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F8_E4M3, F8_E5M2, F16, BF16, F32, F64,
+            BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F8_E4M3, F8_E5M2, F8_E8M0, F16, BF16, F32,
+            F64,
         ] {
             let dtype = Dtype::from_safetensors(stored)?;
             assert_eq!(dtype.to_string(), format!("{stored:?}"));
-            assert_eq!(dtype.size(), stored.size());
+            assert_eq!(dtype.size() * 8, stored.bitsize());
         }
         Ok(())
     }

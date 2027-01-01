@@ -10,6 +10,7 @@
 //! | [`contract()`] | The products of two tensors, summed over the axes they share | One contraction |
 //! | [`scan`] | The running sum along an axis | One vector-engine pass |
 //! | [`flat_map`] | The rows that indices name at run time, read or written | DMA |
+//! | [`flat_map`] | The values that a guard lets pass, one after another | One vector-engine pass |
 //!
 //! A primitive takes the device, then what to compute, then its operands and where the result goes.
 //! What moves values is named by types alone: `contramap::<Dst, { Transport::Tdma }, (), _>(device,
@@ -31,7 +32,7 @@ pub(crate) use command::Command;
 pub use contract::{Contract, contract};
 pub(crate) use contramap::Contramap;
 pub use contramap::contramap;
-pub use flat_map::{Entry, Keyed, Lengths, flat_map};
+pub use flat_map::{Entry, Keyed, Lengths, Pass, Passing, flat_map};
 pub use hardware::engine::{Prefix, Transport, Unit};
 pub use hardware::ve::tag;
 pub use map::{Map, map};
@@ -50,8 +51,8 @@ pub mod zip_with;
 
 /// The order in which a pass reads its packets, and how it lays them where it ends.
 pub mod order {
-    pub(crate) use super::hardware::ve::{Argument, Lanes, Looked, Narrowed, Own, ReadAs, Routed};
-    pub use super::hardware::ve::{Dense, Interleaved, Packets, Turned};
+    pub(crate) use super::hardware::ve::{Argument, Lanes, Looked, Narrowed, Own, ReadAs};
+    pub use super::hardware::ve::{Dense, Interleaved, Packets, Routed, Turned};
 }
 
 /// What the signature of a stage function names: the stages a stream has passed, and what it stashes.

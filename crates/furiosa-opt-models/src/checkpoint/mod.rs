@@ -441,7 +441,7 @@ mod tests {
     /// A safetensors file of one tensor `w`.
     fn weights() -> Vec<u8> {
         let view = TensorView::new(safetensors::Dtype::BF16, vec![1], &[0, 0]).unwrap();
-        safetensors::serialize([("w", view)], &None).unwrap()
+        safetensors::serialize([("w", view)], None).unwrap()
     }
 
     /// A model's directory gives the documents it holds under their file names, infinite floats

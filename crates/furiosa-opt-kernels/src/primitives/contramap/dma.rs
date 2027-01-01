@@ -43,6 +43,36 @@ impl<'a, 'b, D: MaterializableScalar, SrcX: M, SrcE: M, From, X: M, E: M, To, co
     }
 }
 
+/// Copies the first `Row`s, a number known at run time, into a tensor whose other rows keep their
+/// values.
+impl<'a, 'b, D, SrcX: M, SrcE: M, From, X: M, E: M, To, Row: M, const BY: Transport>
+    Command<(
+        HbmTensorView<'a, D, SrcX, SrcE, CurrentBackend, From>,
+        Prefix<Row>,
+        HbmTensorViewMut<'b, D, X, E, CurrentBackend, To>,
+    )> for Contramap<HbmTensor<D, X, E>, BY>
+where
+    D: MaterializableScalar,
+{
+    type Output = ();
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, count, into): (
+            HbmTensorView<'a, D, SrcX, SrcE, CurrentBackend, From>,
+            Prefix<Row>,
+            HbmTensorViewMut<'b, D, X, E, CurrentBackend, To>,
+        ),
+    ) {
+        if const { Self::by_pcie() } {
+            source.to_hbm_prefix::<Row, { Dma::Pcie }, _, _, _>(&mut device.pdma, into, count.0);
+        } else {
+            source.to_hbm_prefix::<Row, { Dma::Tensor }, _, _, _>(&mut device.tdma, into, count.0);
+        }
+    }
+}
+
 impl<D: MaterializableScalar, X: M, Source: M, C: M, S: M, E: M> Command<&HbmTensor<D, X, Source>>
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Tdma }>
 {
@@ -237,16 +267,19 @@ impl<D: MaterializableScalar, X: M, E: M, Order, const BY: Transport>
         source: HbmTensorView<'_, D, SX, SE, CurrentBackend, From>,
         into: HbmTensorViewMut<'_, D, IX, IE, CurrentBackend, To>,
     ) {
-        const {
-            assert!(
-                matches!(BY, Transport::Tdma | Transport::Pdma),
-                "a DMA copies between HBM buffers"
-            );
-        }
-        if const { matches!(BY, Transport::Pdma) } {
+        if const { Self::by_pcie() } {
             source.to_hbm_view(&mut device.pdma, into);
         } else {
             source.to_hbm_view(&mut device.tdma, into);
+        }
+    }
+
+    /// Which of the two engines that copy between HBM buffers `BY` is.
+    const fn by_pcie() -> bool {
+        match BY {
+            Transport::Pdma => true,
+            Transport::Tdma => false,
+            _ => panic!("a DMA copies between HBM buffers"),
         }
     }
 }

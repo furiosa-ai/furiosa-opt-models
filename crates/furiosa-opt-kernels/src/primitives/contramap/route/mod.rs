@@ -6,7 +6,7 @@ use furiosa_opt_std::prelude::*;
 use super::{Contramap, PktElem, PktTime};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::ve::{Order, Sink};
+use crate::primitives::hardware::ve::{Interleaved, Order, Routed, Sink};
 use crate::tensor::layout::{Cells, Packet, SizeOf, Switched};
 use crate::tensor::view::{self, Rename};
 use layout::{Extent, Part, Route};
@@ -224,7 +224,7 @@ where
         device: &mut Device,
         (source, route, sink): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K),
     ) -> R {
-        Self::route(&mut device.main, source, route, sink)
+        Self::route(device.main.begin(source), route, sink)
     }
 }
 
@@ -244,17 +244,52 @@ where
         device: &mut Device,
         (source, route, sink): (DmTensorView<'a, D, X, C, S, Source>, SwitchConfig, K),
     ) -> R {
-        Self::route(&mut device.sub, source, route, sink)
+        Self::route(device.sub.begin(source), route, sink)
+    }
+}
+
+/// Two tensors of one layout read in turn along `Axis`, into a part of a tensor.
+impl<'a, 'b, D, To: M, X: M, C: M, S: M, Source: M, Elem: M, Axis, Time: M, O, K, R>
+    Command<(
+        DmTensorView<'a, D, X, C, S, Source>,
+        DmTensorView<'b, D, X, C, S, Source>,
+        SwitchConfig,
+        K,
+    )>
+    for Contramap<
+        DmTensor<D, X, C, To, Elem>,
+        { Transport::Switch(Tu::Sub) },
+        Routed<Time, Interleaved<Axis, O>>,
+    >
+where
+    K: Sink<D, X, C, To, Elem, Output = R>,
+    D: MaterializableScalar,
+    Axis: AxisName,
+    O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
+{
+    type Output = R;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (left, right, route, sink): (
+            DmTensorView<'a, D, X, C, S, Source>,
+            DmTensorView<'b, D, X, C, S, Source>,
+            SwitchConfig,
+            K,
+        ),
+    ) -> R {
+        let begun = (device.sub).begin_interleaved::<Axis, _, _, _, _, _>(left, right);
+        Contramap::<_, { Transport::Switch(Tu::Sub) }, Routed<Time, O>>::route(begun, route, sink)
     }
 }
 
 impl<D: MaterializableScalar, X: M, C: M, To: M, Elem: M, O, const BY: Transport>
     Contramap<DmTensor<D, X, C, To, Elem>, BY, O>
 {
-    /// The packets of `source` sent by `unit` along `route`.
-    fn route<const T: Tu, S: M, Source: M, K>(
-        unit: &mut TuContext<T>,
-        source: DmTensorView<'_, D, X, C, S, Source>,
+    /// The packets of what `begun` reads, sent along `route`.
+    fn route<const T: Tu, S: M, Begun: M, Source: M, K>(
+        begun: BeginTensor<'_, T, D, X, C, S, Begun, Source>,
         route: SwitchConfig,
         sink: K,
     ) -> K::Output
@@ -262,8 +297,7 @@ impl<D: MaterializableScalar, X: M, C: M, To: M, Elem: M, O, const BY: Transport
         O: Order<D, DmTensor<D, X, C, To, Elem>, Kept: M>,
         K: Sink<D, X, C, To, Elem>,
     {
-        let stream = unit
-            .begin(source)
+        let stream = begun
             .fetch::<O::FetchTime, O::Fetch>()
             .switch::<To, O::Switched>(route)
             .collect::<O::Time, O::Packet>();

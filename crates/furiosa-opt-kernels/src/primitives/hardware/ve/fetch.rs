@@ -39,7 +39,7 @@ pub struct Interleaved<Axis, Order = ()>(PhantomData<fn() -> (Axis, Order)>);
 
 /// `Order`, whose packets leave the switch as `Time`, where a packet of the switch is wider than
 /// those it is collected in.
-pub(crate) struct Routed<Time, Order>(PhantomData<fn() -> (Time, Order)>);
+pub struct Routed<Time, Order>(PhantomData<fn() -> (Time, Order)>);
 
 /// The packets a pass from `In` into `Dst` takes, and how its destination lays each. `()` is the
 /// elements of `Dst` in their own order, as many a packet as it holds. An order is one of the unit `T`:
