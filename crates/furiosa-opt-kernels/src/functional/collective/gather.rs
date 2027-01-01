@@ -21,7 +21,7 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
     for HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<D, ChipMap<N>, m![V]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<D, ChipMap<N>, m![V]> {
         let input = self;
         const {
             assert!(V::SIZE == Part::<V, N>::SIZE * N);
@@ -70,7 +70,7 @@ impl<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
     AllGather<Rows<D, N, Pieces<S, N>, W>> for &Rows<D, N, S, W>
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Rows<D, N, Pieces<S, N>, W> {
+    fn forward(self, device: &mut Device) -> Rows<D, N, Pieces<S, N>, W> {
         let input = self;
         let mut output: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, S, W]> = hbm();
         contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), output.view_mut()));

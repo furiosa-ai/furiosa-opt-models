@@ -17,7 +17,7 @@ type Order<D, E> = Packets<
 /// A tile that holds `D` is itself.
 impl<D: Scalar, X: M, C: M, S: M, E: M> Cast<DmTensor<D, X, C, S, E>> for DmTensor<D, X, C, S, E> {
     #[inline(always)]
-    fn execute(self, _: &mut Device) -> DmTensor<D, X, C, S, E> {
+    fn forward(self, _: &mut Device) -> DmTensor<D, X, C, S, E> {
         self
     }
 }
@@ -29,7 +29,7 @@ macro_rules! rounds {
             for DmTensor<$In, X, C, S, E>
         {
             #[inline(always)]
-            fn execute(self, device: &mut Device) -> DmTensor<$Out, X, C, S, E> {
+            fn forward(self, device: &mut Device) -> DmTensor<$Out, X, C, S, E> {
                 let input = view::flatten(self.view());
                 let output = map(
                     device,
@@ -49,7 +49,7 @@ impl<In: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Cast<DmTensor<Out,
     for &DmTensor<In, X, C, S, E>
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> DmTensor<Out, X, C, S, E> {
+    fn forward(self, device: &mut Device) -> DmTensor<Out, X, C, S, E> {
         let input = self;
         const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
         let input = view::flatten(input.view());

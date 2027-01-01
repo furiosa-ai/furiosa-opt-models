@@ -63,7 +63,7 @@ where
     type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (_, (rows, gain, _)) = self;
         let squares = reduce(
             device,
@@ -114,8 +114,8 @@ where
     type Output = DmTensor<bf16, X, C, S, m![{ Rows }, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+    fn forward(self, device: &mut Device) -> Self::Output {
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 
@@ -144,7 +144,7 @@ where
     type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (_, (rows, gain, _)) = self;
         const {
             assert!(
@@ -185,8 +185,8 @@ where
     type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+    fn forward(self, device: &mut Device) -> Self::Output {
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 
@@ -210,7 +210,7 @@ where
     type Output = Parts<bf16, X, C, S, Rows, Width, Part>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (rows, gain, _) = self;
         VrfRows::<Rows, m![Width % ({ Part })]>::normalize::<{ Tu::Main }, EPSILON, _, _, _, _>(
             device,

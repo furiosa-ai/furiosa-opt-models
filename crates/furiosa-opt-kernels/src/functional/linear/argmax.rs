@@ -15,7 +15,7 @@ pub(crate) mod projected;
 pub trait Argmax {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 type Segment<V> = Symbol<Part<V>>;
@@ -95,7 +95,7 @@ impl<V: AxisName, Chip: M> Argmax
     type Output = HbmTensor<i32, Chip, m![1 # 4]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (logits, indices) = self;
         let logits = contramap::<Rows<bf16, V, Chip>, { Transport::Tdma }, (), _>(device, logits);
         type Order<V> = Packets<Time<V>, m![V % 8]>;

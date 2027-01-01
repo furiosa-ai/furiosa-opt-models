@@ -24,7 +24,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let ((first, second, third), output, [source, rows, target], work) = self;
         let work = work.rows();
         let bound = |[source, rows, target]: [usize; 3], capacity: usize, before: usize| {
@@ -60,7 +60,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M> Cat
     type Output = Live<Rows<R, W, C>, R>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (sources, copies, work) = self;
         let mut output = hbm();
         cat(device, (sources, &mut output, copies, work));

@@ -30,7 +30,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight, _) = self;
         type T<Width> = Symbol<TileRows<Width, VECTORS>>;
         let tiles = const {
@@ -174,7 +174,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, gain, epsilon) = self;
         rms_norm(device, (input, gain.tensor(), epsilon))
     }

@@ -89,7 +89,7 @@ impl<D: Bf16In, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: 
     for (&Frames<D, C, Span<ROWS, BLOCK, LIVE>, X>, &UpBand<X>)
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, X> {
+    fn forward(self, device: &mut Device) -> Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, X> {
         let (input, weight) = self;
         let band: &UpBand<X> = weight;
         type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;

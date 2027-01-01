@@ -100,7 +100,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter for &Spread<Wi
     type Output = HiddenRows<Chips, Width, Rows>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let input = self;
         let mut output = hbm();
         let rows = Span::<Width>::gather(device, input);
@@ -120,7 +120,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Scatter
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let ((input, live), output) = self;
         let rows = Span::<Width>::gather(device, input);
         live.cover::<Lanes<Rows>, _>(
@@ -180,7 +180,7 @@ impl<D: MaterializableScalar, Chips: M, E: M> Scatter
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (input, output) = self;
         contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), output.view_mut()));
     }
@@ -196,7 +196,7 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName> Scatt
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (input, output) = self;
         for index in 0..input.blocks() {
             contramap::<_, { Transport::Tdma }, (), _>(
@@ -226,7 +226,7 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (tile, (rows, at)) = self;
         type T<R, const N: usize> = Symbol<Tile<R, N>>;
         let tile =
@@ -251,7 +251,7 @@ impl<R: AxisName, Chips: M + 'static> Scatter for &Selected<R, Chips> {
     type Output = HbmTensor<i32, Chips, m![R]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let tokens = self;
         contramap::<HbmTensor<i32, Chips, m![R]>, { Transport::Tdma }, (), _>(device, tokens)
     }
@@ -267,7 +267,7 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static> Scatter
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (tokens, (launch, at)) = self;
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -304,7 +304,7 @@ impl<
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (layer, slot, token) = self;
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![Heads, { Spread }, KeyValue, Head]>, _>(
             device,
@@ -333,7 +333,7 @@ impl<
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (layer, (slot, rows), token) = self;
         type Payload<Heads, Spread, Head> = m![Heads, { Spread }, KeyValue, Head];
         rows.cover::<Lanes<R>, _>(
@@ -400,7 +400,7 @@ impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + '
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (mut pool, slots, live, rows) = self;
         const LONG: usize = LENGTHS[0];
         const MEDIUM: usize = LENGTHS[1];
@@ -470,7 +470,7 @@ impl<W: AxisName, R: AxisName, const N: usize, Chips: M> Scatter
     type Output = HbmTensor<f32, Chips, m![R, W]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (mut stream, rows, at) = self;
         type L<const N: usize> = Symbol<Run<N>>;
         let target = view::tile::<m![R], N, m![R = ({ L<N> }) #{!} R, W], _>(stream.view_mut(), at);
@@ -496,7 +496,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static> Scatter
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (layer, slots, count, rows) = self;
         const {
             assert!(
@@ -543,7 +543,7 @@ impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, Chips
     type Output = LayerPool<'a, Heads, Head, f8e4m3, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (mut pool, slots, rows, (layer, live)) = self;
         const {
             assert!(
@@ -591,7 +591,7 @@ impl<'a, R: AxisName, SlotsCap: AxisName, Heads: AxisName, Head: AxisName, Chips
     type Output = LayerPool<'a, Heads, Head, f8e4m3, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (mut pool, slots, rows, (layer, tile)) = self;
         live::Rows::<256>::encode(device, &mut pool, layer, slots, rows, tile * 256);
         pool

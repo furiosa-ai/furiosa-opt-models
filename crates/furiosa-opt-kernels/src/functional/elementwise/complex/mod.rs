@@ -92,7 +92,7 @@ where
     type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (_, (input, low, high)) = self;
         const {
             assert!(
@@ -256,8 +256,8 @@ impl<Head: AxisName, Chips: M, C: M, CCoeff: M, S: Cells, SCoeff: Cells, RowElem
     type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+    fn forward(self, device: &mut Device) -> Self::Output {
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 
@@ -272,7 +272,7 @@ impl<Position: AxisName, Half: AxisName, All: AxisName, S: AxisName> Embedding<(
     )
 {
     #[inline(always)]
-    fn execute(self, context: &mut Device) {
+    fn forward(self, context: &mut Device) {
         let (table, positions, (gathered, slot), live) = self;
         const {
             assert!(All::SIZE >= Tile::SIZE);

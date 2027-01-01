@@ -64,7 +64,7 @@ impl<X: Readable, In: AxisName, Rows: AxisName> Linear
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (input, weight, bias, output) = self;
         type Chunk<In> = Symbol<normalization::Chunk<In>>;
         let input = contramap::<

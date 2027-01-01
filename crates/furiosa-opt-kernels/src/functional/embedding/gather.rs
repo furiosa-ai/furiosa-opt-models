@@ -26,7 +26,7 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
     for (&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>)
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<D, Chips, m![R, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<D, Chips, m![R, W]> {
         let (input, offsets) = self;
         if const { <Groups<R> as M>::SIZE == 1 } {
             let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
@@ -70,7 +70,7 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<D, Chips, m![C, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<D, Chips, m![C, W]> {
         let (input, offsets) = self;
         if const { <Groups<C> as M>::SIZE == 1 } {
             let selected =
@@ -126,7 +126,7 @@ impl<
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+    fn forward(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
         let (pool, indices) = self;
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(device, (Entry::from_layer(pool), indices))
     }
@@ -153,7 +153,7 @@ impl<
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
+    fn forward(self, device: &mut Device) -> DmTensor<D, Chips, C, S, E> {
         let (pool, indices, lengths) = self;
         flat_map::<DmTensor<_, _, _, _, _>, (), _>(
             device,
@@ -173,7 +173,7 @@ impl<Hidden: AxisName, Capacity: AxisName, R: AxisName> Embedding<Spread<Hidden,
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Spread<Hidden, R> {
+    fn forward(self, device: &mut Device) -> Spread<Hidden, R> {
         let (hidden, rows, tile, index) = self;
         let mut offsets = hbm::<i32, Chip, m![R]>();
         contramap::<_, { Transport::Tdma }, (), _>(
@@ -204,7 +204,7 @@ impl<Hidden: AxisName, Capacity: AxisName> Embedding<Spread<Hidden, Span>>
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Spread<Hidden, Span> {
+    fn forward(self, device: &mut Device) -> Spread<Hidden, Span> {
         let (hidden, rows, tile) = self;
         type Wave = live::Rows<128>;
         const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };

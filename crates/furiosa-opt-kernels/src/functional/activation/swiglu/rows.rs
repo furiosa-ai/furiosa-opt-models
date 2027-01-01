@@ -78,7 +78,7 @@ impl<I: AxisName, R: AxisName, Chips: M> Swiglu
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (input, output) = self;
         let tiles = <Ts<R, RowBlock<R>> as M>::SIZE;
         let rows = GateTile::<R, RowBlock<R>>::tiled::<I, Chips>(input);
@@ -131,7 +131,7 @@ impl<I: AxisName, R: AxisName, Chips: M, Capacity: AxisName> Swiglu
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (input, output, live) = self;
         const {
             assert!(
@@ -165,7 +165,7 @@ impl<I: AxisName, R: AxisName, B: AxisName, Chips: M> Swiglu
     type Output = Live<(), R>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, output) = self;
         const {
             assert!(B::SIZE == 256, "HBM SwiGLU prefixes use 256-row blocks");

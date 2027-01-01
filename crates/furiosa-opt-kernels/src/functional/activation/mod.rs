@@ -19,14 +19,14 @@ const THRESHOLD: f32 = 20.0;
 pub trait Silu {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// The gate and the up projection of a gated MLP, by how they lie: [`swiglu()`].
 pub trait Swiglu {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// `x * sigmoid(x)`.
@@ -34,7 +34,7 @@ impl<D: Float, S: Cells, Chips: M> Silu for &HbmTensor<D, Chips, S> {
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let input = self;
         Window::<S>::map(device, input, |device, input| {
             map(
@@ -52,7 +52,7 @@ impl<W: AxisName, R: AxisName, Chips: M + 'static> Silu for &Live<Spread<W, R, C
     type Output = Live<Spread<W, R, Chips>, R>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let input = self;
         let value = map(
             device,
@@ -68,7 +68,7 @@ impl<In: AxisName, Chips: M> Silu for HbmTensorView<'_, f32, Chips, m![Timestep,
     type Output = DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let time = self;
         let in_dm = contramap::<
             DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]>,
@@ -207,13 +207,13 @@ pub fn tanh<D: Float, S: Cells, Chips: M + 'static>(
 /// `x * sigmoid(x)` in FP32, rounded once.
 #[inline(always)]
 pub fn silu<A: Silu>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `silu(gate) * up`.
 #[inline(always)]
 pub fn swiglu<A: Swiglu>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `ln(1 + exp(x))`, and `x` itself above the threshold, as torch computes it.

@@ -31,7 +31,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> AllReduce
     type Output = Partial<R, W, B, N>;
 
     #[inline(always)]
-    fn execute(self, _: &mut Device) -> Self::Output {
+    fn forward(self, _: &mut Device) -> Self::Output {
         (self, Shard)
     }
 }
@@ -44,7 +44,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Add
     type Output = Live<Hidden<R, W, N>, R, B>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (live, (partial, _)) = self;
         let (residual, partial) = (live.value(), partial.value());
         const {

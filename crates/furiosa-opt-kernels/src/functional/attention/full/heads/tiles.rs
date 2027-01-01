@@ -273,7 +273,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
     type Output = Major<Count, Width, Head, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, epsilon) = self;
         let mut output = hbm();
         let epsilon = f32::from(epsilon);

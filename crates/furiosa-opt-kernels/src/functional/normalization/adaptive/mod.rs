@@ -65,7 +65,7 @@ impl<R: AxisName, Width: AxisName, const EPSILON: usize, X: M> RmsNorm
     type Output = Rows<R, Width, X>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, (shift, scale), weight, _) = self;
         let widened =
             |device: &mut Device, vector: &HbmTensor<bf16, X, m![Width]>| -> Operand<Width, X> {

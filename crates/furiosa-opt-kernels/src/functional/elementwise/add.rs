@@ -22,7 +22,7 @@ impl<D: Float, S: M + 'static, Chips: M> Add for &(Rows<D, S, Chips>, Rows<D, S,
     type Output = Rows<D, S, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (left, right) = self;
         let right = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
             &mut *device,
@@ -43,7 +43,7 @@ impl<D: Float, S: Cells, Chips: M> Add for (&HbmTensor<D, Chips, S>, &HbmTensor<
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (left, right) = self;
         Window::<S>::combine::<_, false, Chips>(device, left, right)
     }
@@ -56,7 +56,7 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static> Add
     type Output = Spread<Hidden, Rows, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (lhs, rhs) = self;
         type Operand<Hidden, Rows, Chips> =
             VrfTensor<f32, Chips, Cluster, FeatureSlices<Hidden>, Element<Hidden, Rows>>;
@@ -86,7 +86,7 @@ impl<W: AxisName, R: AxisName, Chips: M> AddCmul
     type Output = HbmTensor<f32, Chips, m![R, W]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, branch, gate) = self;
         type T<W> = Symbol<TileRows<W, VECTORS>>;
         let tiles = const {
@@ -224,7 +224,7 @@ where
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (_, (left, right)) = self;
         const {
             assert!(
@@ -255,8 +255,8 @@ impl<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static> Add
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+    fn forward(self, device: &mut Device) -> Self::Output {
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 
@@ -265,7 +265,7 @@ impl<R: AxisName, Chips: M> Add for (&HbmTensor<i32, Chips, m![R]>, i32) {
     type Output = HbmTensor<i32, Chips, m![R]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         type Indices<Chips, R> = DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![R]>;
         let (indices, offset) = self;
         let indices = contramap::<Indices<Chips, R>, { Transport::Tdma }, (), _>(device, indices);
@@ -291,7 +291,7 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
     type Output = Blocked<f32, C, Span<ROWS, BLOCK, LIVE>, X>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (x, y, scale) = self;
         zip_with(
             device,
@@ -319,7 +319,7 @@ where
     type Output = HbmTensor<f32, m![1], S>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         Window::<S>::map(device, self.1, |device, x| {
             map(
                 device,

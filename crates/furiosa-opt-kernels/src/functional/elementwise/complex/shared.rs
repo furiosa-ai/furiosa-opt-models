@@ -27,7 +27,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (input, [low, high], rows) = self;
         const {
             assert!(

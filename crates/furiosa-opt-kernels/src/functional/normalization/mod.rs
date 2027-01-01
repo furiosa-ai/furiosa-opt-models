@@ -17,14 +17,14 @@ pub(crate) mod rms_norm;
 pub trait RmsNorm {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// Rows, their scale and shift and an epsilon, by where the rows lie: [`layer_norm`].
 pub trait LayerNorm {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// A gain of ones is read as the parameter that holds them.
@@ -35,7 +35,7 @@ where
     type Output = <(X, &'p P, F32<EPSILON>) as RmsNorm>::Output;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (rows, Ones(gain), epsilon) = self;
         rms_norm(device, (rows, gain, epsilon))
     }
@@ -142,13 +142,13 @@ pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = Vr
 /// `x / sqrt(mean(x²) + epsilon) * gain` per row, FP32 inside and rounded once.
 #[inline(always)]
 pub fn rms_norm<A: RmsNorm>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `(x - mean(x)) / sqrt(var(x) + epsilon) * weight + bias` per row, FP32 inside and rounded once.
 #[inline(always)]
 pub fn layer_norm<A: LayerNorm>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 #[cfg(test)]

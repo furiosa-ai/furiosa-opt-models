@@ -127,7 +127,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M> RmsNorm
     type Output = HbmTensor<bf16, Chips, m![Count, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight, epsilon) = self;
         let (weight, epsilon) =
             Block::<Count, Width, Head>::operands::<Chips>(device, weight, epsilon);
@@ -180,7 +180,7 @@ impl<Head: AxisName, Count: AxisName, Width: AxisName, Chips: M> RmsNorm
     type Output = Live<(), Count>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, output, weight, epsilon) = self;
         let (first_tile, tiles) = input.groups::<Block<Count, Width, Head>>();
         let input = input.with(*input.value());

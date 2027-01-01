@@ -15,7 +15,7 @@ Declare a new file in its group with `pub mod <name>;`.
 An operation computes one mathematical function, such as a linear, a softmax or an add.
 It is one function, `op(device, args)`, over a trait of the same name with one impl per operand type it accepts:
 
-- The function calls the trait's `execute(self, device: &mut Device) -> Self::Output`, whose `self` is the tuple of operands and whose impl names its result type `Output`.
+- The function calls the trait's `forward(self, device: &mut Device) -> Self::Output`, whose `self` is the tuple of operands and whose impl names its result type `Output`.
 - It holds no weight. A module of `modules/` owns the weights and calls the function with them in the operands, as `modules::normalization::RmsNorm` does with its gain ([The `Module` contract](compose.md#the-module-contract)).
 - The operand types fix each tensor's memory, element type and mapping, so an operand in another layout fails to compile.
   An `HbmTensor` lives in HBM, the device's DRAM, and a `DmTensor` in DM, its on-chip SRAM.
@@ -64,7 +64,7 @@ Keep the impl's signature, which the compositions that use the operation compile
 
 ## Test the kernel on the chip
 
-A leaf's `execute` compiles into the `#[device]` entry that launches it, so a test launches the operation through an entry too.
+A leaf's `forward` compiles into the `#[device]` entry that launches it, so a test launches the operation through an entry too.
 Write the test in a `#[cfg(test)] mod tests` of the operation's file, following `adds_elementwise` in [`functional/elementwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/elementwise/add.rs).
 Its entry, `summed`, moves the operands from HBM into the DM rows `add` takes and writes the sum back to an HBM output that the host can read:
 

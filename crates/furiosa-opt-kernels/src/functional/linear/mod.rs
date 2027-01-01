@@ -16,7 +16,7 @@ pub mod nvfp4;
 pub trait Linear {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// A module's caller hands the output over beside the features.
@@ -27,7 +27,7 @@ where
     type Output = <(X, &'w W, &'b B, &'o mut O) as Linear>::Output;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let ((input, output), weight, bias) = self;
         linear(device, (input, weight, bias, output))
     }
@@ -39,11 +39,11 @@ pub(crate) type Groups<Rows> = m![Rows / ({ Symbol<Lanes<Rows>> })];
 /// The first token of the highest score, in every row.
 #[inline(always)]
 pub fn argmax<A: Argmax>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `x @ weightᵀ + bias`, over `(input, weight, bias)` and the output when the caller holds it.
 #[inline(always)]
 pub fn linear<A: Linear>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }

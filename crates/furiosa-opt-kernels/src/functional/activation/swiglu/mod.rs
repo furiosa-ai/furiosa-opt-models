@@ -78,7 +78,7 @@ impl<O: AxisName, Time: M, Chips: M, Cluster: M, Slice: M, E: M> Swiglu
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let ((gate, up), output, _) = self;
         let active = map(
             &mut *device,
@@ -118,7 +118,7 @@ where
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (_, (gate, up)) = self;
         const {
             assert!(
@@ -218,8 +218,8 @@ impl<D: Float, Chips: M, Cluster: M, Slice: Cells, Elem: Cells> Swiglu
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+    fn forward(self, device: &mut Device) -> Self::Output {
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 

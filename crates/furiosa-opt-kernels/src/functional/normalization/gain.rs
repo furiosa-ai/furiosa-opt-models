@@ -23,7 +23,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M> RmsNorm
     type Output = Spread<Width, Rows, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, (), epsilon) = self;
         let epsilon = contramap::<
             DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]>,
@@ -90,7 +90,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![Rows, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight, epsilon) = self;
         type Batched<Rows, Width> = m![Rows / ({ Batch<Rows> }), { Batch<Rows> }, Width];
         let mut output: HbmTensor<bf16, Chips, Batched<Rows, Width>> = hbm();

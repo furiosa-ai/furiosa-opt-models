@@ -4604,7 +4604,7 @@ pub(crate) mod span {
     {
         type Output = Major<W, H, C>;
 
-        fn execute(self, device: &mut Device) -> Self::Output {
+        fn forward(self, device: &mut Device) -> Self::Output {
             let ([query, key, value], visible, scale, _) = self;
             type Trip<W, H, R> = m![{ T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, { R }, H];
             let mut output = hbm::<bf16, C, m![{ T<W, H> }, { Heads<H> }, Rows, H]>();
@@ -4662,7 +4662,7 @@ pub(crate) mod span {
     {
         type Output = HbmTensor<bf16, C, m![R, W]>;
 
-        fn execute(self, device: &mut Device) -> Self::Output {
+        fn forward(self, device: &mut Device) -> Self::Output {
             let ([query, key, value], visible, scale, _) = self;
             type Trip<W, H, R> = m![{ R }, { T<W, H> } = 1 # ({ T<W, H> }), { Heads<H> }, H];
             let mut output = hbm::<bf16, C, m![Rows, { T<W, H> }, { Heads<H> }, H]>();

@@ -34,7 +34,7 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mul
     type Output = HbmTensor<bf16, Chips, m![R, Width]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, coefficients) = self;
         let mut output = hbm();
         Strip::<Width, Head>::product(
@@ -57,7 +57,7 @@ impl<R: AxisName, Width: AxisName, Head: AxisName, Chips: M> Mul
     type Output = tiles::Major<R, Width, Head, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, coefficients) = self;
         let mut output = hbm();
         Strip::<Width, Head>::product(
@@ -91,7 +91,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M> Mul
     type Output = Live<(), R>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, [low, high], output) = self;
         type Tile<W, H, C> = tiles::Tile<bf16, W, H, C, tiles::Rows<W, H>>;
         type Landing<W, H, C> = (

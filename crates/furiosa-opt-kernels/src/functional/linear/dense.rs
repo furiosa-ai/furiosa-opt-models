@@ -250,7 +250,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         const {
             assert!(
                 Ring::<In>::SIZE >= 8,
@@ -287,7 +287,7 @@ impl<In: AxisName, Out: AxisName, E: M, C: M> Linear
     type Output = HbmTensor<f32, C, m![Out]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<f32, C, m![Out]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<f32, C, m![Out]> {
         let (input, weight, ()) = self;
         let input = contramap::<
             DmTensor<bf16, C, Both, m![{ Rings<In> }, { Parts<In> }], Share<In>>,
@@ -346,7 +346,7 @@ impl<In: AxisName, Out: AxisName, C: M> Linear
     type Output = HbmTensor<bf16, C, m![Out]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<bf16, C, m![Out]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, C, m![Out]> {
         let (input, weight, bias) = self;
         let sums = linear(&mut *device, (input.view(), weight, bias));
         type Whole<D, C, Out> = DmTensor<D, C, Both, m![1 # 256], m![Out]>;
@@ -367,7 +367,7 @@ impl<In: AxisName, Out: AxisName, Heads: AxisName, Head: AxisName, C: M> Linear
     type Output = HbmTensor<bf16, C, m![Out]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<bf16, C, m![Out]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, C, m![Out]> {
         const { assert!(In::SIZE == Heads::SIZE * Head::SIZE) };
         let (input, weight, bias) = self;
         let input = view::alias::<m![In], _, _, _>(input);

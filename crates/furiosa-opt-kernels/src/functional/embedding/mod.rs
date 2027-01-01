@@ -28,14 +28,14 @@ const REST: usize = 8;
 
 /// Which rows of which table, by how they are named and laid out: [`embedding`].
 pub trait Embedding<Out> {
-    fn execute(self, device: &mut Device) -> Out;
+    fn forward(self, device: &mut Device) -> Out;
 }
 
 /// What goes where in storage its caller owns: [`scatter`](fn@scatter).
 pub trait Scatter {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
@@ -63,7 +63,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<HbmTensor<bf16,
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<bf16, Chips, m![Hidden]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, Chips, m![Hidden]> {
         let (offset, weight) = self;
         let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
         let row = flat_map::<
@@ -84,7 +84,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
+    fn forward(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
         let (ids, weight) = self;
         let offsets = mul(
             &mut *device,
@@ -107,7 +107,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, O: M, Chips: M + 's
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
+    fn forward(self, device: &mut Device) -> Vectors<Hidden, Rows, Chips> {
         let (weight, offsets) = self;
         let mut output = dm();
         for tile in 0..(Hidden::SIZE / FEATURES) {
@@ -166,7 +166,7 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Chips: M + 'sta
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let ((ids, count, output), weight) = self;
         type Span = live::Rows<SPAN>;
         type Block = live::Rows<BLOCK>;
@@ -374,13 +374,13 @@ impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
 /// The rows of a table that indices name.
 #[inline(always)]
 pub fn embedding<Out, A: Embedding<Out>>(device: &mut Device, args: A) -> Out {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// Rows written where the caller keeps them: whole, a tile, or each in the slot an index names.
 #[inline(always)]
 pub fn scatter<A: Scatter>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 #[cfg(test)]

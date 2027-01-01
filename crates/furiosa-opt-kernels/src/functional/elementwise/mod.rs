@@ -17,26 +17,26 @@ pub mod multiply;
 pub trait Add {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// The terms of a scaled sum: [`addcmul`].
 pub trait AddCmul {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// The factors of a product: [`mul`].
 pub trait Mul {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// What converts to the tensor `Out`: [`cast()`].
 pub trait Cast<Out> {
-    fn execute(self, device: &mut Device) -> Out;
+    fn forward(self, device: &mut Device) -> Out;
 }
 
 /// The flattened elements, a single one padded to a vector of eight.
@@ -227,25 +227,25 @@ impl<S: Cells> Window<S> {
 /// `x + y` elementwise in FP32, rounded once to the scalar of the terms.
 #[inline(always)]
 pub fn add<A: Add>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `input + tensor1 * tensor2` elementwise in FP32.
 #[inline(always)]
 pub fn addcmul<A: AddCmul>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `x * y` elementwise in FP32, rounded once to the scalar of the factors.
 #[inline(always)]
 pub fn mul<A: Mul>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// Every element converted to the scalar of `Out`, in the slices and the order of the input.
 #[inline(always)]
 pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.

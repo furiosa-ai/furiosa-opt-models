@@ -30,7 +30,7 @@ where
     type Output = HbmTensor<bf16, Chips, m![R, W]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight, bias, epsilon) = self;
         type T<W> = Symbol<TileRows<W, VECTORS>>;
         let tiles = const {
@@ -159,7 +159,7 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
+    fn forward(self, device: &mut Device) {
         let (_, (rows, (weight, bias, epsilon), normalized)) = self;
         const { S::NO_COPIES };
         type Statistic<X, C, S, Rows> = DmTensor<f32, X, C, S, m![{ Rows }, 1 # 8]>;
@@ -238,8 +238,8 @@ where
     type Output = ();
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+    fn forward(self, device: &mut Device) {
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 

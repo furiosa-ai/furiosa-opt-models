@@ -12,7 +12,7 @@ pub(crate) mod nvfp4;
 
 /// Values, and the scales that a caller holds for them, by how they lie: [`quantize`].
 pub trait Quantize<Out> {
-    fn execute(self, device: &mut Device) -> Out;
+    fn forward(self, device: &mut Device) -> Out;
 }
 
 type Dm<D, X, C, S, E> = DmTensor<D, X, C, S, E>;
@@ -50,7 +50,7 @@ where
         for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,
 {
     #[inline(always)]
-    fn execute(
+    fn forward(
         self,
         device: &mut Device,
     ) -> Scaled<
@@ -130,7 +130,7 @@ where
         for<'b> Command<&'b Dm<f32, X, C, ScaleS, Lead>, Output = VrfTensor<f32, X, C, S, Lead>>,
 {
     #[inline(always)]
-    fn execute(
+    fn forward(
         self,
         device: &mut Device,
     ) -> Scaled<
@@ -138,12 +138,12 @@ where
         Dm<f32, X, C, ScaleS, Lead>,
         { Quantization::Fp8Channel },
     > {
-        (Unit::<{ Tu::Main }>, self).execute(device)
+        (Unit::<{ Tu::Main }>, self).forward(device)
     }
 }
 
 /// Values rounded to the codes of a narrow format, under one scale a row or a group.
 #[inline(always)]
 pub fn quantize<Out, A: Quantize<Out>>(device: &mut Device, args: A) -> Out {
-    args.execute(device)
+    args.forward(device)
 }

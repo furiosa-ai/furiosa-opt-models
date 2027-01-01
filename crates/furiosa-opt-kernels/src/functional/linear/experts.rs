@@ -114,7 +114,7 @@ impl<
     type Output = Rows<R, K, Out, C>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Rows<R, K, Out, C> {
+    fn forward(self, device: &mut Device) -> Rows<R, K, Out, C> {
         let ((row, indices, first), weights, bias) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         const { assert!(N > 0 && K::SIZE > 0) };
@@ -214,7 +214,7 @@ impl<R: AxisName, K: AxisName, W: AxisName, C: M> Linear
     type Output = HbmTensor<bf16, C, m![R, W]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<bf16, C, m![R, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<bf16, C, m![R, W]> {
         let (rows, probabilities, ()) = self;
         type Cs<W> = Symbol<Chunk<W>>;
         type Lanes<R> = m![{ Layout<R>::Lanes }];
@@ -286,7 +286,7 @@ impl<R: AxisName, K: AxisName, W: AxisName, const N: usize> AllReduce
     type Output = Rows<R, K, W, ChipMap<N>>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         type Flat<R, K> = Symbol<Selections<R, K>>;
         let flat = view::alias::<m![{ Flat<R, K> }, W], _, _, _>(self);
         let flat = all_reduce(device, &*flat);

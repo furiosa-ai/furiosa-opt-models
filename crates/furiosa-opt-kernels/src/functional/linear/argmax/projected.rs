@@ -563,7 +563,7 @@ where
     type Output = Selected<Rows, Chips>;
 
     #[inline(always)]
-    fn execute(self, context: &mut Device) -> Self::Output {
+    fn forward(self, context: &mut Device) -> Self::Output {
         let (input, weight, bias, indices) = self;
         let mut maxima: Stored<Chips, f32, Hidden, V, Rows> = dm();
         let mut ranks: Stored<Chips, i32, Hidden, V, Rows> = dm();

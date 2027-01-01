@@ -12,7 +12,7 @@ pub mod table;
 pub trait ScaledDotProductAttention {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 pub(crate) type Rows<D, Count, Width, Chips = m![1]> = HbmTensor<D, Chips, m![Count, Width]>;
@@ -132,7 +132,7 @@ pub fn scaled_dot_product_attention<A: ScaledDotProductAttention>(
     device: &mut Device,
     args: A,
 ) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 #[cfg(test)]

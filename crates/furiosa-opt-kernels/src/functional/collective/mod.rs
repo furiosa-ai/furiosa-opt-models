@@ -72,12 +72,12 @@ impl<R: AxisName, W: AxisName> AxisName for Tile<R, W> {
 pub trait AllReduce {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// A chip's part of a whole, by what it holds: [`all_gather`].
 pub trait AllGather<Out> {
-    fn execute(self, device: &mut Device) -> Out;
+    fn forward(self, device: &mut Device) -> Out;
 }
 
 /// The passes of a sum of rows.
@@ -143,7 +143,7 @@ macro_rules! sums {
             type Output = HbmTensor<$D, ChipMap<N>, m![W]>;
 
             #[inline(always)]
-            fn execute(self, $device: &mut Device) -> Self::Output {
+            fn forward(self, $device: &mut Device) -> Self::Output {
                 let input = contramap::<
                     RowsLocal<$D, ChipMap<N>, m![1], W>, { Transport::Tdma }, (), _,
                 >($device, self);
@@ -160,7 +160,7 @@ macro_rules! sums {
             type Output = HbmTensor<$D, ChipMap<N>, m![R, W]>;
 
             #[inline(always)]
-            fn execute(self, $device: &mut Device) -> Self::Output {
+            fn forward(self, $device: &mut Device) -> Self::Output {
                 type Tiles<R, W> = m![{ Passes<R, W> }, { Symbol<Tile<R, W>> }, W];
                 let rows = view::relabel::<HbmTensorView<_, ChipMap<N>, Tiles<R, W>>, _>(self.view());
                 let mut output: Self::Output = hbm();
@@ -300,13 +300,13 @@ impl<const N: usize> Shard<N> {
 /// The sum over the chips in a fixed order of FP32 pairs, rounded once, on every chip.
 #[inline(always)]
 pub fn all_reduce<A: AllReduce>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// Every chip's part on every chip, the parts in chip order.
 #[inline(always)]
 pub fn all_gather<Out, A: AllGather<Out>>(device: &mut Device, args: A) -> Out {
-    args.execute(device)
+    args.forward(device)
 }
 
 #[cfg(test)]

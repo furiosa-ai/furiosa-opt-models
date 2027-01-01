@@ -39,12 +39,12 @@ axes![Term = 2, Lag = 8, Lane = 8, Reach = 16, Split = 2];
 pub(crate) trait Conv1d {
     type Output;
 
-    fn execute(self, device: &mut Device) -> Self::Output;
+    fn forward(self, device: &mut Device) -> Self::Output;
 }
 
 /// A signal and the band that resamples it by two, down or up: [`interpolate`].
 pub(crate) trait Interpolate<Out> {
-    fn execute(self, device: &mut Device) -> Out;
+    fn forward(self, device: &mut Device) -> Out;
 }
 
 /// Dense coefficients over frames, BF16 in output, tap, input order, held as `T`, the HBM tensor
@@ -191,7 +191,7 @@ impl<
     )
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, X> {
+    fn forward(self, device: &mut Device) -> Blocked<bf16, C, Span<ROWS, BLOCK, LIVE>, X> {
         let (input, weight) = self;
         const { assert!(WIDE_ROWS == 2 * ROWS && WIDE_BLOCK == 2 * BLOCK) };
         let band: &DownBand<X> = weight;
@@ -280,7 +280,7 @@ impl<C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, X: M
     type Output = HbmTensor<f32, X, m![Stereo, { Symbol<Span<ROWS, BLOCK, LIVE>> }]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, weight) = self;
         const {
             assert!(C::SIZE <= 16);
@@ -383,7 +383,7 @@ impl<
     type Output = Frames<f32, Out, Span<ROWS, BLOCK, LIVE>, X>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, dilation, weight, bias) = self;
         const { assert!(Tap::SIZE % 2 == 1) };
         let pad = (Tap::SIZE - 1) * dilation / 2;
@@ -577,7 +577,7 @@ impl<
 /// torch's `conv1d` of a time-major signal, in FP32.
 #[inline(always)]
 pub(crate) fn conv1d<A: Conv1d>(device: &mut Device, args: A) -> A::Output {
-    args.execute(device)
+    args.forward(device)
 }
 
 /// torch's `conv_transpose1d` by `STRIDE` in FP32, `weight` holding three taps for every phase of a
@@ -612,7 +612,7 @@ pub(crate) fn conv_transpose1d<
 /// A signal at half or twice its rate, each channel filtered alone.
 #[inline(always)]
 pub(crate) fn interpolate<Out, A: Interpolate<Out>>(device: &mut Device, args: A) -> Out {
-    args.execute(device)
+    args.forward(device)
 }
 
 #[cfg(test)]

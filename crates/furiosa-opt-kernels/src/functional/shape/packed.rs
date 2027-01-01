@@ -24,7 +24,7 @@ impl<R: AxisName, W: AxisName, Chips: M> Reshape<HbmTensor<f32, Chips, m![Timest
     for Live<&HbmTensor<f32, Chips, m![R, W]>, R>
 {
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> HbmTensor<f32, Chips, m![Timestep, W]> {
+    fn forward(self, device: &mut Device) -> HbmTensor<f32, Chips, m![Timestep, W]> {
         let mut kept = hbm();
         let rows = view::tile::<m![R], { Timestep::SIZE }, m![R = (Timestep) # R, W], _>(
             self.value().view(),

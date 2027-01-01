@@ -16,7 +16,7 @@ impl<D: Float, S: Cells, Chips: M> Mul for (&HbmTensor<D, Chips, S>, &HbmTensor<
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (left, right) = self;
         Window::<S>::combine::<_, true, Chips>(device, left, right)
     }
@@ -29,7 +29,7 @@ impl<F: M, Chips: M + 'static, D: Float, S: Cells> Mul
     type Output = HbmTensor<D, Chips, S>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, Repeated(factor)) = self;
         let mut result = hbm::<D, Chips, m![{ Width<S> }]>();
         for index in 0..S::SIZE / Window::<S>::SIZE {
@@ -81,7 +81,7 @@ impl<W: AxisName, R: AxisName, Chips: M + 'static> Mul
     type Output = Live<Spread<W, R, Chips>, R>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (left, right) = self;
         let value = zip_with(
         device,
@@ -99,7 +99,7 @@ impl<Chips: M> Mul for (&HbmTensor<i32, Chips, m![1]>, i32) {
     type Output = Packet<i32, Chips>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (index, stride) = self;
         let packed = contramap::<HbmTensor<i32, Chips, m![1 # 8]>, { Transport::Tdma }, (), _>(
             device, index,
@@ -118,7 +118,7 @@ impl<R: AxisName, Chips: M> Mul for (&HbmTensor<i32, Chips, layout::Packets<R>>,
     type Output = DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, layout::Packets<R>>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (indices, stride) = self;
         let indices = contramap::<Self::Output, { Transport::Tdma }, (), _>(device, indices);
         map(

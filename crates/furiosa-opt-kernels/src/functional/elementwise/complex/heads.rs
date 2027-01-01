@@ -35,7 +35,7 @@ impl<Chips: M, C: M, S: Cells, F: AxisName, T: AxisName, H: Cells, Head: AxisNam
     type Output = Heads<Chips, C, S, T, H, Head>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (x, (low, high), tile) = self;
         const { assert!(Head::SIZE == 128, "a head is two halves of 64 channels") };
         let mut out: DmTensor<bf16, Chips, C, S, m![T % 8, { H }, OutputHalf, Head % 64]> = dm();
@@ -123,7 +123,7 @@ impl<Chips: M, C: M, S: Cells, R: AxisName, H: Cells, Head: AxisName> Mul
     type Output = Heads<Chips, C, S, R, H, Head>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (x, [low, high]) = self;
         const { assert!(Head::SIZE == 128, "a head is two halves of 64 channels") };
         let mut factors: DmTensor<bf16, Chips, C, S, m![R % 8, OutputHalf, InputHalf, Head % 64]> =
@@ -230,7 +230,7 @@ impl<Head: AxisName, Chips: M + 'static, N: AxisName, R: AxisName> Mul
     type Output = HbmTensor<bf16, Chips, m![R, N, Head]>;
 
     #[inline(always)]
-    fn execute(self, device: &mut Device) -> Self::Output {
+    fn forward(self, device: &mut Device) -> Self::Output {
         let (input, [low, high]) = self;
         type Groups<R> = m![R / (R / 2)];
         type Lanes<R, N> = m![R % (R / 2), N / ({ Symbol<HeadsPerSlice<N>> }) # 4];
