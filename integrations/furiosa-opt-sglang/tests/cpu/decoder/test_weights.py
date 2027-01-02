@@ -48,6 +48,9 @@ class Pool:
     def allocate(self) -> None:
         self.storage: str | None = "pages"
 
+    def release(self) -> None:
+        self.storage = None
+
 
 Open = Callable[..., tuple[Any, Controls, list[str]]]
 

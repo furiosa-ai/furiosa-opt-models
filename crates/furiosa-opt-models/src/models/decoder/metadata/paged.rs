@@ -277,8 +277,9 @@ fn run<T: Scalar, Row: M, Out: M, const C: Config>(
         unreachable!("a packed call holds the caches its limits list")
     };
     // SAFETY: the metadata of a call holds no block ID outside its cache.
-    let blocks =
-        cache.blocks_mut(|layers| unsafe { Blocks::<KvHeads, Head>::from_buffers(layers) })?;
+    let blocks = cache.blocks_mut(|layers| unsafe {
+        Blocks::<KvHeads, Head>::from_buffers(layers.iter().cloned().map(Tensor::into_buffer))
+    })?;
     metadata.run::<T, Row>(device, ids, |device, tokens, adapters, mut views| {
         let live = Bind::bind(&mut views)?;
         let operands = bind_operands::<C>(&mut views, masks)?;
@@ -545,7 +546,9 @@ pub(crate) mod tp2 {
             unreachable!("a packed call holds the caches its limits list")
         };
         // SAFETY: the metadata of a call holds no block ID outside its cache.
-        let blocks = cache.blocks_mut(|layers| unsafe { AttnBlocks::from_buffers(layers) })?;
+        let blocks = cache.blocks_mut(|layers| unsafe {
+            AttnBlocks::from_buffers(layers.iter().cloned().map(Tensor::into_buffer))
+        })?;
         metadata.run::<i32, m![1]>(device, ids, |device, tokens, _, mut views| {
             let views = &mut views;
             let input = Input {
@@ -742,7 +745,7 @@ pub(super) enum Tiling {
 }
 
 /// A carrier of arrays that a launch reads.
-pub(super) trait Bind: Sized {
+pub(in crate::models::decoder) trait Bind: Sized {
     /// The carrier of the next of `views`, one for each of its arrays in the order they are packed.
     fn bind(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<Self, Error>;
 }

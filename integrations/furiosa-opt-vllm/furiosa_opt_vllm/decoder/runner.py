@@ -112,16 +112,15 @@ class Runner(ABC):
         elif memory > device.available:
             raise ValueError("requested KV memory exceeds available memory")
         caches = loaded.decoder.model.spec.cache
-        # What one block of every cache takes on a chip.
-        size = sum(spec.total_entry_bytes for spec in caches)
-        blocks = cache.fit(caches, memory)
+        states = cache.States(self.vllm_config.scheduler_config.max_num_seqs)
+        size, blocks = cache.block_bytes(caches), cache.fit(caches, memory, states.count)
         if loaded.drafter is not None:
             blocks = loaded.drafter.capacity(blocks, size)
         return blocks * size
 
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
         loaded, state = self.loaded, State.allocate(self.vllm_config, config)
-        caches = cache.allocate(self.vllm_config, loaded.decoder, config)
+        caches = cache.allocate(self.vllm_config, loaded.decoder, config, state.states.count)
         if loaded.drafter is not None:
             loaded.drafter.allocate(config.num_blocks, state.requests)
         driver: KVConnector = NO_OP_KV_CONNECTOR
@@ -213,8 +212,7 @@ class Runner(ABC):
                     loaded.decoder = woken
                 case "kv_cache":
                     ready = self.ready
-                    device, specs = loaded.decoder.device, loaded.decoder.model.spec.cache
-                    caches = [engine.decoder.Cache(spec, device, ready.blocks) for spec in specs]
+                    caches = cache.hold(loaded.decoder, ready.blocks, ready.state.states.count)
                     if loaded.drafter is not None:
                         loaded.drafter.allocate(ready.blocks, ready.state.requests)
                     ready.caches = caches
@@ -270,10 +268,10 @@ class Ready:
 
     loaded: Loaded
     state: State
-    # The blocks of each cache, which waking allocates again.
+    # The blocks of each paged cache, which waking allocates again.
     blocks: int
-    # One cache for each spec of the decoder, whose blocks a request's block tables name in order;
-    # none while they sleep.
+    # One cache for each spec of the decoder, whose paged ones' blocks a request's block tables name
+    # in order; none while they sleep.
     caches: list[engine.decoder.Cache]
     # vLLM's driver of the KV connector around each step, which does nothing without one.
     connector: KVConnector

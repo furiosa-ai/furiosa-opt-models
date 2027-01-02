@@ -44,21 +44,35 @@ def refuse_unserved(config: VllmConfig) -> None:
         refuse(OFFLOADING, config)
 
 
-def verify(config: VllmConfig) -> None:
-    """Refuse the checkpoint of `config` unless the engine loads it, and LoRA settings past its
-    limits: a rank above theirs, or more adapters in a batch than a call runs."""
+def verify(config: VllmConfig) -> engine.decoder.Spec:
+    """What the checkpoint of `config` runs with. Refuses one the engine does not load, and LoRA
+    settings past its limits: a rank above theirs, or more adapters in a batch than a call runs."""
     loads = options(config)
     source = Source.of(config.model_config, config.load_config.download_dir)
     with refusing("model"):
-        model = root(source.config(), loads)
-    lora, limits = config.lora_config, model.spec.adapters
+        spec = root(source.config(), loads).spec
+    lora, limits = config.lora_config, spec.adapters
     if lora is None:
-        return
+        return spec
     assert limits is not None, "options for LoRA select a model that runs adapters"
     if lora.max_lora_rank > limits.rank:
         raise Refused("max_lora_rank", f"supports max_lora_rank up to {limits.rank}")
     if lora.max_loras > limits.slots:
         raise Refused("max_loras", f"supports max_loras up to {limits.slots}")
+    return spec
+
+
+def chunk(config: VllmConfig, rows: int) -> None:
+    """Schedule each prompt in whole chunks of a call's `rows`, by a scheduler of `schedule`, unless
+    the operator chose a scheduler."""
+    scheduler = config.scheduler_config
+    if scheduler.scheduler_cls is not None:
+        return
+    name = "AsyncScheduler" if scheduler.async_scheduling else "Scheduler"
+    scheduler.scheduler_cls = f"furiosa_opt_vllm.decoder.schedule.{name}"
+    scheduler.long_prefill_token_threshold = min(
+        scheduler.long_prefill_token_threshold or rows, rows, config.model_config.max_model_len
+    )
 
 
 def options(config: VllmConfig) -> Options:

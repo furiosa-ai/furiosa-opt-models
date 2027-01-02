@@ -44,6 +44,7 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     ```
 
 A scheduler step can hold more rows than one launch takes, and `metadata` splits it into launches that run in order, so the plugin issues one call per step.
+A gated-delta decoder runs a prompt fast only in chunks as long as a launch, so its launches also end before a prompt they would split, and vLLM's scheduler leaves a chunk its token budget would cut to a later step.
 The plugin then calls `model.forward(device, input, metadata, caches)`, where `input` is `furiosa_opt_models.decoder.Input.ids(tokens)`, the rows of every sequence in turn. It keeps the `Device` beside the model and its caches: neither holds it.
 `metadata` runs on the host alone, so the plugin packs a step while the device still runs the one before ([Metadata](../design/architecture.md#metadata)).
 
@@ -70,7 +71,7 @@ Evicting a request releases its block assignments, not the cache allocation, and
 
 - SGLang rewrites some checkpoint geometry for its own kernels, so the plugin loads furiosa-opt-models from the original checkpoint config with the user's overrides.
 - With the overlap schedule, SGLang schedules the next step and processes the last one while the device runs. Recurrent state and embeddings are read back within their step, so the plugin turns overlap off for them.
-- Mixed chunks interleave prompt chunks with the running requests' decode rows in one step.
+- Mixed chunks interleave prompt chunks with the running requests' decode rows in one step. The plugin turns them off for a gated-delta decoder, which runs a prompt fast only in chunks as long as a call.
 
 The full step logic is in [`decoder/inputs.py` of vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/inputs.py) and [of SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/inputs.py).
 

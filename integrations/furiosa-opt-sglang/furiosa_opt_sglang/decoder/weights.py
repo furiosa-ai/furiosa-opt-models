@@ -70,7 +70,7 @@ class Module(torch.nn.Module):
         """Release the memory SGLang names `tag`; `flush` drops SGLang's cache."""
         match tag:
             case "kv_cache":
-                self.pool.storage = None
+                self.pool.release()
             case "weights" if not self.asleep:
                 self.decoder = self.decoder.sleep()
                 self.asleep = True

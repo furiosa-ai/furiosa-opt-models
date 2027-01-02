@@ -24,7 +24,7 @@ def step(state: State, rows: dict[str, int], drafts: dict[str, list[int]] | None
     config = AutoConfig.from_pretrained(MODEL, revision=INVENTORY.revisions[MODEL]).to_dict()
     model = Successor(engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec)
     return Step(
-        decoder=SimpleNamespace(active=model, device=Device(), vocabulary=64),
+        decoder=SimpleNamespace(model=model, active=model, device=Device(), vocabulary=64),
         caches=list(model.spec.cache),
         adapters={},
         state=state,

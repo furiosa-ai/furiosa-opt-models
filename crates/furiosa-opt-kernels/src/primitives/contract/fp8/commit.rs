@@ -16,7 +16,7 @@ impl<Chips: M, Cluster: M, DstSlice: M + 'static, WeightScale: M, ActScale: M>
     Scales<'_, Chips, Cluster, DstSlice, WeightScale, ActScale>
 {
     /// The scaled sums of packets, as `lane` makes them, laid in `dst` in one pass or staged first.
-    pub(super) fn commit_packed<DstD, Slice, Lane, TrfElem, WeightElem, DstElem>(
+    pub(super) fn commit_packed<DstD, Slice, Lane, TrfElem, WeightElem, DstElem, Into: M>(
         self,
         device: &mut Device,
         operands: (
@@ -37,7 +37,7 @@ impl<Chips: M, Cluster: M, DstSlice: M + 'static, WeightScale: M, ActScale: M>
             PktTime<WeightElem, TrfElem>,
             Lane,
         >,
-        dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, DstElem>,
+        dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, Into>,
     ) where
         DstD: CommitScalar<Lane = f32>,
         Slice: M + 'static,

@@ -11,7 +11,7 @@ from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
 from furiosa_opt_sglang import config
-from furiosa_opt_sglang.bindings import RECURRENT
+from furiosa_opt_sglang.bindings import GATED_DELTA, RECURRENT
 from furiosa_opt_sglang.decoder import config as decoder
 from furiosa_opt_sglang.decoder.config import cache, drafting
 
@@ -68,6 +68,7 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
+        page = None
         if server_args.encoder_only:
             encoder.verify(model_config)
         else:
@@ -79,15 +80,22 @@ class Platform(SRTPlatform):
                 deterministic=server_args.enable_deterministic_inference or speculative,
                 quantization=server_args.quantization,
             )
-            decoder.verify_checkpoint(model_config, loads, "model_path")
+            spec = decoder.verify_checkpoint(model_config, loads, "model_path")
+            page = spec.cache[0].block_size
         if speculation == "STANDALONE":
             decoder.verify_draft(server_args, tensor)
         state = model_config.hf_config.model_type in RECURRENT
         if state:
             config.refuse(cache.RECURRENT, server_args)
+        gated = model_config.hf_config.model_type in GATED_DELTA
+        if gated:
+            config.refuse(cache.GATED_DELTA, server_args)
+            # The engine loads these checkpoints without their vision tower, which SGLang would warm
+            # up with an image.
+            server_args.enable_multimodal = False
         if server_args.enable_hierarchical_cache:
             config.refuse(cache.HIERARCHICAL, server_args)
-        server_args.page_size = 1 if state else 16
+        server_args.page_size = page if gated else 1 if state else 16
         # A generation step returns before the device ends it; recurrent state, embeddings and
         # verified drafts are read back within the step, so overlapping only delays their results.
         server_args.disable_overlap_schedule = (
@@ -97,9 +105,10 @@ class Platform(SRTPlatform):
             or not model_config.is_generation
         )
         # Prompt chunks share a step with decode rows, so long prompts neither stall them nor wait
-        # for a prefill wave; a speculative step verifies decode rows only.
+        # for a prefill wave; a speculative step verifies decode rows only, and a gated-delta
+        # decoder runs a prompt fast only in chunks of its own length.
         server_args.enable_mixed_chunk = (
-            model_config.is_generation and not state and not speculative
+            model_config.is_generation and not state and not gated and not speculative
         )
         server_args.disable_cuda_graph = True
         server_args.disable_piecewise_cuda_graph = True

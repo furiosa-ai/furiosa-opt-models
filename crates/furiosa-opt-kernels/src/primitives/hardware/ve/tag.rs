@@ -96,3 +96,13 @@ pub fn reg<D: VeScalar, Mapping: M, Reg: RegPayload<D, Mapping>, Held: PortArg<D
 ) -> VeOperandBuilder<D, Mapping, Reg, Held::Mark, AtRf> {
     Branched::rf(guard.0, held)
 }
+
+/// Tags the values that pass `comparison`.
+pub(crate) const fn only<D: VeScalar>(comparison: Cmp<D>) -> [Cmp<D>; 4] {
+    [comparison, Cmp::False, Cmp::False, Cmp::False]
+}
+
+/// Tags the values that pass each of two comparisons.
+pub(crate) const fn two<D: VeScalar>(first: Cmp<D>, second: Cmp<D>) -> [Cmp<D>; 4] {
+    [first, second, Cmp::False, Cmp::False]
+}

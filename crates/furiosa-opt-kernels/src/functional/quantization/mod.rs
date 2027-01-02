@@ -27,7 +27,7 @@ type Order<R, K> = Packets<
 >;
 
 /// The least scale of a row, so that a row of zeros divides.
-const FLOOR: f32 = 1.0 / (f8e4m3::LARGEST * 512.0);
+pub(crate) const FLOOR: f32 = 1.0 / (f8e4m3::LARGEST * 512.0);
 
 /// Scales each row by its largest magnitude, that of every slice which `ScaleS` joins, and encodes it.
 impl<const T: Tu, P, C, S, ScaleS, Lead, K>

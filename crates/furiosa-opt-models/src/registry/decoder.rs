@@ -16,6 +16,7 @@ use furiosa_opt_kernels::models::decoder::{
     qwen3::{
         self, ChannelScaled, Dense as Bf16, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled,
     },
+    qwen3_5, qwen3_5_moe, qwen4_exp,
 };
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -344,6 +345,36 @@ pub(crate) static DECODERS: &[Entry] = &[
         "Qwen3ForSequenceClassification",
         "8B",
         |source| config::qwen3::check::<QWEN3_8B>(source, Projections::Dense),
+    ),
+    Entry::hybrid::<qwen3_5::ForCausalLM, Scheduled<qwen3_5::ForCausalLM>>(
+        "Qwen3_5ForConditionalGeneration",
+        "27B",
+        |source| config::hybrid::QWEN3_5.admit(source),
+    ),
+    Entry::hybrid::<qwen3_5::ForCausalLM, Scheduled<qwen3_5::ForCausalLM>>(
+        "Qwen3_5ForCausalLM",
+        "27B",
+        |source| config::hybrid::QWEN3_5.admit(source),
+    ),
+    Entry::hybrid::<qwen3_5_moe::ForCausalLM, Scheduled<qwen3_5_moe::ForCausalLM>>(
+        "Qwen3_5MoeForConditionalGeneration",
+        "35B-A3B",
+        |source| config::hybrid::QWEN3_5_MOE.admit(source),
+    ),
+    Entry::hybrid::<qwen3_5_moe::ForCausalLM, Scheduled<qwen3_5_moe::ForCausalLM>>(
+        "Qwen3_5MoeForCausalLM",
+        "35B-A3B",
+        |source| config::hybrid::QWEN3_5_MOE.admit(source),
+    ),
+    Entry::hybrid::<qwen4_exp::ForCausalLM, Scheduled<qwen4_exp::ForCausalLM>>(
+        "Qwen4ExpForConditionalGeneration",
+        "Flash-Next",
+        |source| config::hybrid::QWEN4_EXP.admit(source),
+    ),
+    Entry::hybrid::<qwen4_exp::ForCausalLM, Scheduled<qwen4_exp::ForCausalLM>>(
+        "Qwen4ExpForCausalLM",
+        "Flash-Next",
+        |source| config::hybrid::QWEN4_EXP.admit(source),
     ),
 ];
 

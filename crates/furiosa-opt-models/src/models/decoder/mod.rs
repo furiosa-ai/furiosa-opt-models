@@ -26,6 +26,7 @@
 
 mod adapters;
 pub mod cache;
+mod hybrid;
 mod metadata;
 mod model;
 
@@ -330,7 +331,11 @@ impl Options {
         } else if self.adapters && spec.adapters.is_none() {
             let reason = format!("the {architecture} {size} implementation takes no adapter");
             ("adapters", reason)
-        } else if self.batch_invariant && spec.prompt_slots.is_some() {
+        } else if self.batch_invariant
+            // The rows of a call choose the launches that run a recurrent decoder's.
+            && (spec.prompt_slots.is_some()
+                || (spec.cache.iter()).any(|cache| matches!(cache, cache::Spec::Recurrent { .. })))
+        {
             let reason = "a row's bits change with the rows beside it".to_owned();
             ("batch_invariant", reason)
         } else if self.quantization.is_some() && spec.precision != Dtype::F8E4M3 {

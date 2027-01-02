@@ -30,6 +30,18 @@ const MUSE: Published = Published::new(
     "RedHatAI/Muse-Glimmer-30B-FP8-block",
     "982206fc1cded1d2347d400c26149f51e9ab098e",
 );
+const QWEN3_5: Published = Published::new(
+    "Qwen/Qwen3.8-27B-FP8",
+    "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+);
+const QWEN3_5_MOE: Published = Published::new(
+    "Qwen/Qwen3.6-35B-A3B-FP8",
+    "c653bba46dfa06e9658dcc0b0dc87fe4685f14a2",
+);
+const QWEN4_EXP: Published = Published::new(
+    "Qwen/Qwen3.8-Flash-Next-FP8",
+    "236dfdf285828023ca3bcd3f37366c58a3469b13",
+);
 const LLAMA: Published = Published::new(
     "NousResearch/Meta-Llama-3-8B",
     "315b20096dc791d381d514deb5f8bd9c8d6d3061",
@@ -271,6 +283,98 @@ fn selects_nvfp4_with_bf16_cache_from_config_alone() {
         ("LlamaForCausalLM", "8B", 1)
     );
     assert_eq!((spec.precision, spec.kv_cache), (Dtype::U8, Dtype::Bf16));
+}
+
+/// The hybrid decoders cache their attention layers in pages and the others as recurrent state, and
+/// serve the language model's own config as they do the nested one.
+#[test]
+fn selects_hybrid_decoders() {
+    for (published, size, chips, window, layers) in [
+        (&QWEN3_5, "27B", 2, 32768, [16, 48]),
+        (&QWEN3_5_MOE, "35B-A3B", 2, 32768, [10, 30]),
+        (&QWEN4_EXP, "Flash-Next", 4, 4096, [12, 36]),
+    ] {
+        let nested = published.checkpoint();
+        let config = &nested.configs["config.json"];
+        let mut flat = config["text_config"].clone();
+        flat["quantization_config"] = config["quantization_config"].clone();
+        let architecture = config["architectures"][0].as_str().unwrap();
+        let alone = architecture.replace("ForConditionalGeneration", "ForCausalLM");
+        flat["architectures"] = json!([alone]);
+        for source in [nested, config_checkpoint(flat)] {
+            let spec = select(&source).unwrap();
+            assert_eq!((spec.size, spec.chips), (size, chips));
+            assert_eq!(
+                (spec.precision, spec.kv_cache),
+                (Dtype::F8E4M3, Dtype::Bf16)
+            );
+            assert_eq!((spec.window, spec.rows), (window, 1024));
+            assert_eq!(spec.vocabulary, 248_320);
+            let cached: Vec<_> = (spec.cache.iter())
+                .map(|cache| cache.layers().len())
+                .collect();
+            assert_eq!(cached, layers);
+        }
+    }
+}
+
+/// A hybrid decoder refuses, by name, a field of another size and a projection it reads as FP8 that
+/// is stored otherwise.
+#[test]
+fn refuses_other_hybrid_configs() {
+    for published in [&QWEN3_5, &QWEN3_5_MOE, &QWEN4_EXP] {
+        refuses(
+            published,
+            &[
+                ("/text_config/hidden_size", json!(4096), "hidden_size"),
+                (
+                    "/text_config/linear_num_value_heads",
+                    json!(16),
+                    "linear_num_value_heads",
+                ),
+                (
+                    "/text_config/layer_types/3",
+                    json!("linear_attention"),
+                    "layer_types",
+                ),
+                (
+                    "/text_config/rope_parameters/rope_theta",
+                    json!(1e6),
+                    "rope_theta",
+                ),
+            ],
+        );
+    }
+    let excluded = "/quantization_config/modules_to_not_convert";
+    let expert = "model.language_model.layers.0.mlp.experts.0.down_proj";
+    refuses(&QWEN3_5_MOE, &[(excluded, json!([expert]), expert)]);
+    refuses(
+        &QWEN4_EXP,
+        &[
+            ("/text_config/hc_lowrank", json!(256), "hc_lowrank"),
+            ("/text_config/indexer_budget", json!(1024), "indexer_budget"),
+            ("/text_config/ple_layer_ids", json!([3]), "ple_layer_ids"),
+            (
+                "/text_config/output_gate_type",
+                json!("silu"),
+                "output_gate_type",
+            ),
+            (excluded, json!([expert]), expert),
+        ],
+    );
+}
+
+/// Which launch runs a row depends on the call's other rows, so a hybrid decoder refuses a
+/// batch-invariant load.
+#[test]
+fn refuses_batch_invariant_hybrid_loads() {
+    for published in [&QWEN3_5, &QWEN3_5_MOE, &QWEN4_EXP] {
+        let options = decoder::Options::new().batch_invariant();
+        match CausalLM::<host::Storage>::new(&published.checkpoint(), options) {
+            Err(Error::Unsupported { name, .. }) => assert_eq!(name, "batch_invariant"),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[test]

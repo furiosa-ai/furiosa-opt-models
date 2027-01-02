@@ -15,7 +15,7 @@ impl<Chips: M, Cluster: M, DstSlice: M + 'static, WeightScale: M, ActScale: M>
     Scales<'_, Chips, Cluster, DstSlice, WeightScale, ActScale>
 {
     /// The scaled sums of an output at a time, as `lane` makes them, laid in `dst`.
-    pub(super) fn commit_unpacked<DstD, Slice, Lane, TrfElem, WeightElem, DstElem>(
+    pub(super) fn commit_unpacked<DstD, Slice, Lane, TrfElem, WeightElem, DstElem, Into: M>(
         self,
         device: &mut Device,
         operands: (
@@ -36,7 +36,7 @@ impl<Chips: M, Cluster: M, DstSlice: M + 'static, WeightScale: M, ActScale: M>
             m![{ OutSlice<WeightElem> }, { TrfRows<TrfElem> }],
             Lane,
         >,
-        dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, DstElem>,
+        dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, Into>,
     ) where
         DstD: CommitScalar<Lane = f32>,
         Slice: M + 'static,

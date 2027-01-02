@@ -43,7 +43,10 @@ pub mod mixtral;
 pub mod muse_glimmer;
 pub mod olmoe;
 pub mod qwen3;
+pub mod qwen3_5;
+pub mod qwen3_5_moe;
 pub mod qwen3_moe;
+pub mod qwen4_exp;
 
 axes![KvHeads = 8, Head = 128, Chunks = 80];
 

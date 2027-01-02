@@ -4,10 +4,12 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub(crate) use collective::AllGather;
+pub(crate) use collective::{AllGather, AllToAll};
+pub(crate) use dma::LocalFirst;
 pub(crate) use exchange::{ClusterSwap, Permute};
 pub use fill::Fill;
 pub use furiosa_opt_std::prelude::SwitchConfig;
+pub(crate) use route::switch_config;
 pub use transpose::Columns;
 pub use upload::upload;
 
@@ -21,6 +23,7 @@ mod direct;
 mod dma;
 mod exchange;
 mod fill;
+pub(crate) mod moves;
 mod route;
 mod transpose;
 mod upload;

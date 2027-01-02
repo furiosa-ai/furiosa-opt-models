@@ -51,5 +51,13 @@ name = "qwen3"
 path = "tests/npu/qwen3.rs"
 
 [[test]]
+name = "qwen3_5"
+path = "tests/npu/qwen3_5.rs"
+
+[[test]]
+name = "qwen4_exp"
+path = "tests/npu/qwen4_exp.rs"
+
+[[test]]
 name = "benchmark"
 path = "tests/npu/benchmark.rs"

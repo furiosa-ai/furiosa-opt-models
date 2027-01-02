@@ -2,7 +2,9 @@
 //!
 //! - [`relabel`] names the same elements anew; [`flatten`] names them as one axis, and [`unflatten`]
 //!   undoes it.
-//! - [`tile`] and [`pad`] take a part of a view, or the footprint that it lies in.
+//! - [`tile`] and [`pad`] take a part of a view, or the footprint that it lies in; [`tile_as`] and
+//!   [`front`] name the first elements of one anew.
+//! - [`copies`] names the slices of a tensor that all of them hold.
 //! - [`alias`] takes a table in HBM as a tensor of its own, and [`alias_tile`] a part of one;
 //!   [`head`] keeps the first rows of a tensor alone.
 //!
@@ -14,7 +16,7 @@ use core::ops::Deref;
 
 use furiosa_opt_std::prelude::*;
 
-use super::layout::{Cells, Flat, Placed, SizeOf, renames};
+use super::layout::{Cells, Flat, Named, Placed, SizeOf, filled, fronts, renames};
 
 /// A tensor, registers or a view, whose elements a `Dst` may name in their places.
 pub trait Rename<Dst>: Sized {
@@ -28,10 +30,22 @@ pub trait Rename<Dst>: Sized {
 }
 
 /// A view that has parts.
-pub trait Tile {
+pub trait Tile: Sized {
     type Part<E: M>;
+    /// `E` in the footprint `Foot`, whose other cells a write leaves alone.
+    type Within<E: M, Foot: M + 'static>: M;
 
     fn window<Index: M, const LEN: usize, E: M>(self, at: usize) -> Self::Part<E>;
+
+    /// A part of the view under `Names`, as `E`.
+    ///
+    /// # Safety
+    ///
+    /// `Names` and `E` name every element where it lies.
+    unsafe fn window_as<Names: M, Index: M, const LEN: usize, Part: M, E: M>(
+        self,
+        at: usize,
+    ) -> Self::Part<E>;
 }
 
 /// A view that lies in a wider footprint.
@@ -137,37 +151,93 @@ hbm!(HbmTensor: false, HbmTensorView<'l>: false, HbmTensorViewMut<'l>: true);
 
 impl<'l, D: Scalar, X: M, C: M, S: M, Whole: M> Tile for DmTensorView<'l, D, X, C, S, Whole> {
     type Part<E: M> = DmTensorView<'l, D, X, C, S, E>;
+    type Within<E: M, Foot: M + 'static> = m![{ E } # ({ Symbol<SizeOf<Foot>> })];
 
     #[inline(always)]
     fn window<Index: M, const LEN: usize, E: M>(self, at: usize) -> Self::Part<E> {
         self.tile::<Index, LEN, E>(at)
+    }
+
+    #[inline(always)]
+    unsafe fn window_as<Names: M, Index: M, const LEN: usize, Part: M, E: M>(
+        self,
+        at: usize,
+    ) -> Self::Part<E> {
+        // SAFETY: the caller's.
+        unsafe {
+            self.reshape::<X, C, S, Names>()
+                .tile::<Index, LEN, Part>(at)
+                .reshape::<X, C, S, E>()
+        }
     }
 }
 
 impl<'l, D: Scalar, X: M, C: M, S: M, Whole: M> Tile for DmTensorViewMut<'l, D, X, C, S, Whole> {
     type Part<E: M> = DmTensorViewMut<'l, D, X, C, S, E>;
+    type Within<E: M, Foot: M + 'static> = m![{ E } #{!} ({ Symbol<SizeOf<Foot>> })];
 
     #[inline(always)]
     fn window<Index: M, const LEN: usize, E: M>(self, at: usize) -> Self::Part<E> {
         self.tile::<Index, LEN, E>(at)
+    }
+
+    #[inline(always)]
+    unsafe fn window_as<Names: M, Index: M, const LEN: usize, Part: M, E: M>(
+        self,
+        at: usize,
+    ) -> Self::Part<E> {
+        // SAFETY: the caller's.
+        unsafe {
+            self.reshape::<X, C, S, Names>()
+                .tile::<Index, LEN, Part>(at)
+                .reshape::<X, C, S, E>()
+        }
     }
 }
 
 impl<'l, D: Scalar, X: M, Whole: M> Tile for HbmTensorView<'l, D, X, Whole> {
     type Part<E: M> = HbmTensorView<'l, D, X, E>;
+    type Within<E: M, Foot: M + 'static> = m![{ E } # ({ Symbol<SizeOf<Foot>> })];
 
     #[inline(always)]
     fn window<Index: M, const LEN: usize, E: M>(self, at: usize) -> Self::Part<E> {
         self.tile::<Index, LEN, E>(at)
     }
+
+    #[inline(always)]
+    unsafe fn window_as<Names: M, Index: M, const LEN: usize, Part: M, E: M>(
+        self,
+        at: usize,
+    ) -> Self::Part<E> {
+        // SAFETY: the caller's.
+        unsafe {
+            self.reshape::<X, Names>()
+                .tile::<Index, LEN, Part>(at)
+                .reshape::<X, E>()
+        }
+    }
 }
 
 impl<'l, D: Scalar, X: M, Whole: M> Tile for HbmTensorViewMut<'l, D, X, Whole> {
     type Part<E: M> = HbmTensorViewMut<'l, D, X, E>;
+    type Within<E: M, Foot: M + 'static> = m![{ E } #{!} ({ Symbol<SizeOf<Foot>> })];
 
     #[inline(always)]
     fn window<Index: M, const LEN: usize, E: M>(self, at: usize) -> Self::Part<E> {
         self.tile::<Index, LEN, E>(at)
+    }
+
+    #[inline(always)]
+    unsafe fn window_as<Names: M, Index: M, const LEN: usize, Part: M, E: M>(
+        self,
+        at: usize,
+    ) -> Self::Part<E> {
+        // SAFETY: the caller's.
+        unsafe {
+            self.reshape::<X, Names>()
+                .tile::<Index, LEN, Part>(at)
+                .reshape::<X, E>()
+        }
     }
 }
 
@@ -249,6 +319,90 @@ pub fn unflatten<D: Scalar, P: M, C: M, S: M, E: Cells>(
 #[inline(always)]
 pub fn tile<Index: M, const LEN: usize, E: M, V: Tile>(view: V, at: usize) -> V::Part<E> {
     view.window::<Index, LEN, E>(at)
+}
+
+/// The first elements that `Rest` holds from position `at` of `Index` on, under the names of
+/// `Front`. They end within `LEN` positions.
+///
+/// The view's elements are `Outer`, `Index` and `Rest`, or take those names.
+#[inline(always)]
+pub fn tile_as<Outer, Index, const LEN: usize, Rest, Front, V>(
+    view: V,
+    at: usize,
+) -> V::Part<m![{ Outer }, { V::Within<Front, m![{ Index }, { Rest }]> }]>
+where
+    Outer: M,
+    Index: M + 'static,
+    Rest: M + 'static,
+    Front: M,
+    V: Tile + Rename<V::Part<m![{ Outer }, { Index }, { Rest }]>>,
+{
+    if const {
+        let part = Index::CONST.concat(Rest::CONST);
+        !(<V as Rename<V::Part<m![{ Outer }, { Index }, { Rest }]>>>::RELABELS
+            && Front::SIZE <= LEN * Rest::SIZE
+            && fronts(Outer::CONST, part, Front::CONST))
+    } {
+        refuse("the front of a part is not whole elements under new names");
+    }
+    // SAFETY: the part is whole elements, of which `Front` names the first in their order.
+    unsafe {
+        view.window_as::<
+            m![{ Outer }, { Index }, { Rest }],
+            Index,
+            LEN,
+            m![{ Outer }, { V::Within<m![{ Index } = { LEN }], Index> }, { Rest }],
+            m![{ Outer }, { V::Within<Front, m![{ Index }, { Rest }]> }],
+        >(at)
+    }
+}
+
+/// The first elements of each `Inner` that `Rest` holds, under the names of `Front`.
+///
+/// The view's elements are `Outer`, `Rest` and `Inner`, or take those names.
+#[inline(always)]
+pub fn front<Outer, Rest, Front, Inner, V>(
+    view: V,
+) -> V::Part<m![{ Outer }, { V::Within<Front, Rest> }, { Inner }]>
+where
+    Outer: M,
+    Rest: M + 'static,
+    Front: M,
+    Inner: M,
+    V: Tile + Rename<V::Part<m![{ Outer }, { V::Within<Front, Rest> }, { Inner }]>>,
+    V: Rename<V::Part<m![{ Outer }, { Rest }, { Inner }]>>,
+{
+    if const {
+        !(<V as Rename<V::Part<m![{ Outer }, { Rest }, { Inner }]>>>::RELABELS
+            && Front::SIZE <= Rest::SIZE
+            && fronts(Outer::CONST.concat(Inner::CONST), Rest::CONST, Front::CONST))
+    } {
+        refuse("the front of a view is not whole elements under new names");
+    }
+    // SAFETY: `Rest` is whole elements, of which `Front` names the first in their order.
+    unsafe {
+        <V as Rename<V::Part<m![{ Outer }, { V::Within<Front, Rest> }, { Inner }]>>>::rename(view)
+    }
+}
+
+/// A tensor that every slice holds alike, on slices under any names: no copy depends on one.
+#[inline(always)]
+pub fn copies<D: Scalar, P: M, C: M, S: M, C2: Named, S2: Named, E: M>(
+    tensor: DmTensor<D, P, C, S, E>,
+) -> DmTensor<D, P, C2, S2, E> {
+    if const {
+        let held = P::CONST.concat(C::CONST).concat(S::CONST).concat(E::CONST);
+        !(C::SIZE == C2::SIZE
+            && S::SIZE == S2::SIZE
+            && filled(C::CONST)
+            && filled(S::CONST)
+            && !C2::AXES.meet(held)
+            && !S2::AXES.meet(held))
+    } {
+        refuse("slices take names that tell their elements apart");
+    }
+    // SAFETY: each slice keeps its elements, and all of them hold some.
+    unsafe { tensor.reshape() }
 }
 
 /// `view` in the footprint `E` that it lies in.

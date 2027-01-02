@@ -155,3 +155,13 @@ where
 {
     pass.execute(device, args)
 }
+
+/// [`contract`] in the packets that its operands' mappings derive, into the type that the sums are
+/// bound to.
+#[inline]
+pub(crate) fn product<Dst, Args>(device: &mut Device, args: Args) -> Dst
+where
+    Contract<Dst>: Command<Args, Output = Dst>,
+{
+    Contract::<Dst>::new().execute(device, args)
+}

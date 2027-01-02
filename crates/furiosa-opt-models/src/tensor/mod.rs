@@ -112,6 +112,8 @@ pub struct DeviceBuffer {
     /// stay small.
     mapping: Arc<(Mapping, Mapping)>,
     bounds: Bounds,
+    /// The memory of the tensor this one is a slice of.
+    whole: Option<Arc<HbmBuffer>>,
 }
 
 impl DeviceBuffer {
@@ -124,6 +126,7 @@ impl DeviceBuffer {
             buffer,
             mapping: Arc::new((chip, Self::axes(shape, 0))),
             bounds: Bounds::default(),
+            whole: None,
         }
     }
 
@@ -178,6 +181,7 @@ impl Backing for device::Dram {
             buffer: share(&buffer.buffer),
             mapping: Arc::clone(&buffer.mapping),
             bounds: buffer.bounds.clone(),
+            whole: buffer.whole.clone(),
         }
     }
 }
@@ -387,6 +391,7 @@ impl Tensor<device::Dram> {
             buffer: DeviceBuffer::alloc(device, dtype.nbytes(&shape)? / chips)?,
             mapping: Arc::new((split.stride(held), element)),
             bounds: Bounds::default(),
+            whole: None,
         };
         Self::mapped(buffer, shape, dtype)
     }
@@ -430,9 +435,30 @@ impl Tensor<device::Dram> {
             buffer: buffer?,
             mapping: Arc::new((chip.clone(), DeviceBuffer::lead(element, rows.len()))),
             bounds: self.buffer.bounds.clone(),
+            whole: Some(match &self.buffer.whole {
+                Some(whole) => Arc::clone(whole),
+                None => Arc::new(share(self.buffer())),
+            }),
         };
         let shape = [&[rows.len()], inner].concat();
         Self::mapped(buffer, shape, self.dtype)
+    }
+
+    /// The memory that consecutive slices of one tensor hold together, sharing it; refuses slices of
+    /// several tensors, out of order or with a gap.
+    pub(crate) fn joined(slices: &[Self]) -> Result<HbmBuffer, Error> {
+        let apart = || Error::invalid("the tensors are no consecutive slices of one");
+        let first = slices.first().ok_or_else(apart)?;
+        let mut end = first.buffer().addr();
+        for slice in slices {
+            if !first.buffer.bounds.shares(&slice.buffer.bounds) || slice.buffer().addr() != end {
+                return Err(apart());
+            }
+            end += slice.buffer().size();
+        }
+        let whole = (first.buffer.whole.as_deref()).unwrap_or_else(|| first.buffer());
+        let at = |addr: usize| addr - whole.addr();
+        Ok(whole.alias(at(first.buffer().addr())..at(end))?)
     }
 
     /// An I32 value of this tensor outside `0..end`, if one is. It waits for the values and reads
@@ -490,6 +516,7 @@ impl Tensor<device::Dram> {
             buffer: tensor.into_buffer(),
             mapping: Arc::new((C::to_value(), E::to_value())),
             bounds: Bounds::default(),
+            whole: None,
         };
         Self::mapped(buffer, shape, Dtype::of::<D>()?)
     }
@@ -721,6 +748,35 @@ mod tests {
                 matches!(refused, Err(Error::InvalidInput(_))),
                 "{refused:?}"
             );
+        }
+        Ok(())
+    }
+
+    /// Slices that follow each other join into the memory they share; slices of two tensors, out of
+    /// order or apart do not.
+    #[test]
+    fn joins_consecutive_slices() -> Result<(), Error> {
+        let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let empty = || Tensor::<device::Dram>::empty(&device, vec![4, 2], Dtype::I32);
+        let (whole, other) = (empty()?, empty()?);
+        let slice = |rows| whole.slice(rows);
+        let joined = Tensor::joined(&[slice(1..2)?, slice(2..4)?])?;
+        let first = whole.buffer().addr() + 8;
+        assert_eq!((joined.addr(), joined.size()), (first, 24));
+        let nested = whole.slice(1..4)?;
+        let joined = Tensor::joined(&[nested.slice(0..1)?, nested.slice(1..3)?])?;
+        assert_eq!((joined.addr(), joined.size()), (first, 24));
+        assert_eq!(Tensor::joined(std::slice::from_ref(&whole))?.size(), 32);
+        for apart in [
+            vec![],
+            vec![slice(2..3)?, slice(1..2)?],
+            vec![slice(0..1)?, slice(2..3)?],
+            vec![slice(0..4)?, other.clone()],
+        ] {
+            assert!(matches!(
+                Tensor::joined(&apart),
+                Err(Error::InvalidInput(_))
+            ));
         }
         Ok(())
     }

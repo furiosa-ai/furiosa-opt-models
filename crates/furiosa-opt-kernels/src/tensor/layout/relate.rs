@@ -97,6 +97,62 @@ pub(crate) const fn renames<const WRITES: bool>(from: ConstMapping, to: ConstMap
     true
 }
 
+/// Whether every cell of `map` holds an element or a copy of one.
+pub(crate) const fn filled(map: ConstMapping) -> bool {
+    let mut i = 0;
+    while i < map.factors().len() {
+        if !matches!(
+            map.factors()[i],
+            Factor::Axis { .. } | Factor::Copies { .. }
+        ) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `front` may name the first elements of `rest`, beside those of `outer`: `rest` is
+/// elements alone, and either they are `front` or its names are new and tell all of them apart.
+pub(crate) const fn fronts(outer: ConstMapping, rest: ConstMapping, front: ConstMapping) -> bool {
+    if !filled(rest) || has_copies(rest) || !filled(front) || has_copies(front) {
+        return false;
+    }
+    if rest.eq(front) {
+        return true;
+    }
+    let (mut i, mut at) = (front.factors().len(), 1);
+    while i > 0 {
+        i -= 1;
+        let name = front.factors()[i];
+        at *= name.extent();
+        if !lacks(outer, name) || !lacks(rest, name) {
+            return false;
+        }
+        if let Some((above, _)) = front.try_split_tail(at)
+            && !lacks(above, name)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether no factor of `map` overlaps `digit` or names another axis alike.
+const fn lacks(map: ConstMapping, digit: Factor) -> bool {
+    let mut i = 0;
+    while i < map.factors().len() {
+        let factor = map.factors()[i];
+        if matches!((factor, digit), (Factor::Axis { .. }, Factor::Axis { .. }))
+            && !ConstMapping::of(factor).disjoint(ConstMapping::of(digit))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether what `source` places may be taken for padding of `kind`, whatever lies inside it; some of
 /// that may not be read where it is `dead`.
 pub(super) const fn pads<const WRITES: bool>(
@@ -334,6 +390,31 @@ mod tests {
             (<m![Rows / 16]>::CONST, <m![Odd # 4]>::CONST, (false, false)),
         ] {
             assert_eq!(reads(from, to), kept, "{from:?} as {to:?}");
+        }
+    }
+
+    /// The front of whole elements takes new names, and no other cells do.
+    #[test]
+    fn a_front_takes_new_names() {
+        axes![Three = 3, Eight = 8];
+        let (outer, whole) = (<m![Rows]>::CONST, <m![Width]>::CONST);
+        for (whole, front, kept) in [
+            (whole, whole, true),
+            (whole, <m![Three, Eight]>::CONST, true),
+            (whole, <m![Eight / 2, Three, Eight % 2]>::CONST, true),
+            (whole, <m![Three, Three]>::CONST, false),
+            (whole, <m![Three, 8]>::CONST, false),
+            (whole, <m![Three, Rows % 8]>::CONST, false),
+            (whole, <m![Three, Width % 8]>::CONST, false),
+            (
+                <m![Width % 32]>::CONST,
+                <m![Three, Rows / 8 % 8]>::CONST,
+                false,
+            ),
+            (<m![4, Width]>::CONST, <m![Three]>::CONST, false),
+            (<m![Three # 6, Width]>::CONST, <m![Eight]>::CONST, false),
+        ] {
+            assert_eq!(fronts(outer, whole, front), kept, "{front:?} of {whole:?}");
         }
     }
 

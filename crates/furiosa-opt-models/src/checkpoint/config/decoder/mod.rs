@@ -5,6 +5,7 @@
 
 mod dense;
 pub(crate) mod gemma4;
+pub(crate) mod hybrid;
 pub(crate) mod llama;
 pub(crate) mod mistral;
 pub(crate) mod mistral3;

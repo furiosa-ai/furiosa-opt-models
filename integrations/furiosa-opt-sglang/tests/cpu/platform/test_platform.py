@@ -1,17 +1,55 @@
 """The plugin rejects unsupported server options before a scheduler loads the model."""
 
+import shutil
 from itertools import chain
+from pathlib import Path
 
 import pytest
+from huggingface_hub import hf_hub_download
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from tests.integrations.inventory import INVENTORY
 
-from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang import Refused, register
 from furiosa_opt_sglang.config import REQUESTED, SERVED
 from furiosa_opt_sglang.decoder.config.cache import HIERARCHICAL, RECURRENT
 from furiosa_opt_sglang.decoder.config.drafting import ALGORITHMS, ATTENTION, DRAFT, SPECULATION
 from furiosa_opt_sglang.encoder.config import ENCODER_ONLY
 from furiosa_opt_sglang.platform import Platform
+
+
+@pytest.fixture(scope="module")
+def plugin() -> None:
+    """The plugin's registrations, which SGLang loads before it resolves a server's options."""
+    register()
+
+
+@pytest.mark.filterwarnings("ignore:Triton is not supported:UserWarning")
+@pytest.mark.usefixtures("plugin")
+@pytest.mark.parametrize(
+    ("model", "chips", "page"),
+    [("Qwen/Qwen3.6-35B-A3B-FP8", 2, 16), ("Qwen/Qwen3.8-Flash-Next-FP8", 4, 1024)],
+)
+def test_schedules_gated_delta_as_compiled(
+    model: str, chips: int, page: int, tmp_path: Path
+) -> None:
+    """Pages take the compiled size, and steps overlap."""
+    published = hf_hub_download(model, "config.json", revision=INVENTORY.revisions[model])
+    _ = shutil.copy(published, tmp_path)
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            str(tmp_path),
+            "--tp-size",
+            str(chips),
+            "--context-length",
+            "1024",
+            "--disable-radix-cache",
+        ]
+    )
+    arguments.resolve_once()
+    resolved = resolved_view(arguments)
+    assert (resolved.page_size, resolved.disable_overlap_schedule) == (page, False)
 
 
 @pytest.mark.parametrize(

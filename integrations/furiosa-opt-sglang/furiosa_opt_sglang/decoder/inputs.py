@@ -21,7 +21,6 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.cache import RELEASED
 from furiosa_opt_sglang.decoder.config.request import verify_ids
 
 if TYPE_CHECKING:
@@ -71,19 +70,26 @@ class Inputs:
         request in `feed` takes its one row's token on the device."""
         if not self.tokens:
             return None
-        decoder, storage = runner.model.decoder, runner.model.pool.storage
+        decoder, caches = runner.model.decoder, runner.model.pool.held
         loaded, device, block = decoder.active, decoder.device, decoder.cache.block_size
-        if storage is None:
-            raise RuntimeError(RELEASED)
         keep = engine.decoder.Keep.All() if every else engine.decoder.Keep.Last()
         sequences: list[engine.decoder.Sequence] = []
         for request, tokens, past in zip(batch.reqs, self.tokens, self.cached, strict=True):
             # A block's first slot names the block.
-            slots = runner.req_to_token_pool.req_to_token[
-                request.kv.req_pool_idx, : past + len(tokens) : block
+            row = request.kv.req_pool_idx
+            slots = runner.req_to_token_pool.req_to_token[row, : past + len(tokens) : block]
+            # A running request holds its row of the request table alone, which numbers its
+            # recurrent entries too; it reads one once earlier tokens wrote it.
+            state = int(row)
+            read = state if past > 0 else None
+            tables = [
+                engine.decoder.cache.Table.Paged((slots // block).tolist()),
+                *(
+                    engine.decoder.cache.Table.Recurrent([state], read=read)
+                    for _ in decoder.recurrent
+                ),
             ]
-            table = engine.decoder.cache.Table.Paged((slots // block).tolist())
-            sequences.append(engine.decoder.Sequence(len(tokens), past, [table], keep=keep))
+            sequences.append(engine.decoder.Sequence(len(tokens), past, tables, keep=keep))
         ids: list[int] = []
         fed: dict[int, Token] = {}
         for i, tokens in enumerate(self.tokens):
@@ -101,8 +107,8 @@ class Inputs:
                 _ = device.copy(
                     [(token.operand(), operand[row : row + 1]) for row, token in fed.items()]
                 )
-        metadata = loaded.metadata(sequences, [storage]).to_device(device)
-        return loaded.forward(device, engine.decoder.Input.ids(operand), metadata, [storage])
+        metadata = loaded.metadata(sequences, caches).to_device(device)
+        return loaded.forward(device, engine.decoder.Input.ids(operand), metadata, caches)
 
 
 @final

@@ -75,7 +75,7 @@ where
             weight: scale,
             act: None,
         }
-        .commit_packed(
+        .commit_packed::<_, _, _, _, _, DstElem, _>(
             device,
             (act_codes, weight_codes.view()),
             |main, act, weight| {

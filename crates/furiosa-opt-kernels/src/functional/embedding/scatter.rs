@@ -464,7 +464,7 @@ impl<W: AxisName, R: AxisName, const N: usize, P: M> Scatter
 /// The first `count` rows' keys and values written in the slots their byte offsets name.
 impl<R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static> Scatter
     for (
-        &mut Blocks<Heads, Head, Block, bf16, P>,
+        Layer<&mut Blocks<Heads, Head, Block, bf16, P>>,
         &HbmTensor<i32, P, m![R]>,
         usize,
         (
@@ -477,7 +477,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static> Scatter
 
     #[inline(always)]
     fn forward(self, device: &mut Device) {
-        let (layer, slots, count, rows) = self;
+        let (mut pool, slots, count, rows) = self;
         const {
             assert!(
                 Heads::SIZE > 0 && 256_usize.is_multiple_of(Heads::SIZE),
@@ -490,19 +490,19 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static> Scatter
         }
         let live = if count > R::SIZE { R::SIZE } else { count };
         let base = live::Rows::<256>::level::<0, R, Heads, Head>(device, 0, live, |d, row| {
-            live::Rows::<256>::write(d, layer, slots, rows, row);
+            live::Rows::<256>::write(d, &mut pool, slots, rows, row);
         });
         let base = live::Rows::<64>::level::<256, R, Heads, Head>(device, base, live, |d, row| {
-            live::Rows::<64>::write(d, layer, slots, rows, row);
+            live::Rows::<64>::write(d, &mut pool, slots, rows, row);
         });
         let base = live::Rows::<16>::level::<64, R, Heads, Head>(device, base, live, |d, row| {
-            live::Rows::<16>::write(d, layer, slots, rows, row);
+            live::Rows::<16>::write(d, &mut pool, slots, rows, row);
         });
         let base = live::Rows::<4>::level::<16, R, Heads, Head>(device, base, live, |d, row| {
-            live::Rows::<4>::write(d, layer, slots, rows, row);
+            live::Rows::<4>::write(d, &mut pool, slots, rows, row);
         });
         let _ = live::Rows::<1>::level::<4, R, Heads, Head>(device, base, live, |d, row| {
-            live::Rows::<1>::write(d, layer, slots, rows, row);
+            live::Rows::<1>::write(d, &mut pool, slots, rows, row);
         });
     }
 }
@@ -652,7 +652,7 @@ impl<const N: usize> live::Rows<N> {
     #[inline(always)]
     fn write<R: AxisName, Heads: AxisName, Head: AxisName, P: M + 'static>(
         device: &mut Device,
-        layer: &mut Blocks<Heads, Head, Block, bf16, P>,
+        pool: &mut Layer<&mut Blocks<Heads, Head, Block, bf16, P>>,
         slots: &HbmTensor<i32, P, m![R]>,
         (keys, values): (&KvRows<P, R, Heads, Head>, &KvRows<P, R, Heads, Head>),
         row: usize,
@@ -691,7 +691,11 @@ impl<const N: usize> live::Rows<N> {
         let destination = view::alias_tile::<m![R], N, m![1], m![{ T<N> }], _, _, _>(slots, row);
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,
-            (&mut layer.tokens, &*destination, token.view()),
+            (
+                Entry::from_layer_mut(pool.write()),
+                &*destination,
+                token.view(),
+            ),
         );
     }
 

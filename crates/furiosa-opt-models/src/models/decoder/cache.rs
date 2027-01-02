@@ -12,7 +12,7 @@
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, device};
 use furiosa_opt_kernels::tensor::cache::Block;
-use furiosa_opt_std::prelude::{AxisName, Device, HbmBuffer};
+use furiosa_opt_std::prelude::{AxisName, Device};
 use std::any::Any;
 use std::fmt;
 
@@ -236,18 +236,17 @@ impl Cache {
         self.layers.get(at)
     }
 
-    /// The blocks that `bind` splits every layer's storage into: the first call that asks for blocks of
+    /// The blocks that `bind` splits the [`Self::layers`] into: the first call that asks for blocks of
     /// type `V` binds them, and they stay until a call asks for another type.
     pub(super) fn blocks_mut<V: Send + Sync + 'static, E>(
         &mut self,
-        bind: impl FnOnce(Vec<HbmBuffer>) -> Result<V, E>,
+        bind: impl FnOnce(&[Tensor]) -> Result<V, E>,
     ) -> Result<&mut V, Error>
     where
         Error: From<E>,
     {
         if !self.views.as_ref().is_some_and(|views| views.is::<V>()) {
-            let layers = self.layers.iter().map(|layer| layer.clone().into_buffer());
-            self.views = Some(Box::new(bind(layers.collect())?));
+            self.views = Some(Box::new(bind(&self.layers)?));
         }
         Ok((self.views.as_mut())
             .and_then(|views| views.downcast_mut::<V>())

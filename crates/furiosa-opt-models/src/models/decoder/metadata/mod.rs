@@ -3,8 +3,8 @@
 //!
 //! - [`split`] validates `sequences` against [`Limits`] and `caches` and partitions them into
 //!   conflict-free sub-calls within row, prompt-slot, wave, and adapter budgets.
-//! - [`paged`] and [`windowed`] pack each sub-call into [`Batch`]es and launch them through
-//!   [`Metadata::run`], returning kept rows in sequence order.
+//! - [`paged`], [`windowed`] and the hybrid decoders pack each sub-call into [`Batch`]es and launch
+//!   them through [`Metadata::run`], returning kept rows in sequence order.
 
 pub(crate) mod paged;
 pub(crate) mod windowed;
@@ -38,6 +38,10 @@ pub struct Metadata<X: Memory = device::Dram> {
     pub(super) batches: Arc<[Batch]>,
     /// Each sequence's rows of the flat input.
     pub(super) sequences: Arc<[Range<usize>]>,
+    /// The positions each sequence held before the call.
+    pub(super) past: Arc<[usize]>,
+    /// The entry of each recurrent cache that a sequence writes, sequence by sequence.
+    pub(super) states: Arc<[u32]>,
     /// Entries of each cache the call was packed on.
     pub(super) counts: Arc<[usize]>,
 }
@@ -96,6 +100,13 @@ impl Metadata<host::Dram> {
             arrays: Arrays::pack(&arrays)?,
             batches: batches.into(),
             sequences: spans,
+            past: sequences.iter().map(|sequence| sequence.past).collect(),
+            states: (sequences.iter().flat_map(|sequence| &sequence.cache))
+                .filter_map(|table| match table {
+                    Table::Paged(_) => None,
+                    Table::Recurrent { write, .. } => write.last().copied(),
+                })
+                .collect(),
             counts: caches.iter().map(|cache| cache.count()).collect(),
         })
     }
@@ -112,6 +123,8 @@ impl Metadata<host::Dram> {
             arrays,
             batches: Arc::clone(&self.batches),
             sequences: Arc::clone(&self.sequences),
+            past: Arc::clone(&self.past),
+            states: Arc::clone(&self.states),
             counts: Arc::clone(&self.counts),
         }
     }
@@ -166,6 +179,13 @@ impl Metadata {
             })
             .collect::<Result<_, Error>>()?;
         Batch::gather::<T, Row>(&self.batches, device, written)
+    }
+
+    /// The sequence that row `row` of the flat input belongs to, and the row's position there.
+    pub(super) fn position(&self, row: usize) -> (usize, usize) {
+        let sequence = self.sequences.partition_point(|rows| rows.end <= row);
+        let first = self.sequences[sequence].start;
+        (sequence, self.past[sequence] + row - first)
     }
 
     /// The token IDs of each batch's rows, out of `ids`, which holds those of the call's sequences
@@ -261,19 +281,11 @@ pub(crate) fn split(
         reason: reason.into(),
     };
     Cache::check_all(&limits.cache, caches)?;
-    // A windowed cache's table is indexed by position as a whole one is; the read drops the
-    // blocks below a row's window, so the host checks every cache alike.
-    let blocks: Vec<(usize, Window)> = (limits.cache.iter())
-        .map(|spec| match spec {
-            Spec::Paged {
-                block_size, window, ..
-            } => Ok((*block_size, *window)),
-            Spec::Recurrent { .. } => Err(unsupported("a call takes paged caches")),
-        })
-        .collect::<Result<_, Error>>()?;
-    if blocks.is_empty() {
+    let recurrent = |spec: &Spec| matches!(spec, Spec::Recurrent { .. });
+    if limits.cache.iter().all(recurrent) {
         return Err(unsupported("a call takes paged caches"));
     }
+    let recurrent = limits.cache.iter().any(recurrent);
     let slots = limits.adapters.map_or(0, |held| held.slots.min(SLOTS));
     if slots == 0 && sequences.iter().any(|s| s.adapter.is_some()) {
         return Err(unsupported("adapters are not served"));
@@ -281,7 +293,6 @@ pub(crate) fn split(
     if limits.rows == 0 {
         return Err(Error::invalid("decoder row limit must be positive"));
     }
-    let mut tables: Vec<Vec<&[u32]>> = Vec::with_capacity(sequences.len());
     for sequence in sequences {
         match &sequence.mask {
             Mask::Causal => {}
@@ -292,15 +303,9 @@ pub(crate) fn split(
         if let Position::Explicit(_) = sequence.position {
             return Err(unsupported("explicit positions are not served"));
         }
-        if sequence.cache.len() != blocks.len() {
+        if sequence.cache.len() != limits.cache.len() {
             return Err(Error::invalid("request holds a table for each cache"));
         }
-        let own = (sequence.cache.iter())
-            .map(|table| match table {
-                Table::Paged(ids) => Ok(ids.as_slice()),
-                Table::Recurrent { .. } => Err(unsupported("only paged cache tables are served")),
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
         let end = sequence
             .past
             .checked_add(sequence.len.get())
@@ -311,7 +316,37 @@ pub(crate) fn split(
         if end > POSITIONS {
             return Err(Error::invalid("position is not below 2^24"));
         }
-        for ((&ids, &(block, window)), cache) in own.iter().zip(&blocks).zip(caches) {
+        for ((table, spec), cache) in sequence.cache.iter().zip(&limits.cache).zip(caches) {
+            // A windowed cache's table is indexed by position as a whole one is; the read drops the
+            // blocks below a row's window, so the host checks every paged cache alike.
+            let (ids, block, window) = match (table, spec) {
+                (
+                    Table::Paged(ids),
+                    &Spec::Paged {
+                        block_size, window, ..
+                    },
+                ) => (ids, block_size, window),
+                (Table::Recurrent { read, write }, Spec::Recurrent { .. }) => {
+                    let &[write] = write.as_slice() else {
+                        return Err(unsupported("a call writes one state a request"));
+                    };
+                    if read.is_some() != (sequence.past > 0) {
+                        return Err(Error::invalid(
+                            "a request reads a state iff it cached positions",
+                        ));
+                    }
+                    if write.max(read.unwrap_or(0)) as usize >= cache.count() {
+                        return Err(Error::invalid("state ID is outside the cache"));
+                    }
+                    continue;
+                }
+                (Table::Recurrent { .. }, Spec::Paged { .. }) => {
+                    return Err(unsupported("only paged cache tables are served"));
+                }
+                (Table::Paged(_), Spec::Recurrent { .. }) => {
+                    return Err(Error::invalid("a recurrent cache takes a recurrent table"));
+                }
+            };
             let used = end.div_ceil(block);
             if used > ids.len() {
                 return Err(Error::invalid(
@@ -351,7 +386,6 @@ pub(crate) fn split(
                 ));
             }
         }
-        tables.push(own);
     }
 
     let fixed = limits.prompt_slots.is_none();
@@ -366,7 +400,12 @@ pub(crate) fn split(
         while let Some(sequence) = sequences.get(at)
             && count < limits.rows
         {
-            let mut len = (sequence.len.get() - start).min(limits.rows - count);
+            let (rest, room) = (sequence.len.get() - start, limits.rows - count);
+            // Recurrence runs a prompt fast only in long chunks, so the next part takes one whole.
+            if recurrent && count > 0 && (room + 1..=limits.rows).contains(&rest) {
+                break;
+            }
+            let mut len = rest.min(room);
             if len > 1 && limits.prompt_slots == Some(prompts) {
                 if count > 0 {
                     break;
@@ -418,26 +457,35 @@ pub(crate) fn split(
                     len = lo;
                 }
             }
-            let conflicts =
-                (tables[at].iter().zip(&blocks).enumerate()).any(|(cache, (&ids, &(block, _)))| {
-                    let reads = ids[..past.div_ceil(block)].iter();
-                    let writes = ids[past / block..(past + len).div_ceil(block)].iter();
-                    reads.clone().any(|&id| written.contains(&(cache, id)))
-                        || writes.clone().any(|&id| {
-                            read.contains(&(cache, id)) || written.contains(&(cache, id))
-                        })
-                });
+            // The entries of each cache that the rows read, then those they write.
+            let touched: Vec<(&[u32], &[u32])> = (sequence.cache.iter().zip(&limits.cache))
+                .map(|(table, spec)| match (table, spec) {
+                    (Table::Paged(ids), &Spec::Paged { block_size, .. }) => (
+                        &ids[..past.div_ceil(block_size)],
+                        &ids[past / block_size..(past + len).div_ceil(block_size)],
+                    ),
+                    // Later rows of a request go on from the state that its first ones wrote.
+                    (Table::Recurrent { write, .. }, _) if start > 0 => {
+                        (write.as_slice(), write.as_slice())
+                    }
+                    (Table::Recurrent { read, write }, _) => (read.as_slice(), write.as_slice()),
+                    (Table::Paged(_), Spec::Recurrent { .. }) => {
+                        unreachable!("each table is of its cache's kind")
+                    }
+                })
+                .collect();
+            let conflicts = touched.iter().enumerate().any(|(cache, (reads, writes))| {
+                reads.iter().any(|&id| written.contains(&(cache, id)))
+                    || (writes.iter())
+                        .any(|&id| read.contains(&(cache, id)) || written.contains(&(cache, id)))
+            });
             let adapter = (sequence.adapter.as_ref()).filter(|own| !adapters.contains(own));
             if count > 0 && (conflicts || (adapter.is_some() && adapters.len() == slots)) {
                 break;
             }
-            for (cache, (&ids, &(block, _))) in tables[at].iter().zip(&blocks).enumerate() {
-                read.extend(ids[..past.div_ceil(block)].iter().map(|&id| (cache, id)));
-                written.extend(
-                    ids[past / block..(past + len).div_ceil(block)]
-                        .iter()
-                        .map(|&id| (cache, id)),
-                );
+            for (cache, (reads, writes)) in touched.iter().enumerate() {
+                read.extend(reads.iter().map(|&id| (cache, id)));
+                written.extend(writes.iter().map(|&id| (cache, id)));
             }
             adapters.extend(adapter);
             if limits.waves.is_some() && itemized {
@@ -450,9 +498,15 @@ pub(crate) fn split(
                 true => Keep::Range(from - start..to - start),
                 false => Keep::None,
             };
-            let cache = (tables[at].iter().zip(&blocks))
-                .map(|(&ids, &(block, _))| {
-                    Table::Paged(ids[..(past + len).div_ceil(block)].to_vec())
+            let cache = (sequence.cache.iter().zip(&limits.cache).zip(touched))
+                .map(|((table, spec), (reads, writes))| match (table, spec) {
+                    (Table::Paged(ids), &Spec::Paged { block_size, .. }) => {
+                        Table::Paged(ids[..(past + len).div_ceil(block_size)].to_vec())
+                    }
+                    _ => Table::Recurrent {
+                        read: reads.first().copied(),
+                        write: writes.to_vec(),
+                    },
                 })
                 .collect();
             part.push(Sequence {
@@ -1003,6 +1057,96 @@ mod tests {
                 matches!(&error, Error::Unsupported { reason, .. } if reason == "a call takes paged caches"),
                 "{layered:?}: {error}"
             );
+        }
+        Ok(())
+    }
+
+    /// Blocks of sixteen positions, then states, of a decoder whose calls take eight rows.
+    fn recurrent_limits() -> Limits {
+        let states = Spec::Recurrent {
+            layers: vec![1, 2],
+            state_bytes: 64,
+        };
+        let mut limits = plain_limits(16);
+        limits.cache.push(states);
+        limits
+    }
+
+    /// A sequence of `count` tokens after `cached` ones, in block `entry` and state `entry`.
+    fn recurring(entry: u32, cached: usize, count: usize) -> Sequence {
+        let mut own = sequence(&[entry], cached, count);
+        own.cache.push(Table::Recurrent {
+            read: (cached > 0).then_some(entry),
+            write: vec![entry],
+        });
+        own
+    }
+
+    /// A prompt that one part holds stays whole; a longer one goes on from the state that its first
+    /// part wrote, and a request that reads what another writes waits for it.
+    #[test]
+    fn partitions_recurrent_calls() -> Result<(), Error> {
+        let device = device()?;
+        let limits = recurrent_limits();
+        let caches = (limits.cache.iter())
+            .map(|spec| Cache::new(&device, spec, 8))
+            .collect::<Result<Vec<_>, _>>()?;
+        let caches = [&caches[0], &caches[1]];
+        let states = |sequence: &Sequence| match &sequence.cache[1] {
+            Table::Recurrent { read, write } => (*read, write.clone()),
+            Table::Paged(_) => unreachable!(),
+        };
+
+        let call = [recurring(1, 3, 1), recurring(2, 0, 8), recurring(3, 0, 12)];
+        let parts = split(&call, &limits, &caches)?;
+        assert_eq!(part_ranges(&parts), [0..1, 1..9, 9..17, 17..21]);
+        assert_eq!(states(&parts[0][0]), (Some(1), vec![1]));
+        assert_eq!(states(&parts[2][0]), (None, vec![3]));
+        assert_eq!(states(&parts[3][0]), (Some(3), vec![3]));
+        assert_eq!(parts[3][0].past, 8);
+
+        let mut forked = recurring(4, 2, 1);
+        forked.cache[1] = Table::Recurrent {
+            read: Some(1),
+            write: vec![4],
+        };
+        let parts = split(&[recurring(1, 3, 1), forked], &limits, &caches)?;
+        assert_eq!(part_ranges(&parts), [0..1, 1..2]);
+        Ok(())
+    }
+
+    /// Each rule of a recurrent table refuses a call that breaks only it, and the blocks beside it keep
+    /// theirs.
+    #[test]
+    fn refuses_invalid_recurrent_tables() -> Result<(), Error> {
+        let device = device()?;
+        let limits = recurrent_limits();
+        let caches = (limits.cache.iter())
+            .map(|spec| Cache::new(&device, spec, 8))
+            .collect::<Result<Vec<_>, _>>()?;
+        let caches = [&caches[0], &caches[1]];
+        let table = |read, write: &[u32]| {
+            let mut own = recurring(1, 3, 2);
+            own.cache[1] = Table::Recurrent {
+                read,
+                write: write.to_vec(),
+            };
+            own
+        };
+        let mut swapped = recurring(1, 3, 2);
+        swapped.cache[1] = swapped.cache[0].clone();
+        let mut overwriting = recurring(1, 16, 1);
+        overwriting.cache[0] = Table::Paged(vec![5, 5]);
+        for (sequence, message) in [
+            (table(None, &[1]), "iff it cached positions"),
+            (table(Some(8), &[1]), "state ID is outside the cache"),
+            (table(Some(1), &[8]), "state ID is outside the cache"),
+            (table(Some(1), &[1, 2]), "writes one state a request"),
+            (swapped, "takes a recurrent table"),
+            (overwriting, "overwrites a cached one of its sequence"),
+        ] {
+            let error = split(&[sequence], &limits, &caches).expect_err(message);
+            assert!(error.to_string().contains(message), "{message}: {error}");
         }
         Ok(())
     }

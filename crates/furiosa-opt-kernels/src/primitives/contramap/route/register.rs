@@ -10,7 +10,7 @@ use super::layout::Route;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
 use crate::primitives::hardware::ve::Order;
-use crate::tensor::layout::{Packet, Switched};
+use crate::tensor::layout::{Cells, Packet, Switched};
 
 #[derive(Clone, Debug)]
 struct WidePkt<D, SS, SE, DS, L, DE>(PhantomData<(D, SS, SE, DS, L, DE)>);
@@ -87,7 +87,7 @@ where
     DstCluster: M,
     SrcSlice: Switched,
     SrcElem: M + 'static,
-    DstSlice: M + 'static,
+    DstSlice: Cells,
     Lane: M + 'static,
     DstElem: M + 'static,
 {
@@ -97,6 +97,34 @@ where
         self,
         device: &mut Device,
         input: &DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
+    ) -> Self::Output {
+        self.execute(device, input.view())
+    }
+}
+
+impl<D, Chips, SrcCluster, DstCluster, SrcSlice, SrcElem, DstSlice, Lane, DstElem>
+    Command<DmTensorView<'_, D, Chips, SrcCluster, SrcSlice, SrcElem>>
+    for Contramap<
+        TrfTensor<D, Chips, DstCluster, DstSlice, Lane, DstElem>,
+        { Transport::Switch(Tu::Sub) },
+    >
+where
+    D: MaterializableScalar + 'static,
+    Chips: M,
+    SrcCluster: M,
+    DstCluster: M,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: Cells,
+    Lane: M + 'static,
+    DstElem: M + 'static,
+{
+    type Output = TrfTensor<D, Chips, DstCluster, DstSlice, Lane, DstElem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        input: DmTensorView<'_, D, Chips, SrcCluster, SrcSlice, SrcElem>,
     ) -> Self::Output {
         const {
             assert!(
@@ -128,9 +156,7 @@ where
             type Wp<D, SS, SE, DS, L, DE> = Symbol<WidePkt<D, SS, SE, DS, L, DE>>;
             // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
             let view = unsafe {
-                input
-                    .view()
-                    .reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>()
+                input.reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>()
             };
             return unit
                 .begin(view)
@@ -158,11 +184,7 @@ where
                 )
         } {
             // SAFETY: equivalent physical cluster count; preserve SrcSlice for Transpose.
-            let view = unsafe {
-                input
-                    .view()
-                    .reshape::<Chips, DstCluster, SrcSlice, SrcElem>()
-            };
+            let view = unsafe { input.reshape::<Chips, DstCluster, SrcSlice, SrcElem>() };
             return unit
                 .begin(view)
                 .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
@@ -171,11 +193,8 @@ where
                 .to_trf();
         }
         // SAFETY: equivalent physical cluster/slice count; Broadcast slots carry identical data.
-        let view = unsafe {
-            input
-                .view()
-                .reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>()
-        };
+        let view =
+            unsafe { input.reshape::<Chips, DstCluster, SrcSlice::NamedBy<DstSlice>, SrcElem>() };
         unit.begin(view)
             .fetch::<PktTime<D, SrcElem>, PktElem<D, SrcElem>>()
             .switch::<DstSlice, DstTime<D, Lane, DstElem>>(config)
@@ -197,7 +216,7 @@ where
     DstCluster: M,
     SrcSlice: Switched,
     SrcElem: M + 'static,
-    DstSlice: M + 'static,
+    DstSlice: Cells,
     DstElem: M + 'static,
 {
     type Output = VrfTensor<D, Chips, DstCluster, DstSlice, DstElem>;

@@ -120,7 +120,7 @@ pub(super) fn grid<In: M + 'static, Out: M + 'static>(
 
 /// Readers of block-scaled E4M3 codes requantized under each output row's largest block scale, and
 /// of those row scales.
-pub(super) fn folded<In: M + 'static, Out: M + 'static>(
+pub(in crate::checkpoint::load) fn folded<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
     /// The largest scale of each of `rows` output rows, whose blocks lie `width` a grid row.

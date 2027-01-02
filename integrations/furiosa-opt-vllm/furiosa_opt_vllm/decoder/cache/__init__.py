@@ -4,6 +4,7 @@ checkpoint."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, Final, NoReturn, final
 
 import torch
@@ -39,12 +40,20 @@ LAYOUTS: Final = tuple(
 )
 
 
+def paged(
+    caches: Sequence[engine.decoder.cache.Spec],
+) -> list[engine.decoder.cache.Spec]:
+    """The caches of `caches` whose blocks vLLM's block tables number; a recurrent one holds an
+    entry for each running request instead."""
+    return [spec for spec in caches if not isinstance(spec, engine.decoder.cache.Spec.Recurrent)]
+
+
 def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
-    """vLLM's spec of each layer `decoder` caches, whose blocks take the bytes the engine pages."""
+    """vLLM's spec of each layer `decoder` pages, whose blocks take the bytes the engine pages."""
     model, limits = config.model_config, decoder.model.spec
     dtype: torch.dtype = getattr(torch, limits.kv_cache)
     specs: dict[str, KVCacheSpec] = {}
-    for cache in limits.cache:
+    for cache in paged(limits.cache):
         match cache:
             case engine.decoder.cache.Spec.Paged(
                 layers, block_size, page, engine.decoder.cache.Window.Full()
@@ -55,6 +64,10 @@ def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
                     head_size=model.get_head_size(),
                     dtype=dtype,
                 )
+                # Indexed attention keeps a key of its index beside each token's keys and values.
+                if index := getattr(model.hf_text_config, "indexer_head_dim", 0):
+                    size = spec.page_size_bytes + block_size * index * dtype.itemsize
+                    spec = replace(spec, page_size_padded=size)
             case _:
                 raise NotImplementedError("the plugin pages only full-history attention caches")
         if spec.page_size_bytes != page:
@@ -64,11 +77,11 @@ def describe(config: VllmConfig, decoder: Decoder) -> dict[str, KVCacheSpec]:
 
 
 def allocate(
-    config: VllmConfig, decoder: Decoder, assigned: KVCacheConfig
+    config: VllmConfig, decoder: Decoder, assigned: KVCacheConfig, states: int
 ) -> list[engine.decoder.Cache]:
     """The caches of `decoder` in the blocks vLLM `assigned`, once its groups hold the specs
-    `describe` gave it."""
-    expected, caches = describe(config, decoder), decoder.model.spec.cache
+    `describe` gave it, and in `states` entries of each recurrent one."""
+    expected, caches = describe(config, decoder), paged(decoder.model.spec.cache)
     groups = assigned.kv_cache_groups
     # A request names its blocks cache by cache, as vLLM's block tables list its groups.
     if [set(group.layer_names) for group in groups] != [
@@ -82,7 +95,20 @@ def allocate(
         layers = spec.kv_cache_specs if isinstance(spec, UniformTypeKVCacheSpecs) else {}
         if any(layers.get(name, spec) != expected[name] for name in group.layer_names):
             raise ValueError("vLLM's cache spec differs from the loaded model's")
-    return [engine.decoder.Cache(cache, decoder.device, assigned.num_blocks) for cache in caches]
+    return hold(decoder, assigned.num_blocks, states)
+
+
+def hold(decoder: Decoder, blocks: int, states: int) -> list[engine.decoder.Cache]:
+    """The caches of `decoder`: `blocks` blocks of each paged one and `states` entries of each
+    recurrent one."""
+    return [
+        engine.decoder.Cache(
+            spec,
+            decoder.device,
+            states if isinstance(spec, engine.decoder.cache.Spec.Recurrent) else blocks,
+        )
+        for spec in decoder.model.spec.cache
+    ]
 
 
 def budget(device: engine.Device, utilization: float) -> int:
@@ -94,13 +120,42 @@ def budget(device: engine.Device, utilization: float) -> int:
     return max(0, device.available - headroom)
 
 
-def fit(caches: Sequence[engine.decoder.cache.Spec], memory: int) -> int:
-    """Blocks each cache of `caches` may hold when they share `memory` bytes per chip."""
-    size = sum(cache.total_entry_bytes for cache in caches)
-    return min(memory // size, *(cache.capacity for cache in caches))
+def block_bytes(caches: Sequence[engine.decoder.cache.Spec]) -> int:
+    """Bytes per chip that one block of every paged cache of `caches` takes together."""
+    return sum(spec.total_entry_bytes for spec in paged(caches))
+
+
+def fit(caches: Sequence[engine.decoder.cache.Spec], memory: int, states: int) -> int:
+    """Blocks each paged cache of `caches` may hold when they share `memory` bytes per chip with
+    `states` entries of each recurrent one."""
+    pages = paged(caches)
+    kept = sum(spec.total_entry_bytes for spec in caches if spec not in pages)
+    blocks = max(0, memory - states * kept) // block_bytes(caches)
+    return min(blocks, *(spec.capacity for spec in pages))
 
 
 @final
+class States:
+    """The entries of each recurrent cache, one of which each of `requests` holds as it runs. Entry
+    0 holds no request: the engine pads its launches with it, as vLLM's null block does blocks."""
+
+    def __init__(self, requests: int) -> None:
+        self.count: int = requests + 1
+        self._vacant: list[int] = list(range(1, self.count))
+        self._held: dict[str, int] = {}
+
+    def of(self, req_id: str) -> int:
+        """The entry `req_id` holds, a vacant one at its first call."""
+        if (state := self._held.get(req_id)) is None:
+            state = self._held[req_id] = self._vacant.pop()
+        return state
+
+    def release(self, req_id: str) -> None:
+        """Take back the entry of `req_id`, if it holds one."""
+        if (state := self._held.pop(req_id, None)) is not None:
+            self._vacant.append(state)
+
+
 class Hybrid(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
     """vLLM's model class of a hybrid attention and Mamba-2 checkpoint, which the platform registers
     so that vLLM reads the checkpoint's recurrent state layout; vLLM builds no model of it."""
@@ -152,6 +207,40 @@ class Hybrid(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCachin
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
 
 
+@final
+class GatedDelta(Hybrid):
+    """The same of a checkpoint that alternates gated-delta recurrence and attention."""
+
+    @classmethod
+    @override
+    def get_mamba_state_shape_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+        text = vllm_config.model_config.hf_text_config
+        config = GatedDeltaConfig.model_validate(text.to_dict())
+        return MambaStateShapeCalculator.gated_delta_net_state_shape(
+            vllm_config.parallel_config.tensor_parallel_size,
+            config.linear_num_key_heads,
+            config.linear_num_value_heads,
+            config.linear_key_head_dim,
+            config.linear_value_head_dim,
+            config.linear_conv_kernel_dim,
+        )
+
+    @classmethod
+    @override
+    def get_mamba_state_dtype_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[torch.dtype, torch.dtype]:
+        # The platform pinned both cache dtypes to bfloat16 at startup.
+        return torch.bfloat16, torch.bfloat16
+
+    @classmethod
+    @override
+    def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
+        return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+
 class Recurrence(BaseModel):
     """The fields of a hybrid config that size its recurrent state."""
 
@@ -165,3 +254,15 @@ class Recurrence(BaseModel):
     mamba_d_head: int
     mamba_d_state: int
     mamba_d_conv: int
+
+
+class GatedDeltaConfig(BaseModel):
+    """The fields of a gated-delta config that size its recurrent state."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    linear_num_key_heads: int
+    linear_num_value_heads: int
+    linear_key_head_dim: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int

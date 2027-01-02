@@ -222,11 +222,11 @@ fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName, P: AxisName>(
 }
 
 fn layers<K: AxisName, H: AxisName, const N: usize>(
-    layers: Vec<HbmBuffer>,
+    layers: &[Tensor],
 ) -> Result<[Blocks<K, H>; N], Error> {
-    let blocks = (layers.into_iter())
+    let blocks = (layers.iter().cloned())
         // SAFETY: the metadata of a call holds no block ID outside its cache.
-        .map(|layer| unsafe { Blocks::from_buffers([layer]) })
+        .map(|layer| unsafe { Blocks::from_buffers([layer.into_buffer()]) })
         .collect::<Result<Vec<_>, _>>()?;
     Ok((blocks.try_into().ok()).unwrap_or_else(|| unreachable!("the limits list {N} layers")))
 }

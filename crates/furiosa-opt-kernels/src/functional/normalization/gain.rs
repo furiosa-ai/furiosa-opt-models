@@ -1,10 +1,11 @@
-//! Unit gain for an RMS norm whose epsilon is data.
+//! RMS norms whose epsilon is data: of unit gain, or of one stored as its offset from a number.
 
 use super::{Chunk, Cluster, FeatureSlices, RmsNorm, Spread};
-use crate::primitives::order::{Lanes as _, Packets};
+use crate::primitives::order::{Argument, Lanes as _, Packets};
 use crate::primitives::reduce::Along;
+use crate::primitives::stage::VeTensorShape;
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
-use crate::tensor::{hbm, layout::Tile, prelude::*, view};
+use crate::tensor::{hbm, layout::Tile, prelude::*, scalar::F32, view};
 
 /// The FP32 epsilon of a norm whose type does not fix it, in the first cell of a padded vector.
 pub type Epsilon<P = m![1]> = HbmTensor<f32, P, m![1 # 8]>;
@@ -14,14 +15,70 @@ type Reduced = m![256];
 /// A feature slice's part of every row, eight features at a time.
 type RowEights<Width, R> = Packets<m![R, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
 
-/// `rows / sqrt(mean(rows²) + epsilon)` per row with FP32 statistics and one BF16 rounding; epsilon
-/// joins the whole row's mean square once, as a device operand.
+/// Unit gain: the normalized features themselves.
 impl<Width: AxisName, R: AxisName, P: M> RmsNorm for (&Spread<Width, R, P>, &(), &Epsilon<P>) {
     type Output = Spread<Width, R, P>;
 
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
-        let (input, (), epsilon) = self;
+        let (rows, (), epsilon) = self;
+        Chunk::<Width>::normalize(device, rows, epsilon, 1.0_f32)
+    }
+}
+
+/// The gain `SHIFT + w` of weights `w` stored around zero, formed in FP32 before any rounding.
+impl<Width: AxisName, R: AxisName, P: M, const SHIFT: usize> RmsNorm
+    for (
+        &Spread<Width, R, P>,
+        &(&HbmTensor<bf16, P, m![Width]>, F32<SHIFT>),
+        &Epsilon<P>,
+    )
+{
+    type Output = Spread<Width, R, P>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        type Own<Width> = m![Width % ({ Symbol<Chunk<Width>> })];
+        let (rows, (offset, _), epsilon) = self;
+        let offset = contramap::<
+            DmTensor<bf16, P, Cluster, FeatureSlices<Width>, Own<Width>>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, *offset);
+        let gain =
+            map(
+                &mut *device,
+                Map::<
+                    VrfTensor<f32, P, Cluster, FeatureSlices<Width>, Own<Width>>,
+                    (),
+                    { Tu::Sub },
+                >::on(|x| x.add(const { f32::from_bits(SHIFT as u32) })),
+                offset.view(),
+            );
+        Chunk::<Width>::normalize(device, rows, epsilon, &gain)
+    }
+}
+
+/// The packets a gain multiplies in: each row's features four at a time.
+type Normalized<Width, R, P> = VeTensorShape<
+    P,
+    Cluster,
+    FeatureSlices<Width>,
+    m![(R, Width % ({ Symbol<Chunk<Width>> }) / 8), Width % 8 / 4],
+    m![Width % 8 % 4],
+>;
+
+impl<Width: AxisName> Chunk<Width> {
+    /// `rows * gain / sqrt(mean(rows²) + epsilon)` per row with FP32 statistics and one BF16
+    /// rounding; epsilon joins the whole row's mean square once, as a device operand.
+    #[inline(always)]
+    fn normalize<R: AxisName, P: M>(
+        device: &mut Device,
+        input: &Spread<Width, R, P>,
+        epsilon: &Epsilon<P>,
+        gain: impl Argument<Normalized<Width, R, P>>,
+    ) -> Spread<Width, R, P> {
         let epsilon = contramap::<
             DmTensor<f32, P, Cluster, FeatureSlices<Width>, m![1 # 8]>,
             { Transport::Tdma },
@@ -59,9 +116,7 @@ impl<Width: AxisName, R: AxisName, P: M> RmsNorm for (&Spread<Width, R, P>, &(),
         );
         map(
             device,
-            Map::<Spread<Width, R, P>, RowEights<Width, R>>::fours(|x| {
-                x.mul(&inverse).mul1(1.0_f32)
-            }),
+            Map::<Spread<Width, R, P>, RowEights<Width, R>>::fours(|x| x.mul(&inverse).mul1(gain)),
             input.view(),
         )
     }

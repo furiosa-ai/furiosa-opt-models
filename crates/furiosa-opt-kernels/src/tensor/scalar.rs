@@ -61,6 +61,19 @@ pub trait Float: CommitScalar<Lane = f32> + FetchCast<f32> {}
 
 impl<D: CommitScalar<Lane = f32> + FetchCast<f32>> Float for D {}
 
+/// A scalar that a pass moves as it is.
+pub trait Movable: MaterializableScalar + FetchCast<Self> {}
+
+impl<D: MaterializableScalar + FetchCast<D>> Movable for D {}
+
+/// A scalar that a pass stores.
+pub trait Committable: CommitScalar {}
+
+impl<D: CommitScalar> Committable for D {}
+
+/// The values of `D` in the eight bytes that a slice stores at once.
+pub type Word<D> = <D as CommitScalar>::Word;
+
 /// A scalar that a pass reads as FP32.
 pub trait Readable: MaterializableScalar + FetchCast<f32> {}
 

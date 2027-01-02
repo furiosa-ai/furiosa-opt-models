@@ -5,6 +5,7 @@ use super::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 use std::fmt;
+use std::ops::{Index, IndexMut};
 #[cfg(test)]
 use std::{error::Error, ops::Range};
 
@@ -119,6 +120,61 @@ impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M> 
     }
 }
 
+/// A runtime number of tables of one mapping, each an entry that a launch names by its byte offset,
+/// one layer's after another.
+///
+/// As with [`Blocks`], no kernel checks an offset, so making one is a promise about them.
+#[derive(DeviceSend)]
+pub struct Pool<D: Scalar, Chip: M, Table: M> {
+    pub(crate) tables: Slice<HbmTensor<D, Chip, Table>>,
+}
+
+impl<D: Scalar, Chip: M, Table: M> Pool<D, Chip, Table> {
+    /// Bytes of a table on each chip.
+    pub const TABLE_BYTES: usize = HbmTensor::<D, Chip, Table>::size() / Chip::SIZE;
+
+    /// The tables of `storage`, in order; refuses a partial or unaligned one.
+    ///
+    /// # Safety
+    ///
+    /// Every table that a launch looks up, by a first one and a byte offset, lies in the pool: the
+    /// host that fills the offsets bounds them.
+    pub unsafe fn from_buffer(storage: Buffer) -> Result<Self, crate::Error> {
+        let bytes = Self::TABLE_BYTES;
+        if !storage.addr().is_multiple_of(8) || !storage.size().is_multiple_of(bytes) {
+            return Err(crate::Error::invalid(
+                "storage does not contain complete aligned tables",
+            ));
+        }
+        let tables = (0..storage.size() / bytes)
+            .map(|at| Ok(storage.alias(at * bytes..(at + 1) * bytes)?.try_into()?));
+        Ok(Self {
+            tables: tables.collect::<Result<_, crate::Error>>()?,
+        })
+    }
+
+    #[inline(always)]
+    pub fn count(&self) -> usize {
+        self.tables.len()
+    }
+}
+
+impl<D: Scalar, Chip: M, Table: M> Index<usize> for Pool<D, Chip, Table> {
+    type Output = HbmTensor<D, Chip, Table>;
+
+    #[inline(always)]
+    fn index(&self, at: usize) -> &Self::Output {
+        &self.tables[at]
+    }
+}
+
+impl<D: Scalar, Chip: M, Table: M> IndexMut<usize> for Pool<D, Chip, Table> {
+    #[inline(always)]
+    fn index_mut(&mut self, at: usize) -> &mut Self::Output {
+        &mut self.tables[at]
+    }
+}
+
 /// One layer's range of a cache's blocks: the blocks, borrowed as `B`, and the range's first
 /// entry, which a write or read through it addresses its byte offsets from.
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +190,14 @@ impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
     pub fn read(&self) -> Layer<&Blocks<Heads, Dimension, Block, D, Chip>> {
         Layer {
             blocks: &*self.blocks,
+            entry: self.entry,
+        }
+    }
+
+    /// The same range, to write.
+    pub fn write(&mut self) -> Layer<&mut Blocks<Heads, Dimension, Block, D, Chip>> {
+        Layer {
+            blocks: &mut *self.blocks,
             entry: self.entry,
         }
     }
