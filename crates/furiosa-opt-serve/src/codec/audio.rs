@@ -109,7 +109,9 @@ pub(crate) fn decode_audio(
         let samples = samples.samples();
         interleaved_samples
             .try_reserve(samples.len())
-            .map_err(|error| EngineError::Capacity(format!("audio sample allocation failed: {error}")))?;
+            .map_err(|error| {
+                EngineError::Capacity(format!("audio sample allocation failed: {error}"))
+            })?;
         interleaved_samples.extend_from_slice(samples);
     }
     if interleaved_samples.is_empty() {

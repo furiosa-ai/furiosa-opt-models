@@ -55,14 +55,7 @@ impl Speculation {
                 min_ngram,
                 max_ngram,
                 ..
-            }) => continuation(
-                history,
-                history,
-                min_ngram,
-                max_ngram,
-                count,
-                work_budget,
-            ),
+            }) => continuation(history, history, min_ngram, max_ngram, count, work_budget),
             Some(SpeculationConfig::Suffix { .. }) => {
                 for width in (1..=history.len()).rev() {
                     for corpus in std::iter::once(history).chain(
@@ -71,14 +64,8 @@ impl Speculation {
                             .rev()
                             .map(|corpus| TokenHistory::one(corpus)),
                     ) {
-                        let candidate = continuation(
-                            history,
-                            corpus,
-                            width,
-                            width,
-                            count,
-                            work_budget,
-                        );
+                        let candidate =
+                            continuation(history, corpus, width, width, count, work_budget);
                         if *work_budget == 0 {
                             return Vec::new();
                         }

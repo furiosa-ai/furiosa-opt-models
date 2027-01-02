@@ -10,9 +10,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::{
-    Engine,
-    EngineError,
-    RequestId,
+    Engine, EngineError, RequestId,
     config::EngineConfig,
     ports::{Executor, GenerationExecutor, GenerationStream},
     request::{FinishReason, GenerationEvent, RequestContext},

@@ -783,14 +783,7 @@ mod encoded_features_tests {
             .is_err()
         );
         assert!(
-            EncodedFeatures::new(
-                Modality::Text,
-                None,
-                vec![1],
-                "F32".into(),
-                vec![0.0],
-            )
-            .is_err()
+            EncodedFeatures::new(Modality::Text, None, vec![1], "F32".into(), vec![0.0],).is_err()
         );
     }
 }

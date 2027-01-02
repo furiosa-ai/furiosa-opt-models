@@ -6,8 +6,7 @@ use std::collections::HashMap;
 
 use crate::{ProcessingInputLimits, codec::EncodeItem};
 use furiosa_opt_engine::{
-    CheckpointRevision, CheckpointSnapshot, Engine, EngineError, ProcessedMedia,
-    TaskKind,
+    CheckpointRevision, CheckpointSnapshot, Engine, EngineError, ProcessedMedia, TaskKind,
 };
 use gemma4::Gemma4Processor;
 use tokio_util::sync::CancellationToken;

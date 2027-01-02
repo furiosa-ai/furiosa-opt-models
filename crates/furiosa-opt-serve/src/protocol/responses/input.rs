@@ -138,8 +138,7 @@ pub(super) fn messages(
                         }
                         if !calls.insert(call.call_id.clone()) {
                             return Err(HttpError::invalid_request(
-                                "Responses function call IDs must be unique within input history"
-                                    ,
+                                "Responses function call IDs must be unique within input history",
                             ));
                         }
                         let call = ChatToolCall {
@@ -187,7 +186,9 @@ pub(super) fn messages(
                         if !calls.contains(&output.call_id)
                             || !outputs.insert(output.call_id.clone())
                         {
-                            return Err(HttpError::invalid_request("Responses function outputs require one preceding call with the same call_id in input history"));
+                            return Err(HttpError::invalid_request(
+                                "Responses function outputs require one preceding call with the same call_id in input history",
+                            ));
                         }
                         let content = text_content(output.output)?;
                         messages.push(ChatConversationMessage {
@@ -218,7 +219,9 @@ pub(super) fn messages(
                     || item.kind.as_deref().is_some_and(|kind| kind != "message")
                     || item.role == "tool"
                 {
-                    return Err(HttpError::unsupported_operation("Responses input message fields, tool messages, and item references are unsupported"));
+                    return Err(HttpError::unsupported_operation(
+                        "Responses input message fields, tool messages, and item references are unsupported",
+                    ));
                 }
                 let content = text_content(item.content)?;
                 messages.push(ChatConversationMessage {
@@ -256,9 +259,7 @@ fn text_content(content: Value) -> Result<Vec<ContentPart>, HttpError> {
             let mut text_parts = Vec::with_capacity(parts.len());
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).ok_or_else(|| {
-                    HttpError::invalid_request(
-                        "Responses content parts require a string type",
-                    )
+                    HttpError::invalid_request("Responses content parts require a string type")
                 })?;
                 if !matches!(kind, "input_text" | "output_text") {
                     return Err(HttpError::unsupported_operation(

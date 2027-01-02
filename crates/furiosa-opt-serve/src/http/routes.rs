@@ -174,8 +174,8 @@ where
         crate::lifecycle::wait_with_lifecycle(tokio::task::spawn_blocking(work), cancel, None)
             .await
             .map_err(HttpError::from)?;
-    let result = joined
-        .map_err(|error| HttpError::server_error(format!("{operation}: {error}")))?;
+    let result =
+        joined.map_err(|error| HttpError::server_error(format!("{operation}: {error}")))?;
     result
 }
 
@@ -724,19 +724,18 @@ mod tests {
                 .unwrap()
             })
             .collect();
-        let engine = std::sync::Arc::new(crate::engine::test_support::engine_with_generation_aliases(
-            crate::EngineConfig::new(models).unwrap(),
-            std::sync::Arc::new(PendingAdmission::default()),
-        ));
+        let engine =
+            std::sync::Arc::new(crate::engine::test_support::engine_with_generation_aliases(
+                crate::EngineConfig::new(models).unwrap(),
+                std::sync::Arc::new(PendingAdmission::default()),
+            ));
         let mut input_limits = crate::ProcessingInputLimits::default();
         input_limits.max_media_pixels = 200_000;
         input_limits.max_audio_seconds = 1;
         let state = std::sync::Arc::new(crate::ServeState {
             engine: engine.clone(),
             text_processors: crate::TextProcessors::default(),
-            media_processors: crate::processor::MediaProcessors::with_test_gemma4_aliases(
-                aliases,
-            ),
+            media_processors: crate::processor::MediaProcessors::with_test_gemma4_aliases(aliases),
             input_limits,
         });
 

@@ -325,5 +325,8 @@ fn direct_chat_prompt_rejects_a_whitespace_only_role() {
             furiosa_opt_engine::InputLimits::default().max_prompt_tokens,
         )
         .unwrap_err();
-    assert!(matches!(error, furiosa_opt_engine::EngineError::InvalidRequest(_)));
+    assert!(matches!(
+        error,
+        furiosa_opt_engine::EngineError::InvalidRequest(_)
+    ));
 }

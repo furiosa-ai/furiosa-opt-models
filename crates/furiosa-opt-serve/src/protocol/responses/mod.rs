@@ -228,9 +228,7 @@ impl ResponsesRequest {
             .prepare_generation(&self.model, prompt, max_output_tokens, sampling, cancel)
             .await?;
         let processor = prepared.processor.ok_or_else(|| {
-            HttpError::unsupported_operation(
-                "Responses requires a configured text processor",
-            )
+            HttpError::unsupported_operation("Responses requires a configured text processor")
         })?;
         let skip_special_tokens = prepared.skip_special_tokens;
         let input = prepared.input;
@@ -395,9 +393,9 @@ impl ResponseSettings {
             ));
         }
         let mut choices = generated.choices.into_iter();
-        let choice = choices.next().ok_or_else(|| {
-            HttpError::server_error("Responses generation returned no choice")
-        })?;
+        let choice = choices
+            .next()
+            .ok_or_else(|| HttpError::server_error("Responses generation returned no choice"))?;
         let status = match choice.finish_reason {
             "stop" => "completed",
             "length" => "incomplete",

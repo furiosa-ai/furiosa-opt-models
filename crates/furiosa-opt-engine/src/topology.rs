@@ -100,10 +100,12 @@ mod tests {
             serde_json::to_value(topology).unwrap(),
             serde_json::json!({"tensor_parallel":2,"pipeline_parallel":3})
         );
-        assert!(serde_json::from_value::<ModelTopology>(
-            serde_json::json!({"tensor_parallel":0,"pipeline_parallel":3})
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<ModelTopology>(
+                serde_json::json!({"tensor_parallel":0,"pipeline_parallel":3})
+            )
+            .is_err()
+        );
         assert!(matches!(
             ModelTopology::new(0, 3),
             Err(TopologyError::ZeroTensorParallel)

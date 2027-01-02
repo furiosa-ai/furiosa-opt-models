@@ -228,11 +228,7 @@ fn decoded_audio_duration_obeys_the_shared_request_limit() {
     let mut limits = ProcessingInputLimits::default();
     limits.max_audio_seconds = 1;
 
-    let error = processor.process_with_check(
-        vec![EncodeItem::Audio { input }],
-        &limits,
-        || Ok(()),
-    );
+    let error = processor.process_with_check(vec![EncodeItem::Audio { input }], &limits, || Ok(()));
 
     assert!(matches!(
         error,

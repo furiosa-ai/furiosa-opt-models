@@ -1,11 +1,11 @@
 //! Native coverage of the serving capabilities also exposed by the repository's plugins.
 
+use furiosa_opt_engine::config::DecoderOutputMode;
 use furiosa_opt_engine::{
     EmbeddingInput, EmbeddingPooling, Engine, EngineError, GenerateInput, GenerationEvent,
     ModelControl, ResidencyTag, SamplingOptions, ServiceRequest, SleepLevel, SpeculationConfig,
     TaskKind,
 };
-use furiosa_opt_engine::config::DecoderOutputMode;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 

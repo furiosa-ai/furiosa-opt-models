@@ -108,9 +108,9 @@ impl Lifecycle {
         let reason = self.finish.clone().ok_or_else(|| {
             HttpError::server_error("Responses generation ended before finishing")
         })?;
-        let (prompt_tokens, cached_tokens, completion_tokens) = self.usage.ok_or_else(|| {
-            HttpError::server_error("Responses generation ended without usage")
-        })?;
+        let (prompt_tokens, cached_tokens, completion_tokens) = self
+            .usage
+            .ok_or_else(|| HttpError::server_error("Responses generation ended without usage"))?;
         Ok(CollectedGeneration {
             id: settings.id.clone(),
             choices: vec![CollectedChoice {

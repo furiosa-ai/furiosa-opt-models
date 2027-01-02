@@ -80,10 +80,9 @@ pub(crate) async fn chat_completions(
             .into());
         }
         if wire.echo.unwrap_or(false) {
-            return Err(HttpError::invalid_request(
-                "echo cannot be combined with active tools",
-            )
-            .into());
+            return Err(
+                HttpError::invalid_request("echo cannot be combined with active tools").into(),
+            );
         }
         if matches!(
             tool_context.as_ref().map(|context| &context.choice),
@@ -153,9 +152,7 @@ pub(crate) async fn chat_completions(
         .prepare_generation(&model, prompt, max_output_tokens, sampling, &cancel)
         .await?;
     let processor = prepared.processor.ok_or_else(|| {
-        HttpError::unsupported_operation(
-            "chat completions require a configured text processor",
-        )
+        HttpError::unsupported_operation("chat completions require a configured text processor")
     })?;
     let skip_special_tokens = prepared.skip_special_tokens;
     let input = prepared.input;

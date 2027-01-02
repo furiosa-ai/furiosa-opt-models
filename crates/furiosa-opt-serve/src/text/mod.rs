@@ -12,13 +12,13 @@ mod processor;
 mod reasoning;
 pub(crate) use detokenizer::IncrementalDetokenizer;
 pub use generation::{TextGenerationEvent, TextGenerationStream, detokenize_generation};
-pub(crate) use input::{
-    validate_chat_conversation, validate_chat_conversation_with,
-    validate_chat_tool_definitions_with,
-};
 pub use input::{
     AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatMessage,
     ChatToolCall, ChatToolDefinition, ContentPart, ImageDetail, Prompt,
+};
+pub(crate) use input::{
+    validate_chat_conversation, validate_chat_conversation_with,
+    validate_chat_tool_definitions_with,
 };
 pub use processor::PreparedGeneration;
 pub use processor::{GenerationSettings, RerankPairTemplate, TextModelProcessor, TextProcessor};

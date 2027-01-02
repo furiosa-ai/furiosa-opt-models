@@ -62,9 +62,9 @@ pub(super) fn conversation_prompt(
 }
 
 pub(super) fn chat_text_content_part(part: &Value) -> Result<&str, HttpError> {
-    let object = part.as_object().ok_or_else(|| {
-        HttpError::invalid_request("each chat content part must be an object")
-    })?;
+    let object = part
+        .as_object()
+        .ok_or_else(|| HttpError::invalid_request("each chat content part must be an object"))?;
     match object.get("type").and_then(Value::as_str) {
         Some("text") => {
             if object.len() != 2 {

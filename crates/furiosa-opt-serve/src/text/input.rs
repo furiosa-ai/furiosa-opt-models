@@ -175,10 +175,7 @@ pub(crate) fn validate_chat_tool_definitions_with<E>(
     mut invalid_request: impl FnMut(String) -> E,
     mut unsupported: impl FnMut(String) -> E,
 ) -> Result<(), E> {
-    if tools
-        .iter()
-        .any(|tool| tool.function.strict == Some(true))
-    {
+    if tools.iter().any(|tool| tool.function.strict == Some(true)) {
         return Err(unsupported(
             "strict constrained tool generation is not supported".into(),
         ));
@@ -202,13 +199,11 @@ pub(crate) fn validate_chat_tool_definitions_with<E>(
             )));
         }
         if schema == false
-            || schema
-                .get("type")
-                .is_some_and(|kind| match kind {
-                    Value::String(kind) => kind != "object",
-                    Value::Array(kinds) => !kinds.iter().any(|kind| kind == "object"),
-                    _ => true,
-                })
+            || schema.get("type").is_some_and(|kind| match kind {
+                Value::String(kind) => kind != "object",
+                Value::Array(kinds) => !kinds.iter().any(|kind| kind == "object"),
+                _ => true,
+            })
         {
             return Err(invalid_request(format!(
                 "function {name:?} parameters schema must admit object arguments"
@@ -290,34 +285,49 @@ mod tests {
     fn chat_with_tools_validates_names_schemas_and_strict_mode() {
         let messages = [message("user")];
         let object_schema = serde_json::json!({"type":"object"});
-        assert!(validate_chat_conversation(
-            &messages,
-            &[tool("lookup", object_schema.clone(), None)]
-        )
-        .is_ok());
-        assert!(validate_chat_conversation(
-            &messages,
-            &[tool("has space", object_schema.clone(), None)]
-        )
-        .is_err());
-        assert!(validate_chat_conversation(
-            &messages,
-            &[
-                tool("lookup", object_schema.clone(), None),
-                tool("lookup", object_schema.clone(), None)
-            ]
-        )
-        .is_err());
-        assert!(validate_chat_conversation(&messages, &[tool("lookup", serde_json::json!(false), None)]).is_err());
-        assert!(validate_chat_conversation(
-            &messages,
-            &[tool("lookup", serde_json::json!({"type":"string"}), None)]
-        )
-        .is_err());
+        assert!(
+            validate_chat_conversation(&messages, &[tool("lookup", object_schema.clone(), None)])
+                .is_ok()
+        );
+        assert!(
+            validate_chat_conversation(
+                &messages,
+                &[tool("has space", object_schema.clone(), None)]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_chat_conversation(
+                &messages,
+                &[
+                    tool("lookup", object_schema.clone(), None),
+                    tool("lookup", object_schema.clone(), None)
+                ]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_chat_conversation(
+                &messages,
+                &[tool("lookup", serde_json::json!(false), None)]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_chat_conversation(
+                &messages,
+                &[tool("lookup", serde_json::json!({"type":"string"}), None)]
+            )
+            .is_err()
+        );
         assert!(matches!(
             validate_chat_conversation(
                 &messages,
-                &[tool("lookup", serde_json::json!({"type":"object"}), Some(true))]
+                &[tool(
+                    "lookup",
+                    serde_json::json!({"type":"object"}),
+                    Some(true)
+                )]
             ),
             Err(EngineError::Unsupported(_))
         ));
