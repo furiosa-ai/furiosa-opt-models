@@ -45,6 +45,12 @@ from furiosa_opt_vllm.platform import FuriosaPlatform
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
 
 
+def test_nixl_uses_engine_owned_host_staging() -> None:
+    """NIXL only registers the bounded host staging pages for the Furiosa platform."""
+    assert FuriosaPlatform.get_nixl_supported_devices() == {"furiosa": ("cpu",)}
+    assert FuriosaPlatform.get_nixl_memory_type() == "DRAM"
+
+
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize(
     "placement",

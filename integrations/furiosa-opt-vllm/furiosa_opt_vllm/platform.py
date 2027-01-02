@@ -60,6 +60,18 @@ class FuriosaPlatform(Platform):
 
     @classmethod
     @override
+    def get_nixl_supported_devices(cls) -> dict[str, tuple[str, ...]]:
+        # NIXL accesses KV only through the engine-owned host staging pages.
+        return {cls.device_type: ("cpu",)}
+
+    @classmethod
+    @override
+    def get_nixl_memory_type(cls) -> str:
+        # The registered staging pages are host DRAM, never device KV memory.
+        return "DRAM"
+
+    @classmethod
+    @override
     def device_id_to_physical_device_id(cls, device_id: int) -> int:
         if get_assigned_physical_gpu_ids() is not None:
             # A worker publishes the chips vLLM assigned its replica, whose ranks index them.
