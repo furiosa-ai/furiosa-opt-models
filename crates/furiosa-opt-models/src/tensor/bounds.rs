@@ -19,6 +19,11 @@ struct Known {
 }
 
 impl Bounds {
+    /// Whether these are the spans of the allocation that `other` are of.
+    pub(super) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// `span` now holds I32 values of `0..end`, or unknown ones.
     pub(super) fn write(&self, span: Range<usize>, end: Option<usize>) {
         let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);

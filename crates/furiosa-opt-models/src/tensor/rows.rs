@@ -69,6 +69,7 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
             buffer: self.buffer,
             mapping: Arc::new((Chip::to_value(), element)),
             bounds: Bounds::default(),
+            whole: None,
         };
         Tensor::mapped(buffer, shape, Dtype::of::<D>()?)
     }
