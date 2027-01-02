@@ -383,6 +383,7 @@ def test_pointerless_staging_kv_pointers_are_truthy_but_have_no_addresses() -> N
 
 def test_mooncake_transfer_worker_selects_staging_with_pointerless_cache() -> None:
     from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
 
     import furiosa_opt_sglang.disaggregation.mooncake as mooncake
     from furiosa_opt_sglang.disaggregation.staging import (
@@ -450,7 +451,8 @@ def test_mooncake_transfer_worker_selects_staging_with_pointerless_cache() -> No
     )
     queue = SimpleNamespace(get=Mock(side_effect=(chunk, None)))
 
-    manager.transfer_worker(queue, staging_buffer=object())
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        manager.transfer_worker(queue, executor, staging_buffer=object())
 
     manager._do_staging_transfer.assert_called_once()
     manager.send_aux.assert_called_once()
