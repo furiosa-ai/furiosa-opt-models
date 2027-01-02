@@ -5,16 +5,20 @@
 //! - [`Dram`] owns every leaf in device memory, and `&X` borrows the leaves of a tree in `X`.
 //! - `(Depth<N>, X)` holds `N` layers of a tree as one: each leaf is one tensor of `X` with
 //!   [`Depth`] as its outermost axis, and [`Depth::layer`] is one layer of it.
-//! - [`Transfer`] visits the leaves of a tree in order: a [`Map`] makes the tree in another memory,
-//!   and a [`Patch`] updates it in place.
+//! - [`Transfer`] visits the leaves of a tree in order: a [`Visit`] makes the tree in another
+//!   memory, and a [`Patch`] updates it in place.
 
+use std::array;
 use std::convert::Infallible;
 use std::marker::PhantomData;
 
+use super::view::Alias;
+
 pub use furiosa_opt_kernels_macros::Transfer;
+use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::{
-    AxisName, Broadcast, HbmTensor, Ident, M, MaterializableScalar, Padding, PaddingKind, Pair,
-    Resize, Slice, Symbol, m,
+    Access, AxisName, Bind, Broadcast, CurrentBackend, DeviceSend, Error, HbmTensor, Ident, M,
+    MaterializableScalar, Padding, PaddingKind, Pair, Resize, Slice, Symbol, m,
 };
 
 /// One signed token, position or segment index per row of `Count`, a copy on each chip of `Chip`.
@@ -42,6 +46,20 @@ impl<'a, X: Memory> Memory for &'a X {
         &'a X::Tensor<D, Chip, Element>;
 }
 
+/// A part that one variant of a tree lacks. A launch passes it where it is there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Optional<T>(pub Option<T>);
+
+impl<T: DeviceSend> DeviceSend for Optional<T> {
+    fn prepare(&self, device: &<CurrentBackend as Runtime>::Device) -> Result<(), Error> {
+        self.0.iter().try_for_each(|part| part.prepare(device))
+    }
+
+    fn arguments<'a>(&'a self, access: Access, bind: &mut Bind<'a, '_>) -> Result<(), Error> {
+        (self.0.iter()).try_for_each(|part| part.arguments(access, bind))
+    }
+}
+
 /// The layers of a stack, its outermost axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Depth<const N: usize>;
@@ -53,14 +71,37 @@ impl<const N: usize> AxisName for Depth<N> {
 
 impl<const N: usize> Depth<N> {
     /// Layer `at` of `stack`, sharing its storage.
+    #[inline(always)]
     pub fn layer<D: MaterializableScalar, Chip: M, Element: M>(
         stack: &HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
         at: usize,
+    ) -> Alias<'_, HbmTensor<D, Chip, Element>> {
+        // SAFETY: the borrow keeps writes out.
+        unsafe { Alias::new(Self::share(stack, at), stack) }
+    }
+
+    /// [`Self::layer`] of every leaf of a stack of trees.
+    #[inline(always)]
+    pub(crate) fn tree<T: Transfer>(
+        stack: &T::In<(Self, Dram)>,
+        at: usize,
+    ) -> Alias<'_, T::In<Dram>> {
+        let Ok(tree) = T::map::<(Self, Dram), Dram, _>(stack, &mut SliceLayer(at));
+        // SAFETY: each leaf is a layer of one in `stack`, whose borrow keeps writes out.
+        unsafe { Alias::new(tree, stack) }
+    }
+
+    /// # Safety
+    ///
+    /// Nothing writes the layer through `stack` or the tensor while both live.
+    #[inline(always)]
+    unsafe fn share<D: MaterializableScalar, Chip: M, Element: M>(
+        stack: &HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
+        at: usize,
     ) -> HbmTensor<D, Chip, Element> {
-        // SAFETY: parameters are read-only; the selected outer-axis tile retains one layer's order.
+        // SAFETY: the tile holds one layer in its order; the caller keeps writes out.
         unsafe {
-            stack
-                .view()
+            (stack.view())
                 .tile::<m![{ Symbol<Depth<N>> }], 1, m![
                     { Symbol<Depth<N>> } = 1 # ({ Symbol<Depth<N>> }),
                     { Element }
@@ -77,7 +118,7 @@ impl<const N: usize, X: Memory> Memory for (Depth<N>, X) {
 }
 
 /// Makes the leaves of a tree in `New` from those in `Old`.
-pub trait Map<'a, Old: Memory, New: Memory> {
+pub trait Visit<'a, Old: Memory, New: Memory> {
     type Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -101,13 +142,13 @@ pub trait Patch<'a, Old: Memory, New: Memory> {
 }
 
 /// Reads the children of a tree, each a `T`.
-pub trait Build<T> {
+pub trait Child<T> {
     /// The child `name`, empty for one that stands for its parent; `None` when it is absent.
     fn child(&mut self, name: &'static str) -> Option<T>;
 }
 
-/// A tree that `V` makes from its children alone, each read under its field's name.
-pub trait AutoLoad<V>: Sized {
+/// A tree that is built from its children alone, each read by `V` under its field's name.
+pub trait Build<V>: Sized {
     /// The tree of its children as `visitor` reads them, each of which it asks for; `None` when it
     /// lacks one.
     fn build(visitor: &mut V) -> Option<Self>;
@@ -117,7 +158,7 @@ pub trait AutoLoad<V>: Sized {
 pub trait Transfer {
     type In<X: Memory>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error>;
@@ -134,7 +175,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Transfer
 {
     type In<X: Memory> = X::Tensor<D, Chip, Element>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -153,7 +194,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Transfer
 impl<T: ?Sized> Transfer for PhantomData<T> {
     type In<X: Memory> = Self;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         _: &'a Self,
         _: &mut V,
     ) -> Result<Self, V::Error> {
@@ -172,13 +213,11 @@ impl<T: ?Sized> Transfer for PhantomData<T> {
 impl<T: Transfer, const N: usize> Transfer for [T; N] {
     type In<X: Memory> = [T::In<X>; N];
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
-        let items = from.iter().map(|item| T::map::<Old, New, V>(item, visitor));
-        let items = items.collect::<Result<Vec<_>, V::Error>>()?;
-        Ok(items.try_into().ok().expect("one item per element"))
+        array::try_from_fn(|at| T::map::<Old, New, V>(&from[at], visitor))
     }
 
     fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
@@ -195,7 +234,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
 impl<T: Transfer> Transfer for Slice<T> {
     type In<X: Memory> = Slice<T::In<X>>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -222,7 +261,7 @@ impl<T: Transfer> Transfer for Slice<T> {
 impl<T: Transfer> Transfer for Option<T> {
     type In<X: Memory> = Option<T::In<X>>;
 
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+    fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
@@ -244,17 +283,18 @@ impl<T: Transfer> Transfer for Option<T> {
     }
 }
 
-/// Takes one layer, by its index, of every leaf of a stack, sharing the stack's storage.
-pub(crate) struct SliceLayer(pub(crate) usize);
+/// Takes one layer, by its index, of every leaf of a stack, for a tree that borrows the stack.
+struct SliceLayer(usize);
 
-impl<'a, const N: usize> Map<'a, (Depth<N>, Dram), Dram> for SliceLayer {
+impl<'a, const N: usize> Visit<'a, (Depth<N>, Dram), Dram> for SliceLayer {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
     ) -> Result<HbmTensor<D, Chip, Element>, Infallible> {
-        Ok(Depth::<N>::layer(from, self.0))
+        // SAFETY: the tree that holds the layer borrows the stack, so nothing writes either.
+        Ok(unsafe { Depth::<N>::share(from, self.0) })
     }
 }
 
@@ -265,7 +305,7 @@ macro_rules! tuples {
             type In<X: Memory> = ($($T::In<X>,)*);
 
             #[allow(unused_variables, clippy::unused_unit)]
-            fn map<'a, Old: Memory, New: Memory, Via: Map<'a, Old, New>>(
+            fn map<'a, Old: Memory, New: Memory, Via: Visit<'a, Old, New>>(
                 from: &'a Self::In<Old>,
                 visitor: &mut Via,
             ) -> Result<Self::In<New>, Via::Error> {

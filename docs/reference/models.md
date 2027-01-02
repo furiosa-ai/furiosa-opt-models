@@ -46,7 +46,7 @@ In Rust, `Tensor::mapping` returns the two as `Mapping` values.
 
 The root names what a call returns of each kept row: `CausalLM` its greedy token ID, `Decoder` its hidden values and `Classifier` its scores.
 `spec` holds the model's topology and limits in every memory.
-`replace` and `overwrite` take a `dict` of `host.Storage` or `host.Dram` tensors by checkpoint name, after the device when the model lies on one.
+`replace(updates, device=device)` and `overwrite(updates, device=device)` take a `dict` of `host.Storage` or `host.Dram` tensors by checkpoint name, with `device` as a keyword when the model lies on one.
 A decoder's `metadata(sequences, caches)` packs a call on the host, `to_device(device)` places it, and `forward(device, input, metadata, caches)`, or calling the model, returns its output once the device accepts the call ([Metadata](../design/architecture.md#metadata)); a transfer into an existing tensor and the batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` return a `Submitted` handle ([asynchronous calls](../serving/python.md#run-calls-asynchronously)).
 
 ::: furiosa_opt_models.CausalLM
@@ -87,7 +87,7 @@ A decoder root's `adapter(checkpoint)` validates a PEFT checkpoint, and `to_devi
 `Diffusion.to_device(device)` loads the pipeline, whose `text()`, `experts()`, `video()` and `audio()` return component views that retain it.
 `Diffusion.replace` and `Diffusion.overwrite` update staged or placed weights from tensors by checkpoint name, matching the other model roots.
 Every component's `forward`, or calling the component, takes the device and operands in `device.Dram`, checks them against the pipeline, and returns tensors in `device.Dram`.
-`metadata(input)` of the pipeline or a `Denoiser` packs what every step of a request shares, and its `to_device(device)` conditions the prompt once.
+`metadata(input)` of the pipeline or a `Denoiser` packs what every step of a request shares, and its `to_device(device)` copies it without launching anything; the first denoising step then refines and conditions the prompt, once for all steps.
 A `Denoiser` takes a `Step` (`time` and `Latent`) with that `Metadata` and returns an `Output` (`video` and optional `audio` velocities), and exposes stateless `embed()`, `blocks()`, and `head()` views over device tensors for framework hooks such as TeaCache or layer skipping.
 `Vae` decodes video or audio latents into media samples in `device.Dram`.
 

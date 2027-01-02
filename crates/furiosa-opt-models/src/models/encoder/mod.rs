@@ -5,7 +5,7 @@
 //!   frame; the frames of a video are one image each, or one image of all their patches.
 //! - [`Clip`] is frames of samples in HBM, one row each.
 //! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] without a device,
-//!   stage weights in host memory, or load them onto a device to embed images and audio clips.
+//!   stage parameters in host memory, or load them onto a device to embed images and audio clips.
 //! - `forward` embeds the media of a call and only submits. That of a [`Vision`] also reads where
 //!   each patch lies: `metadata` packs it on the host alone, and `Metadata::to_device` places it in
 //!   one transfer.
@@ -14,38 +14,34 @@
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
 //! container.
 
-mod launch;
 mod metadata;
+mod run;
 
 pub use super::Options;
-pub(crate) use launch::{Calls, Media};
 pub use metadata::Metadata;
+pub(crate) use run::{AudioOps, VisionOps};
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{Model, Moves};
-use crate::registry::{self, Candidate, erased::HostTensors};
-use crate::tensor::Rows;
-use crate::{Dtype, Tensor, device, host};
+use crate::models::{Model, Parameters};
+use crate::registry::{self, Entry};
+use crate::{Dtype, Memory, Quantization, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
-use launch::Root;
 
 /// Vision encoder root, which embeds each [`Image`].
-pub type Vision<X = device::Dram> = Model<Encoding<Image>, X>;
+pub type Vision<X = device::Dram> = Model<Visual, X>;
 
 impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        open(registry::VISION_ENCODERS, checkpoint, &options)
-    }
-}
-
-impl<X> Vision<X> {
-    /// Pack the call that embeds `images` on the host alone: the launches that take their rows, and
-    /// each patch's place in the position table. It refuses patches of another width, and a position
-    /// past the table.
-    pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
-        (self.kind.pack)(images)
+        let listed = registry::select(registry::VISION_ENCODERS, checkpoint, &options, None)?;
+        let kind = Visual {
+            spec: Spec::new(listed, listed.ops.input, listed.ops.output),
+            listed,
+        };
+        let opening = (listed.scope, None::<Quantization>);
+        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.ops.parameters);
+        Ok(Self::from_kind(kind, parameters, None))
     }
 }
 
@@ -59,17 +55,38 @@ impl Vision<device::Dram> {
         images: &[Image],
         metadata: &Metadata,
     ) -> Result<Vec<Tensor>, Error> {
-        self.kind.root.forward(device, (images, metadata))
+        (self.kind.listed.ops.forward)(self.parameters.loaded()?, device, images, metadata)
+    }
+}
+
+impl<X: Memory> Vision<X> {
+    /// Pack the call that embeds `images` on the host alone: the launches that take their rows, and
+    /// each patch's place in the position table. It refuses patches of another width, and a position
+    /// past the table.
+    pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
+        (self.kind.listed.ops.pack)(images)
+    }
+
+    /// Capabilities, topology and tensor widths of this model.
+    pub fn spec(&self) -> &Spec {
+        &self.kind.spec
     }
 }
 
 /// Audio encoder root, which embeds each [`Clip`].
-pub type Audio<X = device::Dram> = Model<Encoding<Clip>, X>;
+pub type Audio<X = device::Dram> = Model<Auditory, X>;
 
 impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        open(registry::AUDIO_ENCODERS, checkpoint, &options)
+        let listed = registry::select(registry::AUDIO_ENCODERS, checkpoint, &options, None)?;
+        let kind = Auditory {
+            spec: Spec::new(listed, listed.ops.input, listed.ops.output),
+            listed,
+        };
+        let opening = (listed.scope, None::<Quantization>);
+        let parameters = Parameters::new(checkpoint.clone(), opening, &listed.ops.parameters);
+        Ok(Self::from_kind(kind, parameters, None))
     }
 }
 
@@ -78,11 +95,11 @@ impl Audio<device::Dram> {
     /// once the device accepted the launches; it waits for no transfer and refuses frames of another
     /// width.
     pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
-        self.kind.root.forward(device, clips)
+        (self.kind.listed.ops.forward)(self.parameters.loaded()?, device, clips)
     }
 }
 
-impl<Input: Media, X> Model<Encoding<Input>, X> {
+impl<X: Memory> Audio<X> {
     /// Capabilities, topology and tensor widths of this model.
     pub fn spec(&self) -> &Spec {
         &self.kind.spec
@@ -145,70 +162,32 @@ pub struct Spec {
     pub output: usize,
 }
 
-/// What a media encoder root holds.
-pub struct Encoding<Input: Media> {
-    spec: Spec,
-    pack: Input::Pack,
-    root: Root<Input>,
-}
-
-impl<Input: Media> Encoding<Input> {
-    const MOVES: Moves<Self> = Moves {
-        spec: |kind| &kind.spec,
-        to_host: Self::to_host,
-        to_device: Self::to_device,
-        replace: Self::replace,
-        overwrite: Self::overwrite,
-    };
-
-    fn with(&self, root: Root<Input>) -> Self {
+impl Spec {
+    /// That of the encoder `listed`, whose rows hold `input` values and `output`.
+    fn new<Ops>(listed: &Entry<Ops>, input: usize, output: usize) -> Self {
         Self {
-            spec: self.spec,
-            pack: self.pack,
-            root,
-        }
-    }
-
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
-        Ok(self.with(self.root.to_host(device)?))
-    }
-
-    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
-        Ok(self.with(self.root.to_device(device)?))
-    }
-
-    fn replace(
-        &self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<Self, Error> {
-        Ok(self.with(self.root.replace(device, updates)?))
-    }
-
-    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
-        self.root.overwrite(device, updates)
-    }
-}
-
-fn open<Input: Media>(
-    candidates: &'static [Candidate<Options, Calls<Input>>],
-    checkpoint: &Checkpoint,
-    options: &Options,
-) -> Result<Model<Encoding<Input>, host::Storage>, Error> {
-    let listed = registry::select(candidates, checkpoint.view(), options)?;
-    let encoding = Encoding {
-        spec: Spec {
             architecture: listed.architecture,
             size: listed.size,
             precision: Dtype::Bf16,
             chips: listed.chips,
-            input: listed.calls.input,
-            output: listed.calls.output,
-        },
-        pack: listed.calls.pack,
-        root: (listed.calls.open)(checkpoint.clone(), listed.scope),
-    };
-    Ok(Model::from_kind(encoding, Encoding::MOVES))
+            input,
+            output,
+        }
+    }
+}
+
+/// What a vision encoder root holds beside its parameters.
+#[derive(Clone, Debug)]
+pub struct Visual {
+    spec: Spec,
+    listed: &'static Entry<VisionOps>,
+}
+
+/// What an audio encoder root holds beside its parameters.
+#[derive(Clone, Debug)]
+pub struct Auditory {
+    spec: Spec,
+    listed: &'static Entry<AudioOps>,
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
@@ -221,22 +200,12 @@ fn count(tensor: &Tensor) -> Result<usize, Error> {
     }
 }
 
-/// The rows of `tensor`, refused unless each is of the width `Row` maps.
-fn rows<Row: M>(tensor: &Tensor) -> Result<Rows<bf16, Row>, Error> {
-    match tensor.shape() {
-        &[count, width] if width == Row::SIZE => Rows::new(tensor.buffer(), 0..count),
-        shape => Err(Error::InvalidInput(format!(
-            "media of shape {shape:?} are not rows of {} values",
-            Row::SIZE
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Audio, Clip, Image, Options, Spec, Vision, rows};
+    use super::{Audio, Clip, Image, Options, Spec, Vision};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
+    use crate::tensor::Rows;
     use crate::{Dtype, Tensor, device, host};
     use furiosa_opt_std::prelude::*;
     use serde_json::json;
@@ -301,10 +270,10 @@ mod tests {
         let media = hold(&[2, 4], Dtype::Bf16)?;
         Image::new(media.clone(), vec![[0, 0], [1, 0]])?;
         Clip::new(media.clone())?;
-        assert_eq!(rows::<m![4]>(&media)?.len(), 2);
+        assert_eq!(Rows::<bf16, m![4]>::of(&media)?.len(), 2);
 
         let refused = |error: Option<Error>| matches!(error, Some(Error::InvalidInput(_)));
-        assert!(refused(rows::<m![8]>(&media).err()));
+        assert!(refused(Rows::<bf16, m![8]>::of(&media).err()));
         for positions in [vec![[0, 0]], vec![[0, 0], [-1, 0]]] {
             assert!(refused(Image::new(media.clone(), positions).err()));
         }

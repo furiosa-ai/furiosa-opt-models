@@ -1,7 +1,7 @@
-//! Where a device opens, the opened device, and its batched copies.
+//! The opened device, its batched copies, and where it opens.
 
+use super::Tensor;
 use super::host::{HostAllocation, HostView, Submitted};
-use super::{Tensor, nbytes};
 use crate::Error;
 use furiosa_opt_models as models;
 use furiosa_opt_std::prelude;
@@ -10,10 +10,310 @@ use pyo3::prelude::*;
 use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::HashSet;
-use std::ops::{Deref, DerefMut, Range};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 use tokio::runtime::Runtime;
+
+/// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
+/// chip. No tensor or model keeps it, so its chips close once nothing refers to it.
+///
+/// Its transfers and calls run one at a time. Another thread's wait their turn, while one that this
+/// thread starts within another, as a logging handler may, is refused with `RuntimeError`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "furiosa_opt_models")]
+pub(crate) struct Device {
+    /// Lock order: this, then a model or metadata, then the GIL, so no thread waits for this or
+    /// them while it holds the GIL.
+    device: Mutex<prelude::Device>,
+    /// The thread that holds `device`.
+    holder: Mutex<Option<ThreadId>>,
+    /// Drives the transfers and calls of the thread that holds `device`.
+    runtime: Runtime,
+    placement: Placement,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Device {
+    /// Open the chips and PEs of `placement`.
+    ///
+    /// Raises:
+    ///     RuntimeError: The chips are taken or fail to open.
+    #[new]
+    fn new(py: Python<'_>, placement: &Placement) -> Result<Self, Error> {
+        let placement = placement.clone();
+        let device = py.detach(|| prelude::Device::new(placement.0.clone()))?;
+        Self::with_opened(device, placement)
+    }
+
+    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
+    /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
+    /// count.
+    ///
+    /// Raises:
+    ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
+    ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
+    ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
+    ///         later failure.
+    fn to_device(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+    ) -> PyResult<Submitted> {
+        let (mut targets, hosts) = Self::moved(pairs.iter().map(|(host, target)| (target, host)))?;
+        drop(pairs);
+        if hosts.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let (owners, ranges) = Self::owners(&hosts);
+        let copy = self.block_on(py, async move |device| {
+            let guards = owners
+                .iter()
+                .map(|owner| owner.lend())
+                .collect::<PyResult<Vec<_>>>()?;
+            let slices = ranges
+                .iter()
+                .map(|(owner, range)| guards[*owner].slice(range.clone()))
+                .collect::<Result<Vec<_>, prelude::Error>>()?;
+            let pairs = slices.into_iter().zip(&mut targets);
+            Ok::<_, Error>(models::to_device(device, pairs)?)
+        })?;
+        Submitted::on(py, copy, &hosts)
+    }
+
+    /// Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
+    /// holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
+    /// count.
+    ///
+    /// Raises:
+    ///     TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
+    ///     ValueError: A tensor lies on another device, a pair has unequal chip and host lengths,
+    ///         or two host tensors overlap.
+    ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
+    ///         the `Submitted` handle raises a later failure.
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+    ) -> PyResult<Submitted> {
+        let (sources, hosts) = Self::moved(pairs.iter().map(|(source, host)| (source, host)))?;
+        drop(pairs);
+        if hosts.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let (owners, ranges) = Self::owners(&hosts);
+        let copy = self.block_on(py, async move |device| {
+            let mut guards = owners
+                .iter()
+                .map(|owner| owner.lend())
+                .collect::<PyResult<Vec<_>>>()?;
+            let mut slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
+                ranges.iter().map(|_| None).collect();
+            for (owner, guard) in guards.iter_mut().enumerate() {
+                let mut entries: Vec<(usize, Range<usize>)> = ranges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (held, _))| *held == owner)
+                    .map(|(index, (_, range))| (index, range.clone()))
+                    .collect();
+                entries.sort_by_key(|(_, range)| (range.start, range.end));
+                let mut rest = guard.slice_mut(..)?;
+                let mut cursor = 0;
+                for (index, range) in entries {
+                    if range.start < cursor {
+                        return Err(
+                            prelude::Error::Invalid("batched host destinations overlap").into()
+                        );
+                    }
+                    let (_, tail) = rest.split_at(range.start - cursor)?;
+                    let (piece, next) = tail.split_at(range.len())?;
+                    rest = next;
+                    cursor = range.end;
+                    slices[index] = Some(piece);
+                }
+            }
+            let slices = (slices.into_iter()).map(|slice| slice.expect("every pair has a slice"));
+            Ok::<_, Error>(models::to_host(device, sources.iter().zip(slices))?)
+        })?;
+        Submitted::on(py, copy, &hosts)
+    }
+
+    /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
+    /// once submitted.
+    ///
+    /// Raises:
+    ///     TypeError: A tensor is not in `device.Dram`.
+    ///     ValueError: A tensor lies on another device, a pair has unequal lengths, or a target
+    ///         overlaps its own source.
+    ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
+    ///         failure.
+    fn copy(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+    ) -> PyResult<Submitted> {
+        let mut items = pairs
+            .iter()
+            .map(|(source, target)| Ok((source.as_device()?.clone(), target.as_device()?.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
+        drop(pairs);
+        if items.is_empty() {
+            return Ok(Submitted::ended());
+        }
+        let copy = self.with(py, |device| {
+            let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
+            models::copy(device, pairs)
+        })?;
+        Submitted::new(py, copy)
+    }
+
+    /// Wait until every call submitted on the device before this one has ended.
+    ///
+    /// Raises:
+    ///     RuntimeError: The device failed.
+    fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
+        self.block_on(py, async |device| device.synchronize().await)
+    }
+
+    /// The placement used to open this device.
+    #[getter]
+    fn placement(&self) -> Placement {
+        self.placement.clone()
+    }
+
+    /// Total device memory in bytes per chip.
+    #[getter]
+    fn capacity(&self, py: Python<'_>) -> Result<usize, Error> {
+        self.with(py, |device| Ok::<_, Error>(device.memory().capacity()))
+    }
+
+    /// Unallocated device memory in bytes per chip.
+    #[getter]
+    fn available(&self, py: Python<'_>) -> Result<usize, Error> {
+        self.with(py, |device| {
+            Ok::<_, Error>(device.memory().usage().available)
+        })
+    }
+}
+
+impl Device {
+    fn with_opened(device: prelude::Device, placement: Placement) -> Result<Self, Error> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            device: Mutex::new(device),
+            holder: Mutex::default(),
+            runtime,
+            placement,
+        })
+    }
+
+    /// Runs `task` on the device in its turn, without the GIL; refuses a thread that already holds
+    /// the device, which would wait for itself.
+    pub(crate) fn with<T: Send, E: Into<Error> + Send>(
+        &self,
+        py: Python<'_>,
+        task: impl FnOnce(&mut prelude::Device) -> Result<T, E> + Send,
+    ) -> Result<T, Error> {
+        let holder = *self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if holder == Some(thread::current().id()) {
+            return Err(PyRuntimeError::new_err(
+                "cannot reenter a device while this thread runs a call on it",
+            )
+            .into());
+        }
+        let outcome = py.detach(|| {
+            let _entered = self.runtime.enter();
+            task(&mut Guard::new(self).device)
+        });
+        outcome.map_err(Into::into)
+    }
+
+    /// Runs `task` on the device as `with` does, to the end of what it awaits.
+    pub(crate) fn block_on<T: Send, E: Into<Error> + Send>(
+        &self,
+        py: Python<'_>,
+        task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, E> + Send,
+    ) -> Result<T, Error> {
+        self.with(py, |device| self.runtime.block_on(task(device)))
+    }
+
+    /// Why a call on a `kind` refuses `device`: one in host memory reads none, and one in
+    /// `device.Dram` needs its own.
+    pub(crate) fn refusal(device: Option<&Self>, kind: &str) -> PyErr {
+        PyTypeError::new_err(match device {
+            Some(_) => format!("{kind} is in host memory; pass no device"),
+            None => format!("{kind} is in device.Dram; pass its device"),
+        })
+    }
+
+    /// The device and host tensors of a batch, without the pairs that move no bytes.
+    fn moved<'a, 'py: 'a>(
+        pairs: impl Iterator<Item = (&'a PyRef<'py, Tensor>, &'a PyRef<'py, Tensor>)>,
+    ) -> PyResult<(Vec<models::Tensor>, Vec<HostView>)> {
+        let pairs = pairs
+            .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok((pairs.into_iter())
+            .filter(|(placed, host)| placed.nbytes() != 0 || host.len() != 0)
+            .unzip())
+    }
+
+    /// The distinct allocations of `hosts` in address order, which every batch locks them in, and each
+    /// one's place among them and bytes of it.
+    fn owners(hosts: &[HostView]) -> (Vec<Arc<HostAllocation>>, Vec<(usize, Range<usize>)>) {
+        let address = |owner: &Arc<HostAllocation>| Arc::as_ptr(owner).addr();
+        let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
+        owners.sort_by_key(address);
+        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let ranges = (hosts.iter())
+            .map(|host| {
+                let owner = owners.binary_search_by_key(&address(&host.memory), address);
+                let owner = owner.expect("every host tensor's owner was collected");
+                (owner, host.bytes.clone())
+            })
+            .collect();
+        (owners, ranges)
+    }
+}
+
+/// The device while one thread holds it, whose ID `holder` names for as long.
+struct Guard<'a> {
+    device: MutexGuard<'a, prelude::Device>,
+    holder: &'a Mutex<Option<ThreadId>>,
+}
+
+impl<'a> Guard<'a> {
+    fn new(Device { device, holder, .. }: &'a Device) -> Self {
+        // A panicked call leaves the device usable, so later calls still run.
+        let device = device.lock().unwrap_or_else(PoisonError::into_inner);
+        *holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
+        Self { device, holder }
+    }
+}
+
+/// Clears the holder while the device is still locked, so no later holder's ID is lost.
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 /// Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
 #[gen_stub_pyclass]
@@ -112,355 +412,6 @@ impl Placement {
     }
 }
 
-/// The runtime's device and the executor that drives its transfers and calls.
-pub(crate) struct Context {
-    pub(crate) device: prelude::Device,
-    pub(crate) runtime: Runtime,
-}
-
-/// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
-/// chip. No tensor or model keeps it, so its chips close once nothing refers to it.
-///
-/// Its transfers and calls run one at a time. Another thread's wait their turn, while one that this
-/// thread starts within another, as a logging handler may, is refused with `RuntimeError`.
-#[gen_stub_pyclass]
-#[pyclass(frozen, module = "furiosa_opt_models")]
-pub(crate) struct Device {
-    // Lock order: this, then a model, then the GIL; a GIL holder only try-locks it (`lock`).
-    context: Mutex<Context>,
-    /// The thread that holds `context`.
-    holder: Mutex<Option<ThreadId>>,
-    placement: Placement,
-}
-
-impl Device {
-    fn with_opened(device: prelude::Device, placement: Placement) -> Result<Self, Error> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        Ok(Self {
-            context: Mutex::new(Context { device, runtime }),
-            holder: Mutex::default(),
-            placement,
-        })
-    }
-
-    /// The device `value` names, for a call on a `kind` in `device.Dram`, which needs one.
-    pub(crate) fn require<'a>(value: Option<&'a Self>, kind: &str) -> PyResult<&'a Self> {
-        value.ok_or_else(|| {
-            PyTypeError::new_err(format!("{kind} is in device.Dram; pass its device"))
-        })
-    }
-
-    /// Refuses a device `value` names for a call on a `kind` in host memory, which reads none.
-    pub(crate) fn refuse(value: Option<&Self>, kind: &str) -> PyResult<()> {
-        match value {
-            Some(_) => Err(PyTypeError::new_err(format!(
-                "{kind} is in host memory; pass no device"
-            ))),
-            None => Ok(()),
-        }
-    }
-
-    /// Refuses a thread that already holds the device, which would wait for itself.
-    fn refuse_reentry(&self) -> PyResult<()> {
-        let holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
-        if *holder == Some(thread::current().id()) {
-            return Err(PyRuntimeError::new_err(
-                "cannot reenter a device while this thread runs a call on it",
-            ));
-        }
-        Ok(())
-    }
-
-    /// The device for a thread that holds the GIL: while another thread holds the device, this one
-    /// waits for it without the GIL.
-    pub(crate) fn lock(&self, py: Python<'_>) -> PyResult<Held<'_>> {
-        self.refuse_reentry()?;
-        loop {
-            match self.context.try_lock() {
-                Ok(context) => return Ok(Held::new(context, &self.holder)),
-                // A panicked call leaves the device and runtime usable, so later calls still run.
-                Err(TryLockError::Poisoned(context)) => {
-                    return Ok(Held::new(context.into_inner(), &self.holder));
-                }
-                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.context.lock())),
-            }
-        }
-    }
-
-    /// Runs `task` on the device without the GIL.
-    pub(crate) fn run<T: Send, E: Into<Error> + Send>(
-        &self,
-        py: Python<'_>,
-        task: impl FnOnce(&mut Context) -> Result<T, E> + Send,
-    ) -> Result<T, Error> {
-        self.refuse_reentry()?;
-        let outcome = py.detach(|| {
-            let context = self.context.lock().unwrap_or_else(PoisonError::into_inner);
-            task(&mut Held::new(context, &self.holder))
-        });
-        outcome.map_err(Into::into)
-    }
-
-    /// Runs `task`, a host copy or a wait for the device, to completion without the GIL.
-    pub(crate) fn transfer<T: Send>(
-        &self,
-        py: Python<'_>,
-        task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, Error> + Send,
-    ) -> Result<T, Error> {
-        self.run(py, |context| {
-            context.runtime.block_on(task(&mut context.device))
-        })
-    }
-}
-
-/// The device while one thread holds it, which `Device::refuse_reentry` knows by its ID.
-pub(crate) struct Held<'a> {
-    context: MutexGuard<'a, Context>,
-    holder: &'a Mutex<Option<ThreadId>>,
-}
-
-impl<'a> Held<'a> {
-    fn new(context: MutexGuard<'a, Context>, holder: &'a Mutex<Option<ThreadId>>) -> Self {
-        *holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
-        Self { context, holder }
-    }
-}
-
-impl Deref for Held<'_> {
-    type Target = Context;
-
-    fn deref(&self) -> &Context {
-        &self.context
-    }
-}
-
-impl DerefMut for Held<'_> {
-    fn deref_mut(&mut self) -> &mut Context {
-        &mut self.context
-    }
-}
-
-/// Clears the holder while the context is still locked, so no later holder's ID is lost.
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
-}
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Device {
-    /// Open the chips and PEs of `placement`.
-    ///
-    /// Raises:
-    ///     RuntimeError: The chips are taken or fail to open.
-    #[new]
-    fn new(py: Python<'_>, placement: &Placement) -> Result<Self, Error> {
-        let placement = placement.clone();
-        let device = py.detach(|| prelude::Device::new(placement.0.clone()))?;
-        Self::with_opened(device, placement)
-    }
-
-    /// The placement used to open this device.
-    #[getter]
-    fn placement(&self) -> Placement {
-        self.placement.clone()
-    }
-
-    /// Total device memory in bytes per chip.
-    #[getter]
-    fn capacity(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(self.lock(py)?.device.memory().capacity())
-    }
-
-    /// Unallocated device memory in bytes per chip.
-    #[getter]
-    fn available(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(self.lock(py)?.device.memory().usage().available)
-    }
-
-    /// Wait until every call submitted on the device before this one has ended.
-    ///
-    /// Raises:
-    ///     RuntimeError: The device failed.
-    fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
-        self.transfer(py, async |device| {
-            Ok::<_, Error>(device.synchronize().await?)
-        })
-    }
-
-    /// Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
-    /// holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
-    /// count.
-    ///
-    /// Raises:
-    ///     TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
-    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
-    ///     ValueError: A tensor lies on another device, a pair has unequal chip and host lengths,
-    ///         or two host tensors overlap.
-    ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
-    ///         the `Submitted` handle raises a later failure.
-    fn to_host(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]",
-            imports = ("collections.abc",)
-        ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
-    ) -> PyResult<Submitted> {
-        let (sources, hosts) = moved(pairs.iter().map(|(source, host)| (source, host)))?;
-        drop(pairs);
-        if hosts.is_empty() {
-            return Ok(Submitted::ended());
-        }
-        let owners = host_owners(&hosts);
-        let ranges: Vec<_> = hosts
-            .iter()
-            .map(|host| (owner_index(&owners, &host.memory), host.bytes.clone()))
-            .collect();
-        let copy = self.transfer(py, async move |device| {
-            let mut guards = owners
-                .iter()
-                .map(|owner| owner.lend())
-                .collect::<PyResult<Vec<_>>>()?;
-            let mut slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
-                ranges.iter().map(|_| None).collect();
-            for (owner, guard) in guards.iter_mut().enumerate() {
-                let mut entries: Vec<(usize, Range<usize>)> = ranges
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (held, _))| *held == owner)
-                    .map(|(index, (_, range))| (index, range.clone()))
-                    .collect();
-                entries.sort_by_key(|(_, range)| (range.start, range.end));
-                let mut rest = guard.slice_mut(..)?;
-                let mut cursor = 0;
-                for (index, range) in entries {
-                    if range.start < cursor {
-                        return Err(
-                            prelude::Error::Invalid("batched host destinations overlap").into()
-                        );
-                    }
-                    let (_, tail) = rest.split_at(range.start - cursor)?;
-                    let (piece, next) = tail.split_at(range.len())?;
-                    rest = next;
-                    cursor = range.end;
-                    slices[index] = Some(piece);
-                }
-            }
-            let slices = (slices.into_iter()).map(|slice| slice.expect("every pair has a slice"));
-            Ok::<_, Error>(models::to_host(device, sources.iter().zip(slices))?)
-        })?;
-        Submitted::on(py, copy, &hosts)
-    }
-
-    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
-    /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
-    /// count.
-    ///
-    /// Raises:
-    ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
-    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
-    ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
-    ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
-    ///         later failure.
-    fn to_device(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]",
-            imports = ("collections.abc",)
-        ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
-    ) -> PyResult<Submitted> {
-        let (mut targets, hosts) = moved(pairs.iter().map(|(host, target)| (target, host)))?;
-        drop(pairs);
-        if hosts.is_empty() {
-            return Ok(Submitted::ended());
-        }
-        let owners = host_owners(&hosts);
-        let ranges: Vec<_> = hosts
-            .iter()
-            .map(|host| (owner_index(&owners, &host.memory), host.bytes.clone()))
-            .collect();
-        let copy = self.transfer(py, async move |device| {
-            let guards = owners
-                .iter()
-                .map(|owner| owner.lend())
-                .collect::<PyResult<Vec<_>>>()?;
-            let slices = ranges
-                .iter()
-                .map(|(owner, range)| guards[*owner].slice(range.clone()))
-                .collect::<Result<Vec<_>, prelude::Error>>()?;
-            let pairs = slices.into_iter().zip(&mut targets);
-            Ok::<_, Error>(models::to_device(device, pairs)?)
-        })?;
-        Submitted::on(py, copy, &hosts)
-    }
-
-    /// Copy each `(source, target)` pair on this device as if in turn, without the host; return
-    /// once submitted.
-    ///
-    /// Raises:
-    ///     TypeError: A tensor is not in `device.Dram`.
-    ///     ValueError: A tensor lies on another device, a pair has unequal lengths, or a target
-    ///         overlaps its own source.
-    ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
-    ///         failure.
-    fn copy(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[device.Dram]]]",
-            imports = ("collections.abc",)
-        ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
-    ) -> PyResult<Submitted> {
-        let mut items = pairs
-            .iter()
-            .map(|(source, target)| Ok((source.as_device()?.clone(), target.as_device()?.clone())))
-            .collect::<PyResult<Vec<_>>>()?;
-        drop(pairs);
-        if items.is_empty() {
-            return Ok(Submitted::ended());
-        }
-        let copy = self.run(py, |context| {
-            let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
-            models::copy(&mut context.device, pairs)
-        })?;
-        Submitted::new(py, copy)
-    }
-}
-
-/// The device and host tensors of a batch, without the pairs that move no bytes.
-fn moved<'a, 'py: 'a>(
-    pairs: impl Iterator<Item = (&'a PyRef<'py, Tensor>, &'a PyRef<'py, Tensor>)>,
-) -> PyResult<(Vec<models::Tensor>, Vec<HostView>)> {
-    let pairs = pairs
-        .map(|(placed, host)| Ok((placed.as_device()?.clone(), host.as_host()?.0.clone())))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok((pairs.into_iter())
-        .filter(|(placed, host)| nbytes(placed) != 0 || host.len() != 0)
-        .unzip())
-}
-
-fn host_owners(hosts: &[HostView]) -> Vec<Arc<HostAllocation>> {
-    let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
-    owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
-    owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
-    owners
-}
-
-fn owner_index(owners: &[Arc<HostAllocation>], memory: &Arc<HostAllocation>) -> usize {
-    let addr = Arc::as_ptr(memory).addr();
-    owners
-        .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())
-        .expect("every host tensor's owner was collected")
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -526,20 +477,14 @@ else:
     fn refuses_reentry_until_call_ends() {
         Python::initialize();
         let device = open();
-        let idle = |py: Python<'_>| device.run(py, |_| Ok::<_, Error>(()));
-        let refused = |py: Python<'_>| {
-            let lock = device.lock(py).map(drop);
-            for error in [lock.unwrap_err(), idle(py).unwrap_err().into()] {
-                assert!(error.is_instance_of::<PyRuntimeError>(py), "{error}");
-            }
-        };
+        let idle = |py: Python<'_>| device.with(py, |_| Ok::<_, Error>(()));
         Python::attach(|py| {
-            let held = device.lock(py).unwrap();
-            refused(py);
-            drop(held);
             thread::scope(|scope| {
-                let ran = device.run(py, |_| {
-                    Python::attach(refused);
+                let ran = device.with(py, |_| {
+                    Python::attach(|py| {
+                        let error = PyErr::from(idle(py).unwrap_err());
+                        assert!(error.is_instance_of::<PyRuntimeError>(py), "{error}");
+                    });
                     Ok::<_, Error>(scope.spawn(move || Python::attach(idle).is_ok()))
                 });
                 assert!(py.detach(|| ran.unwrap().join()).unwrap());

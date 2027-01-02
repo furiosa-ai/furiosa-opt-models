@@ -33,28 +33,6 @@ class Denoiser(typing.Generic[_M]):
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
-    def embed(self) -> Embedder[_M]:
-        r"""
-        Embedding stage view retaining this pipeline.
-        """
-    def blocks(self) -> builtins.list[Layer[_M]]:
-        r"""
-        Ordered transformer block views retaining this pipeline.
-        """
-    def head(self) -> Head[_M]:
-        r"""
-        Output head stage view retaining this pipeline.
-        """
-    def metadata(
-        self: Denoiser[furiosa_opt_models.device.Dram], input: Input
-    ) -> Metadata[furiosa_opt_models.host.Dram]:
-        r"""
-        Check `input`, what every denoising step of a request shares, and pack it on the host alone.
-
-        Raises:
-            TypeError: This denoiser is not in `device.Dram`.
-            ValueError: The pipeline refuses an operand of `input`.
-        """
     def forward(
         self: Denoiser[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
@@ -78,7 +56,29 @@ class Denoiser(typing.Generic[_M]):
         metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> Output:
         r"""
-        Alias for `forward(device, step, metadata)`.
+        Alias for `forward`.
+        """
+    def embed(self) -> Embedder[_M]:
+        r"""
+        Embedding stage view retaining this pipeline.
+        """
+    def blocks(self) -> builtins.list[Layer[_M]]:
+        r"""
+        Ordered transformer block views retaining this pipeline.
+        """
+    def head(self) -> Head[_M]:
+        r"""
+        Output head stage view retaining this pipeline.
+        """
+    def metadata(
+        self: Denoiser[furiosa_opt_models.device.Dram], input: Input
+    ) -> Metadata[furiosa_opt_models.host.Dram]:
+        r"""
+        Check `input`, what every denoising step of a request shares, and pack it on the host alone.
+
+        Raises:
+            TypeError: This denoiser is not in `device.Dram`.
+            ValueError: The pipeline refuses an operand of `input`.
         """
 
 @typing.final
@@ -118,7 +118,7 @@ class Embedder(typing.Generic[_M]):
         furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
     ]:
         r"""
-        Alias for `forward(device, step, metadata)`.
+        Alias for `forward`.
         """
 
 @typing.final
@@ -153,7 +153,7 @@ class Head(typing.Generic[_M]):
         metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> Output:
         r"""
-        Alias for `forward(device, hidden, time, metadata)`.
+        Alias for `forward`.
         """
 
 @typing.final
@@ -165,6 +165,11 @@ class Input:
     def condition(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Conditioning tensor in `device.Dram`.
+        """
+    @property
+    def position(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]:
+        r"""
+        A copy of each packed row's position in `host.Dram`.
         """
     def __new__(
         cls,
@@ -249,7 +254,7 @@ class Layer(typing.Generic[_M]):
         metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
-        Alias for `forward(device, hidden, time, metadata)`.
+        Alias for `forward`.
         """
 
 @typing.final
@@ -375,7 +380,7 @@ class Text(typing.Generic[_M]):
         tokens: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
     ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
-        Alias for `forward(device, tokens)`.
+        Alias for `forward`.
         """
 
 @typing.final
@@ -404,5 +409,5 @@ class Vae(typing.Generic[_M]):
         latents: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
     ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
-        Alias for `forward(device, latents)`.
+        Alias for `forward`.
         """

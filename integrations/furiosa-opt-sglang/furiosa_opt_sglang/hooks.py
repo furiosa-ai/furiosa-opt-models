@@ -10,41 +10,6 @@ if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.protocol import RerankContent
 
 
-def render(
-    chat_template: str,
-    *,
-    query: RerankContent,
-    document: RerankContent,
-    instruct: str | None,
-) -> str:
-    """Render a rerank query and document through the checkpoint's chat template.
-
-    The checkpoint templates read `query` and `document` roles and an optional system instruction,
-    unlike SGLang's generic renderer, so the plugin replaces it."""
-    from jinja2.sandbox import ImmutableSandboxedEnvironment
-
-    def text(content: RerankContent) -> str:
-        match content:
-            case str():
-                return content
-            case list():
-                return "".join(part.text for part in content if part.type == "text")
-            case _:
-                assert_never(content)
-
-    messages = [
-        {"role": role, "content": text(content)}
-        for role, content in [("query", query), ("document", document)]
-    ]
-    if instruct:
-        messages.insert(0, {"role": "system", "content": instruct})
-    return (
-        ImmutableSandboxedEnvironment()
-        .from_string(chat_template)
-        .render(messages=messages, **({"instruct": instruct} if instruct else {}))
-    )
-
-
 def register() -> None:
     """Install the plugin before SGLang starts its workers."""
     from collections.abc import Callable
@@ -65,12 +30,14 @@ def register() -> None:
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 
+    from furiosa_opt_sglang.bindings import RECURRENT
     from furiosa_opt_sglang.decoder import speculative
-    from furiosa_opt_sglang.decoder.cache import BambaConfig, Mamba2Config, MambaConfig, assign
+    from furiosa_opt_sglang.decoder.cache import Requests
     from furiosa_opt_sglang.decoder.cache.offload import Strategy
-    from furiosa_opt_sglang.decoder.config import validate_request
+    from furiosa_opt_sglang.decoder.cache.recurrent import HybridConfig, Mamba2Config, MambaConfig
+    from furiosa_opt_sglang.decoder.config.request import validate_request
     from furiosa_opt_sglang.decoder.inputs import Sampled
-    from furiosa_opt_sglang.decoder.runner import Controls, Saver
+    from furiosa_opt_sglang.decoder.weights import Controls
     from furiosa_opt_sglang.encoder import config as encoder
     from furiosa_opt_sglang.encoder import runner
     from furiosa_opt_sglang.worker import Worker
@@ -100,24 +67,22 @@ def register() -> None:
     def saver(
         create: Callable[[bool], TorchMemorySaverAdapter], enable: bool
     ) -> TorchMemorySaverAdapter:
-        return Saver() if enable else create(False)
+        # `Controls` moves the engine's memory; SGLang's adapter would move torch's.
+        del enable
+        return create(False)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
     ENCODERS_BY_TYPE[torch.Tensor] = torch.Tensor.tolist
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
-    for config, architecture in (
-        (MambaConfig, "MambaForCausalLM"),
-        (Mamba2Config, "Mamba2ForCausalLM"),
-        (BambaConfig, "BambaForCausalLM"),
-    ):
+    for config in (MambaConfig, Mamba2Config, HybridConfig):
         AutoConfig.register(config.model_type, config, exist_ok=True)
         register_linear_attn_model(
             LinearAttnModelSpec(
                 config_class=config,
                 backend_class_name="furiosa_opt_sglang.decoder.cache.Attention",
-                arch_names=[architecture],
+                arch_names=[RECURRENT[config.model_type]],
                 support_mamba_cache_extra_buffer=False,
             )
         )
@@ -164,7 +129,11 @@ def register() -> None:
         ),
         # SGLang writes a step's cache slots to the request table with a Triton kernel unless its
         # own CPU kernels are installed; the table lives on the host.
-        ("sglang.srt.mem_cache.allocation.assign_req_to_token_pool_func", HookType.REPLACE, assign),
+        (
+            "sglang.srt.mem_cache.allocation.assign_req_to_token_pool_func",
+            HookType.REPLACE,
+            Requests.assign,
+        ),
         # A request with inputs the plugin does not serve is refused before tokenization.
         (
             "sglang.srt.managers.tokenizer_manager.TokenizerManager._validate_one_request",
@@ -208,3 +177,38 @@ def register() -> None:
         ),
     ):
         HookRegistry.register(target, function, kind)
+
+
+def render(
+    chat_template: str,
+    *,
+    query: RerankContent,
+    document: RerankContent,
+    instruct: str | None,
+) -> str:
+    """Render a rerank query and document through the checkpoint's chat template.
+
+    The checkpoint templates read `query` and `document` roles and an optional system instruction,
+    unlike SGLang's generic renderer, so the plugin replaces it."""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    def text(content: RerankContent) -> str:
+        match content:
+            case str():
+                return content
+            case list():
+                return "".join(part.text for part in content if part.type == "text")
+            case _:
+                assert_never(content)
+
+    messages = [
+        {"role": role, "content": text(content)}
+        for role, content in [("query", query), ("document", document)]
+    ]
+    if instruct:
+        messages.insert(0, {"role": "system", "content": instruct})
+    return (
+        ImmutableSandboxedEnvironment()
+        .from_string(chat_template)
+        .render(messages=messages, **({"instruct": instruct} if instruct else {}))
+    )

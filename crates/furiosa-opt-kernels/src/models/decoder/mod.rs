@@ -8,37 +8,27 @@
 
 use crate::Module;
 #[doc(inline)]
-use crate::modules::feedforward::glu::Glu;
-use crate::modules::language::Greedy;
+pub use crate::functional::attention::table::{BlockIndex, FIELDS, PADDING_BIAS};
 #[doc(inline)]
-pub use crate::modules::lora::States;
-use crate::ops;
-use crate::ops::attention::Strategy;
+pub use crate::functional::linear::affine::{COLUMNS, Columns};
+use crate::functional::shape;
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::elementwise::Multiply;
+use crate::modules::feedforward::Mlp;
+use crate::modules::linear::Linear;
 #[doc(inline)]
-pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
+pub use crate::modules::lora::{RANK, Rank, Ranks};
+use crate::tensor::{Chip, memory::Transfer, prelude::*, scalar::F32};
 #[doc(inline)]
-pub use crate::ops::index::table::{BlockIndex, FIELDS};
-use crate::ops::lanes::Single;
-use crate::ops::linear;
-#[doc(inline)]
-pub use crate::ops::linear::affine::{COLUMNS, Columns};
-#[doc(inline)]
-pub use crate::ops::linear::lora::{RANK, Rank};
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::swiglu;
-use crate::tensor::Chip;
-use crate::tensor::live;
-use crate::tensor::mapping::Reshape;
-use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+pub use llama::paged;
 #[doc(hidden)]
-pub use schedule::launch::{
-    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Selection,
-    Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows,
+pub use llama::{
+    Adapted, Adapter, Batch, Body, Context, Operands, Over, Positions, Reach, Rotations, Selection,
+    Sequences, Stack, State, Terms, Waves, Work, rows,
 };
-pub use schedule::launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
-use std::fmt::{self, Debug};
+pub use llama::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
+use std::fmt;
+use std::fmt::Debug;
 use std::marker::{ConstParamTy, PhantomData};
 
 pub mod bamba;
@@ -48,11 +38,12 @@ pub mod llama;
 pub mod mamba;
 pub mod mamba2;
 pub mod mistral;
+pub mod mistral3;
 pub mod mixtral;
+pub mod muse_glimmer;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
-pub(crate) mod schedule;
 
 axes![KvHeads = 8, Head = 128, Chunks = 80];
 
@@ -74,6 +65,8 @@ pub struct Config {
     /// The windows of 512 cached keys a row attends at most.
     pub windows: usize,
     pub layers: usize,
+    /// Whether each query scales by its position's temperature, which its rotation then carries.
+    pub tempered: bool,
 }
 
 impl Config {
@@ -107,11 +100,6 @@ pub struct Intermediate<const C: Config>;
 
 impl<const C: Config> AxisName for Intermediate<C> {
     const NAME: Ident = Ident::new("Intermediate");
-    const SIZE: usize = C.intermediate;
-}
-
-impl<const C: Config> AxisName for swiglu::Down<Intermediate<C>> {
-    const NAME: Ident = Intermediate::<C>::NAME;
     const SIZE: usize = C.intermediate;
 }
 
@@ -246,8 +234,7 @@ impl<const C: Config, Model: fmt::Debug, Score: fmt::Debug> fmt::Debug
 }
 
 /// Each row's scores of the `Vocabulary` tokens.
-pub type Logits<Hidden, Vocabulary> =
-    linear::Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
+pub type Logits<Hidden, Vocabulary> = Linear<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend, Transfer)]
@@ -275,16 +262,16 @@ impl<Projection: Debug, View> Debug for ProjectedHeads<Projection, View> {
     }
 }
 
-impl<I, O, Projection, View> Module<I> for ProjectedHeads<Projection, View>
+impl<D: Scalar, Chips: M, Input: Cells, Output: Cells, I, Projection> Module<I>
+    for ProjectedHeads<Projection, Output>
 where
-    Projection: Module<I>,
-    Reshape<View>: Module<Projection::Output, Output = O>,
+    Projection: Module<I, Output = HbmTensor<D, Chips, Input>>,
 {
-    type Output = O;
+    type Output = HbmTensor<D, Chips, Output>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         let projected = self.projection.forward(&mut *device, input);
-        Reshape::<View>::default().forward(device, projected)
+        shape::reshape(device, projected)
     }
 }
 
@@ -293,7 +280,7 @@ pub type HeadView<Count, Head> = m![Count, Head];
 
 /// Projected heads followed by per-head normalization.
 #[derive(Debug, DeviceSend, Transfer)]
-#[transfer(flatten)]
+#[transfer(manual)]
 pub struct HeadNorm<Heads, Norm> {
     pub heads: Heads,
     pub norm: Norm,
@@ -318,13 +305,11 @@ pub type NormalizedHeads<Projection, Count, Head, Norm> =
     HeadNorm<ProjectedHeads<Projection, HeadView<Count, Head>>, Norm>;
 
 /// Grouped-query attention of `Heads` key/value heads of `Head`, `Groups` query heads each, its
-/// scores multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
-pub type Attend<Heads, Groups, Head, const SCALE: usize> = ops::attention::Attention<
-    PhantomData<(Heads, Groups, Head)>,
-    F32<SCALE>,
-    { Strategy::Windows },
->;
+/// scores multiplied by `SCALE` (FP32 bits).
+pub type Attend<Heads, Groups, Head, const SCALE: usize> =
+    DotProduct<PhantomData<(Heads, Groups, Head)>, F32<SCALE>>;
 
 /// The `Activation` of the gate projection times the up projection, both of leaf `GateUp`,
 /// projected back by `Down`.
-pub type FeedForward<GateUp, Activation, Down> = Glu<GateUp, Activation, GateUp, Multiply, Down>;
+pub type FeedForward<GateUp, Activation, Down> =
+    Mlp<GateUp, Activation, Down, GateUp, Multiply, "up_proj", "down_proj">;

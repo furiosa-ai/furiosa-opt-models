@@ -7,13 +7,13 @@
 //! to `device`. A slice of a tensor's leading axis shares its memory.
 //! Device memory belongs to one `Device`, and a transfer refuses that of another.
 //!
-//! The device runs a call's launches after those of the calls submitted before it, and after the
-//! copies submitted before it on their bytes. A copy runs after the earlier calls and copies that
+//! The device runs a call after the calls submitted before it, and after the copies submitted
+//! before it on the bytes it reads or writes. A copy runs after the earlier calls and copies that
 //! write its bytes, through whichever tensor or slice names them, and also after those that read the
 //! bytes it writes. A copy of pinned host memory or within device memory may return before it ends;
-//! `wait` of its `Submitted` handle or of a tensor, every other copy and `Device.synchronize` wait
-//! for the device, and nothing else waits for a launch. `done` asks what `wait` waits for without
-//! waiting.
+//! `wait` of its `Submitted` handle or of a tensor, every other copy, `Device.synchronize` and a
+//! decoder's call whose last part returns no row wait for the device, and nothing else does. `done`
+//! asks what `wait` waits for without waiting.
 
 use super::Error;
 use furiosa_opt_models::{self as models, Dtype};
@@ -37,10 +37,20 @@ mod list;
 pub(crate) mod memory;
 mod transfer;
 
-pub(super) use device::{Context, Device, Placement};
+pub(super) use device::{Device, Placement};
 pub(super) use element::Element;
 pub(super) use host::Submitted;
-use list::Listed;
+
+/// Runtime-typed tensor in the memory its type names, of dtype `bool`, `uint8`, `int8`, `int16`,
+/// `int32`, `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn` or
+/// `float8_e5m2`.
+///
+/// `memoryview` and NumPy read the bytes of a tensor in host memory without a copy, and change those
+/// of one in `host.Dram`. Until such an export is released, a copy of the memory is refused with
+/// `BufferError`, and so is `numpy` or another export of the exported bytes.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
+pub(super) struct Tensor(TensorMemory);
 
 enum TensorMemory {
     Storage(models::Tensor<models::host::Storage>),
@@ -53,75 +63,9 @@ enum TensorMemory {
     Device(models::Tensor),
 }
 
-/// Bytes the values of `tensor` span, on each chip.
-fn nbytes<X: models::Memory>(tensor: &models::Tensor<X>) -> usize {
-    (tensor.shape().iter()).fold(tensor.dtype().size(), |size, &axis| size * axis)
-}
-
-/// Runtime-typed tensor in the memory its type names, of dtype `bool`, `uint8`, `int8`, `int16`,
-/// `int32`, `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn` or
-/// `float8_e5m2`.
-///
-/// `memoryview` and NumPy read the bytes of a tensor in host memory without a copy, and change those
-/// of one in `host.Dram`. A copy of its memory is refused with `BufferError` until every such export
-/// is released.
-#[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(super) struct Tensor(TensorMemory);
-
 #[gen_stub_pymethods]
 #[pymethods]
 impl Tensor {
-    /// Size of each axis.
-    #[getter]
-    fn shape(&self) -> Vec<usize> {
-        match &self.0 {
-            TensorMemory::Storage(tensor) => tensor.shape().to_vec(),
-            TensorMemory::Host { shape, .. } => shape.clone(),
-            TensorMemory::Device(tensor) => tensor.shape().to_vec(),
-        }
-    }
-
-    /// Element type name.
-    #[getter]
-    fn dtype(&self) -> Element {
-        match &self.0 {
-            TensorMemory::Storage(tensor) => Element(tensor.dtype()),
-            TensorMemory::Host { dtype, .. } => Element(*dtype),
-            TensorMemory::Device(tensor) => Element(tensor.dtype()),
-        }
-    }
-
-    /// Bytes the values span, on each chip.
-    #[getter]
-    fn nbytes(&self) -> usize {
-        match &self.0 {
-            TensorMemory::Storage(tensor) => nbytes(tensor),
-            TensorMemory::Host { view, .. } => view.len(),
-            TensorMemory::Device(tensor) => nbytes(tensor),
-        }
-    }
-
-    /// Whether the memory is page-locked, so transfers use it directly and asynchronously.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is not in `host.Dram`.
-    #[getter]
-    fn is_pinned(&self, py: Python<'_>) -> PyResult<bool> {
-        Ok(self.as_host()?.0.is_pinned(py))
-    }
-
-    /// The mappings of the chips and of the elements each chip holds, as text: `("2", "(d0, d1)")`
-    /// is a two-dimensional tensor in row-major order, the same on both of two chips.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is not in `device.Dram`.
-    #[getter]
-    fn mapping(&self) -> PyResult<(String, String)> {
-        let (chip, element) = self.as_device()?.mapping();
-        Ok((chip.to_string(), element.to_string()))
-    }
-
     /// Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
     /// int32, the index type of a call, when every value is an integer and float32 otherwise.
     ///
@@ -136,12 +80,7 @@ impl Tensor {
         values: &Bound<'_, PyAny>,
         dtype: Option<Element>,
     ) -> PyResult<Self> {
-        let Listed {
-            bytes,
-            shape,
-            dtype,
-        } = Listed::read(values, dtype)?;
-        Ok(Self::from_host_buffer(bytes.into(), shape, dtype))
+        Self::from_list(values, dtype)
     }
 
     /// A tensor of `shape` on each chip of `device`, whose values are undefined until written, or a
@@ -176,8 +115,9 @@ impl Tensor {
                 models::Error::InvalidInput("pinned applies only to host memory".into()).into(),
             );
         }
-        let context = device.lock(py)?;
-        let placed = models::Tensor::<models::device::Dram>::empty(&context.device, shape, dtype)?;
+        let placed = device.with(py, |device| {
+            models::Tensor::<models::device::Dram>::empty(device, shape, dtype)
+        })?;
         Ok(Self::from_device(placed))
     }
 
@@ -194,12 +134,276 @@ impl Tensor {
         dlpack::import(value)
     }
 
-    /// The DLPack device of the values: `(1, 0)`, the host's memory.
+    /// Build a stored tensor from `dtype`, `shape`, and raw little-endian bytes of a C-contiguous
+    /// buffer such as `bytes`, `bytearray`, or `memoryview`.
+    ///
+    /// Raises:
+    ///     TypeError: `data` is not a C-contiguous buffer.
+    ///     ValueError: `dtype` is unsupported or the byte length does not match `dtype` and
+    ///         `shape`.
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Tensor[host.Storage]"))]
+    fn from_bytes(
+        dtype: Element,
+        #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
+        #[gen_stub(override_type(type_repr = "typing_extensions.Buffer", imports = ("typing_extensions",)))]
+        data: &Bound<'_, PyAny>,
+    ) -> Result<Self, Error> {
+        let view = PyMemoryView::from(data)?.call_method1("cast", ("B",))?;
+        let buffer = PyBuffer::<u8>::get(&view)?;
+        let mut bytes = vec![0u8; buffer.item_count()];
+        buffer.copy_to_slice(data.py(), &mut bytes)?;
+        let tensor = models::Tensor::<models::host::Storage>::from_bytes(bytes, shape, dtype.0)?;
+        Ok(Self::from_storage(tensor))
+    }
+
+    /// Copy to the memory of `device`, replicated on each chip: allocate and return a new
+    /// `Tensor[device.Dram]` when `out` is `None`, or return a `Submitted` handle once submitted
+    /// into `out`.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
+    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
+    ///     ValueError: `out` lies on another device, or has another shape or dtype.
+    ///     OSError: Reading a stored tensor fails.
+    ///     RuntimeError: The transfer fails.
+    #[pyo3(signature = (device, out=None))]
+    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram] | Submitted"))]
+    fn to_device(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "Tensor[device.Dram] | None"))] out: Option<&Tensor>,
+    ) -> PyResult<Py<PyAny>> {
+        let staged;
+        let host = match &self.0 {
+            TensorMemory::Storage(stored) => {
+                staged = Self::stage(stored, py)?;
+                &staged
+            }
+            TensorMemory::Host { .. } => self,
+            TensorMemory::Device(_) => {
+                return Err(PyTypeError::new_err("tensor is already in device.Dram"));
+            }
+        };
+        if let Some(target) = out {
+            return host
+                .submit_to_device(py, device, target.as_device()?)?
+                .into_py_any(py);
+        }
+        let (_, shape, dtype) = host.as_host()?;
+        let placed = device.with(py, |device| {
+            models::Tensor::<models::device::Dram>::empty(device, shape.to_vec(), dtype)
+        })?;
+        let _ = host.submit_to_device(py, device, &placed)?;
+        Self::from_device(placed).into_py_any(py)
+    }
+
+    /// Copy a stored tensor, or a device tensor's values on the first chip of `device`, to host
+    /// memory; return a new `Tensor[host.Dram]` when `out` is `None`, or a `Submitted` handle once
+    /// submitted into `out`.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is already in `host.Dram`, `device` is given without a tensor in
+    ///         `device.Dram` or missing with one, `out` is given with a tensor in `host.Storage`,
+    ///         or `out` is not in `host.Dram`.
+    ///     BufferError: A `memoryview` or another export of the memory of `out` is held.
+    ///     ValueError: This tensor lies on another device, or `out` has another shape or dtype.
+    ///     OSError: Reading a stored tensor fails.
+    ///     RuntimeError: The transfer fails, or a call that writes a device tensor failed.
+    #[pyo3(signature = (device=None, out=None))]
+    #[gen_stub(override_return_type(type_repr = "Tensor[host.Dram] | Submitted"))]
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
+        #[gen_stub(override_type(type_repr = "Tensor[host.Dram] | None"))] out: Option<&Tensor>,
+    ) -> PyResult<Py<PyAny>> {
+        match (&self.0, device) {
+            (TensorMemory::Storage(stored), None) => {
+                if out.is_some() {
+                    return Err(PyTypeError::new_err(
+                        "tensor is in host.Storage; to_host() takes no out",
+                    ));
+                }
+                Self::stage(stored, py)?.into_py_any(py)
+            }
+            (TensorMemory::Device(tensor), Some(device)) => {
+                if let Some(host) = out {
+                    return Self::submit_to_host(py, device, tensor, host)?.into_py_any(py);
+                }
+                let host = Self::from_host_buffer(
+                    prelude::HostBuffer::zero(tensor.nbytes()).map_err(Error::from)?,
+                    tensor.shape().to_vec(),
+                    tensor.dtype(),
+                );
+                let _ = Self::submit_to_host(py, device, tensor, &host)?;
+                host.into_py_any(py)
+            }
+            (TensorMemory::Host { .. }, _) => {
+                Err(PyTypeError::new_err("tensor is already in host.Dram"))
+            }
+            (TensorMemory::Storage(_), Some(_)) | (TensorMemory::Device(_), None) => {
+                Err(Device::refusal(device, "tensor"))
+            }
+        }
+    }
+
+    /// The rows `start:stop` of the leading axis, sharing this tensor's memory.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is in `host.Storage`.
+    ///     ValueError: The tensor has no axes, or the slice steps by other than one row.
+    #[gen_stub(override_return_type(type_repr = "Tensor[host.Dram] | Tensor[device.Dram]"))]
+    fn __getitem__(
+        &self,
+        #[gen_stub(override_type(type_repr = "slice"))] rows: &Bound<'_, PySlice>,
+    ) -> PyResult<Self> {
+        if matches!(self.0, TensorMemory::Storage(_)) {
+            return Err(PyTypeError::new_err(
+                "expected a Tensor[host.Dram] or a Tensor[device.Dram]",
+            ));
+        }
+        let mut shape = self.shape();
+        let leading = *shape
+            .first()
+            .ok_or_else(|| PyValueError::new_err("a scalar has no rows"))?;
+        let rows = rows.indices(isize::try_from(leading)?)?;
+        if rows.step != 1 {
+            return Err(PyValueError::new_err("a row slice steps by one row"));
+        }
+        let start = usize::try_from(rows.start)?;
+        let end = start + rows.slicelength;
+        match &self.0 {
+            TensorMemory::Device(tensor) => Ok(Self::from_device(
+                tensor.slice(start..end).map_err(Error::from)?,
+            )),
+            TensorMemory::Host { view, dtype, .. } => {
+                let row = dtype.nbytes(&shape[1..]).map_err(Error::from)?;
+                shape[0] = rows.slicelength;
+                Ok(Self(TensorMemory::Host {
+                    view: view.slice(start * row..end * row),
+                    shape,
+                    dtype: *dtype,
+                }))
+            }
+            TensorMemory::Storage(_) => unreachable!("a stored tensor was refused"),
+        }
+    }
+
+    /// Wait, without copying the tensor, for the calls and copies submitted before this one that
+    /// write a device tensor, or for the copies that read or write a host tensor.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is in `host.Storage`.
+    ///     RuntimeError: One of them failed.
+    fn wait(&self, py: Python<'_>) -> PyResult<()> {
+        match &self.0 {
+            TensorMemory::Storage(_) => Err(Self::refuse_wait()),
+            TensorMemory::Host { view, .. } => view.wait(py),
+            TensorMemory::Device(tensor) => Submitted::new(py, tensor.ready())?.wait(py),
+        }
+    }
+
+    /// Whether the calls and copies that `wait` waits for ended, without waiting for them.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is in `host.Storage`.
+    ///     RuntimeError: One of them failed.
+    fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        match &self.0 {
+            TensorMemory::Storage(_) => Err(Self::refuse_wait()),
+            TensorMemory::Host { view, .. } => view.done(py),
+            TensorMemory::Device(tensor) => Submitted::new(py, tensor.ready())?.done(py),
+        }
+    }
+
+    /// Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
     ///
     /// Raises:
     ///     TypeError: This tensor is not in `host.Dram`.
-    fn __dlpack_device__(&self) -> PyResult<(i32, i32)> {
-        self.exportable().map(|_| dlpack::HOST)
+    ///     BufferError: A `memoryview` or another export of the values is held.
+    #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
+    fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (view, shape, dtype) = self.as_host()?;
+        if dtype == Dtype::Bf16 {
+            let widen =
+                |pair: &[u8]| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
+            return view
+                .read(py, |bytes| {
+                    bytes.chunks_exact(2).map(widen).collect::<Vec<_>>()
+                })?
+                .into_pyarray(py)
+                .call_method1("reshape", (shape.to_vec(),))
+                .map(Bound::unbind);
+        }
+        let snapshot = PyByteArray::new_with(py, view.len(), |snapshot| {
+            Ok(view.read(py, |bytes| snapshot.copy_from_slice(bytes))?)
+        })?;
+        py.import("numpy")?
+            .call_method1("frombuffer", (snapshot, Element(dtype).name()?))?
+            .call_method1("reshape", (shape.to_vec(),))
+            .map(Bound::unbind)
+    }
+
+    /// This tensor with its bytes copied into host memory, apart from its checkpoint file.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `host.Storage`.
+    #[gen_stub(override_return_type(type_repr = "Tensor[host.Storage]"))]
+    fn detach(&self, py: Python<'_>) -> PyResult<Self> {
+        let stored = self.as_storage()?;
+        Ok(Self::from_storage(py.detach(|| stored.detach())))
+    }
+
+    /// Size of each axis.
+    #[getter]
+    fn shape(&self) -> Vec<usize> {
+        match &self.0 {
+            TensorMemory::Storage(tensor) => tensor.shape().to_vec(),
+            TensorMemory::Host { shape, .. } => shape.clone(),
+            TensorMemory::Device(tensor) => tensor.shape().to_vec(),
+        }
+    }
+
+    /// Element type name.
+    #[getter]
+    fn dtype(&self) -> Element {
+        match &self.0 {
+            TensorMemory::Storage(tensor) => Element(tensor.dtype()),
+            TensorMemory::Host { dtype, .. } => Element(*dtype),
+            TensorMemory::Device(tensor) => Element(tensor.dtype()),
+        }
+    }
+
+    /// Bytes the values span, on each chip.
+    #[getter]
+    fn nbytes(&self) -> usize {
+        match &self.0 {
+            TensorMemory::Storage(tensor) => tensor.nbytes(),
+            TensorMemory::Host { view, .. } => view.len(),
+            TensorMemory::Device(tensor) => tensor.nbytes(),
+        }
+    }
+
+    /// Whether the memory is page-locked, so transfers use it directly and asynchronously.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `host.Dram`.
+    #[getter]
+    fn is_pinned(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.as_host()?.0.is_pinned(py))
+    }
+
+    /// The mappings of the chips and of the elements each chip holds, as text: `("2", "(d0, d1)")`
+    /// is a two-dimensional tensor in row-major order, the same on both of two chips.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `device.Dram`.
+    #[getter]
+    fn mapping(&self) -> PyResult<(String, String)> {
+        let (chip, element) = self.as_device()?.mapping();
+        Ok((chip.to_string(), element.to_string()))
     }
 
     /// Export the values as a DLPack capsule, for example to `torch.from_dlpack`, once the copies
@@ -210,7 +414,8 @@ impl Tensor {
     ///
     /// Raises:
     ///     TypeError: This tensor is not in `host.Dram`.
-    ///     BufferError: `stream` is not `None`, or `dl_device` is not the host's memory.
+    ///     BufferError: `stream` is not `None`, `dl_device` is not the host's memory, or another
+    ///         export of the values is held.
     ///     RuntimeError: A copy that wrote the values failed.
     #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
     #[gen_stub(override_return_type(type_repr = "typing_extensions.CapsuleType", imports = ("typing_extensions",)))]
@@ -249,227 +454,12 @@ impl Tensor {
         }
     }
 
-    /// Build a stored tensor from `dtype`, `shape`, and raw little-endian bytes of a C-contiguous
-    /// buffer such as `bytes`, `bytearray`, or `memoryview`.
-    ///
-    /// Raises:
-    ///     TypeError: `data` is not a C-contiguous buffer.
-    ///     ValueError: `dtype` is unsupported or the byte length does not match `dtype` and
-    ///         `shape`.
-    #[staticmethod]
-    #[gen_stub(override_return_type(type_repr = "Tensor[host.Storage]"))]
-    fn from_bytes(
-        dtype: Element,
-        #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
-        #[gen_stub(override_type(type_repr = "typing_extensions.Buffer", imports = ("typing_extensions",)))]
-        data: &Bound<'_, PyAny>,
-    ) -> Result<Self, Error> {
-        let view = PyMemoryView::from(data)?.call_method1("cast", ("B",))?;
-        let buffer = PyBuffer::<u8>::get(&view)?;
-        let mut bytes = vec![0u8; buffer.item_count()];
-        buffer.copy_to_slice(data.py(), &mut bytes)?;
-        let tensor = models::Tensor::<models::host::Storage>::from_bytes(bytes, shape, dtype.0)?;
-        Ok(Self::from_storage(tensor))
-    }
-
-    /// This tensor with its bytes copied into host memory, apart from its checkpoint file.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is not in `host.Storage`.
-    #[gen_stub(override_return_type(type_repr = "Tensor[host.Storage]"))]
-    fn detach(&self, py: Python<'_>) -> PyResult<Self> {
-        let stored = self.as_storage()?;
-        Ok(Self::from_storage(py.detach(|| stored.detach())))
-    }
-
-    /// Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
+    /// The DLPack device of the values: `(1, 0)`, the host's memory.
     ///
     /// Raises:
     ///     TypeError: This tensor is not in `host.Dram`.
-    #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
-    fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (view, shape, dtype) = self.as_host()?;
-        if dtype == Dtype::Bf16 {
-            let widen =
-                |pair: &[u8]| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
-            return view
-                .read(py, |bytes| {
-                    bytes.chunks_exact(2).map(widen).collect::<Vec<_>>()
-                })?
-                .into_pyarray(py)
-                .call_method1("reshape", (shape.to_vec(),))
-                .map(Bound::unbind);
-        }
-        let snapshot = PyByteArray::new_with(py, view.len(), |snapshot| {
-            Ok(view.read(py, |bytes| snapshot.copy_from_slice(bytes))?)
-        })?;
-        py.import("numpy")?
-            .call_method1("frombuffer", (snapshot, Element(dtype).name()?))?
-            .call_method1("reshape", (shape.to_vec(),))
-            .map(Bound::unbind)
-    }
-
-    /// Wait, without copying the tensor, for the calls and copies submitted before this one that
-    /// write a device tensor, or for the copies that read or write a host tensor.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is in `host.Storage`.
-    ///     RuntimeError: One of them failed.
-    fn wait(&self, py: Python<'_>) -> PyResult<()> {
-        match &self.0 {
-            TensorMemory::Storage(_) => Err(Self::refuse_wait()),
-            TensorMemory::Host { view, .. } => view.wait(py),
-            TensorMemory::Device(tensor) => Submitted::new(py, tensor.ready())?.wait(py),
-        }
-    }
-
-    /// Whether the calls and copies that `wait` waits for ended, without waiting for them.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is in `host.Storage`.
-    ///     RuntimeError: One of them failed.
-    fn done(&self, py: Python<'_>) -> PyResult<bool> {
-        match &self.0 {
-            TensorMemory::Storage(_) => Err(Self::refuse_wait()),
-            TensorMemory::Host { view, .. } => view.done(py),
-            TensorMemory::Device(tensor) => Submitted::new(py, tensor.ready())?.done(py),
-        }
-    }
-
-    /// Copy a stored tensor, or a device tensor's values on the first chip of `device`, to host
-    /// memory; return a new `Tensor[host.Dram]` when `out` is `None`, or a `Submitted` handle once
-    /// submitted into `out`.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is already in `host.Dram`, `device` is given without a tensor in
-    ///         `device.Dram` or missing with one, `out` is given with a tensor in `host.Storage`,
-    ///         or `out` is not in `host.Dram`.
-    ///     BufferError: A `memoryview` or another export of the memory of `out` is held.
-    ///     ValueError: This tensor lies on another device, or `out` has another shape or dtype.
-    ///     OSError: Reading a stored tensor fails.
-    ///     RuntimeError: The transfer fails, or a call that writes a device tensor failed.
-    #[pyo3(signature = (device=None, out=None))]
-    #[gen_stub(override_return_type(type_repr = "Tensor[host.Dram] | Submitted"))]
-    fn to_host(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
-        #[gen_stub(override_type(type_repr = "Tensor[host.Dram] | None"))] out: Option<&Tensor>,
-    ) -> PyResult<Py<PyAny>> {
-        match &self.0 {
-            TensorMemory::Storage(stored) => {
-                Device::refuse(device, "tensor")?;
-                if out.is_some() {
-                    return Err(PyTypeError::new_err(
-                        "tensor is in host.Storage; to_host() takes no out",
-                    ));
-                }
-                Self::stage(stored, py)?.into_py_any(py)
-            }
-            TensorMemory::Device(tensor) => {
-                let device = Device::require(device, "tensor")?;
-                if let Some(host) = out {
-                    return Self::submit_to_host(py, device, tensor, host)?.into_py_any(py);
-                }
-                let host = Self::from_host_buffer(
-                    prelude::HostBuffer::zero(nbytes(tensor)).map_err(Error::from)?,
-                    tensor.shape().to_vec(),
-                    tensor.dtype(),
-                );
-                let _ = Self::submit_to_host(py, device, tensor, &host)?;
-                host.into_py_any(py)
-            }
-            TensorMemory::Host { .. } => {
-                Err(PyTypeError::new_err("tensor is already in host.Dram"))
-            }
-        }
-    }
-
-    /// Copy to the memory of `device`, replicated on each chip: allocate and return a new
-    /// `Tensor[device.Dram]` when `out` is `None`, or return a `Submitted` handle once submitted
-    /// into `out`.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is already in `device.Dram`, or `out` is not in `device.Dram`.
-    ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
-    ///     ValueError: `out` lies on another device, or has another shape or dtype.
-    ///     OSError: Reading a stored tensor fails.
-    ///     RuntimeError: The transfer fails.
-    #[pyo3(signature = (device, out=None))]
-    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram] | Submitted"))]
-    fn to_device(
-        &self,
-        py: Python<'_>,
-        device: &Device,
-        #[gen_stub(override_type(type_repr = "Tensor[device.Dram] | None"))] out: Option<&Tensor>,
-    ) -> PyResult<Py<PyAny>> {
-        let staged;
-        let host = match &self.0 {
-            TensorMemory::Storage(stored) => {
-                staged = Self::stage(stored, py)?;
-                &staged
-            }
-            TensorMemory::Host { .. } => self,
-            TensorMemory::Device(_) => {
-                return Err(PyTypeError::new_err("tensor is already in device.Dram"));
-            }
-        };
-        if let Some(target) = out {
-            return host
-                .submit_to_device(py, device, target.as_device()?)?
-                .into_py_any(py);
-        }
-        let (_, shape, dtype) = host.as_host()?;
-        let placed = models::Tensor::<models::device::Dram>::empty(
-            &device.lock(py)?.device,
-            shape.to_vec(),
-            dtype,
-        )
-        .map_err(Error::from)?;
-        let _ = host.submit_to_device(py, device, &placed)?;
-        Self::from_device(placed).into_py_any(py)
-    }
-
-    /// The rows `start:stop` of the leading axis, sharing this tensor's memory.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is in `host.Storage`.
-    ///     ValueError: The tensor has no axes, or the slice steps by other than one row.
-    #[gen_stub(override_return_type(type_repr = "Tensor[host.Dram] | Tensor[device.Dram]"))]
-    fn __getitem__(
-        &self,
-        #[gen_stub(override_type(type_repr = "slice"))] rows: &Bound<'_, PySlice>,
-    ) -> PyResult<Self> {
-        if matches!(self.0, TensorMemory::Storage(_)) {
-            return Err(PyTypeError::new_err(
-                "expected a Tensor[host.Dram] or a Tensor[device.Dram]",
-            ));
-        }
-        let mut shape = self.shape();
-        let leading = *shape
-            .first()
-            .ok_or_else(|| PyValueError::new_err("a scalar has no rows"))?;
-        let rows = rows.indices(isize::try_from(leading)?)?;
-        if rows.step != 1 {
-            return Err(PyValueError::new_err("a row slice steps by one row"));
-        }
-        let start = usize::try_from(rows.start)?;
-        let end = start + rows.slicelength;
-        match &self.0 {
-            TensorMemory::Device(tensor) => Ok(Self::from_device(
-                tensor.slice(start..end).map_err(Error::from)?,
-            )),
-            TensorMemory::Host { view, dtype, .. } => {
-                let row = Element(*dtype).bytes(&shape[1..])?;
-                shape[0] = rows.slicelength;
-                Ok(Self(TensorMemory::Host {
-                    view: view.slice(start * row..end * row),
-                    shape,
-                    dtype: *dtype,
-                }))
-            }
-            TensorMemory::Storage(_) => unreachable!("a stored tensor was refused"),
-        }
+    fn __dlpack_device__(&self) -> PyResult<(i32, i32)> {
+        self.exportable().map(|_| dlpack::HOST)
     }
 
     /// Export the bytes without a copy: read-only for a stored tensor, and writable for one in
@@ -511,7 +501,7 @@ impl Tensor {
         Err(error)
     }
 
-    /// End an export, so transfers may use the memory again.
+    /// End an export, so reads, other exports and transfers may use the bytes again.
     #[gen_stub(skip)]
     unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {
         self.release();
@@ -519,26 +509,49 @@ impl Tensor {
 }
 
 impl Tensor {
-    /// Ends an export of the bytes; only one of `host.Dram` holds transfers off.
-    fn release(&self) {
-        if let TensorMemory::Host { view, .. } = &self.0 {
-            view.memory.release();
-        }
-    }
-
-    /// Refuses a wait for a stored tensor, which no transfer uses.
-    fn refuse_wait() -> PyErr {
-        PyTypeError::new_err("tensor is in host.Storage; no transfer uses it")
-    }
-
     pub(super) fn from_storage(tensor: models::Tensor<models::host::Storage>) -> Self {
         Self(TensorMemory::Storage(tensor))
+    }
+
+    pub(super) fn from_host(tensor: models::Tensor<models::host::Dram>) -> Self {
+        let (shape, dtype) = (tensor.shape().to_vec(), tensor.dtype());
+        Self::from_host_buffer(tensor.into(), shape, dtype)
+    }
+
+    pub(super) fn from_host_buffer(
+        buffer: prelude::HostBuffer,
+        shape: Vec<usize>,
+        dtype: Dtype,
+    ) -> Self {
+        Self(TensorMemory::Host {
+            view: buffer.into(),
+            shape,
+            dtype,
+        })
+    }
+
+    pub(super) fn from_device(tensor: models::Tensor) -> Self {
+        Self(TensorMemory::Device(tensor))
     }
 
     pub(super) fn as_storage(&self) -> PyResult<&models::Tensor<models::host::Storage>> {
         match &self.0 {
             TensorMemory::Storage(tensor) => Ok(tensor),
             _ => Err(PyTypeError::new_err("expected a Tensor[host.Storage]")),
+        }
+    }
+
+    pub(super) fn as_host(&self) -> PyResult<(&HostView, &[usize], Dtype)> {
+        match &self.0 {
+            TensorMemory::Host { view, shape, dtype } => Ok((view, shape, *dtype)),
+            _ => Err(PyTypeError::new_err("expected a Tensor[host.Dram]")),
+        }
+    }
+
+    pub(super) fn as_device(&self) -> PyResult<&models::Tensor> {
+        match &self.0 {
+            TensorMemory::Device(tensor) => Ok(tensor),
+            _ => Err(PyTypeError::new_err("expected a Tensor[device.Dram]")),
         }
     }
 
@@ -572,32 +585,17 @@ impl Tensor {
         })??)
     }
 
-    pub(super) fn from_host(tensor: models::Tensor<models::host::Dram>) -> Self {
-        let (shape, dtype) = (tensor.shape().to_vec(), tensor.dtype());
-        Self::from_host_buffer(tensor.into(), shape, dtype)
+    pub(super) fn read_host_bytes(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
+        Ok(self.as_host()?.0.read(py, <[u8]>::to_vec)?)
     }
 
-    pub(super) fn from_device(tensor: models::Tensor) -> Self {
-        Self(TensorMemory::Device(tensor))
-    }
-
-    pub(super) fn from_host_buffer(
-        buffer: prelude::HostBuffer,
-        shape: Vec<usize>,
-        dtype: Dtype,
-    ) -> Self {
-        Self(TensorMemory::Host {
-            view: buffer.into(),
-            shape,
-            dtype,
-        })
-    }
-
-    pub(super) fn as_host(&self) -> PyResult<(&HostView, &[usize], Dtype)> {
-        match &self.0 {
-            TensorMemory::Host { view, shape, dtype } => Ok((view, shape, *dtype)),
-            _ => Err(PyTypeError::new_err("expected a Tensor[host.Dram]")),
-        }
+    /// `tensor` as a value's `repr` shows it: its dtype and shape, without its elements.
+    pub(crate) fn describe(tensor: &models::Tensor) -> String {
+        let dtype = tensor.dtype();
+        let name = Element(dtype).name().map(str::to_owned);
+        // Python names only the dtypes it can make a tensor of.
+        let name = name.unwrap_or_else(|_| dtype.to_string());
+        format!("<{name} {:?}>", tensor.shape())
     }
 
     /// The host tensor's parts, for DLPack, which names no other memory.
@@ -607,25 +605,17 @@ impl Tensor {
         })
     }
 
-    pub(super) fn read_host_bytes(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
-        Ok(self.as_host()?.0.read(py, <[u8]>::to_vec)?)
-    }
-
-    pub(super) fn as_device(&self) -> PyResult<&models::Tensor> {
-        match &self.0 {
-            TensorMemory::Device(tensor) => Ok(tensor),
-            _ => Err(PyTypeError::new_err("expected a Tensor[device.Dram]")),
+    /// Ends an export of the bytes; only one of `host.Dram` keeps others off them.
+    fn release(&self) {
+        if let TensorMemory::Host { view, .. } = &self.0 {
+            view.release();
         }
     }
-}
 
-/// `tensor` as a value's `repr` shows it: its dtype and shape, without its elements.
-pub(super) fn describe(tensor: &models::Tensor) -> String {
-    let dtype = tensor.dtype();
-    let name = Element(dtype).name().map(str::to_owned);
-    // Python names only the dtypes it can make a tensor of.
-    let name = name.unwrap_or_else(|_| dtype.to_string());
-    format!("<{name} {:?}>", tensor.shape())
+    /// Refuses a wait for a stored tensor, which no transfer uses.
+    fn refuse_wait() -> PyErr {
+        PyTypeError::new_err("tensor is in host.Storage; no transfer uses it")
+    }
 }
 
 #[cfg(test)]

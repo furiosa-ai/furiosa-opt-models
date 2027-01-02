@@ -1,15 +1,18 @@
-//! The diffusion pipelines, one per size.
+//! The diffusion pipelines, one per size, and the checkpoints each serves.
 
-use super::Candidate;
-use crate::models::diffusion::{Options, minimax_h3::Model};
+use super::Entry;
+use crate::checkpoint::config::diffusion::minimax_h3;
+use crate::models::diffusion::{Ops, Placed};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::Chips;
+use furiosa_opt_std::prelude::*;
 
-/// Every pipeline; `Diffusion` builds the one it holds.
-pub(crate) static DIFFUSIONS: &[Candidate<Options, ()>] = &[Candidate {
+/// Every pipeline.
+pub(crate) static DIFFUSIONS: &[Entry<Ops>] = &[Entry {
     architecture: "MiniMaxH3Pipeline",
-    size: Model::SIZE,
-    chips: Model::CHIPS,
-    // Its documents, which opening reads, say whether the checkpoint holds a pipeline of the size.
+    size: "FL2VA",
+    chips: Chips::SIZE,
     scope: "",
-    check: |_, _| Ok(()),
-    calls: (),
+    check: |source| minimax_h3::check(source).map(drop),
+    quantizes: false,
+    ops: Placed::OPS,
 }];

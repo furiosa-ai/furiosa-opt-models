@@ -14,50 +14,86 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pymethods};
 
-/// Adds the cache classes to `module`.
-pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<Spec>()?;
-    module.add_class::<Window>()?;
-    module.add_class::<Table>()?;
-    module.add_class::<Cache>()?;
-    Ok(())
-}
-
-/// The entries of one `Cache` that a sequence reads and writes.
-#[gen_stub_pyclass_complex_enum]
-#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder.cache")]
-#[derive(PartialEq)]
-pub(crate) enum Table {
-    /// The blocks that hold the sequence's positions, in position order.
-    Paged { blocks: Vec<u32> },
-    /// The states the appended tokens `write`, one after the last token or one after each token,
-    /// and the state `read` they start from, a zero state for `None`.
-    #[pyo3(constructor = (write, *, read=None))]
-    Recurrent { write: Vec<u32>, read: Option<u32> },
-}
+/// The storage of one `Spec`: `count` entries of every layer it lists, on a `Device`. The
+/// framework assigns the entries to sequences.
+#[gen_stub_pyclass]
+#[pyclass(module = "furiosa_opt_models.decoder.cache")]
+pub(crate) struct Cache(pub(super) cache::Cache);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Table {
-    pub(super) fn __repr__(&self) -> String {
-        match self {
-            Self::Paged { blocks } => format!("Table.Paged({blocks:?})"),
-            Self::Recurrent { write, read } => {
-                format!("Table.Recurrent({write:?}, read={})", optional(*read))
-            }
-        }
+impl Cache {
+    /// Allocate `count` entries of every layer `spec` lists on `device`.
+    ///
+    /// Raises:
+    ///     ValueError: `count` is zero or more than the spec's `capacity`.
+    ///     RuntimeError: The allocation fails.
+    #[new]
+    fn new(py: Python<'_>, spec: &Spec, device: &Device, count: usize) -> Result<Self, Error> {
+        let spec = spec.into();
+        (device.with(py, |device| cache::Cache::new(device, &spec, count))).map(Self)
     }
-}
 
-impl From<&Table> for cache::Table {
-    fn from(table: &Table) -> Self {
-        match table {
-            Table::Paged { blocks } => Self::Paged(blocks.clone()),
-            Table::Recurrent { write, read } => Self::Recurrent {
-                read: *read,
-                write: write.clone(),
-            },
-        }
+    /// A cache on the storage of `layers`, which it shares: a uint8 `[count, entry_bytes]` tensor
+    /// for each layer of `spec`, in its order, all of one `count`. The tensors of a paged cache
+    /// follow one another in memory, as slices of one tensor do.
+    ///
+    /// Raises:
+    ///     TypeError: A layer is not in `device.Dram`.
+    ///     ValueError: `layers` do not hold the layers of `spec`.
+    #[staticmethod]
+    fn from_layers(
+        spec: &Spec,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("collections.abc", "furiosa_opt_models")))]
+        layers: Vec<PyRef<'_, Tensor>>,
+    ) -> Result<Self, Error> {
+        let layers = (layers.iter())
+            .map(|layer| layer.as_device().cloned())
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self(cache::Cache::from_layers(&spec.into(), layers)?))
+    }
+
+    /// The spec the cache was built for.
+    #[getter]
+    fn spec(&self) -> Spec {
+        self.0.spec().clone().into()
+    }
+
+    /// Entries per layer.
+    #[getter]
+    fn count(&self) -> usize {
+        self.0.count()
+    }
+
+    /// Bytes of `device.Dram` all layers hold together on each chip.
+    #[getter]
+    fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+
+    /// Each layer's entries as uint8 `[count, entry_bytes]`, in spec order, for host snapshots of
+    /// assigned entries; a copy to the host waits for the calls submitted before it that write them.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "builtins.list[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("builtins", "furiosa_opt_models")))]
+    fn layers(&self) -> Vec<Tensor> {
+        (self.0.layers().iter().cloned())
+            .map(Tensor::from_device)
+            .collect()
+    }
+
+    /// The entries of model layer `layer_id`, or `None` when the spec does not list it.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
+    fn layer(&self, layer_id: usize) -> Option<Tensor> {
+        self.0.layer(layer_id).cloned().map(Tensor::from_device)
+    }
+
+    /// Entries per layer.
+    fn __len__(&self) -> usize {
+        self.0.count()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Cache({}, count={})", self.spec().__repr__(), self.count())
     }
 }
 
@@ -220,91 +256,51 @@ impl Window {
     }
 }
 
-/// The storage of one `Spec`: `count` entries of every layer it lists, on a `Device`. The
-/// framework assigns the entries to sequences.
-#[gen_stub_pyclass]
-#[pyclass(module = "furiosa_opt_models.decoder.cache")]
-pub(crate) struct Cache(pub(super) cache::Cache);
+/// The entries of one `Cache` that a sequence reads and writes.
+#[gen_stub_pyclass_complex_enum]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder.cache")]
+#[derive(PartialEq)]
+pub(crate) enum Table {
+    /// The blocks that hold the sequence's positions, in position order.
+    Paged { blocks: Vec<u32> },
+    /// The states the appended tokens `write`, one after the last token or one after each token,
+    /// and the state `read` they start from, a zero state for `None`.
+    #[pyo3(constructor = (write, *, read=None))]
+    Recurrent { write: Vec<u32>, read: Option<u32> },
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Cache {
-    /// Allocate `count` entries of every layer `spec` lists on `device`.
-    ///
-    /// Raises:
-    ///     ValueError: `count` is zero or more than the spec's `capacity`.
-    ///     RuntimeError: The allocation fails.
-    #[new]
-    fn new(py: Python<'_>, spec: &Spec, device: &Device, count: usize) -> Result<Self, Error> {
-        let context = device.lock(py)?;
-        Ok(Self(cache::Cache::new(
-            &context.device,
-            &spec.into(),
-            count,
-        )?))
+impl Table {
+    pub(super) fn __repr__(&self) -> String {
+        match self {
+            Self::Paged { blocks } => format!("Table.Paged({blocks:?})"),
+            Self::Recurrent { write, read } => {
+                format!("Table.Recurrent({write:?}, read={})", optional(*read))
+            }
+        }
     }
+}
 
-    /// A cache on the storage of `layers`, which it shares: a uint8 `[count, entry_bytes]` tensor
-    /// for each layer of `spec`, in its order, all of one `count`. The tensors of a paged cache
-    /// follow one another in memory, as slices of one tensor do.
-    ///
-    /// Raises:
-    ///     TypeError: A layer is not in `device.Dram`.
-    ///     ValueError: `layers` do not hold the layers of `spec`.
-    #[staticmethod]
-    fn from_layers(
-        spec: &Spec,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("collections.abc", "furiosa_opt_models")))]
-        layers: Vec<PyRef<'_, Tensor>>,
-    ) -> Result<Self, Error> {
-        let layers = (layers.iter())
-            .map(|layer| layer.as_device().cloned())
-            .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self(cache::Cache::from_layers(&spec.into(), layers)?))
+impl From<&Table> for cache::Table {
+    fn from(table: &Table) -> Self {
+        match table {
+            Table::Paged { blocks } => Self::Paged(blocks.clone()),
+            Table::Recurrent { write, read } => Self::Recurrent {
+                read: *read,
+                write: write.clone(),
+            },
+        }
     }
+}
 
-    /// The spec the cache was built for.
-    #[getter]
-    fn spec(&self) -> Spec {
-        self.0.spec().clone().into()
-    }
-
-    /// Entries per layer.
-    #[getter]
-    fn count(&self) -> usize {
-        self.0.count()
-    }
-
-    /// Bytes of `device.Dram` all layers hold together on each chip.
-    #[getter]
-    fn bytes(&self) -> usize {
-        self.0.bytes()
-    }
-
-    /// Each layer's entries as uint8 `[count, entry_bytes]`, in spec order, for host snapshots of
-    /// assigned entries; a copy to the host waits for the calls submitted before it that write them.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr = "builtins.list[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("builtins", "furiosa_opt_models")))]
-    fn layers(&self) -> Vec<Tensor> {
-        (self.0.layers().iter().cloned())
-            .map(Tensor::from_device)
-            .collect()
-    }
-
-    /// The entries of model layer `layer_id`, or `None` when the spec does not list it.
-    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
-    fn layer(&self, layer_id: usize) -> Option<Tensor> {
-        self.0.layer(layer_id).cloned().map(Tensor::from_device)
-    }
-
-    /// Entries per layer.
-    fn __len__(&self) -> usize {
-        self.0.count()
-    }
-
-    fn __repr__(&self) -> String {
-        format!("Cache({}, count={})", self.spec().__repr__(), self.count())
-    }
+/// Adds the cache classes to `module`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Spec>()?;
+    module.add_class::<Window>()?;
+    module.add_class::<Table>()?;
+    module.add_class::<Cache>()?;
+    Ok(())
 }
 
 #[cfg(test)]

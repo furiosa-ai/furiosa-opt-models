@@ -8,15 +8,6 @@ use pyo3::prelude::*;
 use std::sync::Arc;
 
 impl Tensor {
-    /// `stored` copied into host memory a transfer reads.
-    pub(super) fn stage(
-        stored: &models::Tensor<models::host::Storage>,
-        py: Python<'_>,
-    ) -> PyResult<Self> {
-        let host = py.detach(|| stored.to_host()).map_err(Error::from)?;
-        Ok(Self::from_host(host))
-    }
-
     pub(super) fn submit_to_device(
         &self,
         py: Python<'_>,
@@ -30,7 +21,7 @@ impl Tensor {
         }
         let (memory, mut target) = (Arc::clone(&source.memory), target.clone());
         let bytes = source.bytes.clone();
-        let copy = device.transfer(py, async move |device| {
+        let copy = device.block_on(py, async move |device| {
             let memory = memory.lend()?;
             let host = memory.slice(bytes)?;
             let copy = models::ToDevice::from_slice(host, shape, dtype, device);
@@ -52,12 +43,21 @@ impl Tensor {
         }
         let memory = Arc::clone(&host.memory);
         let bytes = host.bytes.clone();
-        let copy = device.transfer(py, async move |device| {
+        let copy = device.block_on(py, async move |device| {
             let mut memory = memory.lend()?;
             let host = memory.slice_mut(bytes)?;
             Ok::<_, Error>(source.to_host(device).output(host).submit())
         })?;
         Submitted::on(py, copy, [host])
+    }
+
+    /// `stored` copied into host memory a transfer reads.
+    pub(super) fn stage(
+        stored: &models::Tensor<models::host::Storage>,
+        py: Python<'_>,
+    ) -> PyResult<Self> {
+        let host = py.detach(|| stored.to_host()).map_err(Error::from)?;
+        Ok(Self::from_host(host))
     }
 
     /// Refuses `placed` unless it has the shape and dtype of the host values a copy moves.

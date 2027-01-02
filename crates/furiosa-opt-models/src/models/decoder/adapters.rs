@@ -4,24 +4,21 @@
 //!   (`decoder::Adapter`). Nothing changes it, so a call reads it where it lies: a framework makes
 //!   an adapter active by putting it in a slot of the list it calls with, without a copy.
 //! - A call holds at most [`SLOTS`] adapters, and each slot's update runs on every row: a slot no
-//!   request names reads another slot's adapter, its selection zero on every row.
-//! - A slot's selection of the call's rows, one on the rows of the requests that name the slot and
-//!   zero on every other, is packed with the call's metadata, once for each rank width.
+//!   request names reads another slot's adapter, selected on no row.
+//! - The selection of the call's rows, one on the rank columns of the slot that a row's request names
+//!   and zero on every other slot's, is packed with the call's metadata.
 //! - A decoder backend loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Host, Load, Loader, Quantization, Storage, Transfer};
-use crate::models::{Parameters, viewed};
-use crate::tensor::{Dtype, Tensor, alias, device, host};
-use furiosa_opt_kernels::models::decoder::RANK;
+use crate::checkpoint::{Checkpoint, Load, Loader, Transfer, transfer};
+use crate::models::{Parameters, parameters};
+use crate::tensor::{Dtype, Memory, Tensor, device, host};
+use furiosa_opt_kernels::models::decoder::{RANK, Ranks};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
-use std::any::Any;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Adapters one call runs at most: a policy, as each adds its update to every adapted projection of
@@ -139,185 +136,157 @@ impl TryFrom<&Checkpoint> for LoraConfig {
     }
 }
 
-fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
-    let LoraConfig { rank, scale } = LoraConfig::try_from(checkpoint)?;
-    let factor = |name: &str| {
-        FACTORS.iter().enumerate().find_map(|(at, factor)| {
-            let module = name.strip_suffix(factor)?.strip_suffix('.')?;
-            Some((module.to_string(), at))
-        })
-    };
-    let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
-    for (module, at) in checkpoint.tensors.keys().filter_map(|name| factor(name)) {
-        pairs.entry(module).or_default()[at] = true;
-    }
-    let missing: Vec<String> = pairs
-        .iter()
-        .flat_map(|(module, held)| {
-            FACTORS
-                .iter()
-                .zip(held)
-                .filter(|(_, held)| !**held)
-                .map(move |(factor, _)| format!("{module}.{factor}"))
-        })
-        .collect();
-    if !missing.is_empty() {
-        return Err(Error::missing(missing));
-    }
-    let mut tensors = checkpoint.tensors.clone();
-    for (name, stored) in &mut tensors {
-        let Some((_, at)) = factor(name) else {
-            continue;
+impl LoraConfig {
+    /// `checkpoint` with its factors in FP32, the second of each pair scaled as its config says.
+    fn scale(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
+        let Self { rank, scale } = Self::try_from(checkpoint)?;
+        let factor = |name: &str| {
+            FACTORS.iter().enumerate().find_map(|(at, factor)| {
+                let module = name.strip_suffix(factor)?.strip_suffix('.')?;
+                Some((module.to_string(), at))
+            })
         };
-        let invalid = |reason: String| Error::InvalidData {
-            name: name.clone(),
-            reason,
-        };
-        let shape = stored.shape();
-        if shape.len() != 2 {
-            return Err(invalid(format!("shape {shape:?}, not a matrix")));
+        let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
+        for (module, at) in checkpoint.tensors.keys().filter_map(|name| factor(name)) {
+            pairs.entry(module).or_default()[at] = true;
         }
-        if shape[at] != rank {
-            let reason = format!(
-                "shape {shape:?}, of rank {}, not the configured {rank}",
-                shape[at]
-            );
-            return Err(invalid(reason));
-        }
-        let values = Checkpoint::floats(&stored.view())
-            .ok_or_else(|| invalid(format!("stored as {}, not a float", stored.dtype())))?;
-        let times = if at == 1 { scale } else { 1.0 };
-        let bytes = values
-            .into_iter()
-            .flat_map(|value| (times * value).to_le_bytes())
+        let missing: Vec<String> = pairs
+            .iter()
+            .flat_map(|(module, held)| {
+                FACTORS
+                    .iter()
+                    .zip(held)
+                    .filter(|(_, held)| !**held)
+                    .map(move |(factor, _)| format!("{module}.{factor}"))
+            })
             .collect();
-        *stored = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
-    }
-    Ok(Checkpoint {
-        tensors,
-        ..Default::default()
-    })
-}
-
-/// The prefix of an adapter's layers in a PEFT checkpoint.
-const LAYERS: &str = "base_model.model.model.layers";
-
-/// An adapter's layers under `scope`, its terms scaled; every key PEFT saves outside them is
-/// refused.
-fn load<T: Load>(
-    checkpoint: &Checkpoint,
-    scope: &'static str,
-    _: Option<Quantization>,
-) -> Result<T, Error> {
-    let source = scaled(checkpoint)?;
-    Loader::new(source.view()).strict(|l| l.field("layers", scope, T::load))
-}
-
-/// An adapter tree in whichever memory it is in, its type erased.
-trait ErasedAdapter: Send + Sync {
-    /// Reads a stored adapter without a device, or downloads a loaded one from `device`.
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error>;
-
-    fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
-
-    /// The loaded tree.
-    fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error>;
-}
-
-impl<T> ErasedAdapter for Parameters<T>
-where
-    T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-    T::In<Storage>: Load,
-    T::In<Host>: Send + Sync + 'static,
-{
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Ok(Arc::new(Parameters::to_host(self, device)?))
+        if !missing.is_empty() {
+            return Err(Error::missing(missing));
+        }
+        let mut tensors = checkpoint.tensors.clone();
+        for (name, stored) in &mut tensors {
+            let Some((_, at)) = factor(name) else {
+                continue;
+            };
+            let invalid = |reason: String| Error::InvalidData {
+                name: name.clone(),
+                reason,
+            };
+            let shape = stored.shape();
+            if shape.len() != 2 {
+                return Err(invalid(format!("shape {shape:?}, not a matrix")));
+            }
+            if shape[at] != rank {
+                let reason = format!(
+                    "shape {shape:?}, of rank {}, not the configured {rank}",
+                    shape[at]
+                );
+                return Err(invalid(reason));
+            }
+            let values = stored
+                .view()
+                .floats()
+                .ok_or_else(|| invalid(format!("stored as {}, not a float", stored.dtype())))?;
+            let times = if at == 1 { scale } else { 1.0 };
+            let bytes = values
+                .into_iter()
+                .flat_map(|value| (times * value).to_le_bytes())
+                .collect();
+            *stored = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
+        }
+        Ok(Checkpoint::from_tensors(tensors))
     }
 
-    fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Ok(Arc::new(Parameters::to_device(self, device)?))
-    }
-
-    fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error> {
-        self.loaded().map(|tree| tree as &(dyn Any + Send + Sync))
+    /// The scaled layers `checkpoint` stores; every key PEFT saves outside them is refused.
+    fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
+        const LAYERS: &str = "base_model.model.model.layers";
+        let source = Self::scale(checkpoint)?;
+        Loader::new(&source).strict(|l| l.field(LAYERS, Load::load))
     }
 }
 
 /// A LoRA adapter in memory `X`, which requests of its model type run with once on a device.
-pub struct Adapter<X = device::Dram> {
-    backing: Arc<dyn ErasedAdapter>,
-    _memory: PhantomData<fn() -> X>,
+#[derive(Debug)]
+pub struct Adapter<X: Memory = device::Dram> {
+    parameters: Arc<Parameters<X>>,
 }
 
-impl<X> Clone for Adapter<X> {
+impl<X: Memory> Clone for Adapter<X> {
     fn clone(&self) -> Self {
         Self {
-            backing: Arc::clone(&self.backing),
-            _memory: PhantomData,
+            parameters: Arc::clone(&self.parameters),
         }
     }
 }
 
-impl<X> fmt::Debug for Adapter<X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("Adapter")
-            .field(&self._memory)
-            .finish()
-    }
-}
-
-impl<X> PartialEq for Adapter<X> {
+impl<X: Memory> PartialEq for Adapter<X> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.backing, &other.backing)
+        Arc::ptr_eq(&self.parameters, &other.parameters)
     }
 }
 
-impl<X> Eq for Adapter<X> {}
+impl<X: Memory> Eq for Adapter<X> {}
+
+impl<X: Memory> From<Parameters<X>> for Adapter<X> {
+    fn from(parameters: Parameters<X>) -> Self {
+        Self {
+            parameters: Arc::new(parameters),
+        }
+    }
+}
+
+impl parameters::Ops {
+    /// Those of the adapter tree `T`, whose terms a load scales as the adapter's config says.
+    const fn adapter<T>() -> Self
+    where
+        T: Transfer<In<Dram> = T> + Send + Sync + 'static,
+        T::In<host::Storage>: Load + 'static,
+        T::In<host::Dram>: Send + Sync + 'static,
+    {
+        Self {
+            stage: |checkpoint, _| {
+                Ok(Box::new(transfer::stage::<T>(&LoraConfig::load(
+                    checkpoint,
+                )?)?))
+            },
+            load: |checkpoint, _, device| {
+                let loaded = transfer::load::<T>(&LoraConfig::load(checkpoint)?, device)?;
+                Ok(Box::new((loaded, Arc::new(()))))
+            },
+            update: None,
+            ..Self::tree::<T, ()>()
+        }
+    }
+}
 
 impl Adapter<host::Storage> {
     /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
-    pub(super) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
+    pub(crate) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<Storage>: Load,
-        T::In<Host>: Send + Sync + 'static,
+        T::In<host::Storage>: Load + 'static,
+        T::In<host::Dram>: Send + Sync + 'static,
     {
         let _ = LoraConfig::try_from(checkpoint)?;
-        Ok(Self {
-            backing: Arc::new(Parameters::<T>::read_by(
-                checkpoint.clone(),
-                LAYERS,
-                load::<T::In<Storage>>,
-            )),
-            _memory: PhantomData,
-        })
+        let ops = const { &parameters::Ops::adapter::<T>() };
+        Ok(Parameters::new(checkpoint.clone(), (), ops).into())
     }
 
     /// Stage this adapter's terms from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<Adapter<host::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_host(None)?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_host()?.into())
     }
 
     /// Load this adapter's terms from its checkpoint into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_device(device)?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_device(device)?.into())
     }
 }
 
 impl Adapter<host::Dram> {
     /// Upload this adapter's host-staged terms into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_device(device)?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_device(device)?.into())
     }
 }
 
@@ -327,81 +296,60 @@ impl Adapter<device::Dram> {
     pub(super) fn new<T>(tree: T) -> Self
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<Storage>: Load,
-        T::In<Host>: Send + Sync + 'static,
+        T::In<host::Storage>: Load + 'static,
+        T::In<host::Dram>: Send + Sync + 'static,
     {
-        Self {
-            backing: Arc::new(Parameters::placed(tree)),
-            _memory: PhantomData,
-        }
+        let ops = const { &parameters::Ops::adapter::<T>() };
+        Parameters::hold((tree, Arc::new(())), ops).into()
     }
 
     /// Download this adapter's terms into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Adapter<host::Dram>, Error> {
-        Ok(Adapter {
-            backing: self.backing.to_host(Some(device))?,
-            _memory: PhantomData,
-        })
+        Ok(self.parameters.to_host(device)?.into())
     }
 
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
-    pub(super) fn of<A: 'static>(&self) -> Result<&A, Error> {
-        self.backing
-            .tree()?
-            .downcast_ref::<A>()
-            .ok_or_else(|| Error::InvalidInput("an adapter was loaded for another model".into()))
+    pub(crate) fn of<A: 'static>(&self) -> Result<&A, Error> {
+        let placed = self.parameters.loaded()?.downcast_ref::<(A, Arc<()>)>();
+        placed
+            .map(|(tree, _)| tree)
+            .ok_or_else(|| Error::invalid("an adapter was loaded for another model"))
     }
-}
 
-/// The adapter tree of each slot of a call that runs `adapters`, a slot past them holding the
-/// first; none when it runs none.
-pub(super) fn held<A: 'static>(adapters: &[Adapter]) -> Result<Option<[&A; SLOTS]>, Error> {
-    let trees = (adapters.iter().map(Adapter::of::<A>)).collect::<Result<Vec<_>, _>>()?;
-    let first = trees.first().copied();
-    Ok(first.map(|first| std::array::from_fn(|slot| trees.get(slot).copied().unwrap_or(first))))
-}
+    /// The adapter tree of each slot of a call that runs `adapters`, a slot past them holding the
+    /// first; none when it runs none.
+    pub(super) fn held<A: 'static>(adapters: &[Self]) -> Result<Option<[&A; SLOTS]>, Error> {
+        let trees = (adapters.iter().map(Self::of::<A>)).collect::<Result<Vec<_>, _>>()?;
+        let first = trees.first().copied();
+        Ok(
+            first
+                .map(|first| std::array::from_fn(|slot| trees.get(slot).copied().unwrap_or(first))),
+        )
+    }
 
-/// Each slot's selection of a call's rows as `[R, K]` BF16 values in I32 words, where `rows` hold
-/// the slot of each row's adapter: a row's `K` values are one when it runs with the slot's adapter
-/// and zero otherwise, and the rows past the call's are zero.
-pub(super) fn selections<R: AxisName, K: AxisName>(
-    rows: &[Option<usize>],
-) -> [(Vec<i32>, usize); SLOTS] {
-    const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
-    std::array::from_fn(|slot| {
+    /// `[R, Ranks]` BF16 row selection in I32 words: ones on each row's adapter columns and zeros
+    /// elsewhere, including past the live rows.
+    pub(super) fn selection<R: AxisName>(rows: &[Option<usize>]) -> (Vec<i32>, usize) {
         let values: Vec<bf16> = (0..R::SIZE)
             .flat_map(|row| {
-                let selected = rows.get(row).copied().flatten() == Some(slot);
-                std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
+                let own = rows.get(row).copied().flatten();
+                (0..Ranks::<SLOTS>::SIZE)
+                    .map(move |rank| f32::from(u8::from(own == Some(rank / RANK))))
             })
+            .map(bf16::from_f32)
             .collect();
-        let words: Vec<i32> = (values.as_chunks::<2>().0.iter())
-            .map(|[low, high]| i32::from(low.to_bits()) | (i32::from(high.to_bits()) << 16))
-            .collect();
+        let words: Vec<i32> = bytemuck::pod_collect_to_vec(&bf16::to_buf(&values));
         let capacity = words.len();
         (words, capacity)
-    })
-}
-
-/// The selections that [`selections`] packed, a slot's view of `K` rank columns each, which the
-/// next of `views` hold.
-pub(super) fn selected<R: AxisName, K: AxisName>(
-    views: &mut impl Iterator<Item = HbmBuffer>,
-) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
-    let views = (0..SLOTS)
-        .map(|_| Ok(alias(&viewed(views)?, ..)?))
-        .collect::<Result<Vec<_>, Error>>()?;
-    Ok(views
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("a view a slot")))
+    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch};
+    use furiosa_opt_kernels::tensor::memory::{Memory, Patch, Visit};
 
-    /// An adapter tree of no weights, told apart by its value.
+    /// An adapter tree of no parameters, told apart by its value.
     #[derive(Debug, PartialEq)]
     pub(crate) struct MockTree(pub(crate) u32);
 
@@ -414,7 +362,7 @@ pub(super) mod tests {
     impl Transfer for MockTree {
         type In<X: Memory> = Self;
 
-        fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        fn map<'a, Old: Memory, New: Memory, V: Visit<'a, Old, New>>(
             from: &'a Self,
             _: &mut V,
         ) -> Result<Self, V::Error> {

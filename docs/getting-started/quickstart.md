@@ -89,6 +89,6 @@ The response's `choices[0].text` holds the generated continuation.
 
 ## Next steps
 
-- [Serving](../serving/index.md): embeddings, reranking, an FP8 KV cache and long contexts.
+- [Serving](../serving/index.md): embeddings, reranking, speculative decoding and long contexts.
 - [Models](../models/index.md): which checkpoints run and how fast.
 - [Using furiosa-opt-models from Python](../serving/python.md): run a checkpoint without a framework.

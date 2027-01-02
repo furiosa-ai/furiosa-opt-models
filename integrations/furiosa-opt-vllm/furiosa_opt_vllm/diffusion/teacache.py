@@ -1,6 +1,6 @@
 """Pure framework TeaCache hook over stateless `Denoiser::{embed, blocks, head}` stages.
 
-The CFG-distilled H3 pipeline uses only the positive context. All probe and residual state lives
+The CFG-distilled pipeline uses only the positive context. All probe and residual state lives
 in framework memory; the engine runs stateless device-tensor stages with no callbacks or cache.
 """
 
@@ -17,12 +17,50 @@ from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm import Refused, bindings
 from furiosa_opt_vllm.diffusion.inputs import Step
-from furiosa_opt_vllm.diffusion.runner import Adapter, Transformer, to_step
+from furiosa_opt_vllm.diffusion.runner import Adapter, Transformer
 
-_TRANSFORMER = "MiniMaxH3DiTModel"
 _HOOK = "teacache"
 _CONTEXT = "teacache_positive"
+
+
+def adopt(pipeline: nn.Module) -> None:
+    """Replace the stock hook of each engine denoiser after the runner enables TeaCache.
+
+    Preserve each config and registry's other hooks. Other architectures are untouched; an engine
+    denoiser without its stock hook is an error.
+    """
+    replacements: list[tuple[HookRegistry, TeaCacheHook]] = []
+    for module in pipeline.modules():
+        if not isinstance(module, Adapter):
+            continue
+        registry = getattr(module, "_hook_registry", None)
+        hook = registry.get_hook(_HOOK) if isinstance(registry, HookRegistry) else None
+        configured = (
+            isinstance(hook, TeaCacheHook) and hook.config.transformer_type == bindings.DENOISER
+        )
+        if type(module.skeleton).__name__ != bindings.DENOISER and not configured:
+            continue
+        if (
+            not isinstance(registry, HookRegistry)
+            or type(hook) is not TeaCacheHook
+            or not configured
+        ):
+            raise RuntimeError("vLLM-Omni installed no TeaCache hook on the engine's denoiser")
+        replacements.append((registry, hook))
+
+    if not replacements:
+        if type(pipeline).__name__ == bindings.PIPELINE:
+            raise RuntimeError("vLLM-Omni installed no TeaCache hook on an engine adapter")
+        return
+    if getattr(pipeline, "partition", None) != bindings.CACHED:
+        served = bindings.PARTITIONS[bindings.CACHED]
+        raise Refused("cache_backend", f"caches denoising steps only of the {served} partition")
+
+    for registry, hook in replacements:
+        registry.remove_hook(_HOOK)
+        registry.register_hook(_HOOK, Hook(hook.config))
 
 
 @final
@@ -48,7 +86,7 @@ class Hook(TeaCacheHook):
 
         self.state_manager.set_context(_CONTEXT)
         state = cast("TeaCacheState", self.state_manager.get_state())
-        hidden, time = denoiser.embed().forward(device, to_step(step, device), metadata)
+        hidden, time = denoiser.embed().forward(device, step.to_engine(device), metadata)
         first, *rest = denoiser.blocks()
         hidden = first.forward(device, hidden, time, metadata)
         probe = torch.from_dlpack(hidden.to_host(device)).clone()
@@ -62,7 +100,7 @@ class Hook(TeaCacheHook):
             residual = self._residual
             reused = engine.Tensor.from_dlpack((probe + residual).contiguous())
             _ = reused.to_device(device, out=hidden).wait()
-        result = module.to_host(denoiser.head().forward(device, hidden, time, metadata), step)
+        result = module.velocities(denoiser.head().forward(device, hidden, time, metadata), step)
         state.previous_modulated_input, self._residual = probe, residual
         state.cnt += 1
         self._forward_cnt += 1
@@ -72,40 +110,3 @@ class Hook(TeaCacheHook):
     def reset_state(self, module: nn.Module) -> nn.Module:
         self._residual = None
         return super().reset_state(module)
-
-
-def adopt(pipeline: nn.Module) -> None:
-    """Replace existing stock H3 hooks after the runner enables TeaCache.
-
-    Preserve each config and registry's other hooks. Other architectures are
-    untouched; a selected H3 adapter without its expected stock hook is an error.
-    """
-    replacements: list[tuple[HookRegistry, TeaCacheHook]] = []
-    for module in pipeline.modules():
-        if not isinstance(module, Adapter):
-            continue
-        registry = getattr(module, "_hook_registry", None)
-        hook = registry.get_hook(_HOOK) if isinstance(registry, HookRegistry) else None
-        configured_h3 = (
-            isinstance(hook, TeaCacheHook) and hook.config.transformer_type == _TRANSFORMER
-        )
-        if type(module.skeleton).__name__ != _TRANSFORMER and not configured_h3:
-            continue
-        if (
-            not isinstance(registry, HookRegistry)
-            or type(hook) is not TeaCacheHook
-            or not configured_h3
-        ):
-            raise RuntimeError("selected H3 Adapter has no stock MiniMaxH3DiTModel TeaCache hook")
-        replacements.append((registry, hook))
-
-    if not replacements:
-        if type(pipeline).__name__ == "MiniMaxH3Pipeline":
-            raise RuntimeError("selected H3 pipeline has no stock TeaCache hook on an Adapter")
-        return
-    if getattr(pipeline, "partition", None) != "fl2va":
-        raise NotImplementedError("engine TeaCache requires the selected H3 FL2VA partition")
-
-    for registry, hook in replacements:
-        registry.remove_hook(_HOOK)
-        registry.register_hook(_HOOK, Hook(hook.config))

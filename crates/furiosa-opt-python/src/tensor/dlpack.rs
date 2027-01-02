@@ -1,14 +1,14 @@
 //! The `dlpack.h` C ABI: the copy of an exporter's capsule into a host tensor, and the capsule that
 //! shares a host tensor's memory with a consumer.
 
-use super::host::{HostAllocation, HostView};
+use super::host::HostView;
 use super::{Dtype, Element};
+use crate::Error;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::types::IntoPyDict;
 use pyo3::{ffi, prelude::*};
 use std::ffi::{CStr, c_void};
 use std::slice;
-use std::sync::Arc;
 
 /// `kDLCPU`, and its one device.
 pub(super) const HOST: (i32, i32) = (1, 0);
@@ -64,7 +64,7 @@ pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
 
 /// An export of a host tensor's memory, and the axes its capsule points at.
 pub(super) struct Export {
-    memory: Arc<HostAllocation>,
+    host: HostView,
     data: *const u8,
     dtype: [u8; 2],
     shape: Vec<i64>,
@@ -86,7 +86,7 @@ impl Export {
         let shape = shape.iter().copied().map(axis).collect::<PyResult<_>>()?;
         Ok(Self {
             data: host.export(py)?,
-            memory: Arc::clone(&host.memory),
+            host: host.clone(),
             dtype,
             shape,
             strides,
@@ -136,7 +136,7 @@ impl Export {
 
 impl Drop for Export {
     fn drop(&mut self) {
-        self.memory.release();
+        self.host.release();
     }
 }
 
@@ -201,24 +201,22 @@ impl Exchange for Versioned {
     }
 }
 
+const TOO_LARGE: &str = "the tensor's shape exceeds DLPack's 64-bit axes";
+
 /// The strides, in elements, of a C-contiguous tensor of `shape`.
 fn contiguous(shape: &[usize]) -> PyResult<Vec<i64>> {
     let mut strides = vec![1_i64; shape.len()];
     for at in (1..shape.len()).rev() {
         strides[at - 1] = strides[at]
             .checked_mul(axis(shape[at])?.max(1))
-            .ok_or_else(too_large)?;
+            .ok_or_else(|| PyValueError::new_err(TOO_LARGE))?;
     }
     Ok(strides)
 }
 
 /// `size` as DLPack counts an axis.
 fn axis(size: usize) -> PyResult<i64> {
-    i64::try_from(size).map_err(|_| too_large())
-}
-
-fn too_large() -> PyErr {
-    PyValueError::new_err("the tensor's shape exceeds DLPack's 64-bit axes")
+    i64::try_from(size).map_err(|_| PyValueError::new_err(TOO_LARGE))
 }
 
 #[repr(C)]
@@ -261,7 +259,7 @@ impl Tensor {
         if self.lanes != 1 {
             return Err(PyValueError::new_err("unsupported tensor dtype"));
         }
-        let element = Element::from_dlpack(self.dtype)?;
+        let Element(dtype) = Element::from_dlpack(self.dtype)?;
         let ndim =
             usize::try_from(self.ndim).map_err(|_| PyValueError::new_err("negative rank"))?;
         // SAFETY: a non-null `shape` holds `ndim` axes, by this function's contract.
@@ -269,8 +267,7 @@ impl Tensor {
             .iter()
             .map(|&axis| usize::try_from(axis).map_err(|_| PyValueError::new_err("negative axis")))
             .collect::<PyResult<Vec<_>>>()?;
-        let length = element.bytes(&shape)?;
-        let Element(dtype) = element;
+        let length = dtype.nbytes(&shape).map_err(Error::from)?;
         if length == 0 {
             return Ok(super::Tensor::from_host_buffer(
                 Vec::new().into(),
@@ -551,9 +548,10 @@ class Host:
     def __dlpack__(self, **options):
         return self.exporter.__dlpack__(max_version=options.get('max_version'))
 
-shared, copied = np.from_dlpack(host), np.from_dlpack(Host(Fresh()))
-memoryview(host)[:] = np.array([4, 5, 6], dtype=np.int32).tobytes()
-assert (shared.tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
+copied, shared = np.from_dlpack(Host(Fresh())), np.from_dlpack(host)
+shared[:] = [4, 5, 6]
+del shared
+assert (host.numpy().tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
 ");
     }
 

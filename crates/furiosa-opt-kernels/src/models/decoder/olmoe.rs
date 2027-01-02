@@ -3,36 +3,29 @@
 //! - Queries and keys are normalized over their whole projection width, and each row goes to 8 of
 //!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
-use crate::Module;
-use crate::models::decoder::ProjectedHeads;
+use crate::functional::activation::swiglu;
+use crate::functional::attention::geometry;
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
+use crate::models::decoder::{HeadNorm, ProjectedHeads};
+use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::elementwise::{Add, Multiply};
+use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::TopK;
+use crate::modules::language::Embedding;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::ops::attention::{Attention, Strategy};
-use crate::ops::embedding::Embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::moe::Reduce;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::swiglu;
-use crate::ops::{
-    attention::geometry,
-    linear::{Affine, Experts},
-    normalization::RmsNorm,
-};
-use crate::tensor::mapping::Reshape;
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 pub type OlmoeForCausalLM = language::Decoder<
     Embedding<Vocabulary, Hidden>,
     [PreNorm<
-        attention::Cached<Qkv, Rotary<Head>, Scatter, (), Attend, Linear<QueryWidth, Hidden>>,
-        feedforward::Routed<Router, ExpertMlp, Reduce>,
+        attention::Attention<Qkv, Attend, Linear<QueryWidth, Hidden>, "o_proj", Rotary<Head>>,
+        ExpertMlp,
         Norm,
         Add,
     >; LAYERS],
@@ -48,45 +41,19 @@ type Qkv = attention::Projection<
     Projection<KvWidth, Heads>,
 >;
 
-#[derive(DeviceSend)]
-pub struct NormalizedHeads<Linear, Norm, View> {
-    pub linear: Linear,
-    pub norm: Norm,
-    pub view: PhantomData<View>,
-}
-
-impl<I, Projected, Normalized, O, Linear, Norm, View> Module<I>
-    for NormalizedHeads<Linear, Norm, View>
-where
-    Linear: Module<I, Output = Projected>,
-    Norm: for<'p> Module<&'p Projected, Output = Normalized>,
-    Reshape<View>: Module<Normalized, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let projected = self.linear.forward(&mut *device, input);
-        let normalized = self.norm.forward(&mut *device, &projected);
-        Reshape::<View>::default().forward(device, normalized)
-    }
-}
-
+/// The norm is over the features of every head together.
 type NormalizedProjection<Width, Count> =
-    NormalizedHeads<Linear<Hidden, Width>, RmsNorm<Width, EPSILON>, m![Count, Head]>;
+    ProjectedHeads<HeadNorm<Linear<Hidden, Width>, RmsNorm<Width, F32<EPSILON>>>, m![Count, Head]>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
 type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
-type Attend = Attention<
-    PhantomData<(Heads, Groups, Head)>,
-    F32<{ geometry::scale(Head::SIZE) }>,
-    { Strategy::Windows },
->;
+type Attend = DotProduct<PhantomData<(Heads, Groups, Head)>, F32<{ geometry::scale(Head::SIZE) }>>;
 
 type Router = TopKRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 
-type Gate = Affine<
+type Gate = linear::Linear<
     HbmTensor<bf16, m![1], m![ExpertCount, Hidden]>,
     [HbmTensor<bf16, m![1], m![ExpertCount]>; 0],
 >;
@@ -97,13 +64,14 @@ type ExpertMlp = feedforward::ExpertMlp<
     Experts<Hidden, Intermediate, EXPERTS>,
     Multiply,
     Experts<Intermediate, Hidden, EXPERTS>,
+    Router,
 >;
 
-type Norm = RmsNorm<Hidden, EPSILON>;
+type Norm = RmsNorm<Hidden, F32<EPSILON>>;
 
 type HeadProjection = RowHead<Hidden, Vocabulary, HeadMatrix>;
 
-type HeadMatrix = Affine<
+type HeadMatrix = linear::Linear<
     HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,
     [HbmTensor<bf16, m![1], m![Vocabulary]>; 0],
 >;

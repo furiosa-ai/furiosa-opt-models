@@ -16,7 +16,7 @@ __all__ = [
 def configs(directory: builtins.str | os.PathLike | pathlib.Path) -> dict[str, typing.Any]:
     r"""
     The JSON documents of a model's or a pipeline's `directory` by their paths in it, such as
-    `config.json`, `tokenizer.json` or `transformer/config.json`; opens no weight file.
+    `config.json`, `tokenizer.json` or `transformer/config.json`; opens no file of tensors.
 
     Raises:
         ValueError: A document is malformed.

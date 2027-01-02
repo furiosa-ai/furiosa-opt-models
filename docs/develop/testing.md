@@ -9,9 +9,12 @@ Test a model and run the framework tests. You need an RNGD device, `uv` (fixture
 Run the model type's tests on a chip. They load the checkpoint, decode on the device and check the output against Transformers:
 
 ```bash
-cargo furiosa-opt test -p furiosa-opt-models --release --test qwen3_bf16 \
-  -- --test-threads 1
+cargo furiosa-opt test -p furiosa-opt-models --release --test qwen3 \
+  continues_a_prompt_from_a_published_checkpoint
 ```
+
+The model tests are the `llama` and `qwen3` binaries in `crates/furiosa-opt-models/tests/npu/`.
+The host-only config checks of published checkpoints are `config`, in `tests/cpu/config.rs`, and need no chip.
 
 The first build on a new compiler revision is slow.
 To test one numerical operation, run a kernels test such as `adds_elementwise` with `-p furiosa-opt-kernels`.
@@ -23,7 +26,7 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 
 ## Run the framework tests
 
-Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
+Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict. The `test` extra installs pytest 8.3 or later, below 9.2.
 Feature-specific tests may require additional extras; install those documented for the feature.
 Each plugin splits chip-free unit tests (`tests/cpu`) from device tests (`tests/npu`); see [what the tests check](../design/testing.md).
 
@@ -39,11 +42,19 @@ python -m pytest integrations/furiosa-opt-sglang/tests/npu
 On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `Device.open` coordinates single- and multi-chip tests in one pass.
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
 See the feature's serving guide for any additional test setup and model-specific inputs.
+
+`-m` narrows a run by the [marks](../design/testing.md#marks), which combine:
+
+```bash
+python -m pytest integrations/furiosa-opt-vllm/tests -m 'cpu and kind(name="diffusion")'
+python -m pytest integrations/furiosa-opt-vllm/tests -m 'feature(name="Automatic prefix caching")'
+```
+
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
-Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
-`integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
-Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
+Shared test setup lives in `tests/integrations/`: chip leases, inventory and reference selection, checkpoints, and feature marks are common to both frameworks.
+Each plugin's `tests/` adds what starts its framework on leased chips and stops it: the `support` package for vLLM, with its typed `LLM` options, and `serving.py` for SGLang.
+Shared input contracts are tested in the root `tests/` suite, which the `lint` stage runs. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs
 
@@ -90,7 +101,7 @@ To reproduce kernel and forward figures, run a checkpoint's forward test with `F
 
 ```bash
 FURIOSA_OPT_PROFILE=info cargo furiosa-opt test -p furiosa-opt-models \
-  --release --test forward {{ served.forward }} -- --include-ignored --test-threads 1
+  --release --test benchmark {{ served.forward }} -- --include-ignored --test-threads 1
 ```
 
 The trace lands in `trace/<org>--<checkpoint>/forward.json`, a Chrome trace that [Perfetto](https://ui.perfetto.dev) opens.

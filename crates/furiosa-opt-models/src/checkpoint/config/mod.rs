@@ -1,21 +1,26 @@
 //! What the config of a served model's checkpoint must declare.
 //!
 //! - Each model reads the fields it compiles into a plain struct and compares them with
-//!   [`fixed`], so a checkpoint its kernels would compute wrongly is refused before a weight is
+//!   [`fixed`], so a checkpoint its kernels would compute wrongly is refused before a parameter is
 //!   read. A field no model reads is not checked.
 //! - A [`Refusal`] is `Invalid` for a malformed value and `Unsupported` for a well-formed one that
 //!   the compiled model does not hold.
+//! - A model's module is `<kind>::<model type>`, whose `check` the registry calls; what several
+//!   declare alike is in [`common`].
 
+pub(crate) mod common;
 pub(crate) mod decoder;
-pub(crate) mod media;
-pub(crate) mod minimax_h3;
-pub(crate) mod quantization;
-pub(crate) mod rotary;
+pub(crate) mod diffusion;
+pub(crate) mod encoder;
 
 use crate::Error;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fmt::Debug;
+
+/// The prefix of the base model in a checkpoint of a class with a head: Hugging Face's
+/// `base_model_prefix`.
+pub(crate) const PREFIX: &str = "model";
 
 /// Why a document is refused, with the field it names first.
 #[derive(Clone, Debug, PartialEq)]

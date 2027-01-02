@@ -24,7 +24,7 @@ from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.inputs import Inputs, forward
+from furiosa_opt_sglang.decoder.inputs import Inputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Set
@@ -36,26 +36,6 @@ if TYPE_CHECKING:
 
     from furiosa_opt_sglang import worker
     from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
-
-
-@dataclass(frozen=True, slots=True)
-class Decoding:
-    """A decoding request as a proposer reads it."""
-
-    rid: str
-    # The prompt and what it generated; the target caches every token but the last.
-    tokens: Sequence[int]
-    # The most drafts the request's context leaves room for.
-    drafts: int
-    # The request's cache blocks up to its last draft.
-    blocks: tuple[int, ...]
-
-
-def accepted(chain: Sequence[int], targets: Sequence[int]) -> Sequence[int]:
-    """The tokens to commit of `targets`, which the target selects after each position of `chain`:
-    those that equal the draft after them, and the one after the last kept draft."""
-    kept = takewhile(lambda pair: pair[0] == pair[1], zip(chain[1:], targets, strict=False))
-    return targets[: 1 + sum(1 for _ in kept)]
 
 
 @final
@@ -139,16 +119,11 @@ class Worker(BaseSpecWorker):
         )
         # A verification reads its tokens back to the host; no row keeps a device-selected one.
         runner.selected.clear()
-        device = runner.model.decoder.device
-        inputs = Inputs(chains, tuple(cached))
+        output = Inputs(chains, tuple(cached)).forward(runner, batch, every=True, feed={})
+        if output is None:
+            return []
         # Every row returns the target's token, in the order of the chains.
-        targets = iter(
-            [
-                int(token)
-                for rows, output in forward(runner, batch, inputs, every=True, feed={})
-                for token in output.to_host(device).numpy()[: len(rows)]
-            ]
-        )
+        targets = map(int, output.to_host(runner.model.decoder.device).numpy())
         return [accepted(chain, tuple(islice(targets, len(chain)))) for chain in chains]
 
     def decoding(self, request: Req, cached: int) -> Decoding:
@@ -222,6 +197,26 @@ class Corpus:
     def reset(self) -> None:
         self.corpus.reset()
         self.matched.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class Decoding:
+    """A decoding request as a proposer reads it."""
+
+    rid: str
+    # The prompt and what it generated; the target caches every token but the last.
+    tokens: Sequence[int]
+    # The most drafts the request's context leaves room for.
+    drafts: int
+    # The request's cache blocks up to its last draft.
+    blocks: tuple[int, ...]
+
+
+def accepted(chain: Sequence[int], targets: Sequence[int]) -> Sequence[int]:
+    """The tokens to commit of `targets`, which the target selects after each position of `chain`:
+    those that equal the draft after them, and the one after the last kept draft."""
+    kept = takewhile(lambda pair: pair[0] == pair[1], zip(chain[1:], targets, strict=False))
+    return targets[: 1 + sum(1 for _ in kept)]
 
 
 def pinned(handle: Callable[[ServerArgs], None], arguments: ServerArgs) -> None:

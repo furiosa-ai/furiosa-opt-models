@@ -108,7 +108,7 @@ pub enum ScalePoint {
 }
 
 /// A weight quantized as `Q`: its codes, their scales, and `Extra`, what else restoring them
-/// takes. A form whose codes are rearranged for the device names the weight's [`Shape`] there.
+/// takes. A form whose codes are rearranged for the device names the weight's [`WeightShape`] there.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Scaled<Codes, Scales, const Q: Quantization, Extra = ()> {
@@ -130,54 +130,28 @@ impl<Codes: fmt::Debug, Scales: fmt::Debug, const Q: Quantization, Extra: fmt::D
     }
 }
 
-/// Another handle to the same codes and scales, so a module's copy can outlive the borrow of the
-/// tree.
-impl<
-    D: MaterializableScalar,
-    S: MaterializableScalar,
-    Chip: M,
-    Codes: M,
-    Scales: M,
-    const Q: Quantization,
-    Extra: Copy,
-> Clone for Scaled<HbmTensor<D, Chip, Codes>, HbmTensor<S, Chip, Scales>, Q, Extra>
-{
-    fn clone(&self) -> Self {
-        // SAFETY: parameters are read-only; each alias names the same cells in the same order.
-        let (codes, scales) = unsafe { (self.codes.view().alias(), self.scales.view().alias()) };
-        Self {
-            codes,
-            scales,
-            extra: self.extra,
-        }
-    }
-}
-
 /// The `[Out, In]` weight that codes in a device layout hold.
-pub type Shape<In, Out> = PhantomData<fn() -> (In, Out)>;
+pub type WeightShape<In, Out> = PhantomData<fn() -> (In, Out)>;
 
 /// The scales of a projection whose rows of one head share one scale: none kept, as a head norm of
 /// the rows its codes give cancels each head's scale but in epsilon.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct Cancelled;
 
-/// One FP32 weight scale per four output rows and `GROUP` inputs, in [output, input] order, with
-/// the blocks of each input half padded to an even count: a checkpoint's block scale repeats over
-/// the four-row tiles of its block.
-pub type BlockScales<In, Out, const GROUP: usize = 128> = m![
-    Out / 4,
-    In / (In / 2),
-    In % (In / 2) / { GROUP } # ({ Symbol<Blocks<In, GROUP>> })
-];
+/// One FP32 weight scale per four output rows and 128 inputs, two blocks of inputs after another: a
+/// slice that multiplies a panel of inputs reads its scales as one run, and a row of a pair fills an
+/// 8-byte SRAM word. A checkpoint's block scale repeats over the four-row tiles of its block.
+pub type BlockScales<In, Out> = m![In / 256, Out / 4, In % 256 / 128];
 
-/// The `GROUP`-input blocks of one input half, padded to an even count so that a row of FP32
-/// scales fills whole 8-byte SRAM words.
-pub struct Blocks<In, const GROUP: usize = 128>(PhantomData<In>);
+/// The inputs of a panel of [`CodePanels`].
+pub const PANEL: usize = 128;
 
-impl<In: AxisName, const GROUP: usize> AxisName for Blocks<In, GROUP> {
-    const NAME: Ident = Ident::new("Blocks");
-    const SIZE: usize = (In::SIZE / (2 * GROUP)).next_multiple_of(2);
-}
+/// E2M1 codes a panel of 128 inputs after another, each of every output row: a slice that holds some
+/// outputs over some panels reads one run a panel.
+pub type CodePanels<In, Out> = m![In / 128, Out, In % 128];
+
+/// The E4M3 scales of each 16 inputs of [`CodePanels`], in its order.
+pub type ScalePanels<In, Out> = m![In / 128, Out, In % 128 / 16];
 
 /// One scale for each `GROUP` consecutive inputs of an output row.
 pub type GroupScales<In, Out, const GROUP: usize = 16> = m![Out, In / { GROUP }];

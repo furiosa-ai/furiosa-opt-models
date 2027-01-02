@@ -1,204 +1,210 @@
-//! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
+//! A greedy readout over a body's normalized rows: it projects each kept row onto the vocabulary
+//! and selects its first maximum token.
 
-use super::{InDm, Tree};
+use super::Readout;
 use crate::Module;
-use crate::ops::index::scatter::Store;
-use crate::ops::normalization::span::{Fill, Selection, Span};
-use crate::ops::normalization::{Blocked, RmsNorm, Spread};
-use crate::tensor::Chip;
+use crate::functional::embedding::{embedding, gather::Span, scatter};
+use crate::functional::linear::argmax;
+use crate::functional::linear::argmax::Selected as Chosen;
+use crate::functional::linear::argmax::projected::{Columns, Held, Pass};
+use crate::functional::normalization::{Blocked, Spread};
+use crate::modules::linear::Linear;
+use crate::primitives::{Transport, contramap};
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::scalar::Value;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{Chip, prelude::*, scalar::Index, view};
 use std::borrow::Borrow;
 
 /// The rows a launch returns tokens of: their count and each one's blocked hidden-row offset.
-#[derive(DeviceSend)]
-pub struct Selected<Capacity: AxisName> {
-    pub live: Value,
-    pub rows: HbmTensor<i32, Chip, m![Capacity]>,
-}
+pub type Selected<Capacity> = (Index, HbmTensor<i32, Chip, m![Capacity]>);
 
-impl<Capacity: AxisName> Selected<Capacity> {
+impl Readout<(), ()> {
     /// The rows of span `tile` of the selected ones among a launch's normalized rows `hidden`, in
     /// order, as rows in HBM; rows past the selected ones are unspecified.
-    pub(super) fn span<Width: AxisName>(
-        &self,
+    pub(super) fn span<Width: AxisName, Capacity: AxisName>(
         context: &mut Device,
         hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
         tile: Live<(), Capacity>,
     ) -> HbmTensor<bf16, Chip, m![Span, Width]> {
-        let selection = Selection {
-            hidden,
-            rows: &self.rows,
-        };
-        let rows = Fill.forward(&mut *context, (&selection, tile));
-        Store.forward(&mut *context, &rows)
+        let rows: Spread<Width, Span> = embedding(&mut *context, (hidden, &selected.1, tile));
+        scatter(&mut *context, &rows)
     }
 
     /// The hidden values of the selected rows among a launch's normalized rows `hidden`, in
     /// order, into the first rows of `rows`; called once the rows' last effect is issued.
-    pub(crate) fn hidden<Width: AxisName>(
-        &self,
+    pub(crate) fn hidden<Width: AxisName, Capacity: AxisName>(
         context: &mut Device,
         hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
         rows: &mut HbmTensor<bf16, Chip, m![Capacity, Width]>,
     ) {
-        let chosen = Live::<(), Capacity>::read(&self.live);
+        let chosen = Live::<(), Capacity>::read(&selected.0);
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
-            let span = self.span(&mut *context, hidden, tile);
-            span.view().to_hbm_view(
-                &mut context.tdma,
-                rows.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
-                    Capacity = { Span::SIZE } #{!} Capacity, Width
-                ]>(tile.start()),
-            );
-        }
-    }
-}
-
-impl<Width: AxisName, V: AxisName, W, B, I> Tree<Width, V, W, B, I>
-where
-    W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
-    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
-    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
-{
-    /// The tokens of the rows `selected` names among a launch's normalized rows `hidden`, a span
-    /// a trip, into `tokens`; called once the rows' last effect is issued. Each tile is gathered
-    /// straight into the head's operand, so the rows must already hold the final norm.
-    pub(crate) fn read<Capacity: AxisName>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-    ) {
-        self.read_with(context, hidden, selected, tokens, ());
-    }
-
-    /// Gather only the requested rows, normalizing each 8/64/128-row head tile. Limiting
-    /// the norm to a tile also keeps its row inverses within the vector register file.
-    pub(crate) fn read_normalized<Capacity: AxisName, const EPSILON: usize>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-        norm: &RmsNorm<Width, EPSILON, Chip>,
-    ) {
-        self.read_with(context, hidden, selected, tokens, norm);
-    }
-
-    fn read_with<Capacity: AxisName, P: Prepare<Width>>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-        prepare: P,
-    ) {
-        // Read after the rows: waiting for the read drains the DMA queue, retiring at once every
-        // transfer the rows left pending, whose completion ids and memory the head reuses.
-        let chosen = Live::<(), Capacity>::read(&selected.live);
-        let selection = Selection {
-            hidden,
-            rows: &selected.rows,
-        };
-        for index in 0..chosen.count::<Span>() {
-            let tile = chosen.tile::<Span>(index);
-            let head = self.to_dm(&mut *context);
-            let read = Reader {
-                selection: &selection,
-                prepare: &prepare,
-                head: &head,
-                tile,
-            };
-            tile.tiles::<_, Rows<128>, Rows<64>, Rows<8>>(
-                &mut (&mut *context, &mut *tokens),
+            let span = Self::span(&mut *context, hidden, selected, tile);
+            contramap::<_, { Transport::Tdma }, (), _>(
+                context,
                 (
-                    |(device, tokens), index| read.tile::<Rows<128>>(device, tokens, index),
-                    |(device, tokens), index| read.tile::<Rows<64>>(device, tokens, index),
-                    |(device, tokens), index| read.tile::<Rows<8>>(device, tokens, index),
+                    span.view(),
+                    view::tile::<
+                        m![Capacity],
+                        { Span::SIZE },
+                        m![ Capacity = { Span::SIZE } #{!} Capacity, Width ],
+                        _,
+                    >(rows.view_mut(), tile.start()),
                 ),
             );
         }
     }
 }
 
-/// A tile's optional final normalization, specialized at compile time.
-trait Prepare<Width: AxisName> {
-    fn apply<R: AxisName>(&self, device: &mut Device, rows: Spread<Width, R>) -> Spread<Width, R>;
-}
-impl<Width: AxisName> Prepare<Width> for () {
-    fn apply<R: AxisName>(&self, _: &mut Device, rows: Spread<Width, R>) -> Spread<Width, R> {
-        rows
-    }
-}
-impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, EPSILON, Chip> {
-    fn apply<R: AxisName>(&self, device: &mut Device, rows: Spread<Width, R>) -> Spread<Width, R> {
-        (*self).forward(device, &rows)
-    }
-}
-
-/// Reads the tokens of one span of the selected rows, a tile at a time.
-struct Reader<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
-    selection: &'a Selection<'a, Width, Capacity>,
-    prepare: &'a P,
-    head: &'a InDm<'a, Width, V>,
-    tile: Live<(), Capacity>,
-}
-
-impl<Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>>
-    Reader<'_, Width, V, Capacity, P>
-{
-    /// Gathers tile `index` of `R` rows, reads it by the head, and stores its tokens where its
-    /// rows sit among the launch's selected ones.
-    fn tile<R: AxisName>(
+/// The projection's weight, bias and the token ranks are HBM tensors, or borrows of them in a
+/// borrowed tree.
+impl<W, B, I> Readout<Linear<W, B>, I> {
+    /// This greedy readout with its bias and token ranks written in data memory, where each call's
+    /// passes read them.
+    pub(crate) fn stage<H: AxisName, V: AxisName, P: M + 'static>(
         &self,
         device: &mut Device,
+    ) -> Readout<Linear<&HbmTensor<bf16, P, m![V, H]>, Columns<H, V, f32, P>>, Columns<H, V, i32, P>>
+    where
+        W: Borrow<HbmTensor<bf16, P, m![V, H]>>,
+        B: Borrow<HbmTensor<f32, P, m![V]>>,
+        I: Borrow<HbmTensor<i32, P, m![V]>>,
+    {
+        Readout(
+            Linear::new(
+                self.0.weight.borrow(),
+                Pass::land(&mut *device, self.0.bias.borrow()),
+            ),
+            Pass::land(device, self.1.borrow()),
+        )
+    }
+
+    /// The tokens of the rows `selected` names among a launch's normalized rows `hidden`, a span
+    /// a trip, into `tokens`; called once the rows' last effect is issued. Each tile is gathered
+    /// straight into the head's operand, so the rows must already hold the final norm.
+    pub(crate) fn read<Width: AxisName, V: AxisName, Capacity: AxisName>(
+        &self,
+        context: &mut Device,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
         tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
+    ) where
+        W: Borrow<HbmTensor<bf16, Chip, m![V, Width]>>,
+        B: Borrow<HbmTensor<f32, Chip, m![V]>>,
+        I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    {
+        // Read after the rows: waiting for the read drains the DMA queue, retiring at once every
+        // transfer the rows left pending, whose completion ids and memory the head reuses.
+        let chosen = Live::<(), Capacity>::read(&selected.0);
+        for index in 0..chosen.count::<Span>() {
+            let tile = chosen.tile::<Span>(index);
+            let head = self.stage::<Width, V, Chip>(&mut *context);
+            let source = (hidden, &selected.1, tile);
+            tile.tiles::<_, Held<Width>, Held<Width, 2>, Rows<8>>(
+                &mut (&mut *context, &mut *tokens),
+                (
+                    |(device, tokens), index| {
+                        head.tile::<Capacity, Held<Width>>(device, source, index, tokens)
+                    },
+                    |(device, tokens), index| {
+                        head.tile::<Capacity, Held<Width, 2>>(device, source, index, tokens)
+                    },
+                    |(device, tokens), index| {
+                        head.tile::<Capacity, Rows<8>>(device, source, index, tokens)
+                    },
+                ),
+            );
+        }
+    }
+}
+
+/// Each row's token; every row of the envelope is projected.
+impl<H: AxisName, V: AxisName, R: AxisName, P: M + 'static> Module<&Spread<H, R, P>>
+    for Readout<Linear<&HbmTensor<bf16, P, m![V, H]>, Columns<H, V, f32, P>>, Columns<H, V, i32, P>>
+{
+    type Output = Chosen<R, P>;
+
+    fn forward(&self, device: &mut Device, input: &Spread<H, R, P>) -> Self::Output {
+        argmax(device, (input, self.0.weight, &self.0.bias, &self.1))
+    }
+}
+
+/// The staged readout: its bias and ranks lie in data memory.
+impl<Width: AxisName, V: AxisName>
+    Readout<
+        Linear<&HbmTensor<bf16, Chip, m![V, Width]>, Columns<Width, V, f32>>,
+        Columns<Width, V, i32>,
+    >
+{
+    /// Gathers tile `index` of `R` rows of the span `span` of the selected `rows` among `hidden`,
+    /// reads it, and stores its tokens where its rows sit among the launch's selected ones.
+    fn tile<Capacity: AxisName, R: AxisName>(
+        &self,
+        device: &mut Device,
+        (hidden, rows, span): (
+            &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+            &HbmTensor<i32, Chip, m![Capacity]>,
+            Live<(), Capacity>,
+        ),
         index: usize,
+        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
     ) {
-        let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);
-        let rows = self.prepare.apply(device, rows);
-        let selected = self.head.forward(&mut *device, &rows);
-        Store.forward(
+        let rows: Spread<Width, R> = embedding(&mut *device, (hidden, rows, span, index));
+        let selected = self.forward(&mut *device, &rows);
+        scatter(
             device,
-            (&selected, (tokens, self.tile.start() / R::SIZE + index)),
+            (&selected, (tokens, span.start() / R::SIZE + index)),
         );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::Greedy;
     use super::*;
-    use crate::ops::linear::Affine;
-    use crate::ops::normalization::tests::blocked;
-    use crate::ops::reduction::Argmax;
-    use crate::tensor::Parameter;
+    use crate::functional::attention::geometry::Hidden as Width;
+    use crate::functional::normalization::tests::blocked;
     use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::launch;
 
-    axes![Hidden = 4096, Padded = 152064];
+    axes![Hidden = 4096, Padded = 152064, Compiled = 131072];
 
     type Capacity = Rows<1024>;
     type Place = HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>;
     type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
-    /// A greedy head over borrowed forms of its projection and its ranks.
-    type Head<'w> = Greedy<
-        Hidden,
-        Padded,
-        Affine<&'w HbmTensor<bf16, Chip, m![Padded, Hidden]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
-        Argmax<Padded, Chip, &'w HbmTensor<i32, Chip, m![Padded]>>,
+    type SmallHidden = Width<1024>;
+    /// A greedy readout over borrowed forms of its projection and its ranks.
+    type Head<'w> = Readout<
+        Linear<&'w HbmTensor<bf16, Chip, m![Padded, Hidden]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
+        &'w HbmTensor<i32, Chip, m![Padded]>,
+    >;
+    type SmallHead<V> = Readout<
+        Linear<HbmTensor<bf16, Chip, m![V, SmallHidden]>, HbmTensor<f32, Chip, m![V]>>,
+        HbmTensor<i32, Chip, m![V]>,
     >;
 
     /// The checkpoint's tokens; the compiled vocabulary pads them.
     const LIVE: usize = 151_936 - 256;
+    const SMALL_LIVE: usize = 151_936;
     /// Tokens of the rows' cases: the first and second features' own, two tied on the third.
     const FIRST: usize = 5;
     const SECOND: usize = 9;
     const TIED: usize = 77;
     const LATER: usize = 100;
+
+    #[device(chip = 1)]
+    fn choose<V: AxisName, R: AxisName>(
+        device: &mut Device,
+        head: &SmallHead<V>,
+        input: &HbmTensor<bf16, Chip, m![R, SmallHidden]>,
+    ) -> HbmTensor<i32, Chip, m![R]> {
+        let input = contramap::<Spread<SmallHidden, R>, { Transport::Tdma }, (), _>(device, input);
+        let tokens = head
+            .stage::<SmallHidden, V, Chip>(&mut *device)
+            .forward(&mut *device, &input);
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &tokens)
+    }
 
     /// The tokens the head reads of the selected rows among a launch's rows.
     #[device(chip = 1)]
@@ -209,8 +215,92 @@ mod tests {
         input: &Place,
     ) -> Tokens {
         let mut tokens = Tokens::new();
-        head.read(device, input, selected, &mut tokens);
+        head.read::<Hidden, Padded, Capacity>(device, input, selected, &mut tokens);
         tokens
+    }
+
+    /// Greedy readout selects each row's first maximum among the checkpoint's tokens across ties
+    /// and pass boundaries, never a padded row, at every row envelope, also when the compiled
+    /// vocabulary pads a checkpoint that no head tiles exactly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn selects_first_maximum() {
+        selects_first_maximum_of::<Padded, Rows<8>>(SMALL_LIVE).await;
+        selects_first_maximum_of::<Padded, Rows<32>>(SMALL_LIVE).await;
+        selects_first_maximum_of::<Padded, Rows<64>>(SMALL_LIVE).await;
+        selects_first_maximum_of::<Compiled, Rows<16>>(128_256).await;
+    }
+
+    /// Row `r` runs case `r % 9` on its own pair of input columns, of `live` checkpoint tokens
+    /// compiled on `V`.
+    async fn selects_first_maximum_of<V: AxisName, R: AxisName>(live: usize) {
+        let cases: [(&[(usize, f32)], usize); 9] = [
+            (&[(42, 5.0)], 42),
+            (&[(7, 5.0), (V::SIZE / 3 + 19, 5.0)], 7),
+            (
+                &[(live - 1, 5.0), (live, 10.0), (V::SIZE - 1, 10.0)],
+                live - 1,
+            ),
+            (&[(0, 5.0f32.next_down()), (live - 1, 5.0)], live - 1),
+            (&[(2 * V::SIZE / 3 + 5, 3.0)], 2 * V::SIZE / 3 + 5),
+            (&[(1234, -0.5), (1233, -0.5)], 1233),
+            (
+                &[(V::SIZE / 3 - 1, 2.0), (V::SIZE / 3, 2.0)],
+                V::SIZE / 3 - 1,
+            ),
+            (&[(99_999, 7.0)], 99_999),
+            (&[(live - 1, 3.0), (live, 3.0)], live - 1),
+        ];
+        let case = |row: usize| cases[row % cases.len()];
+        let mut weight = vec![bf16::from_f32(0.0); V::SIZE * SmallHidden::SIZE];
+        for token in 0..V::SIZE {
+            for row in 0..R::SIZE {
+                weight[token * SmallHidden::SIZE + 2 * row] = bf16::from_f32(-1.0);
+            }
+        }
+        let mut input = vec![bf16::from_f32(0.0); R::SIZE * SmallHidden::SIZE];
+        for row in 0..R::SIZE {
+            input[row * SmallHidden::SIZE + 2 * row] = bf16::from_f32(1.0);
+            input[row * SmallHidden::SIZE + 2 * row + 1] = bf16::from_f32(1.0);
+            for &(token, value) in case(row).0 {
+                // Two BF16 coefficients preserve the FP32 next_down case through the contraction.
+                let high = bf16::from_f32(value);
+                let low = bf16::from_f32(value - high.to_f32());
+                assert_eq!(high.to_f32() + low.to_f32(), value);
+                weight[token * SmallHidden::SIZE + 2 * row] = high;
+                weight[token * SmallHidden::SIZE + 2 * row + 1] = low;
+            }
+        }
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let weight = HostTensor::<bf16, m![V, SmallHidden]>::from_vec(weight)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let input = HostTensor::<bf16, m![R, SmallHidden]>::from_vec(input)
+            .to_hbm::<Chip, m![R, SmallHidden]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let mask = (0..V::SIZE).map(|token| if token < live { 0.0 } else { f32::MIN });
+        let mask = HostTensor::<f32, m![V]>::from_vec(mask)
+            .to_hbm::<Chip, m![V]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let ranks =
+            HostTensor::<i32, m![V]>::from_vec((0..V::SIZE).map(|i| (V::SIZE - 1 - i) as i32))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let head = Readout(Linear::new(weight, mask), ranks);
+        let tokens = launch(choose, (&mut device, &head, &input))
+            .await
+            .unwrap()
+            .to_host::<m![R]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (row, &token) in tokens.iter().enumerate() {
+            assert_eq!(token as usize, case(row).1, "row {row}");
+        }
     }
 
     /// Row `row`'s feature values: a feature of its own, the first two, the third, or the second.
@@ -286,14 +376,12 @@ mod tests {
             .to_hbm::<Chip, m![Padded]>(&mut device.pdma)
             .await
             .unwrap();
-        let ranks = Argmax::<Padded>::new(
-            HostTensor::<i32, m![Padded]>::from_vec(
-                (0..Padded::SIZE).map(|i| (Padded::SIZE - 1 - i) as i32),
-            )
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap(),
-        );
+        let ranks = HostTensor::<i32, m![Padded]>::from_vec(
+            (0..Padded::SIZE).map(|i| (Padded::SIZE - 1 - i) as i32),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
         // Out of order across both spans, the last span partial; none, and a tile of eight.
         let chosen: Vec<usize> = (0..140).map(|index| (index * 37 + 11) % rows).collect();
         for selection in [&chosen[..], &[], &[517, 2, 513, 1, 0]] {
@@ -301,18 +389,17 @@ mod tests {
             for (slot, &row) in selection.iter().enumerate() {
                 offsets[slot] = i32::try_from(row * 32).unwrap();
             }
-            let selected = Selected {
-                live: count(selection.len())
+            let selected = (
+                count(selection.len())
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-                rows: HostTensor::<i32, m![Capacity]>::from_vec(offsets)
+                HostTensor::<i32, m![Capacity]>::from_vec(offsets)
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-            };
-            let argmax = Argmax::new(&ranks.indices);
-            let head: Head<'_> = Greedy::new(Affine::new(&weight, &mask), argmax);
+            );
+            let head: Head<'_> = Readout(Linear::new(&weight, &mask), &ranks);
             let tokens = launch(read_out, (&mut device, &head, &selected, &input_rows))
                 .await
                 .unwrap();
@@ -323,131 +410,6 @@ mod tests {
                 .into_vec();
             for (slot, &row) in selection.iter().enumerate() {
                 assert_eq!(tokens[slot] as usize, token(row), "slot {slot} row {row}");
-            }
-        }
-    }
-    #[device(chip = 1)]
-    fn selected_normalized(
-        device: &mut Device,
-        head: &Head<'_>,
-        norm: &RmsNorm<Hidden>,
-        selected: &Selected<Capacity>,
-        input: &Place,
-    ) -> Tokens {
-        let mut tokens = Tokens::new();
-        head.read_normalized(device, input, selected, &mut tokens, norm);
-        tokens
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn normalizes_large_selected_tile_and_tail() {
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        // Nonuniform gain changes the winner once, and again if applied twice.
-        let gains = [2.0_f32, 1.0];
-        let pair = |row: usize| [1.0_f32, [1.5, 3.0, 0.5, 4.0][row % 4]];
-        let mut input = vec![bf16::from_f32(0.0); Capacity::SIZE * Hidden::SIZE];
-        for row in 0..Capacity::SIZE {
-            for (feature, value) in pair(row).into_iter().enumerate() {
-                input[row * Hidden::SIZE + feature] = bf16::from_f32(value);
-            }
-        }
-        let input = HostTensor::<bf16, Blocked<Hidden, Capacity>>::from_vec(blocked(
-            &input,
-            Hidden::SIZE,
-            16,
-        ))
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let mut weights = vec![bf16::from_f32(0.0); Padded::SIZE * Hidden::SIZE];
-        weights[FIRST * Hidden::SIZE] = bf16::from_f32(1.0);
-        weights[SECOND * Hidden::SIZE + 1] = bf16::from_f32(1.0);
-        let weights = HostTensor::<bf16, m![Padded, Hidden]>::from_vec(weights)
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        // A constant competing logit makes the RMS divisor observable to argmax.
-        let mut bias = vec![f32::MIN; Padded::SIZE];
-        bias[FIRST] = 0.0;
-        bias[SECOND] = 0.0;
-        bias[TIED] = 55.0;
-        let bias = HostTensor::<f32, m![Padded]>::from_vec(bias)
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let ranks = Argmax::<Padded>::new(
-            HostTensor::<i32, m![Padded]>::from_vec(
-                (0..Padded::SIZE).map(|i| (Padded::SIZE - 1 - i) as i32),
-            )
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap(),
-        );
-        let argmax = Argmax::new(&ranks.indices);
-        let head: Head<'_> = Greedy::new(Affine::new(&weights, &bias), argmax);
-        let mut gain = vec![bf16::from_f32(1.0); Hidden::SIZE];
-        gain[0] = bf16::from_f32(gains[0]);
-        let norm = RmsNorm::new(Parameter::new(
-            HostTensor::<bf16, m![Hidden]>::from_vec(gain)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-        ));
-        let oracle = |row: usize, times: usize| {
-            let mut values = pair(row);
-            for _ in 0..times {
-                let inv = (values.iter().map(|v| v * v).sum::<f32>() / Hidden::SIZE as f32 + 1e-6)
-                    .sqrt()
-                    .recip();
-                for i in 0..2 {
-                    values[i] = bf16::from_f32(values[i] * inv * gains[i]).to_f32();
-                }
-            }
-            [(FIRST, values[0]), (SECOND, values[1]), (TIED, 55.0)]
-                .into_iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap()
-                .0 as i32
-        };
-        assert!((0..4).any(|row| oracle(row, 1) != oracle(row, 0)));
-        assert!((0..4).any(|row| oracle(row, 1) != oracle(row, 2)));
-        // Shuffled rows span both hidden-storage halves, including their exact boundary.
-        let chosen: Vec<_> = [511, 512]
-            .into_iter()
-            .chain((0..127).map(|i| (i * 37 + 11) % 1024))
-            .collect();
-        for count in [129] {
-            let mut offsets = vec![0_i32; Capacity::SIZE];
-            for (at, &row) in chosen[..count].iter().enumerate() {
-                offsets[at] = row as i32 * 32;
-            }
-            let selected = Selected {
-                live: HostTensor::<i32, m![1]>::from_vec([count as i32])
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                rows: HostTensor::<i32, m![Capacity]>::from_vec(offsets)
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            };
-            let normalized_tokens = launch(
-                selected_normalized,
-                (&mut device, &head, &norm, &selected, &input),
-            )
-            .await
-            .unwrap()
-            .to_host::<m![Capacity]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-            for (at, &row) in chosen[..count].iter().enumerate() {
-                assert_eq!(
-                    normalized_tokens[at],
-                    oracle(row, 1),
-                    "normalized count={count} slot={at} row={row}"
-                );
             }
         }
     }

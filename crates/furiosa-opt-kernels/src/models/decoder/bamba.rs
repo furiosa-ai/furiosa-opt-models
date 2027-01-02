@@ -4,26 +4,19 @@
 //!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
+use crate::Module;
+use crate::functional::attention::table::KeyValue;
+use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder::{mamba, mamba2};
-use crate::modules::attention;
-use crate::modules::{feedforward::glu::Glu, language, transformer};
-use crate::ops::{
-    self,
-    embedding::Lookup,
-    index::{
-        gather::{Gather, RowStorage},
-        scatter::Scatter,
-        table::KeyValue,
-    },
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{activation::Silu, add::Add, multiply::Multiply},
-    recurrent::Length,
-    rotary::prefix,
-};
-use crate::tensor::memory::Ids;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product;
+use crate::modules::elementwise::{Add, Multiply};
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::{attention, feedforward, language, transformer};
+use crate::tensor::memory::{Ids, Rows};
+use crate::tensor::scalar::{Index, Scalar};
+use crate::tensor::{memory::Transfer, prelude::*};
 use std::marker::PhantomData;
 
 pub type Model = language::Readout<Body<Backbone>, mamba::Head<Width, Vocabulary>>;
@@ -41,7 +34,7 @@ pub struct Input<Queries: AxisName, Keys: AxisName, Storage = Cache> {
 #[derive(DeviceSend)]
 pub struct Step<Queries: AxisName, Keys: AxisName> {
     pub positions: Ids<Queries>,
-    pub length: Length,
+    pub length: Index<m![1]>,
     pub mask: Mask<Queries, Keys>,
 }
 
@@ -58,14 +51,50 @@ pub struct Body<B>(pub B);
 
 pub type Block<M> = transformer::PreNorm<M, Mlp, Norm, Add>;
 
-pub type Attention = attention::Cached<
+pub type Attention = attention::Attention<
     attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
-    prefix::Rotary<AttentionHead, Rotated>,
-    Scatter,
-    Gather,
-    ops::attention::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
+    dot_product::DotProduct<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
+    "o_proj",
+    PrefixRotary<AttentionHead, Rotated>,
 >;
+
+/// Rotate pairs `j` and `j + Rotated/2` in each head prefix, preserving the suffix.
+/// Each pair's angle is `position * theta^(-2j/Rotated)`.
+#[derive(DeviceSend)]
+pub struct PrefixRotary<Head, Rotated> {
+    /// Base of the rotary frequency progression.
+    pub theta: HbmTensor<f32, m![1], m![1]>,
+    /// Full head width and the even-width prefix to rotate.
+    pub dimensions: PhantomData<(Head, Rotated)>,
+}
+
+impl<Head: AxisName, Rotated: AxisName, Width: AxisName, KvWidth: AxisName, Count: AxisName>
+    Module<(
+        (Rows<bf16, Count, Width>, Rows<bf16, Count, KvWidth>),
+        &HbmTensor<i32, m![1], m![Count]>,
+    )> for PrefixRotary<Head, Rotated>
+{
+    type Output = (Rows<bf16, Count, Width>, Rows<bf16, Count, KvWidth>);
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            (Rows<bf16, Count, Width>, Rows<bf16, Count, KvWidth>),
+            &HbmTensor<i32, m![1], m![Count]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Head::SIZE > 0 && Rotated::SIZE > 0);
+            assert!(Rotated::SIZE <= Head::SIZE && Rotated::SIZE % 2 == 0);
+            assert!(Width::SIZE % Head::SIZE == 0 && KvWidth::SIZE % Head::SIZE == 0);
+        }
+        todo!(
+            "NPU per-row NeoX RoPE: pair j with j+Rotated/2 within each head prefix, angle=position*theta^(-2j/Rotated), preserve head suffix"
+        )
+    }
+}
 
 pub type Mixer = mamba2::Mixer<
     Width,
@@ -108,22 +137,33 @@ axes![
     Rotated = 64
 ];
 
-type Backbone = language::Normalized<
-    language::Backbone<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Layers>,
+type Backbone = language::Backbone<
+    language::Embedding<Vocabulary, Width, m![1], HbmTensor<bf16, m![1], m![Vocabulary, Width]>>,
+    Layers,
     Norm,
 >;
 
-type Layers = language::HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
+type Layers = HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
 
-type Mlp = Glu<
+type Mlp = feedforward::Mlp<
     Linear<Width, FeedForward>,
     Silu,
+    Linear<FeedForward, Width>,
     Linear<Width, FeedForward>,
     Multiply,
-    Linear<FeedForward, Width>,
+    "up_proj",
+    "down_proj",
 >;
 
 type Linear<In, Out> =
-    Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
 
-type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+type Norm = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Width]>>;
+
+/// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
+/// model's `forward` runs them in the order its checkpoint interleaves them.
+#[derive(DeviceSend, Transfer)]
+pub struct HybridLayers<Attention, Recurrent> {
+    pub attention: Attention,
+    pub recurrent: Recurrent,
+}

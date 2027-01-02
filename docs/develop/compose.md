@@ -38,35 +38,30 @@ The shape of the API follows from four choices.
 
 ## Kinds of module
 
-| Kind | Location | Examples |
+| Kind | Where | Examples |
 |---|---|---|
-| Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
-| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
-| Model definition | `models/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
+| Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`, with `Fill`, `upload` and `Sink` |
+| Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu_tanh`, `clamp`, `topk`, `add` |
+| Module | `modules/` | `Linear`, `RmsNorm`, `DotProduct`, `Attention`, `Residual`, `PreNorm`, `Backbone` |
+| Model definition | `models/<kind>/<model_type>/` | `mistral::MistralForCausalLM`, `llama::CatalogBody` |
+| Schedule | `models/<kind>/<model_type>/schedule.rs` | `Scheduled<M>` |
 
-- Only leaves touch hardware.
-- A leaf implements `Module<Args>` over only the operands it uses.
-- Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
-- A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
+The layers depend in the order `tensor` < `primitives` < `functional` < `modules` < `models`: each names only the ones before it.
+`tensor/` sits under all of them and holds only the data types they share.
+
+- Only primitives run a pass of a Tensor Unit: a primitive is one transfer, contraction or vector-engine pass, or a loop of them, and knows no model function.
+- A canonical operation is a `pub fn` that composes primitives into one mathematical function, with the signature `op(device, args)`. It holds no state and no weight, and names no raw device unit.
+- A function is a canonical operation under its `torch.nn.functional` name, for the callers that hold tensors alone. The groups follow `torch.nn.functional`: activation, attention, collective, convolution, elementwise, embedding, linear, normalization, quantization, routing and shape. An operation on a Tensor Unit other than `Main` takes `(Unit<UNIT>, A)`, that unit before its operands `A`.
+- A module is a `nn.Module` mirror: it owns its weights and implements `Module<Args>` over only the operands it uses. Its shipped code has no traits, no free functions, no strategy enums and no callbacks; it reaches the operations through `functional`, and `tests/architecture.rs` checks it.
+- Modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
+- A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon. It says what is computed, and never names how it runs.
+- A schedule runs a whole model as one flat program ([Execution order](#execution-order)). It names only the model beside it.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
 A structural module with named child roles is a composite, such as [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs), which computes `x + branch(norm(x))` from a norm, a branch and an add:
 
 ```rust
-impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
-where
-    Norm: for<'x> Module<&'x X, Output = Y>,
-    Branch: for<'y> Module<&'y Y, Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: &X) -> O {
-        let normalized = self.0.forward(&mut *device, input);
-        let branch = self.1.forward(&mut *device, &normalized);
-        self.2.forward(device, (input, &branch))
-    }
-}
+--8<-- "crates/furiosa-opt-kernels/src/modules/residual/mod.rs:residual"
 ```
 
 ## Variant selection
@@ -76,9 +71,9 @@ Nothing dispatches at run time.
 These choices are types or values:
 
 - **Weight form:** a weight stored quantized is a [`Scaled`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization.rs), whose `Quantization` parameter says how its codes are restored to values, such as `Fp8Channel`, or `Nvfp4` with its scale applied `Early` or `Late`.
-- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`ops/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/strategy.rs) that attention takes as a parameter).
-- **Cache:** `Scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
-- **Placement:** an alias of a model that runs on several chips takes `Parallel<N>`, tensor parallelism over `N` chips, as a type, so one alias yields the single-chip and the tensor-parallel model.
+- **Tiling:** constants an operation derives from the sizes of its operands, as [`functional/linear/dense.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/linear/dense.rs) does for a contraction. No caller chooses it.
+- **Cache:** `functional::embedding::scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
+- **Placement:** a tensor's `Chip` mapping says which chips hold it. `ChipMap<N>` gives each of `N` chips a part or a copy of its own, and `all_reduce` and `all_gather` join them.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
 
 ## Traits beside `Module`
@@ -87,8 +82,8 @@ Only `forward` acts on the device.
 A trait beside it is sound when its implementor's type alone decides what it says.
 That leaves two shapes:
 
-- **A public trait maps a data type to types and constants.** `Parallelism` gives a placement's local width and computes nothing, so any module may use it.
-- **A private trait maps an operand type to the one step an operation does differently for it.** Flash attention stages whole spans for `Visible`, whose absent keys are a suffix, and clears every span for `Scattered`, whose absent keys may lie anywhere. The caller chooses by the type of the data it holds. The trait's methods act on the device, so it stays inside the operation.
+- **A public trait maps a data type to types and constants.** `Memory` names the tensor type a leaf has in each memory and computes nothing, so any module may use it.
+- **A private trait of a schedule maps a type to the steps the schedule does differently for it.** `Updates` of [`llama/schedule.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/llama/schedule.rs) adds the terms of a launch's adapters to each projection, and nothing for `()`. The caller chooses by the type of the data it holds. The trait's methods act on the device, so it stays inside the schedule.
 
 What fails the test goes elsewhere:
 
@@ -109,8 +104,8 @@ NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 `MistralForCausalLM` composes the generic `language::Decoder` and `transformer::PreNorm` from NeMo's sized leaves.
 It expands to this nesting:
 
-- `Readout`: `Normalized` over `Backbone`, then the head
-    - `Backbone`: the embedding, then an array of 40 layers
+- `Readout`: `Backbone` (embedding, layers and final norm), then the head
+    - `Backbone`: the embedding, an array of 40 layers, and the final norm
         - `PreNorm`: a `Residual` over attention, then a `Residual` over the gated MLP
 
 See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/mod.rs) and [`language/layers.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/language/layers.rs) for each level.
@@ -127,42 +122,57 @@ Each launch compiles the entry for its module and argument types, so a model add
 
 - **A module launched on more than one chip sets `Module::TOPOLOGY`,** which defaults to one chip of eight processing elements. Only the launched root's value counts, and `&M` passes its module's on.
 - **A tensor the module writes must arrive behind `&mut`.** `DeviceSend` binds a tensor behind `&` read-only.
-- **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, and the `Store` that moves its rows to HBM are modules of its tree.
+- **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, is a module of its tree.
 
 ## Weights and loading
 
 A model's weights are the leaves of its tree.
-`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) in two steps. The crate-internal `Load` parses a checkpoint into `T<Storage>`, or an update into `T<Delta>`, and `checkpoint::transfer` moves trees between memories: `stage`, `load`, `upload`, `download`, `borrow`, `replace` and `overwrite`.
-A tree in `Storage`, `Host` or `Dram` is what a model root in `host::Storage`, `host::Dram` or `device::Dram` holds.
+`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) in two steps. The crate-internal `Load` trait parses a checkpoint into a `host::Storage` tree, and `checkpoint::transfer` moves trees between the three memories: `host::Storage`, `host::Dram` and `device::Dram`.
+A partial update is a `host::Storage` tree whose unchanged leaves are absent.
 
 - **The model and its weights are one type.** A tree is generic over its memory `X: Memory` ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Dram>` owns its leaves in HBM, and a call borrows it as `T<&Dram>`, which kernels run on.
 - **A stack of equal layers is one tree.** In `(Depth<N>, X)` each leaf holds its `N` layers in one tensor with `Depth<N>` outermost, and `Depth::layer` takes one of them, so a device loop indexes layers without a second tree type.
-- **Direct loads keep nothing on host.** `Storage -> Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
-- **A load names each field.** `Loader::rename` lists the children whose checkpoint names differ from their fields, such as `("query", "q_proj")` ([`attention_ffn.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/modules/attention_ffn.rs)), so kernels hold no checkpoint name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
+- **Direct loads keep nothing on host.** `host::Storage -> device::Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
+- **A load names each field.** `Loader::tree` lists the children whose checkpoint names differ from their fields, such as `("attention", "attn")` ([`diffusion/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/models/diffusion/mod.rs)); every other field loads under its own name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/quantization/mod.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
-- **Overwrites write in place; replacements share unchanged leaves.** [`transfer::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/transfer.rs) parses a partial delta into `T<Delta>` and writes present leaves in place, while `transfer::replace` builds a new tree that aliases untouched leaves zero-copy.
+- **Overwrites write in place; replacements share unchanged leaves.** [`transfer::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/transfer.rs) takes a partial `host::Storage` tree and writes present leaves in place, while `transfer::replace` builds a new tree that aliases untouched leaves zero-copy.
 
 ## Execution order
 
 `forward` runs a module's whole output before the next module starts.
-A decoder runs instead in the order its family's schedule writes, kept in [`models/decoder/schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/mod.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
+A model that runs in another order says so in its type, and the tree says what is computed while the order says when.
+A model's order takes one of two forms, chosen by the [registry](#the-model-registry) and never by a runtime switch:
 
-Attention is a decoder's only step that reads other tokens' rows, so a launch's row tiles meet only there.
-`Decoder` runs the loops: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.
-That work is a `Tokenwise`: the end of one part, a layer after its attention or the embedded rows, then the start of the next, a layer up to its attention's store or the final norm.
-A layer shape is cut at its attention, and its weights' landings are placed, only in its `Cut` impl, whose steps the `Tokenwise` impls run.
+| Form | Where | Runs |
+|---|---|---|
+| [`Sequential<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | Nowhere: the tree is the order | The whole model `M` by its own `forward`, one module after the next |
+| [`Scheduled<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model type's `models/<kind>/<model_type>/schedule.rs` | The whole model `M` as one flat device schedule for its sizes |
 
-- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the scheduler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
+Both are `Module`s over the same arguments as `M`, and both are [transparent](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) wrappers: `Sequential::of(&model)` and `Scheduled::of(&model)` view the model in place, with no weight copied.
+
+### One schedule for a whole model
+
+`Scheduled<M>` wraps a finished model, never one of its layers or steps, and adds no weight: it loads under the same checkpoint names as `M`.
+Its `Module` impl takes the launch's arguments and writes the layers out as plain loops over leaf operations and primitives, so weights land, rows store and passes run across the borders of the tree's modules.
+`M` stays the definition of what the schedule must compute.
+
+Each model type writes its schedule in its own `schedule.rs` beside `mod.rs`.
+A schedule uses only the flat primitive and leaf calls and `device.scope(...)`, and holds no shared helper module, trait or mode switch that other models must learn.
+Which form runs a checkpoint is decided once, in `registry/`, and nowhere else.
+
+### Rules for a schedule
+
+- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the device compiler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
 - **A weight lands one part ahead of its use, never during an attention.** A paged attention's fold fills most of data memory: an MLP weight live there is refused at allocation. The next layer's projections land between this layer's MLP steps, the output projection's while the attention's last history is in flight.
 - **A device loop cannot carry a struct whose fields it also reads apart.** A period loop that carries a staging struct and reads the struct's own stored rows is refused with `Loop inputs/outputs contain duplicate tensor indices`; keep the rows in a place of their own.
 - **A capture-free closure is not a value on the device.** Passing one is refused with `unsupported aggregate constant`; split the step around the work instead.
-- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, so only the launches that run it compile it.
+- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, or mark a `forward` over concrete types `#[inline]`, so only the launches that run it compile it. This also keeps the kernel library's own build short: a concrete `forward` without `#[inline]` compiles every layer of its model there.
 
 ## The model registry
 
 [The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) holds one table for each kind of model: `DECODERS`, `VISION_ENCODERS`, `AUDIO_ENCODERS` and `DIFFUSIONS`.
-A `Candidate` implements one upstream architecture at one size. The one whose `check` accepts the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
+A `registry::Entry` implements one upstream architecture at one size. The one whose `check` accepts the checkpoint loads, chosen by `registry::select`; choosing it reads the config and the tensor names, never a weight.
 An architecture the table does not list fails as `Unsupported`.
 The registry dispatches nothing after that choice; what a model computes stays in its family's code.
 

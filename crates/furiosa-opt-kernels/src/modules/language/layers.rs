@@ -1,19 +1,23 @@
 //! An array of layers applied in order by a device loop: one copy of a layer's code runs every trip.
 //!
-//! Stateful layers receive one state slot each (`&mut [S; N]`); stateless layers take the hidden
-//! value and context alone.
+//! - Stateful layers receive one state slot each (`&mut [S; N]`); stateless layers take the hidden
+//!   value and context alone.
 
 use crate::Module;
-use furiosa_opt_std::prelude::Device;
+use crate::tensor::prelude::Device;
 
-impl<X, L, const N: usize, Ctx: Copy> Module<(X, Ctx)> for [L; N]
+impl<I, L, const N: usize, Ctx: Copy> Module<(I, Ctx)> for [L; N]
 where
-    L: Module<(X, Ctx), Output = X>,
+    L: Module<(I, Ctx), Output = I>,
 {
-    type Output = X;
+    type Output = I;
 
-    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
+    fn forward(&self, device: &mut Device, (mut hidden, ctx): (I, Ctx)) -> I {
         if N > 0 {
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "a device loop runs over an index"
+            )]
             for index in 0..N {
                 hidden = self[index].forward(&mut *device, (hidden, ctx));
             }
@@ -22,18 +26,18 @@ where
     }
 }
 
-impl<'s, X, LayerState, L, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
+impl<'s, I, LayerState, L, const N: usize, Env: Copy> Module<(I, Env, &'s mut [LayerState; N])>
     for [L; N]
 where
-    L: Module<(X, Env, &'s mut LayerState), Output = X>,
+    L: Module<(I, Env, &'s mut LayerState), Output = I>,
 {
-    type Output = X;
+    type Output = I;
 
     fn forward(
         &self,
         device: &mut Device,
-        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
-    ) -> X {
+        (mut hidden, env, state): (I, Env, &'s mut [LayerState; N]),
+    ) -> I {
         if N > 0 {
             for (index, slot) in state.iter_mut().enumerate() {
                 hidden = self[index].forward(&mut *device, (hidden, env, slot));

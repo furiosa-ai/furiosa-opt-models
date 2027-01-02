@@ -6,54 +6,36 @@ or context window. A draft config with a mask token drafts the later positions i
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused, checkpoint, refusing
+from furiosa_opt_sglang import Refused, refusing
+from furiosa_opt_sglang.checkpoint import Source
+from furiosa_opt_sglang.config import CACHE_DTYPES
 from furiosa_opt_sglang.decoder.cache import budget
-from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV, DraftPlacement
+from furiosa_opt_sglang.decoder.config.drafting import DRAFT_PLACEMENT_ENV, DraftPlacement
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
-    draft_placement,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
+    mask_token,
+    place,
+    refuse_mismatch,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence, Set
 
-    from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang.decoder.config import Options
-    from furiosa_opt_sglang.decoder.runner import Decoder, Root
+    from furiosa_opt_sglang.decoder.model import Root
     from furiosa_opt_sglang.decoder.speculative import Decoding
-
-
-def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
-    """The mask token a parallel draft model's config names: `dflash_config.mask_token_id` if
-    present, a set `mask_token_id`, else the first present of `dspark_noise_token_id`, `pard_token`
-    and `ptd_token_id`; none if that names none, and refused unless in `vocabulary`."""
-    dflash = config.get("dflash_config")
-    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
-        token = dflash["mask_token_id"]
-    elif config.get("mask_token_id") is not None:
-        token = config["mask_token_id"]
-    else:
-        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
-        token = next((config[name] for name in names if name in config), None)
-    # A JSON boolean is an `int` too, and names no token.
-    if token is None or (type(token) is int and 0 <= token < vocabulary):
-        return token
-    raise ValueError(f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens")
 
 
 @dataclass(slots=True)
@@ -63,14 +45,14 @@ class Drafter:
     decoder: Decoder
     mask: int | None
     session: DraftSession = field(init=False)
+    # The requests the session may hold a prefix of; SGLang names no request that finished.
+    held: set[str] = field(default_factory=set)
 
     @classmethod
     def load(cls, options: ServerArgs, target: Decoder, context: int) -> Drafter:
-        """Load the draft `options` name beside `target`, whose requests grow to `context` tokens,
-        after matching tokenizer IDs and cache shape."""
-        # The runner imports this module for its proposers.
-        from furiosa_opt_sglang.decoder.runner import Decoder
-
+        """Load the draft `options` name beside `target`, whose requests grow to `context` tokens.
+        Its tokenizer and config decide first, so a refused draft opens no device and downloads no
+        weight."""
         serving, model = get_serving(), get_model()
         path = options.speculative_draft_model_path
         revision = options.speculative_draft_model_revision
@@ -90,9 +72,8 @@ class Drafter:
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
-        directory = checkpoint.checkout(path, revision)
-        config: dict[str, JsonValue] = json.loads((Path(directory) / "config.json").read_bytes())
-        location = checkpoint.Location(directory, config)
+        source = Source(path, revision, {}, model.download_dir)
+        config = source.config().configs["config.json"]
         vocabulary = config.get("vocab_size")
         chips = target.model.spec.chips
         loads: Options = {
@@ -103,24 +84,28 @@ class Drafter:
             # As the target's load is under deterministic inference.
             "batch_invariant": get_exec().deterministic.enable_deterministic_inference,
         }
-        # The stored root is selected from the config alone, so a draft model whose cache cannot
-        # follow the target's is refused before a device opens or a weight is read.
         with refusing("speculative_draft_model_path"):
-            if not isinstance(vocabulary, int):
+            # A JSON boolean is an `int` too, and names no size.
+            if type(vocabulary) is not int:
                 raise ValueError("requires a draft config that names its vocab_size")
-            validate_draft_vocabulary(target.vocabulary, vocabulary)
-            mask = resolve_mask_token(config, vocabulary)
-            stored = engine.CausalLM(location.open(), **loads)
-            validate_draft_decoder(target.model.spec, stored.spec, context)
+            if vocabulary != target.vocabulary:
+                raise ValueError(
+                    f"draft vocabulary size {vocabulary} does not match target vocabulary size "
+                    + f"{target.vocabulary}"
+                )
+            mask = mask_token(config, vocabulary)
+            described = engine.CausalLM(source.config(), **loads)
+            refuse_mismatch(target.model.spec, described.spec, context)
         requested = DraftPlacement.requested()
         with refusing(DRAFT_PLACEMENT_ENV):
-            placement = draft_placement(
+            placement = place(
                 target.device.placement, None if requested is None else requested.engine(), chips
             )
         colocated = placement == target.device.placement
         device = target.device if colocated else engine.Device(placement)
         with refusing("speculative_draft_model_path"):
-            return cls(Decoder.load(stored, location, device, vocabulary, options=loads), mask)
+            stored = engine.CausalLM(source.open(), **loads)
+            return cls(Decoder.load(stored, source, device, vocabulary, options=loads), mask)
 
     def capacity(self, target: Decoder, target_memory: int, utilization: float) -> int:
         """Target blocks that fit this draft cache under colocated or disjoint placement."""
@@ -140,18 +125,13 @@ class Drafter:
             self.mask,
         )
 
-    def reload(self, source: Root[engine.host.Storage]) -> None:
-        """Replace the served weights by those of `source`, and forget the prefixes they cached. A
-        failed load leaves none on the device, and the ones staged before in host memory."""
-        self.decoder = self.decoder.sleep()
-        self.reset()
-        self.decoder = self.decoder.reload(source)
-
     def propose(self, requests: Sequence[Decoding]) -> list[list[int]]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
         model = self.decoder.active
         assert isinstance(model, engine.CausalLM), "a draft loads as a causal language model"
-        self.session.retain([request.rid for request in requests])
+        rids = {request.rid for request in requests}
+        self.forget(self.held - rids)
+        self.held |= rids
         return self.session.propose(
             model,
             [
@@ -164,7 +144,16 @@ class Drafter:
         """Drop the cached tokens of `rids`."""
         for rid in rids:
             self.session.retire(rid)
+        self.held -= rids
 
     def reset(self) -> None:
         """Forget every cached request prefix."""
         self.session.reset()
+        self.held.clear()
+
+    def reload(self, source: Root[engine.host.Storage]) -> None:
+        """Replace the served weights by those of `source`, and forget the prefixes they cached. A
+        failed load leaves none on the device, and the ones staged before in host memory."""
+        self.decoder = self.decoder.sleep()
+        self.reset()
+        self.decoder = self.decoder.reload(source)

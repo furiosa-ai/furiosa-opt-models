@@ -1,0 +1,332 @@
+//! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
+
+use super::{LayerNorm, Operand, Tile, TilePart, TileRows};
+use crate::primitives::order::{Lanes as _, Packets};
+use crate::primitives::reduce::{Along, SliceReduce};
+use crate::primitives::{Map, Reduce, Transport, Unit, contramap, map, reduce};
+use crate::tensor::{dm, hbm, prelude::*, scalar::Readable, view};
+
+/// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.
+pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+/// The FP32 vectors of the features the normalizing pass keeps in its registers: weight and bias.
+const VECTORS: usize = 2;
+
+/// Each of `R`' values of a slice's part of `W`, eight at a time.
+type Eights<W, R, Part> = Packets<m![{ R }, W % ({ Part }) / 8], m![W % ({ Part }) % 8]>;
+
+/// Rows of `D` as `bf16((x - mean) / sqrt(var + eps) * w + b)`, the variance of the centered rows,
+/// FP32 inside, tile `t` computing while `t + 1` arrives and `t - 1` is stored.
+impl<D, W: AxisName, R: AxisName, P: M> LayerNorm
+    for (
+        &HbmTensor<D, P, m![R, W]>,
+        &HbmTensor<bf16, P, m![W]>,
+        &HbmTensor<bf16, P, m![W]>,
+        &HbmTensor<f32, P, m![1]>,
+    )
+where
+    D: Readable,
+{
+    type Output = HbmTensor<bf16, P, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        let (input, weight, bias, epsilon) = self;
+        type T<W> = Symbol<TileRows<W, VECTORS>>;
+        let tiles = const {
+            assert!(
+                R::SIZE.is_multiple_of(TileRows::<W, VECTORS>::SIZE),
+                "rows come in whole tiles"
+            );
+            R::SIZE / TileRows::<W, VECTORS>::SIZE
+        };
+        let feature = |device: &mut Device, vector: &HbmTensor<bf16, P, m![W]>| {
+            let in_dm = contramap::<Tile<bf16, R, W, VECTORS, P>, { Transport::Tdma }, (), _>(
+                device,
+                vector.view(),
+            );
+            contramap::<Operand<f32, R, W, VECTORS, P>, { Transport::Direct(Tu::Sub) }, (), _>(
+                device,
+                in_dm.view(),
+            )
+        };
+        let (weight, bias) = (feature(device, weight), feature(device, bias));
+        let epsilon = contramap::<Tile<f32, R, W, VECTORS, P, m![1 # 8]>, { Transport::Tdma }, (), _>(
+            device,
+            view::pad::<m![1 # 8], _>(epsilon.view()),
+        );
+        type Statistics<R, W, P> = Operand<f32, R, W, VECTORS, P, m![1 # 8]>;
+        let epsilon = contramap::<Statistics<R, W, P>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            epsilon.view(),
+        );
+        let stage = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, P>| {
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    view::tile::<
+                        m![R / ({ T<W> })],
+                        1,
+                        m![R / ({ T<W> }) = 1 # (R / ({ T<W> })), R % ({ T<W> }), W],
+                        _,
+                    >(input.view(), at),
+                    tile.view_mut(),
+                ),
+            );
+        };
+        let mut output = hbm();
+        let mut store = |device: &mut Device, tile: &Tile<bf16, R, W, VECTORS, P>, at: usize| {
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    tile.view(),
+                    view::tile::<
+                        m![R / ({ T<W> })],
+                        1,
+                        m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W],
+                        _,
+                    >(output.view_mut(), at),
+                ),
+            );
+        };
+        let standardize =
+            |device: &mut Device,
+             rows: &Tile<D, R, W, VECTORS, P>,
+             normalized: &mut Tile<bf16, R, W, VECTORS, P>| {
+                type Whole<W> = m![{ m![1] }, { TilePart<W, VECTORS> }];
+                let rows: DmTensorView<'_, D, P, _, _, Whole<W>> = view::relabel(rows.view());
+                let normalized: DmTensorViewMut<'_, bf16, P, _, _, Whole<W>> =
+                    view::relabel(normalized.view_mut());
+                super::layer_norm(device, (rows, (&weight, &bias, &epsilon), normalized));
+            };
+        let (mut first, mut second): (Tile<D, R, W, VECTORS, P>, Tile<D, R, W, VECTORS, P>) =
+            (dm(), dm());
+        let (mut kept, mut held): (Tile<bf16, R, W, VECTORS, P>, Tile<bf16, R, W, VECTORS, P>) =
+            (dm(), dm());
+        stage(&mut *device, 0, &mut first);
+        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
+            stage(&mut *device, 1, &mut second);
+        }
+        for pair in 0..tiles / 2 {
+            let at = 2 * pair;
+            standardize(&mut *device, &first, &mut kept);
+            stage(&mut *device, (at + 2).min(tiles - 1), &mut first);
+            store(&mut *device, &kept, at);
+            standardize(&mut *device, &second, &mut held);
+            stage(&mut *device, (at + 3).min(tiles - 1), &mut second);
+            store(&mut *device, &held, at + 1);
+        }
+        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE % 2 == 1 } {
+            standardize(&mut *device, &first, &mut kept);
+            store(&mut *device, &kept, tiles - 1);
+        }
+        output
+    }
+}
+
+/// `R` held in parts of `Part` features across slices, as `bf16((x - mean) / sqrt(var + epsilon) *
+/// weight + bias)`, the variance of the centered rows, FP32 inside. A slice's registers hold its part
+/// of the weight and of the bias, and the epsilon.
+impl<const T: Tu, D, W, P, C, S, R, Part> LayerNorm
+    for (
+        Unit<T>,
+        (
+            DmTensorView<'_, D, P, C, S, m![{ R }, W % ({ Part })]>,
+            (
+                &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+                &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+                &VrfTensor<f32, P, C, S, m![1 # 8]>,
+            ),
+            DmTensorViewMut<'_, bf16, P, C, S, m![{ R }, W % ({ Part })]>,
+        ),
+    )
+where
+    Device: AsMut<TuContext<T>>,
+    D: Readable,
+    W: AxisName,
+    P: M,
+    C: M,
+    S: SliceReduce<W, Part>,
+    R: Cells,
+    Part: Count + 'static,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) {
+        let (_, (rows, (weight, bias, epsilon), normalized)) = self;
+        const { S::NO_COPIES };
+        type Statistic<P, C, S, R> = DmTensor<f32, P, C, S, m![{ R }, 1 # 8]>;
+        type Total<W, R, Part> = Along<W, Eights<W, R, Part>, R, m![1 # 8], true>;
+        let total = reduce(
+            &mut *device,
+            Reduce::<{ ReduceOp::Sum }, Statistic<P, C, S::Reduced, R>, Total<W, R, Part>, T>::on(
+                |x| x.fours(),
+                |sum| sum.div(const { W::SIZE as f32 }).pad(),
+            ),
+            rows.clone(),
+        );
+        let total: Statistic<P, C, S, R> = view::relabel(total);
+        let mean = contramap::<
+            VrfTensor<f32, P, C, S, m![{ R }, 1 # 8]>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<R, m![1 # 8]>,
+            _,
+        >(&mut *device, total.view());
+        let spread = reduce(
+            &mut *device,
+            Reduce::<{ ReduceOp::Sum }, Statistic<P, C, S::Reduced, R>, Total<W, R, Part>, T>::on(
+                |x| x.fours().sub(&mean).square(),
+                |sum| sum.div(const { W::SIZE as f32 }).pad(),
+            ),
+            rows.clone(),
+        );
+        let spread: Statistic<P, C, S, R> = view::relabel(spread);
+        let inverse = map(
+            &mut *device,
+            Map::<
+                VrfTensor<f32, P, C, S, m![{ R }, 1 # 8]>,
+                Packets<R, m![1 # 8]>,
+                { Tu::Sub },
+            >::on(|x| x.first().add(epsilon).rsqrt().pad()),
+            spread.view(),
+        );
+        map(
+            device,
+            Map::<DmTensor<bf16, P, C, S, m![1]>, Eights<W, R, Part>, T>::on(|x| {
+                x.fp(|x| x.sub(&mean).mul(&inverse).mul1(weight)).plus(bias)
+            }),
+            (rows, normalized),
+        );
+    }
+}
+
+impl<D, W, P, C, S, R, Part> LayerNorm
+    for (
+        DmTensorView<'_, D, P, C, S, m![{ R }, W % ({ Part })]>,
+        (
+            &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+            &VrfTensor<f32, P, C, S, m![W % ({ Part })]>,
+            &VrfTensor<f32, P, C, S, m![1 # 8]>,
+        ),
+        DmTensorViewMut<'_, bf16, P, C, S, m![{ R }, W % ({ Part })]>,
+    )
+where
+    D: Readable,
+    W: AxisName,
+    P: M,
+    C: M,
+    S: SliceReduce<W, Part>,
+    R: Cells,
+    Part: Count + 'static,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) {
+        (Unit::<{ Tu::Main }>, self).forward(device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Module;
+    use crate::functional::normalization::tests::{random, residual};
+    use crate::modules::normalization::LayerNorm;
+    use crate::tensor::{Chip, scalar::Readable};
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Width = 2048, Wide = 6912, Count = 2048, Rows = 256];
+
+    type Standard<W> = LayerNorm<HbmTensor<bf16, Chip, m![W]>, HbmTensor<f32, Chip, m![1]>>;
+
+    #[device(chip = 1)]
+    fn standardized<D: Readable, R: AxisName, W: AxisName>(
+        device: &mut Device,
+        norm: &Standard<W>,
+        input: &HbmTensor<D, Chip, m![R, W]>,
+    ) -> HbmTensor<bf16, Chip, m![R, W]> {
+        norm.forward(device, input)
+    }
+
+    /// Each row of `D`, its mean far from zero, is standardized, scaled and shifted, as the FP64
+    /// definition rounded once to BF16.
+    async fn standardizes<D: Readable, R: AxisName, W: AxisName>(
+        cast: fn(f32) -> D,
+        round: fn(f32) -> f32,
+    ) {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let values: Vec<f32> = residual(R::SIZE, W::SIZE)
+            .iter()
+            .enumerate()
+            .map(|(index, v)| round(v + (index / W::SIZE % 13) as f32 - 6.0))
+            .collect();
+        let feature = |seed: u64, offset: f32| -> Vec<bf16> {
+            random(W::SIZE, seed)
+                .iter()
+                .map(|v| bf16::from_f32(offset + v.to_f32() / 2.0))
+                .collect()
+        };
+        let (weight, bias) = (
+            feature(0x9e37_79b9_7f4a_7c15, 1.0),
+            feature(0x1405_7b7e_f767_814f, 0.0),
+        );
+        let upload = async |device: &mut Device, values: &[bf16]| {
+            HostTensor::<bf16, m![W]>::from_vec(values.to_vec())
+                .to_hbm::<Chip, m![W]>(&mut device.pdma)
+                .await
+                .unwrap()
+        };
+        let norm = LayerNorm::new(
+            upload(&mut device, &weight).await,
+            upload(&mut device, &bias).await,
+            HostTensor::<f32, m![1]>::from_vec(vec![1e-5])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        );
+        let input = HostTensor::<D, m![R, W]>::from_vec(
+            values.iter().map(|v| cast(*v)).collect::<Vec<_>>(),
+        )
+        .to_hbm::<Chip, m![R, W]>(&mut device.pdma)
+        .await
+        .unwrap();
+        let output = launch(standardized, (&mut device, &norm, &input))
+            .await
+            .unwrap()
+            .to_host::<m![R, W]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (row, values) in values.chunks_exact(W::SIZE).enumerate() {
+            let values: Vec<f64> = values.iter().map(|v| f64::from(*v)).collect();
+            let mean = values.iter().sum::<f64>() / W::SIZE as f64;
+            let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / W::SIZE as f64;
+            let inverse = 1.0 / (variance + 1e-5).sqrt();
+            for (column, value) in values.iter().enumerate() {
+                let expected = (value - mean) * inverse * f64::from(weight[column].to_f32())
+                    + f64::from(bias[column].to_f32());
+                let got = f64::from(output[row * W::SIZE + column].to_f32());
+                assert!(
+                    (got - expected).abs() <= expected.abs() / 256.0 + 1e-3,
+                    "row {row} column {column}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+
+    /// FP32 rows, a quarter of a row a slice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn standardizes_fp32_rows_into_bf16() {
+        standardizes::<f32, Count, Width>(|v| v, |v| v).await;
+    }
+
+    /// BF16 rows too wide for a quarter of a row's weight and bias in the registers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn standardizes_wide_bf16_rows() {
+        standardizes::<bf16, Rows, Wide>(bf16::from_f32, |v| bf16::from_f32(v).to_f32()).await;
+    }
+}

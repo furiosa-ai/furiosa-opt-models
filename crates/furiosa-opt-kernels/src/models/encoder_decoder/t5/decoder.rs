@@ -1,18 +1,13 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
-use super::{Embedding, Ids, Linear, Mask, Norm, Positions};
+use super::{Embedding, Linear, Mask, Norm, Positions, RelativeBias, RelativeTable};
 use crate::Module;
-use crate::models::encoder::Unpositioned;
-use crate::modules::attention::relative;
-use crate::modules::{attention, language, transformer};
-use crate::ops;
-use crate::ops::{
-    index::{gather::Gather, scatter::Scatter},
-    pointwise::{add::Add, multiply::Scale},
-};
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::modules::attention;
+use crate::modules::attention::dot_product;
+use crate::modules::elementwise::Add;
+use crate::modules::{language, transformer};
+use crate::tensor::memory::{Ids, Rows};
+use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// Relative-position causal decoder with final normalization and vocabulary scores.
@@ -20,19 +15,16 @@ pub type Model<Vocabulary, Width, KvWidth, Heads, Buckets, F, S, const LAYERS: u
     language::Readout<
         Body<
             Decoder<Vocabulary, Width, KvWidth, Heads, F, LAYERS>,
-            Norm<Width>,
-            relative::Bias<relative::Table<Buckets, Heads>, false>,
+            RelativeBias<RelativeTable<Buckets, Heads>, false>,
         >,
         Head<Vocabulary, Width, S>,
     >;
 
 /// Decoder body sharing one relative-position bias across its layers.
 #[derive(DeviceSend)]
-pub struct Body<Backbone, Norm, Bias> {
-    /// Token embedding and self/cross-attention decoder layers.
+pub struct Body<Backbone, Bias> {
+    /// Token embedding, self/cross-attention decoder layers, and final RMS normalization.
     pub backbone: Backbone,
-    /// Final RMS normalization.
-    pub norm: Norm,
     /// Causal relative-position table and bucket distance.
     pub bias: Bias,
 }
@@ -44,7 +36,6 @@ impl<
     'e,
     't,
     Backbone,
-    Norm,
     Bias,
     A: Copy,
     BackboneState,
@@ -58,7 +49,7 @@ impl<
         &'t Ids<Q>,
         ((&'e Positions<Q, H>, &'e Mask<Q, H>, &'e Mask<Q, S>), A),
         &'s mut BackboneState,
-    )> for Body<Backbone, Norm, Bias>
+    )> for Body<Backbone, Bias>
 where
     Bias: Module<(&'e Positions<Q, H>, &'e Mask<Q, H>), Output = super::Bias<Heads, Q, H>>,
     Backbone: for<'b> Module<
@@ -69,7 +60,6 @@ where
             ),
             Output = Rows<f32, Q, W>,
         >,
-    Norm: for<'x> Module<&'x Rows<f32, Q, W>, Output = Rows<f32, Q, W>>,
 {
     type Output = Rows<f32, Q, W>;
 
@@ -83,16 +73,16 @@ where
         ),
     ) -> Self::Output {
         let bias = self.bias.forward(&mut *device, (positions, mask));
-        let hidden = self.backbone.forward(
-            &mut *device,
-            (tokens, ((&(), &bias), (cross_mask, access)), slot),
-        );
-        self.norm.forward(device, &hidden)
+        self.backbone
+            .forward(device, (tokens, ((&(), &bias), (cross_mask, access)), slot))
     }
 }
 
-type Decoder<Vocabulary, Width, KvWidth, Heads, F, const LAYERS: usize> =
-    language::Backbone<Embedding<Vocabulary, Width>, [Layer<Width, KvWidth, Heads, F>; LAYERS]>;
+type Decoder<Vocabulary, Width, KvWidth, Heads, F, const LAYERS: usize> = language::Backbone<
+    Embedding<Vocabulary, Width>,
+    [Layer<Width, KvWidth, Heads, F>; LAYERS],
+    Norm<Width>,
+>;
 
 /// Causal self attention, encoded-source attention, and feed-forward residuals.
 pub type Layer<Width, KvWidth, Heads, F> = transformer::CrossLayer<
@@ -103,22 +93,19 @@ pub type Layer<Width, KvWidth, Heads, F> = transformer::CrossLayer<
     Add,
 >;
 
-type Attention<Width, KvWidth, Heads> = attention::Cached<
+type Attention<Width, KvWidth, Heads> = attention::Attention<
     attention::Projection<Linear<Width, KvWidth>>,
-    Unpositioned,
-    Scatter,
-    Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 
-type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
+type CrossAttention<Width, KvWidth, Heads> = attention::Attention<
     Linear<Width, KvWidth>,
-    KeyValueProjection<Width, KvWidth>,
-    Scatter,
-    Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    dot_product::DotProduct<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
+    "o_proj",
+    (),
+    KeyValueProjection<Width, KvWidth>,
 >;
 
 /// Projects encoded source rows into cross-attention keys and values.
@@ -144,21 +131,28 @@ where
 
 /// The scaling `S` of a head that reads the token table, then the vocabulary projection.
 #[derive(DeviceSend)]
-pub struct Head<Vocabulary: AxisName, Width: AxisName, S = Scale> {
+pub struct Head<Vocabulary: AxisName, Width: AxisName, S = Scalar<f32>> {
     pub scale: S,
     pub projection: Linear<Width, Vocabulary>,
 }
 
-impl<I, Scaled, Out, Vocabulary: AxisName, Width: AxisName, S> Module<I>
-    for Head<Vocabulary, Width, S>
+impl<R: AxisName, Vocabulary: AxisName, Width: AxisName> Module<&Rows<f32, R, Width>>
+    for Head<Vocabulary, Width, Scalar<f32>>
+{
+    type Output = Rows<f32, R, Vocabulary>;
+
+    fn forward(&self, _: &mut Device, _: &Rows<f32, R, Width>) -> Self::Output {
+        todo!("NPU scaling by an unpadded scalar")
+    }
+}
+
+impl<I, Out, Vocabulary: AxisName, Width: AxisName> Module<I> for Head<Vocabulary, Width, ()>
 where
-    S: Module<I, Output = Scaled>,
-    Linear<Width, Vocabulary>: Module<Scaled, Output = Out>,
+    Linear<Width, Vocabulary>: Module<I, Output = Out>,
 {
     type Output = Out;
 
     fn forward(&self, device: &mut Device, input: I) -> Out {
-        let scaled = self.scale.forward(&mut *device, input);
-        self.projection.forward(device, scaled)
+        self.projection.forward(device, input)
     }
 }

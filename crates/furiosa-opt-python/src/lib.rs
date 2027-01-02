@@ -8,7 +8,7 @@
 //!   takes it as its first argument, and refuses memory of another device with `ValueError`. Any
 //!   thread may use it; its transfers and calls run one at a time.
 //! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
-//!   weights in host memory, and `to_device(device)` loads them onto a device.
+//!   parameters in host memory, and `to_device(device)` loads them onto a device.
 //! - A call of a root takes `Metadata` of its submodule beside its input: `metadata` packs it on
 //!   the host alone, its `to_device(device)` places it, and `forward` runs on it.
 //! - The submodule `decoder` holds what a decoder's calls take, and `decoder.cache` the caches they
@@ -185,7 +185,7 @@ mod tests {
                 reason: "b".into(),
             };
             let device = furiosa_opt_models::Error::Device;
-            let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
+            let other = |source: Runtime| io::Error::other(source);
             let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 22] = [
                 (
                     furiosa_opt_models::Error::Missing(vec!["a".into()]).into(),

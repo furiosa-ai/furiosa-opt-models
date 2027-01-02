@@ -31,8 +31,8 @@ The platform accepts these values:
 | `--convert classify` | A `Qwen3ForSequenceClassification` checkpoint with a score head of 1 to 256 labels; `classifier_from_token` is refused ([Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head)) |
 | `head_dtype` in `--hf-overrides` | `float32`, the pooling default, for a score head |
 | `rope_parameters` and `max_position_embeddings` in `--hf-overrides` | A `rope_type` furiosa-opt-models computes, with `rope_theta`, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
-| Data, prefill context and decode context parallel degrees, `--nnodes` | 1 |
-| `--logits-processors` | Processors of vLLM's V1 interface, under `VLLM_USE_V2_MODEL_RUNNER=0` |
+| `--pipeline-parallel-size`, prefill context and decode context parallel degrees, `--nnodes` | 1 |
+| `--data-parallel-size` | A replica count that [Run data-parallel replicas](index.md#run-data-parallel-replicas) supports |
 | `VLLM_BATCH_INVARIANT` | `0`, or `1` to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) |
 | `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder furiosa-opt-models loads alone |
 | `--kv-offloading-size` | Native offloading through `RNGDOffloadingConnector` ([Offload the KV cache to host memory](index.md#offload-the-kv-cache-to-host-memory)), at tensor, pipeline and data parallel degrees 1, without sleep mode, for a model without recurrent state or encoder memory and not on an encoder-only instance; `--kv-transfer-config` beside it adds `kv_connector_extra_config` options of vLLM's CPU offloading |
@@ -48,8 +48,7 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `canonical_layout` in `kv_connector_extra_config`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
 - Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
-
-Watermarking and requested prompt-token scoring are supported.
+- Custom logits processors, named by `--logits-processors` or registered by an installed package, and a watermark (`--watermark-config`): a decoder call returns each row's greedy token, not the scores of the vocabulary. A request that needs those scores, such as one with `prompt_logprob_token_ids`, is refused before it is scheduled ([Features not supported yet](index.md#features-not-supported-yet)).
 
 ## Speculative decoding
 

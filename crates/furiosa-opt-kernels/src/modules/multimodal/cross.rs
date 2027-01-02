@@ -1,7 +1,7 @@
 //! Encoder-decoder memory: cross layers write the encoded source once and read it on later calls.
 
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::prelude::{Device, DeviceSend};
 
 /// Encodes a source and runs the decoder while populating caller-owned encoder memory.
 #[derive(Clone, DeviceSend)]
@@ -112,6 +112,16 @@ mod tests {
         }
     }
 
+    struct Keep;
+
+    impl Module<&i32> for Keep {
+        type Output = i32;
+
+        fn forward(&self, _: &mut Device, &input: &i32) -> i32 {
+            input
+        }
+    }
+
     /// Encode writes memory once; decode reuses it without modifying the stored encoder values.
     #[test]
     fn reuses_encoder_memory() {
@@ -121,8 +131,9 @@ mod tests {
             encoder: Pass,
             decoder: Composed(
                 Backbone {
-                    embedding: Token,
-                    body: [CrossLayer, CrossLayer],
+                    embed_tokens: Token,
+                    layers: [CrossLayer, CrossLayer],
+                    norm: Keep,
                 },
                 Score,
             ),

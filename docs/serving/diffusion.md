@@ -10,7 +10,7 @@ Each integration has an optional package extra. Install it from the linked guide
 
 | Framework API | Plugin extra | Install guide |
 | --- | --- | --- |
-| vLLM-Omni | `furiosa-opt-vllm[omni]` | [Install vLLM](../getting-started/installation.md#vllm) |
+| vLLM-Omni | `furiosa-opt-vllm[diffusion]` | [Install vLLM](../getting-started/installation.md#vllm) |
 | SGLang Diffusion | `furiosa-opt-sglang[diffusion]` | [Install SGLang](../getting-started/installation.md#sglang) |
 
 The profile defines the supported checkpoint, task, input shape, and resource limits. Support for one profile does not imply support for every diffusion model or task that a framework can load.
@@ -128,8 +128,8 @@ Lifecycle support in other models does not establish H3 support.
 
 ### Tests
 
-H3 device tests use the `model(name="MiniMaxAI/MiniMax-H3")` marker for selection and the generic `local_checkpoint` marker for local inputs.
-They run only when `--checkpoint PATH` is supplied and require four free chips. The checkpoint option is registered by the selected NPU suite; include its test path in the command.
+The device tests carry the `checkpoint(id="MiniMaxAI/MiniMax-H3", source="local")` mark, which selects them and names the inventory entry they open.
+They run only when `--checkpoint PATH` is supplied, with the pinned snapshot or its `FL2VA` directory, and require four free chips.
 Download the pinned checkpoint once and reuse its Hugging Face cache:
 
 ```bash
@@ -141,13 +141,6 @@ hf download MiniMaxAI/MiniMax-H3 \
 #### furiosa-opt-models tests
 
 The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
-To run the four-chip attention and exchange case, make four free chips available before starting.
-
-```bash
-cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
-  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
-  -- --exact --test-threads 1
-```
 
 #### Framework generation
 
@@ -155,11 +148,11 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
 === "vLLM-Omni"
 
-    Install the `omni` extra:
+    Install the `diffusion` extra:
 
     ```bash
-    python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-      integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+    python -m pytest -m 'checkpoint(id="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+      integrations/furiosa-opt-vllm/tests/npu/diffusion/test_media.py
     ```
 
 === "SGLang Diffusion"
@@ -167,17 +160,17 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
     Install the `diffusion` extra:
 
     ```bash
-    python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-      integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+    python -m pytest -m 'checkpoint(id="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+      integrations/furiosa-opt-sglang/tests/npu/diffusion/test_media.py
     ```
 
 #### Native binding reference and lifecycle
 
-A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and composable submodule equivalence checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
+A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and composable submodule equivalence checks. It uses vLLM as a conditioning harness and requires the `diffusion` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
-python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
+python -m pytest -m 'checkpoint(id="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+  --references /private/references integrations/furiosa-opt-vllm/tests/npu/diffusion/test_native.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The submodule equivalence case uses deterministic synthetic conditioning and verifies that `embed -> blocks -> head` matches `Denoiser.forward` with only the local checkpoint; only the raw-reference case requires private capture assets.

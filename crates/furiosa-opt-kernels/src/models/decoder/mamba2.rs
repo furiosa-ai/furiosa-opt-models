@@ -6,21 +6,16 @@
 
 use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
-use crate::modules::recurrent::RmsNormGated;
-use crate::modules::recurrent::{
-    Channels, Convolution, ConvolutionWindow, InputProjection, Projected,
-};
+use crate::functional::elementwise::clamp;
+use crate::modules::activation::Softplus;
+use crate::modules::elementwise::Add;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::recurrent::{CausalConvolution, Ssm};
 use crate::modules::{language, recurrent, residual};
-use crate::ops::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{add::Add, clamp::Clamp, softplus::Softplus},
-    recurrent::SelectiveScan,
-};
-use crate::tensor::scalar::F32;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::scalar::{F32, Float, Scalar};
+use crate::tensor::{memory::Transfer, prelude::*};
+use std::marker::PhantomData;
 
 pub type Model<
     Vocabulary,
@@ -94,7 +89,14 @@ pub type Decoder<
     const LOWER: usize = { TIME_STEP_LIMIT[0].to_bits() as usize },
     const UPPER: usize = { TIME_STEP_LIMIT[1].to_bits() as usize },
 > = Body<
-    CastEmbedding<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>>,
+    CastEmbedding<
+        language::Embedding<
+            Vocabulary,
+            Width,
+            m![1],
+            HbmTensor<bf16, m![1], m![Vocabulary, Width]>,
+        >,
+    >,
     [Layer<
         Width,
         Intermediate,
@@ -145,7 +147,7 @@ type Layer<
     Add,
 >;
 
-type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+type Norm<Width> = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Width]>>;
 
 /// The time steps are `clamp(softplus(dt + dt_bias), LOWER, UPPER)` of the `dt` rows of `in_proj`,
 /// the bounds [`F32`] bits.
@@ -162,23 +164,23 @@ pub type Mixer<
     const LOWER: usize,
     const UPPER: usize,
 > = recurrent::Mamba2<
-    InputProjection<
+    linear::Linear<
         HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
     >,
     ClampedTimeStep<Linear<Width, Heads, 1>, LOWER, UPPER>,
-    Convolution<
+    CausalConvolution<
         HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }]>;
             CONVOLUTION_BIAS],
     >,
-    SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
+    Ssm<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
     RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, Scalar<f32>, NORM_FIRST>,
     Linear<Intermediate, Width, BIAS>,
 >;
 
 pub type Linear<In, Out, const BIAS: usize = 0> =
-    Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; BIAS]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; BIAS]>;
 
 pub type State<Intermediate, Kernel, Recurrence, Groups, Heads, Head> = recurrent::Ssm<
     HbmTensor<
@@ -191,7 +193,7 @@ pub type State<Intermediate, Kernel, Recurrence, Groups, Heads, Head> = recurren
 
 /// The mixer's axes over rows of 768 features.
 pub mod axis {
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
 
     axes![
         Intermediate = 1536,
@@ -202,4 +204,74 @@ pub mod axis {
         Kernel = 4,
         Vocabulary = 50288
     ];
+}
+
+/// `min(max(x, Lower), Upper)` with [`F32`] bounds, preserving any input chip mapping.
+#[derive(DeviceSend, Transfer)]
+pub struct Clamp<Lower, Upper>(pub PhantomData<(Lower, Upper)>);
+
+impl<Lower, Upper> Clone for Clamp<Lower, Upper> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Lower, Upper> Copy for Clamp<Lower, Upper> {}
+
+impl<Lower, Upper> Default for Clamp<Lower, Upper> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<D: Float, S: Cells, Chips: M, const LOWER: usize, const UPPER: usize>
+    Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        clamp(device, (input, F32::<LOWER>, F32::<UPPER>))
+    }
+}
+
+/// Packed [gate, x, B, C] projection width.
+#[derive(Clone, Debug)]
+pub struct Projected<Intermediate, Groups, State>(PhantomData<(Intermediate, Groups, State)>);
+
+impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
+    for Projected<Intermediate, Groups, State>
+{
+    const NAME: Ident = Ident::new("Projected");
+    const SIZE: usize = 2 * Intermediate::SIZE + 2 * Groups::SIZE * State::SIZE;
+}
+
+/// Packed x features followed by the grouped B and C state coefficients, which one causal
+/// convolution convolves.
+#[derive(Clone, Debug)]
+pub struct Channels<Intermediate, Groups, State>(PhantomData<(Intermediate, Groups, State)>);
+
+impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
+    for Channels<Intermediate, Groups, State>
+{
+    const NAME: Ident = Ident::new("Channels");
+    const SIZE: usize = Intermediate::SIZE + 2 * Groups::SIZE * State::SIZE;
+}
+
+/// Oldest-to-newest K-1 rows retained by a K-tap causal convolution.
+#[derive(Clone, Debug)]
+pub struct ConvolutionWindow<Kernel>(PhantomData<Kernel>);
+
+impl<Kernel: AxisName> AxisName for ConvolutionWindow<Kernel> {
+    const NAME: Ident = Ident::new("ConvolutionWindow");
+    const SIZE: usize = Kernel::SIZE - 1;
+}
+
+/// SiLU gating and weighted RMS normalization, rounded once to BF16: HF's `MambaRMSNormGated`.
+/// `NORM_FIRST` is a checkpoint's `norm_before_gate`.
+#[derive(DeviceSend)]
+pub struct RmsNormGated<Weight, Epsilon, const NORM_FIRST: bool> {
+    /// Per-feature normalization multiplier.
+    pub weight: Weight,
+    /// FP32 scalar added to the mean square before taking its square root.
+    pub epsilon: Epsilon,
 }

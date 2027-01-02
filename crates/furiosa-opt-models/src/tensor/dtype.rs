@@ -3,6 +3,7 @@
 use std::any::TypeId;
 use std::{fmt, io};
 
+use crate::Error;
 use furiosa_opt_std::prelude::{Scalar, bf16, f8e4m3};
 
 /// The type of a tensor's elements, displayed as a safetensors header spells it.
@@ -37,6 +38,15 @@ impl Dtype {
         }
     }
 
+    /// Bytes elements of `shape` span, refused where a process could not address them.
+    pub fn nbytes(self, shape: &[usize]) -> Result<usize, Error> {
+        shape
+            .iter()
+            .try_fold(self.size(), |bytes, &axis| bytes.checked_mul(axis))
+            .filter(|&bytes| isize::try_from(bytes).is_ok())
+            .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))
+    }
+
     /// Whether a load converts elements of this type to and from FP32.
     pub(crate) const fn is_float(self) -> bool {
         matches!(self, Self::F32 | Self::Bf16 | Self::F16)
@@ -68,6 +78,32 @@ impl Dtype {
             }
         })
     }
+
+    /// Refuses `size` bytes that do not hold exactly `shape` elements of this type.
+    pub(crate) fn check_bytes(self, shape: &[usize], size: usize) -> Result<(), Error> {
+        if self.nbytes(shape).ok() != Some(size) {
+            return Err(Error::InvalidInput(format!(
+                "{size} bytes do not hold {self} elements of shape {shape:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The type that stores the device scalar `D`; refused for one no type does.
+    pub(crate) fn of<D: Scalar>() -> io::Result<Self> {
+        [
+            (Self::Bf16, TypeId::of::<bf16>()),
+            (Self::F16, TypeId::of::<half::f16>()),
+            (Self::F32, TypeId::of::<f32>()),
+            (Self::I32, TypeId::of::<i32>()),
+            (Self::I64, TypeId::of::<i64>()),
+            (Self::U8, TypeId::of::<u8>()),
+            (Self::F8E4M3, TypeId::of::<f8e4m3>()),
+        ]
+        .into_iter()
+        .find_map(|(dtype, scalar)| (scalar == TypeId::of::<D>()).then_some(dtype))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported tensor scalar"))
+    }
 }
 
 impl fmt::Display for Dtype {
@@ -90,22 +126,6 @@ impl fmt::Display for Dtype {
             Self::F64 => "F64",
         })
     }
-}
-
-/// Return the storage dtype for supported device scalar types; refuse unsupported scalars.
-pub(crate) fn dtype<D: Scalar>() -> io::Result<Dtype> {
-    [
-        (Dtype::Bf16, TypeId::of::<bf16>()),
-        (Dtype::F16, TypeId::of::<half::f16>()),
-        (Dtype::F32, TypeId::of::<f32>()),
-        (Dtype::I32, TypeId::of::<i32>()),
-        (Dtype::I64, TypeId::of::<i64>()),
-        (Dtype::U8, TypeId::of::<u8>()),
-        (Dtype::F8E4M3, TypeId::of::<f8e4m3>()),
-    ]
-    .into_iter()
-    .find_map(|(dtype, scalar)| (scalar == TypeId::of::<D>()).then_some(dtype))
-    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported tensor scalar"))
 }
 
 #[cfg(test)]

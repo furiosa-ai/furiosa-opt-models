@@ -2,25 +2,24 @@
 //! bytes of many on every chip in one batch.
 
 use std::future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
 
-use furiosa_opt_std::prelude::{
-    self, Device, HbmBuffer, HostBuffer, HostBufferSlice, HostBufferSliceMut,
-};
+use furiosa_opt_std::prelude::{self, Device, HostBuffer, HostBufferSlice, HostBufferSliceMut};
 use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 
-use super::{DeviceBuffer, Dtype, Tensor, allocate, byte_size, chip_shards, device, host};
+use super::{DeviceBuffer, Dtype, Tensor, device, host};
 use crate::Error;
 
 /// A started copy, which borrows nothing.
 pub(crate) type Running<T> = Pin<Box<dyn Future<Output = Result<T, prelude::Error>> + Send>>;
 
-/// The host bytes a copy to a device reads: a caller's, or a stored tensor's own staged copy.
+/// The host bytes a copy to a device reads: a caller's, or a page-locked copy it owns.
 enum Bytes<'a> {
     Slice(HostBufferSlice<'a>),
-    Staged(Result<HostBuffer, prelude::Error>),
+    Owned(Result<HostBuffer, prelude::Error>),
 }
 
 /// A copy of host values to every chip of a device, as a [`Prepared`] holds it: into a new tensor,
@@ -35,14 +34,14 @@ pub struct ToDevice<'a, Output = Returned> {
 
 impl<'a> ToDevice<'a> {
     /// Prepares a copy of `bytes`, exactly `shape` of `dtype`, from page-locked memory of its own.
-    pub(super) fn staged(
+    pub(super) fn from_bytes(
         bytes: &[u8],
         shape: &'a [usize],
         dtype: Dtype,
         device: &'a mut Device,
     ) -> Prepared<Self> {
         Prepared::new(Self {
-            source: Bytes::Staged(HostBuffer::copy(bytes)),
+            source: Bytes::Owned(HostBuffer::copy(bytes)),
             shape,
             dtype,
             device,
@@ -66,6 +65,47 @@ impl<'a> ToDevice<'a> {
             output: Returned,
         })
     }
+
+    /// Starts a copy of the values `source` holds to every chip of `target`, or to each chip its run.
+    fn submit_to(
+        device: &mut Device,
+        source: Bytes<'_>,
+        target: &mut Tensor,
+    ) -> Result<Running<()>, prelude::Error> {
+        let owned;
+        let source = match source {
+            Bytes::Slice(source) => source,
+            Bytes::Owned(buffer) => {
+                owned = buffer?;
+                HostBufferSlice::from(&owned)
+            }
+        };
+        let end = target.end_of(&source);
+        if target.buffer().size() == 0 {
+            return match source.bytes()?.is_empty() {
+                true => Ok(Box::pin(future::ready(Ok(())))),
+                false => Err(prelude::Error::Invalid("the tensor holds no elements")),
+            };
+        }
+        let chips = usize::from(device.topology().chips);
+        let shards = target.buffer.shards();
+        if shards > 1 && shards != chips {
+            return Err(prelude::Error::Invalid(
+                "sharded tensor chip count does not match device",
+            ));
+        }
+        let buffer = &mut target.buffer.buffer;
+        let copy: Running<()> = if chips == 1 || shards == chips {
+            Box::pin(device.pdma.to_hbm([(source, buffer)]).submit())
+        } else {
+            let copies = HostBuffer::copy(&source.bytes()?.repeat(chips))?;
+            let pairs = [(HostBufferSlice::from(&copies), buffer)];
+            Box::pin(device.pdma.to_hbm(pairs).submit())
+        };
+        let copy = accepted(copy)?;
+        target.set_end(end);
+        Ok(copy)
+    }
 }
 
 impl Work for ToDevice<'_> {
@@ -81,21 +121,22 @@ impl Work for ToDevice<'_> {
             output: Returned,
         } = self;
         let copy = (|| {
-            let size = byte_size(dtype, shape)
+            let size = dtype
+                .nbytes(shape)
                 .map_err(|_| prelude::Error::Invalid("the tensor's size overflows"))?;
             let mut target = Tensor::<device::Dram> {
-                buffer: DeviceBuffer::replicated(allocate(device, size)?, device, shape),
+                buffer: DeviceBuffer::replicated(DeviceBuffer::alloc(device, size)?, device, shape),
                 shape: shape.to_vec(),
                 dtype,
             };
-            let copy = upload(device, source, &mut target)?;
+            let copy = ToDevice::submit_to(device, source, &mut target)?;
             Ok::<_, prelude::Error>((copy, target))
         })();
-        submitted(async move {
+        Submitted::new(Box::pin(async move {
             let (copy, target) = copy?;
             copy.await?;
             Ok(target)
-        })
+        }))
     }
 }
 
@@ -111,8 +152,10 @@ impl Work for ToDevice<'_, &mut Tensor<device::Dram>> {
             device,
             output,
         } = self;
-        let copy = alike(output, shape, dtype).and_then(|()| upload(device, source, output));
-        submitted(async move { copy?.await })
+        let copy = output
+            .check_alike(shape, dtype)
+            .and_then(|()| ToDevice::submit_to(device, source, output));
+        Submitted::new(Box::pin(async move { copy?.await }))
     }
 }
 
@@ -132,6 +175,23 @@ impl<'a> ToHost<'a> {
             output: Returned,
         })
     }
+
+    /// Starts a copy of the values of `source` to `host`: the first chip's when every chip holds them,
+    /// or each chip's run in turn.
+    fn submit_to(
+        device: &mut Device,
+        source: &Tensor,
+        host: HostBufferSliceMut<'_>,
+    ) -> Result<Running<()>, prelude::Error> {
+        if source.buffer().size() == 0 {
+            return Ok(Box::pin(future::ready(Ok(()))));
+        }
+        let values = match source.buffer.shards() {
+            1 => source.buffer().slice(0usize, ..)?,
+            _ => source.buffer().slice(.., ..)?,
+        };
+        Ok(Box::pin(device.pdma.to_host([(values, host)]).submit()))
+    }
 }
 
 impl Work for ToHost<'_> {
@@ -145,13 +205,13 @@ impl Work for ToHost<'_> {
             output: Returned,
         } = self;
         let copy = (|| {
-            let shards = chip_shards(source.mapping().0);
+            let shards = source.buffer.shards();
             let mut host = HostBuffer::zero(source.buffer().size() * shards)?;
-            let copy = download(device, source, host.slice_mut(..)?)?;
+            let copy = ToHost::submit_to(device, source, host.slice_mut(..)?)?;
             Ok::<_, prelude::Error>((copy, host))
         })();
         let (shape, dtype) = (source.shape.clone(), source.dtype);
-        submitted(async move {
+        Submitted::new(Box::pin(async move {
             let (copy, host) = copy?;
             copy.await?;
             Ok(Tensor::<host::Dram> {
@@ -159,7 +219,7 @@ impl Work for ToHost<'_> {
                 shape,
                 dtype,
             })
-        })
+        }))
     }
 }
 
@@ -173,10 +233,11 @@ impl Work for ToHost<'_, &mut Tensor<host::Dram>> {
             device,
             output,
         } = self;
-        let copy = alike(source, &output.shape, output.dtype)
+        let copy = source
+            .check_alike(&output.shape, output.dtype)
             .and_then(|()| HostBufferSliceMut::try_from(output))
-            .and_then(|host| download(device, source, host));
-        submitted(async move { copy?.await })
+            .and_then(|host| ToHost::submit_to(device, source, host));
+        Submitted::new(Box::pin(async move { copy?.await }))
     }
 }
 
@@ -185,8 +246,8 @@ impl Work for ToHost<'_, HostBufferSliceMut<'_>> {
     type Future = Running<()>;
 
     fn submit(self) -> Submitted<Self::Future> {
-        let copy = download(self.device, self.source, self.output);
-        submitted(async move { copy?.await })
+        let copy = ToHost::submit_to(self.device, self.source, self.output);
+        Submitted::new(Box::pin(async move { copy?.await }))
     }
 }
 
@@ -238,76 +299,6 @@ impl<'a, 'h> IntoOutput<HostBufferSliceMut<'h>> for ToHost<'a> {
     }
 }
 
-/// `copy` as started work.
-fn submitted<T>(
-    copy: impl Future<Output = Result<T, prelude::Error>> + Send + 'static,
-) -> Submitted<Running<T>> {
-    Submitted::new(Box::pin(copy))
-}
-
-/// Refuses `tensor` unless it has the `shape` and `dtype` of the values a copy moves.
-fn alike(tensor: &Tensor, shape: &[usize], dtype: Dtype) -> Result<(), prelude::Error> {
-    if tensor.shape != shape || tensor.dtype != dtype {
-        return Err(prelude::Error::Invalid(
-            "the host and device tensors differ in shape or dtype",
-        ));
-    }
-    Ok(())
-}
-
-/// Starts a copy of the values of `source` to `host`: the first chip's when every chip holds them,
-/// or each chip's run in turn.
-fn download(
-    device: &mut Device,
-    source: &Tensor,
-    host: HostBufferSliceMut<'_>,
-) -> Result<Running<()>, prelude::Error> {
-    if source.buffer().size() == 0 {
-        return Ok(Box::pin(future::ready(Ok(()))));
-    }
-    let values = match chip_shards(source.mapping().0) {
-        1 => source.buffer().slice(0usize, ..)?,
-        _ => source.buffer().slice(.., ..)?,
-    };
-    Ok(Box::pin(device.pdma.to_host([(values, host)]).submit()))
-}
-
-/// Starts a copy of the values `source` holds to every chip of `target`, or to each chip its run.
-fn upload(
-    device: &mut Device,
-    source: Bytes<'_>,
-    target: &mut Tensor,
-) -> Result<Running<()>, prelude::Error> {
-    let staged;
-    let source = match source {
-        Bytes::Slice(source) => source,
-        Bytes::Staged(buffer) => {
-            staged = buffer?;
-            HostBufferSlice::from(&staged)
-        }
-    };
-    if target.buffer().size() == 0 {
-        return match source.bytes()?.is_empty() {
-            true => Ok(Box::pin(future::ready(Ok(())))),
-            false => Err(prelude::Error::Invalid("the tensor holds no elements")),
-        };
-    }
-    let chips = usize::from(device.topology().chips);
-    let shards = chip_shards(target.mapping().0);
-    if shards > 1 && shards != chips {
-        return Err(prelude::Error::Invalid(
-            "sharded tensor chip count does not match device",
-        ));
-    }
-    let target = &mut target.buffer.buffer;
-    if chips == 1 || shards == chips {
-        return Ok(Box::pin(device.pdma.to_hbm([(source, target)]).submit()));
-    }
-    let copies = HostBuffer::copy(&source.bytes()?.repeat(chips))?;
-    let pairs = [(HostBufferSlice::from(&copies), target)];
-    Ok(Box::pin(device.pdma.to_hbm(pairs).submit()))
-}
-
 /// Copies the bytes of each `(source, target)` pair on every chip of `device` as if in turn and
 /// returns once submitted, with a future of their result; a later read of a target waits for its
 /// copy, whether or not the future is awaited.
@@ -317,12 +308,11 @@ pub fn copy<'a>(
     device: &mut Device,
     pairs: impl IntoIterator<Item = (&'a Tensor, &'a mut Tensor)>,
 ) -> Result<Submitted<Running<()>>, Error> {
-    let pairs: Vec<(&HbmBuffer, &mut HbmBuffer)> = (pairs.into_iter())
-        .map(|(source, target)| (source.buffer(), &mut target.buffer.buffer))
-        .collect();
+    let pairs: Vec<(&Tensor, &mut Tensor)> = pairs.into_iter().collect();
     // Each buffer's start, its end and whether the batch writes it.
     let mut spans = Vec::with_capacity(2 * pairs.len());
     for (source, target) in &pairs {
+        let (source, target) = (source.buffer(), target.buffer());
         let (from, to, size) = (source.addr(), target.addr(), source.size());
         if size != target.size() {
             return Err(Error::InvalidInput(format!(
@@ -352,25 +342,28 @@ pub fn copy<'a>(
         vec![pairs]
     };
     let copies = (batches.into_iter())
-        .map(|pairs| copy_buffers(device, pairs))
+        .map(|mut pairs: Vec<(&Tensor, &mut Tensor)>| {
+            let moved = (pairs.iter_mut())
+                .map(|(source, target)| (source.buffer(), &mut target.buffer.buffer));
+            let copy = accepted(Box::pin(device.pdma.copy(moved).submit()))?;
+            for (source, target) in pairs {
+                target.set_end(source.known_end());
+            }
+            Ok::<_, prelude::Error>(copy)
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(submitted(async move {
+    Ok(Submitted::new(Box::pin(async move {
         for copy in copies {
             copy.await?;
         }
         Ok(())
-    }))
+    })))
 }
 
-/// Copies each `(source, target)` pair of independent buffers on every chip in one batch and returns
-/// once submitted: a copy the device refuses fails here, and its future reports a later failure.
+/// `copy` once the device accepted it, or the error it refused it with.
 ///
 /// A copy that failed later also fails every later launch and transfer, so a caller may drop it.
-pub(crate) fn copy_buffers<'a>(
-    device: &'a mut Device,
-    pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
-) -> Result<Running<()>, prelude::Error> {
-    let mut copy: Running<()> = Box::pin(device.pdma.copy(pairs).submit());
+pub(crate) fn accepted(mut copy: Running<()>) -> Result<Running<()>, prelude::Error> {
     match copy.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(ended) => ended.map(|()| -> Running<()> { Box::pin(future::ready(Ok(()))) }),
         Poll::Pending => Ok(copy),
@@ -394,7 +387,9 @@ where
     let pairs = (pairs.into_iter())
         .map(|(source, host)| Ok((source.buffer(), host.try_into()?)))
         .collect::<Result<Vec<(_, HostBufferSliceMut<'a>)>, Error>>()?;
-    Ok(submitted(device.pdma.to_host(pairs).submit()))
+    Ok(Submitted::new(Box::pin(
+        device.pdma.to_host(pairs).submit(),
+    )))
 }
 
 /// Copies host memory, a tensor's or part of a [`HostBuffer`], that holds every chip's bytes in turn
@@ -410,9 +405,25 @@ where
     Error: From<H::Error>,
 {
     let pairs = (pairs.into_iter())
-        .map(|(host, target)| Ok((host.try_into()?, &mut target.buffer.buffer)))
-        .collect::<Result<Vec<(HostBufferSlice<'a>, _)>, Error>>()?;
-    Ok(submitted(device.pdma.to_hbm(pairs).submit()))
+        .map(|(host, target)| Ok((host.try_into()?, target)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let (sources, mut targets): (Vec<HostBufferSlice<'a>>, Vec<&mut Tensor>) =
+        pairs.into_iter().unzip();
+    let ends: Vec<_> = (sources.iter().zip(&targets))
+        .map(|(source, target)| target.end_of(source))
+        .collect();
+    let buffers = targets.iter_mut().map(|target| &mut target.buffer.buffer);
+    let copy = device
+        .pdma
+        .to_hbm(sources.into_iter().zip(buffers))
+        .submit();
+    let copy = accepted(Box::pin(copy));
+    if copy.is_ok() {
+        for (target, end) in targets.iter().zip(ends) {
+            target.set_end(end);
+        }
+    }
+    Ok(Submitted::new(Box::pin(async move { copy?.await })))
 }
 
 /// The tensor's bytes, to copy to a device.
@@ -431,6 +442,28 @@ impl<'a> TryFrom<&'a mut Tensor<host::Dram>> for HostBufferSliceMut<'a> {
             "another owner shares the target tensor's host memory",
         ))?;
         buffer.slice_mut(..)
+    }
+}
+
+/// Runs `transfer` to its end on this thread, which may be a runtime's worker.
+pub(crate) fn block_on<F: Future>(transfer: F) -> F::Output {
+    struct Unpark(thread::Thread);
+
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    // A runtime's budget would leave a transfer this thread blocks on pending for good.
+    let mut transfer = pin!(tokio::task::unconstrained(transfer));
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    loop {
+        match transfer.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
     }
 }
 

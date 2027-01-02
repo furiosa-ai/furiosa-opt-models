@@ -1,11 +1,10 @@
 """The caches of a decoder as vLLM pages them: the spec vLLM keeps of each layer, the memory the
-caches may take and the blocks that fit it, the blocks a copy to or from host memory moves at once,
-and the recurrent state layout of a hybrid checkpoint."""
+caches may take and the blocks that fit it, and the recurrent state layout of a hybrid
+checkpoint."""
 
 from __future__ import annotations
 
-from itertools import pairwise
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, final
+from typing import TYPE_CHECKING, ClassVar, Final, NoReturn, final
 
 import torch
 from pydantic import BaseModel, ConfigDict
@@ -23,16 +22,16 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.bindings import HybridType
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
-    from furiosa_opt_vllm.decoder.runner import Decoder
-
+    from furiosa_opt_vllm.decoder.model import Decoder
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.
 LAYOUTS: Final = tuple(
@@ -78,20 +77,12 @@ def allocate(
         raise ValueError("vLLM's cache groups differ from the loaded model's")
     if assigned.num_blocks <= 0:
         raise ValueError("the scheduler must allocate at least one cache block")
-    if any(
-        layer_spec(group, name) != expected[name] for group in groups for name in group.layer_names
-    ):
-        raise ValueError("vLLM's cache spec differs from the loaded model's")
+    for group in groups:
+        spec = group.kv_cache_spec
+        layers = spec.kv_cache_specs if isinstance(spec, UniformTypeKVCacheSpecs) else {}
+        if any(layers.get(name, spec) != expected[name] for name in group.layer_names):
+            raise ValueError("vLLM's cache spec differs from the loaded model's")
     return [engine.decoder.Cache(cache, decoder.device, assigned.num_blocks) for cache in caches]
-
-
-def layer_spec(group: KVCacheGroupSpec, layer: str) -> KVCacheSpec:
-    """The cache spec vLLM assigned to `layer` within `group`."""
-    match group.kv_cache_spec:
-        case UniformTypeKVCacheSpecs(kv_cache_specs=specs):
-            return specs[layer]
-        case shared:
-            return shared
 
 
 def budget(device: engine.Device, utilization: float) -> int:
@@ -103,48 +94,14 @@ def budget(device: engine.Device, utilization: float) -> int:
     return max(0, device.available - headroom)
 
 
-def block_bytes(caches: Sequence[engine.decoder.cache.Spec]) -> int:
-    """Bytes per chip that one block of every cache of `caches` takes together."""
-    return sum(cache.total_entry_bytes for cache in caches)
-
-
 def fit(caches: Sequence[engine.decoder.cache.Spec], memory: int) -> int:
     """Blocks each cache of `caches` may hold when they share `memory` bytes per chip."""
-    return min(memory // block_bytes(caches), *(cache.capacity for cache in caches))
-
-
-def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:
-    """`device` blocks beside the `host` rows they move to or from, as `(block, row, length)`
-    runs that each move in one copy: blocks and rows that both step by one. A copy moves each
-    chip's part of its blocks in turn while a row holds every chip's part of one block, so on more
-    than one chip a run is one block."""
-    starts = [
-        i
-        for i in range(len(device))
-        if i == 0 or chips > 1 or (device[i] - device[i - 1], host[i] - host[i - 1]) != (1, 1)
-    ]
-    return [
-        (device[start], host[start], end - start) for start, end in pairwise([*starts, len(device)])
-    ]
-
-
-class Hybrid(BaseModel):
-    """The fields of a Bamba config that size its recurrent state."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-
-    model_type: Literal["bamba"]
-    hidden_size: int
-    mamba_expand: int
-    mamba_n_groups: int
-    mamba_n_heads: int
-    mamba_d_head: int
-    mamba_d_state: int
-    mamba_d_conv: int
+    size = sum(cache.total_entry_bytes for cache in caches)
+    return min(memory // size, *(cache.capacity for cache in caches))
 
 
 @final
-class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
+class Hybrid(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
     """vLLM's model class of a hybrid attention and Mamba-2 checkpoint, which the platform registers
     so that vLLM reads the checkpoint's recurrent state layout; vLLM builds no model of it."""
 
@@ -171,7 +128,7 @@ class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
         """The convolution and recurrence state shapes of one tensor-parallel rank."""
-        config = Hybrid.model_validate(vllm_config.model_config.hf_text_config.to_dict())
+        config = Recurrence.model_validate(vllm_config.model_config.hf_text_config.to_dict())
         return MambaStateShapeCalculator.mamba2_state_shape(
             tp_world_size=vllm_config.parallel_config.tensor_parallel_size,
             intermediate_size=config.mamba_expand * config.hidden_size,
@@ -193,3 +150,18 @@ class Bamba(torch.nn.Module, HasInnerState, IsHybrid, SupportsMambaPrefixCaching
     @override
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
+
+
+class Recurrence(BaseModel):
+    """The fields of a hybrid config that size its recurrent state."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    model_type: HybridType
+    hidden_size: int
+    mamba_expand: int
+    mamba_n_groups: int
+    mamba_n_heads: int
+    mamba_d_head: int
+    mamba_d_state: int
+    mamba_d_conv: int

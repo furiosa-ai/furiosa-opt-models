@@ -4,27 +4,22 @@
 //!   SwiGLU experts, its top eight router probabilities renormalized.
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
+use crate::functional::activation::swiglu;
+use crate::functional::attention::geometry;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
+use crate::modules::activation::Silu;
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::elementwise::{Add, Multiply};
+use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::TopK;
+use crate::modules::language::Embedding;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::ops::attention::{Attention, Strategy};
-use crate::ops::embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::moe::Reduce;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::{
-    attention::geometry,
-    linear::{Affine, Experts},
-    normalization::RmsNorm,
-    swiglu,
-};
-use crate::tensor::scalar::F32;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::F32};
 use std::marker::PhantomData;
 
 pub type Qwen3MoeForCausalLM<
@@ -37,19 +32,21 @@ pub type Qwen3MoeForCausalLM<
     const E: usize = EXPERTS,
     const S: usize = 8,
 > = language::Decoder<
-    embedding::Embedding<V, H>,
+    Embedding<V, H>,
     [PreNorm<
-        attention::Cached<
-            attention::NormalizedQkv<Qkv<H, Q, K>, RmsNorm<Head, EPSILON>, RmsNorm<Head, EPSILON>>,
-            Rotary<Head>,
-            Scatter,
-            (),
+        attention::Attention<
+            Qkv<H, Q, K>,
             Attend<Q, K>,
             Linear<QueryWidth<Q>, H>,
+            "o_proj",
+            Rotary<Head>,
+            (),
+            RmsNorm<Head, F32<EPSILON>>,
+            RmsNorm<Head, F32<EPSILON>>,
         >,
-        feedforward::Routed<Router<H, E, S>, ExpertMlp<H, I, E>, Reduce>,
+        ExpertMlp<H, I, E, S>,
         Norm<H>,
-        add::Add,
+        Add,
     >; N],
     Norm<H>,
     HeadProjection<H, V>,
@@ -74,31 +71,34 @@ type Qkv<H, Q, K> = attention::Projection<
 
 type Projection<H, Width, Count> = ProjectedHeads<Linear<H, Width>, m![Count, Head]>;
 
-type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
+type Linear<I, O> = linear::Linear<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-type Attend<Q, K> = Attention<
-    PhantomData<(K, Groups<Q, K>, Head)>,
-    F32<{ geometry::scale(Head::SIZE) }>,
-    { Strategy::Windows },
->;
+type Attend<Q, K> =
+    DotProduct<PhantomData<(K, Groups<Q, K>, Head)>, F32<{ geometry::scale(Head::SIZE) }>>;
 
 type Router<H, const E: usize, const S: usize> =
     NormalizedRouter<H, Gate<H, E>, TopK<ExpertCount<E>, Selected<S>>>;
 
-type Gate<H, const E: usize> = Affine<
+type Gate<H, const E: usize> = linear::Linear<
     HbmTensor<bf16, m![1], m![{Symbol<ExpertCount<E>>}, H]>,
     [HbmTensor<bf16, m![1], m![{Symbol<ExpertCount<E>>}]>; 0],
 >;
 
-type ExpertMlp<H, I, const E: usize> =
-    feedforward::ExpertMlp<Experts<H, I, E>, Silu, Experts<H, I, E>, Multiply, Experts<I, H, E>>;
+type ExpertMlp<H, I, const E: usize, const S: usize> = feedforward::ExpertMlp<
+    Experts<H, I, E>,
+    Silu,
+    Experts<H, I, E>,
+    Multiply,
+    Experts<I, H, E>,
+    Router<H, E, S>,
+>;
 
-type Norm<H> = RmsNorm<H, EPSILON>;
+type Norm<H> = RmsNorm<H, F32<EPSILON>>;
 
 type HeadProjection<H, V> = RowHead<H, V, HeadMatrix<H, V>>;
 
 type HeadMatrix<H, V> =
-    Affine<HbmTensor<bf16, m![1], m![V, H]>, [HbmTensor<bf16, m![1], m![V]>; 0]>;
+    linear::Linear<HbmTensor<bf16, m![1], m![V, H]>, [HbmTensor<bf16, m![1], m![V]>; 0]>;
 
 pub const LAYERS: usize = 48;
 pub const EXPERTS: usize = 128;
@@ -152,7 +152,7 @@ impl<const N: usize> AxisName for Queries<N> {
     const SIZE: usize = N;
 }
 
-pub type Vocabulary = crate::ops::attention::geometry::Vocabulary<151936>;
+pub type Vocabulary = crate::functional::attention::geometry::Vocabulary<151936>;
 
 #[derive(Clone, Debug)]
 pub struct ExpertCount<const N: usize = EXPERTS>;

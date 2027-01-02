@@ -4,73 +4,21 @@ use crate::Error;
 use furiosa_opt_std::prelude;
 use pyo3::exceptions::PyBufferError;
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::task::{Poll, Waker};
-
-/// An allocation of host memory, which every view of its bytes shares.
-pub(super) struct HostAllocation {
-    bytes: Mutex<prelude::HostBuffer>,
-    /// Never locked while waiting for a copy or for the GIL.
-    copies: Mutex<Copies>,
-    /// The exports Python holds.
-    exports: AtomicUsize,
-}
-
-impl HostAllocation {
-    /// The bytes, for the host to use.
-    pub(super) fn lock(&self) -> MutexGuard<'_, prelude::HostBuffer> {
-        self.bytes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The bytes, for a transfer to use; refused while Python holds an export of them.
-    pub(super) fn lend(&self) -> PyResult<MutexGuard<'_, prelude::HostBuffer>> {
-        // An export begins under this lock, so none begins before the transfer is submitted.
-        let bytes = self.lock();
-        if self.exports.load(Ordering::Acquire) > 0 {
-            return Err(PyBufferError::new_err(
-                "cannot transfer host memory while Python holds an export of it",
-            ));
-        }
-        Ok(bytes)
-    }
-
-    /// End an export that [`HostView::export`] began, so transfers may use the memory again.
-    pub(super) fn release(&self) {
-        self.exports.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// The copies submitted on an allocation, each with the bytes it moves, oldest first.
-#[derive(Default)]
-struct Copies {
-    /// Kept to raise again. Lying apart, they keep no later success from being dropped.
-    failed: Vec<(Range<usize>, Submitted)>,
-    /// Submitted after every one of `failed`.
-    running: VecDeque<(Range<usize>, Submitted)>,
-}
-
-impl Copies {
-    /// Drop the oldest copies that succeeded and set aside those that failed, up to the first that
-    /// runs. Copies end about in turn, so this keeps few that ended.
-    fn settle(&mut self) {
-        while let Some(succeeded) = self.running.front().and_then(|(_, copy)| copy.succeeded()) {
-            let ended = self.running.pop_front();
-            self.failed.extend(ended.filter(|_| !succeeded));
-        }
-    }
-}
+use std::task::{Context, Poll, Waker};
 
 /// A range of an allocation of host memory. A slice shares the allocation, so one holds the bytes
 /// of many copies.
 ///
-/// Exporting waits for the copies already submitted on the bytes, and only for those. A copy
-/// through any view of the memory is refused until every export is released.
+/// Exporting waits for the copies already submitted on the bytes, and only for those. Python may
+/// write exported bytes, so until the release a read or another export of them is refused, and so
+/// is a copy through any view of the memory.
 #[derive(Clone)]
 pub(crate) struct HostView {
     pub(super) memory: Arc<HostAllocation>,
@@ -85,54 +33,27 @@ impl From<prelude::HostBuffer> for HostView {
             memory: Arc::new(HostAllocation {
                 bytes: Mutex::new(memory),
                 copies: Mutex::default(),
-                exports: AtomicUsize::new(0),
+                exports: Mutex::default(),
             }),
         }
     }
 }
 
 impl HostView {
-    pub(super) fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// The view of `bytes`, a range of this one.
-    pub(super) fn slice(&self, bytes: Range<usize>) -> Self {
-        assert!(bytes.start <= bytes.end && bytes.end <= self.len());
-        Self {
-            memory: Arc::clone(&self.memory),
-            bytes: self.bytes.start + bytes.start..self.bytes.start + bytes.end,
-        }
-    }
-
-    pub(super) fn is_pinned(&self, py: Python<'_>) -> bool {
-        py.detach(|| self.memory.lock().is_pinned())
-    }
-
-    /// Runs `read` on the bytes without the GIL, once no copy writes them.
+    /// Runs `read` on the bytes without the GIL, once no copy writes them; refused while Python
+    /// holds an export of any of them.
     pub(super) fn read<T: Send>(
         &self,
         py: Python<'_>,
         read: impl FnOnce(&[u8]) -> T + Send,
     ) -> Result<T, Error> {
         py.detach(|| {
+            // An export begins under this lock, so none begins before `read` ends.
             let memory = self.memory.lock();
+            self.check_exports("read")?;
             let view = memory.slice(self.bytes.clone())?;
             let bytes = view.bytes()?;
             Ok(read(&bytes))
-        })
-    }
-
-    /// Runs `write` on the bytes without the GIL, once no copy reads or writes them.
-    fn write<T: Send>(
-        &self,
-        py: Python<'_>,
-        write: impl FnOnce(&mut [u8]) -> T + Send,
-    ) -> Result<T, Error> {
-        py.detach(|| {
-            let mut memory = self.memory.lock();
-            let mut bytes = memory.slice_mut(self.bytes.clone())?.into_bytes()?;
-            Ok(write(&mut bytes))
         })
     }
 
@@ -151,14 +72,54 @@ impl HostView {
     }
 
     /// Begin an export of the bytes at the returned address, once the copies writing or reading
-    /// them ended; transfers of the memory are refused until [`HostAllocation::release`] ends it.
+    /// them ended, until [`HostView::release`] ends it; refused while Python holds another export
+    /// of any of them.
     pub(super) fn export(&self, py: Python<'_>) -> Result<*mut u8, Error> {
-        let address = self.write(py, |bytes| {
-            // Counted under the memory's lock, which a transfer takes to look for exports.
-            self.memory.exports.fetch_add(1, Ordering::AcqRel);
-            bytes.as_mut_ptr().expose_provenance()
+        let address = py.detach(|| {
+            let mut memory = self.memory.lock();
+            self.check_exports("export")?;
+            let mut bytes = memory.slice_mut(self.bytes.clone())?.into_bytes()?;
+            // Added under the memory's lock, which a read or a transfer takes to look for exports.
+            self.memory.exports().push(self.bytes.clone());
+            Ok::<_, Error>(bytes.as_mut_ptr().expose_provenance())
         })?;
         Ok(std::ptr::with_exposed_provenance_mut(address))
+    }
+
+    /// End an export of the bytes that [`HostView::export`] began.
+    pub(super) fn release(&self) {
+        let mut exports = self.memory.exports();
+        let ended = exports.iter().position(|held| *held == self.bytes);
+        exports.swap_remove(ended.expect("an export began before its release"));
+    }
+
+    /// The view of `bytes`, a range of this one.
+    pub(super) fn slice(&self, bytes: Range<usize>) -> Self {
+        assert!(bytes.start <= bytes.end && bytes.end <= self.len());
+        Self {
+            memory: Arc::clone(&self.memory),
+            bytes: self.bytes.start + bytes.start..self.bytes.start + bytes.end,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn is_pinned(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.memory.lock().is_pinned())
+    }
+
+    /// Refuses to `act` on the bytes while Python holds an export of any of them.
+    fn check_exports(&self, act: &str) -> PyResult<()> {
+        let overlaps =
+            |held: &Range<usize>| held.start < self.bytes.end && self.bytes.start < held.end;
+        if self.memory.exports().iter().any(overlaps) {
+            return Err(PyBufferError::new_err(format!(
+                "cannot {act} host memory while Python holds a writable export of it"
+            )));
+        }
+        Ok(())
     }
 
     /// The copies on these bytes that run or failed.
@@ -174,12 +135,98 @@ impl HostView {
     }
 }
 
+/// An allocation of host memory, which every view of its bytes shares.
+pub(super) struct HostAllocation {
+    bytes: Mutex<prelude::HostBuffer>,
+    /// Never locked while waiting for a copy or for the GIL.
+    copies: Mutex<Copies>,
+    /// The bytes of each export Python holds. Never locked while waiting for a copy or for the GIL.
+    exports: Mutex<Vec<Range<usize>>>,
+}
+
+impl HostAllocation {
+    /// The bytes, for the host to use.
+    pub(super) fn lock(&self) -> MutexGuard<'_, prelude::HostBuffer> {
+        self.bytes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes, for a transfer to use; refused while Python holds an export of them.
+    pub(super) fn lend(&self) -> PyResult<MutexGuard<'_, prelude::HostBuffer>> {
+        // An export begins under this lock, so none begins before the transfer is submitted.
+        let bytes = self.lock();
+        if !self.exports().is_empty() {
+            return Err(PyBufferError::new_err(
+                "cannot transfer host memory while Python holds an export of it",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn exports(&self) -> MutexGuard<'_, Vec<Range<usize>>> {
+        self.exports.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The copies submitted on an allocation, each with the bytes it moves, oldest first.
+#[derive(Default)]
+struct Copies {
+    /// Kept to raise again. Lying apart, they keep no later success from being dropped.
+    failed: Vec<(Range<usize>, Submitted)>,
+    /// Submitted after every one of `failed`.
+    running: VecDeque<(Range<usize>, Submitted)>,
+}
+
+impl Copies {
+    /// Drop the oldest copies that succeeded and set aside those that failed, up to the first that
+    /// runs. Copies end about in turn, so this keeps few that ended.
+    fn settle(&mut self) {
+        let succeeded = |(_, copy): &(Range<usize>, Submitted)| match &*copy.poll()? {
+            State::Running(_) => None,
+            State::Ended(outcome) => Some(outcome.is_ok()),
+        };
+        while let Some(succeeded) = self.running.front().and_then(succeeded) {
+            let ended = self.running.pop_front();
+            self.failed.extend(ended.filter(|_| !succeeded));
+        }
+    }
+}
+
 /// A submitted copy between host and device memory, or within device memory. It runs to its end
 /// whether or not anyone keeps this handle or asks it.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "furiosa_opt_models")]
 #[derive(Clone)]
 pub(crate) struct Submitted(Arc<Mutex<State>>);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Submitted {
+    /// Wait until the copy ended.
+    ///
+    /// Raises:
+    ///     RuntimeError: The copy failed.
+    pub(super) fn wait(&self, py: Python<'_>) -> PyResult<()> {
+        let mut state = (self.0.lock_py_attached(py)).unwrap_or_else(PoisonError::into_inner);
+        if (state.poll(&mut Context::from_waker(Waker::noop()))).is_pending() {
+            let running = &mut *state;
+            py.detach(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()?
+                    .block_on(std::future::poll_fn(|context| running.poll(context)));
+                io::Result::Ok(())
+            })?;
+        }
+        state.succeeded(py).map(drop)
+    }
+
+    /// Whether the copy ended, without waiting for it.
+    ///
+    /// Raises:
+    ///     RuntimeError: The copy failed.
+    pub(super) fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        self.poll().map_or(Ok(false), |state| state.succeeded(py))
+    }
+}
 
 impl Submitted {
     /// The handle of `copy`, which raises here when the copy already failed.
@@ -191,11 +238,6 @@ impl Submitted {
         let submitted = Self(Arc::new(Mutex::new(State::Running(Box::pin(copy)))));
         submitted.done(py)?;
         Ok(submitted)
-    }
-
-    /// The handle of a copy of no bytes.
-    pub(super) fn ended() -> Self {
-        Self(Arc::new(Mutex::new(State::Ended(Ok(())))))
     }
 
     /// The handle of `copy`, which `wait` and `done` of each of `hosts`, the bytes it moves, ask
@@ -215,66 +257,22 @@ impl Submitted {
         Ok(submitted)
     }
 
-    /// The state after asking the copy once, or `None` while a thread waits for it.
-    fn ask(&self) -> Option<MutexGuard<'_, State>> {
+    /// The handle of a copy of no bytes.
+    pub(super) fn ended() -> Self {
+        Self(Arc::new(Mutex::new(State::Ended(Ok(())))))
+    }
+
+    /// The state after asking the copy once, or `None` while a thread waits for it. It releases no
+    /// GIL, so a caller may hold a lock that another thread takes with the GIL.
+    fn poll(&self) -> Option<MutexGuard<'_, State>> {
         let mut state = match self.0.try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(state)) => state.into_inner(),
             // A thread that waits holds the state until the copy ended.
             Err(TryLockError::WouldBlock) => return None,
         };
-        let _ = state.poll(&mut std::task::Context::from_waker(Waker::noop()));
+        let _ = state.poll(&mut Context::from_waker(Waker::noop()));
         Some(state)
-    }
-
-    /// Whether the copy that ended did not fail, or `None` while it runs. Unlike `done` it never
-    /// releases the GIL, so a caller may hold a lock that another thread takes with the GIL.
-    fn succeeded(&self) -> Option<bool> {
-        match &*self.ask()? {
-            State::Running(_) => None,
-            State::Ended(outcome) => Some(outcome.is_ok()),
-        }
-    }
-}
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Submitted {
-    /// Whether the copy ended, without waiting for it.
-    ///
-    /// Raises:
-    ///     RuntimeError: The copy failed.
-    pub(super) fn done(&self, py: Python<'_>) -> PyResult<bool> {
-        self.ask().map_or(Ok(false), |state| state.ended(py))
-    }
-
-    /// Wait until the copy ended.
-    ///
-    /// Raises:
-    ///     RuntimeError: The copy failed.
-    pub(super) fn wait(&self, py: Python<'_>) -> PyResult<()> {
-        // A thread that waits holds the state and takes the GIL to end, so this one waits for the
-        // state without the GIL.
-        let mut state = loop {
-            match self.0.try_lock() {
-                Ok(state) => break state,
-                Err(TryLockError::Poisoned(state)) => break state.into_inner(),
-                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.0.lock())),
-            }
-        };
-        if state
-            .poll(&mut std::task::Context::from_waker(Waker::noop()))
-            .is_pending()
-        {
-            let running = &mut *state;
-            py.detach(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .build()?
-                    .block_on(std::future::poll_fn(|context| running.poll(context)));
-                io::Result::Ok(())
-            })?;
-        }
-        state.ended(py).map(drop)
     }
 }
 
@@ -285,7 +283,7 @@ enum State {
 }
 
 impl State {
-    fn poll(&mut self, context: &mut std::task::Context<'_>) -> Poll<()> {
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
         if let Self::Running(running) = self {
             *self =
                 Self::Ended(std::task::ready!(running.as_mut().poll(context)).map_err(PyErr::from));
@@ -293,7 +291,8 @@ impl State {
         Poll::Ready(())
     }
 
-    fn ended(&self, py: Python<'_>) -> PyResult<bool> {
+    /// Whether the copy ended, raising its failure.
+    fn succeeded(&self, py: Python<'_>) -> PyResult<bool> {
         match self {
             Self::Running(_) => Ok(false),
             Self::Ended(Ok(())) => Ok(true),
@@ -310,7 +309,7 @@ mod tests {
     use furiosa_opt_models::Dtype;
     use furiosa_opt_std::runtime::DeviceError;
     use pyo3::exceptions::PyRuntimeError;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `done` returns `False` at once while a copy runs.
     #[test]
@@ -484,6 +483,40 @@ for exported in (data, data[:1]):
     assert data.done()
 ",
         );
+    }
+
+    /// Bytes Python holds an export of are neither read nor exported again until its release, while
+    /// the other bytes of the memory stay free.
+    #[test]
+    fn refuses_reads_and_exports_of_exported_bytes() {
+        run(c"
+def refused(action, *calls):
+    for call in calls:
+        try:
+            call()
+        except BufferError as error:
+            reason = f'cannot {action} host memory while Python holds a writable export of it'
+            assert str(error) == reason, error
+        else:
+            raise AssertionError(f'{action} of exported bytes must be refused')
+host = Tensor([1, 2, 3, 4], dtype='uint8')
+for exported in (host, host[:2]):
+    view = memoryview(exported)
+    refused('read', host.numpy, host[1:3].numpy, lambda: host.__dlpack__(copy=True))
+    refused('export', lambda: memoryview(host), lambda: memoryview(host[1:3]), host.__dlpack__)
+    view[0] += 1
+    view.release()
+    assert bytes(host) == bytes(host.numpy())
+assert host.numpy().tolist() == [3, 2, 3, 4]
+with memoryview(host[:2]) as head, memoryview(host[2:]) as tail:
+    head[0], tail[0] = 7, 8
+assert host.numpy().tolist() == [7, 2, 8, 4]
+array = np.from_dlpack(host)
+refused('read', host.numpy)
+refused('export', lambda: memoryview(host))
+del array
+assert memoryview(host).tolist() == [7, 2, 8, 4]
+");
     }
 
     /// `memoryview` writes a host tensor, only reads a stored one, and refuses a device one.

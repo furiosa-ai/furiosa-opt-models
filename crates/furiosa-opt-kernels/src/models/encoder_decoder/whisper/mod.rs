@@ -7,20 +7,15 @@
 
 use super::CrossDecoder;
 use crate::Module;
-use crate::models::encoder::Unpositioned;
+use crate::functional::convolution::{Bias, Temporal};
+use crate::modules::activation::Gelu;
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::convolution::Convolution;
+use crate::modules::elementwise::Add;
+use crate::modules::linear;
+use crate::modules::normalization::LayerNorm;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::{
-    convolution::{Bias, Convolution, Temporal, Transpose},
-    embedding::Lookup,
-    index::{gather::Gather, scatter::Scatter},
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{activation::Gelu, add::Add, multiply::Scale},
-};
-pub use crate::tensor::memory::Ids;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{memory::Rows, prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 pub mod decoder;
@@ -48,10 +43,50 @@ pub type Model<
 
 /// Convolutional spectrogram embedding followed by unmasked encoder layers.
 pub type Encoder<M, W, S, I, H, A, const N: usize> = encoder::Encoder<
-    language::ConditionedEmbedding<Frontend<M, W>, Embedding<S, W>, Add>,
+    SummedEmbedding<Frontend<M, W>, Embedding<S, W>, Add>,
     [EncoderLayer<W, I, H, A>; N],
     Norm<W>,
 >;
+
+/// Adds a positional embedding to an input embedding.
+#[derive(DeviceSend)]
+pub struct SummedEmbedding<Embedding, Position, Add> {
+    pub embedding: Embedding,
+    pub position: Position,
+    pub add: Add,
+}
+
+impl<I, J, X, Y, O, Embedding, Position, Add> Module<(I, J)>
+    for SummedEmbedding<Embedding, Position, Add>
+where
+    Embedding: Module<I, Output = X>,
+    Position: Module<J, Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, position): (I, J)) -> O {
+        let hidden = self.embedding.forward(&mut *device, input);
+        let position = self.position.forward(&mut *device, position);
+        self.add.forward(device, (&hidden, &position))
+    }
+}
+
+impl<I, J, X, Y, O, Embedding, Position, Add> Module<&(I, J)>
+    for SummedEmbedding<Embedding, Position, Add>
+where
+    Embedding: for<'x> Module<&'x I, Output = X>,
+    Position: for<'x> Module<&'x J, Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, position): &(I, J)) -> O {
+        let hidden = self.embedding.forward(&mut *device, input);
+        let position = self.position.forward(&mut *device, position);
+        self.add.forward(device, (&hidden, &position))
+    }
+}
 
 /// Two temporal convolutions with GELU activations, transposed to frame-major rows.
 #[derive(DeviceSend)]
@@ -81,10 +116,11 @@ where
     }
 }
 
-type Embedding<Count, Width> = Lookup<HbmTensor<f32, m![1], m![Count, Width]>>;
+type Embedding<Count, Width> =
+    language::Embedding<Count, Width, m![1], HbmTensor<f32, m![1], m![Count, Width]>>;
 
 type EncoderLayer<W, I, H, A> = transformer::PreNorm<
-    attention::Full<Projection<W>, Attend<H>, Linear<W, W>>,
+    attention::Attention<Projection<W>, Attend<H>, Linear<W, W>, "out_proj">,
     Mlp<W, I, A>,
     Norm<W>,
     Add,
@@ -96,27 +132,23 @@ pub type Projection<W> = attention::Projection<Query<W>, Linear<W, W, 0>, Linear
 #[derive(DeviceSend)]
 pub struct Query<W: AxisName> {
     pub projection: Linear<W, W>,
-    pub scale: Scale,
+    pub scale: Scalar<f32>,
 }
 
-impl<I, Projected, Out, W: AxisName> Module<I> for Query<W>
-where
-    Linear<W, W>: Module<I, Output = Projected>,
-    Scale: for<'x> Module<&'x Projected, Output = Out>,
-{
-    type Output = Out;
+impl<R: AxisName, W: AxisName> Module<&Rows<f32, R, W>> for Query<W> {
+    type Output = Rows<f32, R, W>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let projected = self.projection.forward(&mut *device, input);
-        self.scale.forward(device, &projected)
+    fn forward(&self, device: &mut Device, input: &Rows<f32, R, W>) -> Self::Output {
+        let _projected = self.projection.forward(device, input);
+        todo!("NPU scaling by an unpadded scalar")
     }
 }
 
 /// F32 feature projection with zero or one bias vector.
 pub type Linear<In, Out, const BIAS: usize = 1> =
-    Affine<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
+    linear::Linear<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
 
-type Attend<Heads> = Attention<PhantomData<Heads>, Scalar<f32>>;
+type Attend<Heads> = DotProduct<PhantomData<Heads>, Scalar<f32>>;
 
 pub type Mlp<W, I, A> = feedforward::Mlp<Linear<W, I>, A, Linear<I, W>>;
 
@@ -129,11 +161,9 @@ pub type Decoder<V, W, P, I, H, A, const N: usize> =
 
 /// Position-embedded causal decoder reading projected spectrogram memory.
 pub type DecoderBody<V, W, P, I, H, A, const N: usize> = decoder::Body<
-    language::Normalized<
-        language::Backbone<
-            language::ConditionedEmbedding<Embedding<V, W>, Embedding<P, W>, Add>,
-            [DecoderLayer<W, I, H, A>; N],
-        >,
+    language::Backbone<
+        SummedEmbedding<Embedding<V, W>, Embedding<P, W>, Add>,
+        [DecoderLayer<W, I, H, A>; N],
         Norm<W>,
     >,
 >;
@@ -141,17 +171,16 @@ pub type DecoderBody<V, W, P, I, H, A, const N: usize> = decoder::Body<
 type DecoderLayer<W, I, H, A> =
     transformer::CrossLayer<SelfAttention<W, H>, CrossAttention<W, H>, Mlp<W, I, A>, Norm<W>, Add>;
 
-type SelfAttention<W, H> =
-    attention::Cached<Projection<W>, Unpositioned, Scatter, Gather, Attend<H>, Linear<W, W>>;
+type SelfAttention<W, H> = attention::Attention<Projection<W>, Attend<H>, Linear<W, W>>;
 
 type CrossAttention<W, H> =
-    attention::Cross<Query<W>, SourceKeyValue<W>, Scatter, Gather, Attend<H>, Linear<W, W>>;
+    attention::Attention<Query<W>, Attend<H>, Linear<W, W>, "o_proj", (), SourceKeyValue<W>>;
 
 /// Projects encoded spectrogram frames into cross-attention keys and values.
 #[derive(DeviceSend)]
 pub struct SourceKeyValue<W: AxisName> {
-    pub key: Linear<W, W, 0>,
-    pub value: Linear<W, W>,
+    pub k_proj: Linear<W, W, 0>,
+    pub v_proj: Linear<W, W>,
 }
 
 impl<'x, X, K, V, W: AxisName> Module<&'x X> for SourceKeyValue<W>
@@ -162,8 +191,8 @@ where
     type Output = (K, V);
 
     fn forward(&self, device: &mut Device, input: &'x X) -> (K, V) {
-        let key = self.key.forward(&mut *device, input);
-        let value = self.value.forward(device, input);
+        let key = self.k_proj.forward(&mut *device, input);
+        let value = self.v_proj.forward(device, input);
         (key, value)
     }
 }
@@ -186,14 +215,10 @@ pub type WhisperForConditionalGeneration<
     Embedding,
     Qkv,
     Position,
-    Write,
-    Read,
     Attend,
     Project,
     CrossQuery,
     CrossKeyValue,
-    CrossWrite,
-    CrossRead,
     CrossAttend,
     CrossProject,
     Mlp,
@@ -207,7 +232,7 @@ pub type WhisperForConditionalGeneration<
         language::Backbone<
             EncoderSpectrogram,
             [transformer::PreNorm<
-                attention::Full<EncoderQkv, EncoderAttend, EncoderProject>,
+                attention::Attention<EncoderQkv, EncoderAttend, EncoderProject, "out_proj">,
                 EncoderMlp,
                 EncoderNorm,
                 EncoderAdd,
@@ -218,14 +243,14 @@ pub type WhisperForConditionalGeneration<
     CrossDecoder<
         Embedding,
         transformer::CrossLayer<
-            attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
-            attention::Cross<
+            attention::Attention<Qkv, Attend, Project, "o_proj", Position>,
+            attention::Attention<
                 CrossQuery,
-                CrossKeyValue,
-                CrossWrite,
-                CrossRead,
                 CrossAttend,
                 CrossProject,
+                "o_proj",
+                (),
+                CrossKeyValue,
             >,
             Mlp,
             Norm,
@@ -236,3 +261,15 @@ pub type WhisperForConditionalGeneration<
         DECODER_DEPTH,
     >,
 >;
+
+/// Convert channel-first temporal features into contiguous feature rows.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Transpose;
+
+impl<C: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
+    type Output = HbmTensor<f32, m![1], m![T, C]>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![C, T]>) -> Self::Output {
+        todo!("NPU transpose from channel-first temporal features to contiguous feature rows")
+    }
+}

@@ -14,7 +14,7 @@ use pyo3_stub_gen::pyproject::PyProject;
 use pyo3_stub_gen::type_info::ParameterKind;
 use std::{env, fs, io, path::Path, process::Command};
 
-/// The model roots whose weights `replace` and `overwrite` update.
+/// The model roots whose parameters `replace` and `overwrite` update.
 const ROOTS: [&str; 6] = [
     "Audio",
     "CausalLM",
@@ -275,11 +275,15 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
         let forms =
             ["None", "Device"].map(|device| specialize(&to_host, &[("device", device)], &staged));
         overload(root, forms);
+        let placed = format!("{name}[{DEVICE}]");
+        method(root, "to_device").r#return = TypeInfo::unqualified(&placed);
         receivers.push(Receivers::new(name, "to_host", &[&[STORAGE], &[DEVICE]]));
         receivers.push(Receivers::new(name, "to_device", &[&[STORAGE, HOST]]));
     }
     for name in ROOTS {
         let root = class(module, name);
+        let stored = format!("{name}[{STORAGE}]");
+        method(root, "__new__").r#return = TypeInfo::unqualified(&stored);
         for update in ["replace", "overwrite"] {
             let bound = method(root, update).clone();
             let forms = [("None", HOST), ("Device", DEVICE)].map(|(device, memory)| {
@@ -297,7 +301,7 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
                 receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
             }
         }
-        // A vision encoder packs a call wherever its weights lie, and an audio encoder packs none.
+        // A vision encoder packs a call in any memory, and an audio encoder packs none.
         if !["Audio", "Vision"].contains(&name) {
             receivers.push(Receivers::new(name, "metadata", &[&[DEVICE]]));
         }
@@ -307,14 +311,27 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
 
 /// Types the metadata of a submodule's calls by the memory it lies in.
 fn type_metadata(module: &mut Module) -> Receivers {
-    parametrize(class(module, "Metadata"));
-    Receivers::new("Metadata", "to_device", &[&[STAGED]])
+    let metadata = class(module, "Metadata");
+    parametrize(metadata);
+    let to_device = method(metadata, "to_device").clone();
+    let (placed, copied) = (
+        format!("Metadata[{PLACED}]"),
+        "furiosa_opt_models.Submitted",
+    );
+    let forms = [
+        specialize(&to_device, &[("out", "None")], &placed),
+        specialize(&to_device, &[("out", &placed)], copied),
+    ];
+    overload(metadata, forms);
+    method(metadata, "empty").r#return = TypeInfo::unqualified(&placed);
+    Receivers::new("Metadata", "to_device", &[&[STAGED], &[STAGED]])
 }
 
 /// Types the components and the metadata of a diffusion pipeline by the memory they lie in.
 fn type_components(module: &mut Module) -> Vec<Receivers> {
+    parametrize(class(module, "Metadata"));
     let mut receivers = vec![
-        type_metadata(module),
+        Receivers::new("Metadata", "to_device", &[&[STAGED]]),
         Receivers::new("Denoiser", "metadata", &[&[PLACED]]),
     ];
     for name in ["Denoiser", "Embedder", "Head", "Layer", "Text", "Vae"] {

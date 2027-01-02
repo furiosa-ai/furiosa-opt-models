@@ -1,0 +1,121 @@
+//! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
+//! Runtime prompt padding and distribution supply chip-local text rows for denoising.
+
+use super::packing::{DEFAULT_MAX_TEXT, PARTS, Packing, TextRows};
+use super::{occupied, request::Text};
+use crate::checkpoint::transfer::borrow;
+use crate::models::forward;
+use crate::tensor::alias;
+use crate::{Error, Tensor};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
+    self, Chips, Condition, Denoiser, Key, PromptRows, RowStorage, Width,
+};
+use furiosa_opt_kernels::tensor::memory::Dram;
+use furiosa_opt_std::prelude::*;
+use std::io;
+
+/// Launches the projection, the refiner layers and the final normalization in order. Reads the
+/// first output replica, zeroes non-token rows and distributes text to the four parts.
+pub(super) async fn refine(
+    parameters: &Denoiser<Dram>,
+    device: &mut Device,
+    packing: Packing,
+    condition: &Tensor,
+) -> Result<Text, Error> {
+    condition.ready().await?;
+    // The encoded rows, borrowed in place, and a zero row for padding.
+    let tokens = packing.text_tokens();
+    const BYTES: usize = Condition::SIZE * size_of::<bf16>();
+    let mut rows = (0..tokens)
+        .map(|row| alias(condition.buffer(), row * BYTES..(row + 1) * BYTES))
+        .collect::<io::Result<RowStorage<Condition, bf16, Chips>>>()?;
+    let zero = HostTensor::<bf16, m![Condition]>::zero();
+    let zero: EncodedRow = zero.to_hbm(&mut device.pdma).await?;
+    rows.extend([zero]);
+    const { assert!(DEFAULT_MAX_TEXT * BYTES <= i32::MAX as usize) }
+    let offsets = (0..DEFAULT_MAX_TEXT).map(|row| (row.min(tokens) * BYTES) as i32);
+    let offsets = HostTensor::<i32, m![{ PromptRows }]>::from_vec(offsets);
+    let offsets = offsets.to_hbm(&mut device.pdma).await?;
+    let visible = (0..Key::SIZE).map(|row| bf16::from_f32(if row < tokens { 1. } else { 0. }));
+    let visible = HostTensor::<bf16, m![Key]>::from_vec(visible);
+    let visible = visible.to_hbm(&mut device.pdma).await?;
+    let mut hidden = Hidden::alloc(device)?;
+    let model = borrow::<Projection>(&parameters.embeddings.condition_proj);
+    let mut works = vec![
+        launch(forward, (&mut *device, &model, (&rows, &offsets)))
+            .output(&mut hidden)
+            .submit()
+            .accepted()?,
+    ];
+    for layer in &parameters.token_refiner.blocks {
+        let model = borrow::<Layer>(layer);
+        let mut output = Hidden::alloc(device)?;
+        let args = (hidden, &visible);
+        works.push(
+            launch(forward, (&mut *device, &model, args))
+                .output(&mut output)
+                .submit()
+                .accepted()?,
+        );
+        hidden = output;
+    }
+    let model = borrow::<Norm>(&parameters.token_refiner.final_norm);
+    let mut refined = Hidden::alloc(device)?;
+    works.push(
+        launch(forward, (&mut *device, &model, &hidden))
+            .output(&mut refined)
+            .submit()
+            .accepted()?,
+    );
+    for work in works {
+        work.await?;
+    }
+    // Every chip refines the same prompt, so the first replica holds each part's rows.
+    let refined = refined.into_buffer();
+    let host = refined.slice(0usize, ..)?.to_host(&mut device.pdma).await?;
+    let refined = HostTensor::<bf16, m![{ PromptRows }, Width]>::try_from(host)?.into_vec();
+    let mut parts = vec![bf16::from_bits(0); PARTS * TextRows::SIZE * Width::SIZE];
+    for chip in 0..PARTS {
+        for row in 0..packing.text_rows() {
+            let Some(token) = packing.token(chip, row) else {
+                continue;
+            };
+            let source = token * Width::SIZE;
+            let destination = (chip * TextRows::SIZE + row) * Width::SIZE;
+            parts[destination..destination + Width::SIZE]
+                .copy_from_slice(&refined[source..source + Width::SIZE]);
+        }
+    }
+    let parts = HostTensor::<bf16, m![{ Chips }, TextRows, Width]>::from_vec(parts);
+    Ok(parts.to_hbm(&mut device.pdma).await?)
+}
+
+/// Primes the projection, refiner-layer and final-norm entries on `device`.
+pub(super) fn prime(device: &Device) -> Result<(), Error> {
+    Loadable::<(
+        &mut Device,
+        &Projection<&Dram>,
+        (&RowStorage<Condition, bf16, Chips>, &Offsets),
+    )>::load(forward, device)?;
+    Loadable::<(&mut Device, &Layer<&Dram>, (Hidden, &Visible))>::load(forward, device)?;
+    Loadable::<(&mut Device, &Norm<&Dram>, &Hidden)>::load(forward, device)?;
+    Ok(())
+}
+
+/// Bytes a chip gives up for the longest prompt, counting the encoder rows it reads.
+pub(super) fn workspace_bytes(device: &Device, parameters: &Denoiser<Dram>) -> usize {
+    let rows = [EncodedRow::size(); DEFAULT_MAX_TEXT + 1];
+    let metadata = [Offsets::size(), Visible::size()];
+    // The projection and every refiner layer write a tensor each, as does the final norm.
+    let hidden = vec![Hidden::size(); parameters.token_refiner.blocks.len() + 2];
+    occupied(device, rows.into_iter().chain(metadata).chain(hidden))
+}
+
+type Projection<X = Dram> = transformer::Text<Condition, Width, Chips, X>;
+type Layer<X = Dram> =
+    transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, X>;
+type Norm<X = Dram> = transformer::RefinerNorm<Width, X>;
+type Hidden = HbmTensor<bf16, Chips, m![{ PromptRows }, Width]>;
+type EncodedRow = HbmTensor<bf16, Chips, m![Condition]>;
+type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
+type Visible = transformer::Visible<Chips>;

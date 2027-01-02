@@ -3,13 +3,13 @@
 
 use super::{Cache, Input, Sequence};
 use crate::Error;
-use crate::models::{InMemory, place, shared};
-use crate::tensor::{Context, Device, Tensor};
-use furiosa_opt_models::{self as models, decoder};
+use crate::models::{InMemory, Shared};
+use crate::tensor::{Device, Submitted, Tensor};
+use furiosa_opt_models::{decoder, host};
+use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::convert::Infallible;
-use std::sync::RwLock;
 
 /// The metadata of one call in the memory its type names, which `metadata` of a root packs and
 /// `forward` reads: each row's position and cache entry, its attention work and the rows the call
@@ -17,30 +17,62 @@ use std::sync::RwLock;
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.decoder")]
 pub(crate) struct Metadata(
-    InMemory<Infallible, decoder::Metadata<models::host::Dram>, decoder::Metadata>,
+    InMemory<Infallible, decoder::Metadata<host::Dram>, Shared<decoder::Metadata>>,
 );
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Metadata {
-    /// Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
-    /// reads the metadata waits for it on the device.
+    /// Copy to the memory of `device` in one transfer: into new memory, returned once the copy is
+    /// submitted, or into `out`, returning a `Submitted` handle. A call that reads the metadata waits
+    /// for it on the device.
     ///
     /// Raises:
-    ///     TypeError: This metadata is already in `device.Dram`.
+    ///     TypeError: This metadata is already in `device.Dram`, or `out` is not.
+    ///     ValueError: `out` lies on another device or has no room for this metadata.
     ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    #[pyo3(signature = (device, out=None))]
+    #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram] | furiosa_opt_models.Submitted", imports = ("furiosa_opt_models",)))]
     fn to_device(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
         device: &Device,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
+        out: Option<&Metadata>,
+    ) -> PyResult<Py<PyAny>> {
+        let packed = self.0.staged("metadata")?;
+        let Some(out) = out else {
+            let placed = Self::empty(py, device, self)?;
+            // A copy that already failed raises here; a later failure raises where a result is read.
+            self.to_device(py, device, Some(&placed))?;
+            return placed.into_py_any(py);
+        };
+        let placed = out.0.placed("out")?;
+        let copy = device.block_on(py, async |device| {
+            let mut placed = placed.write();
+            Ok::<_, Error>(packed.to_device(device).output(&mut *placed).submit())
+        })?;
+        Submitted::new(py, copy)?.into_py_any(py)
+    }
+
+    /// Uninitialized memory of `device` that holds what `packed` does, which `to_device` of packed
+    /// metadata fills as its `out`; a call refuses it before.
+    ///
+    /// Raises:
+    ///     TypeError: `packed` is not in `host.Dram`.
+    ///     RuntimeError: The device fails.
+    #[staticmethod]
+    fn empty(
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
+        packed: &Metadata,
     ) -> Result<Self, Error> {
-        Ok(Self(InMemory::Device(place(
-            py,
-            self.0.staged("metadata")?,
-            device,
-        )?)))
+        let packed = packed.0.staged("packed")?;
+        let placed = device.with(py, |device| decoder::Metadata::empty(device, packed))?;
+        Ok(Self(InMemory::Device(Shared::new(placed))))
     }
 }
 
@@ -48,7 +80,7 @@ impl Metadata {
     /// The call of `sequences` on `caches`, as `model` packs it without the GIL.
     pub(super) fn pack<const K: decoder::Kind>(
         py: Python<'_>,
-        model: &RwLock<decoder::Model<K>>,
+        model: &Shared<decoder::Model<K>>,
         sequences: &[PyRef<'_, Sequence>],
         caches: &[PyRef<'_, Cache>],
     ) -> Result<Self, Error> {
@@ -56,7 +88,7 @@ impl Metadata {
             .map(|sequence| sequence.read())
             .collect::<Result<Vec<_>, _>>()?;
         let caches: Vec<&decoder::Cache> = caches.iter().map(|cache| &cache.0).collect();
-        let packed = py.detach(|| shared(model).metadata(&sequences, &caches))?;
+        let packed = py.detach(|| model.read().metadata(&sequences, &caches))?;
         Ok(Self(InMemory::Host(packed)))
     }
 
@@ -64,17 +96,17 @@ impl Metadata {
     pub(super) fn run<const K: decoder::Kind>(
         &self,
         py: Python<'_>,
-        model: &RwLock<decoder::Model<K>>,
+        model: &Shared<decoder::Model<K>>,
         device: &Device,
         input: &Input,
-        caches: &mut [PyRefMut<'_, Cache>],
+        mut caches: Vec<PyRefMut<'_, Cache>>,
     ) -> Result<Tensor, Error> {
         let metadata = self.0.placed("metadata")?;
         let mut caches: Vec<_> = caches.iter_mut().map(|cache| &mut cache.0).collect();
-        let rows = device.run(py, |Context { device, runtime }| {
-            // The runtime drives the launch the call submits.
-            let _entered = runtime.enter();
-            shared(model).forward(device, &input.0, metadata, &mut caches)
+        let rows = device.with(py, |device| {
+            model
+                .read()
+                .forward(device, &input.0, &metadata.read(), &mut caches)
         })?;
         Ok(Tensor::from_device(rows))
     }

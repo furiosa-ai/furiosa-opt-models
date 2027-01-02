@@ -2,53 +2,50 @@
 //! JSON documents, [`configs`], with its mapped tensors, [`tensors`].
 //!
 //! - [`configs`] reads documents under the names a Hugging Face repository gives their files, as
-//!   they are, and opens no weight file; [`tensors`] maps weights and reads no config.
+//!   they are, and opens no file of tensors; [`tensors`] maps those and reads no config.
 //! - A model's folder holds `config.json` or `adapter_config.json`, `tokenizer.json`, and the files
 //!   its `model.safetensors.index.json` names, else its `.safetensors` files.
 //! - A pipeline's folder holds `model_index.json` and a folder per component, nested or not, each
-//!   with its `config.json`, `metadata.json` and weights: a tensor's name is its folder's path,
+//!   with its `config.json`, `metadata.json` and tensors: a tensor's name is its folder's path,
 //!   dotted, then its own (`video_vae.source.decoder..`).
 //!
-//! Inside the crate, this module also loads weight trees from a checkpoint:
+//! Inside the crate, this module also loads trees of parameters from a checkpoint:
 //!
-//! - [`Load`] parses a [`View`] of a checkpoint into a tree of [`Storage`], or one of tensors alone
-//!   into an update of [`Delta`], without a device. It checks names, dtypes and shapes and copies no
-//!   weight bytes: a leaf holds a [`Reader`] of them.
+//! - [`Load`] parses a [`Checkpoint`] into a tree in [`host::Storage`], or one of tensors alone into
+//!   an update, whose tree lacks the leaves they leave out, without a device. It checks names, dtypes
+//!   and shapes and copies no parameter bytes: a leaf holds a [`Reader`] of them.
 //! - Of the values, a parse reads the scales of one element and compares a stored copy of a tied
-//!   weight. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
-//! - [`transfer`] moves trees between `Storage`, [`Host`], `Dram` and `&Dram`. It converts,
+//!   parameter. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
+//! - [`transfer`] moves trees between `host::Storage`, [`host::Dram`] and a device. It converts,
 //!   quantizes, splits and packs a leaf when it moves it, so a load onto a device holds the host
 //!   copies of one layer of one leaf at a time.
 
 mod loader;
-mod tuple;
 
 pub(crate) mod config;
 pub(crate) mod load;
-pub(crate) mod quantization;
+pub(crate) mod pipeline;
 pub(crate) mod transfer;
 
 pub(crate) use furiosa_opt_kernels::tensor::memory::Transfer;
-pub(crate) use loader::{Loader, Reader};
-pub(crate) use quantization::{Quantization, precision, read_quantized};
-pub(crate) use transfer::{Delta, Host, Storage};
+pub(crate) use furiosa_opt_kernels::tensor::quantization::Quantization;
+pub(crate) use loader::{Children, Loader, Reader, TensorView, positive, split};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
+use std::marker::PhantomData;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use furiosa_opt_kernels::tensor::memory::Child;
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 use serde_json::Value;
 
 use crate::Error;
-use crate::tensor::{Dtype, Tensor, TensorView, host};
-
-/// The document that makes a folder a pipeline's.
-const PIPELINE: &str = "model_index.json";
+use crate::tensor::{Dtype, Tensor, host};
 
 /// The configs and stored tensors of one model or pipeline, as plain data.
 #[derive(Clone, Default)]
@@ -82,7 +79,7 @@ impl Checkpoint {
 }
 
 /// The JSON documents of a model's or a pipeline's directory `dir` by their paths in it, those it
-/// lacks left out; opens no weight file.
+/// lacks left out; opens no file of tensors.
 ///
 /// - A model's are `config.json`, `adapter_config.json` and `tokenizer.json`.
 /// - A pipeline's are `model_index.json` and each folder's `config.json` and `metadata.json`.
@@ -100,7 +97,7 @@ pub fn configs(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Value>, Error> 
             .flat_map(|folder| {
                 ["config.json", "metadata.json"].map(|name| format!("{folder}/{name}"))
             })
-            .chain([PIPELINE.to_owned()])
+            .chain([pipeline::INDEX.to_owned()])
             .collect(),
     };
     names
@@ -127,10 +124,83 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
             .map(|folder| (dir.join(folder), folder.replace('/', ".") + "."))
             .collect(),
     };
+    let invalid = |path: &Path, reason: String| Error::InvalidData {
+        name: path.display().to_string(),
+        reason,
+    };
     let mut tensors = BTreeMap::new();
     for (place, prefix) in places {
-        for path in shards(dir, &place)? {
-            for (name, stored) in map_tensors(&path)? {
+        // A hub snapshot may also hold the indexed tensors under another layout, which Transformers
+        // does not read (`consolidated.safetensors`).
+        let index = place.join("model.safetensors.index.json");
+        // The files the index names, each inside the checkpoint, else all the folder holds.
+        let shards: BTreeSet<PathBuf> = match parse(&index)? {
+            None => {
+                let entries = fs::read_dir(place)?.map(|entry| Ok(entry?.path()));
+                entries
+                    .filter(|path: &io::Result<PathBuf>| {
+                        path.as_ref().map_or(true, |path| {
+                            path.extension().is_some_and(|e| e == "safetensors")
+                        })
+                    })
+                    .collect::<io::Result<_>>()?
+            }
+            Some(document) => {
+                let map = document["weight_map"].as_object().ok_or_else(|| {
+                    invalid(&index, "holds no weight_map of names to files".into())
+                })?;
+                let root = dir.canonicalize()?;
+                // The Hugging Face cache keeps the files that a snapshot,
+                // `<cache>/<repository>/snapshots/<revision>`, links to in the `blobs` of its
+                // repository, and those its repositories share in the cache's.
+                let snapshots = root.parent().filter(|folder| folder.ends_with("snapshots"));
+                let blobs: Vec<PathBuf> = (snapshots.into_iter())
+                    .flat_map(|snapshots| snapshots.ancestors().skip(1).take(2))
+                    .filter_map(|folder| folder.join("blobs").canonicalize().ok())
+                    .collect();
+                let files: BTreeSet<&str> = map
+                    .values()
+                    .map(|file| {
+                        file.as_str()
+                            .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
+                    })
+                    .collect::<Result<_, _>>()?;
+                files
+                    .into_iter()
+                    .map(|file| {
+                        let outside =
+                            || invalid(&index, format!("{file:?} is outside the checkpoint"));
+                        let mut parts = Path::new(file).components().peekable();
+                        if parts.peek().is_none()
+                            || !parts.all(|part| matches!(part, Component::Normal(_)))
+                        {
+                            return Err(outside());
+                        }
+                        let shard = place.join(file).canonicalize()?;
+                        let inside = |folder: &PathBuf| shard.starts_with(folder);
+                        match inside(&root) || blobs.iter().any(inside) {
+                            true => Ok(shard),
+                            false => Err(outside()),
+                        }
+                    })
+                    .collect::<Result<_, Error>>()?
+            }
+        };
+        for path in shards {
+            // SAFETY: nothing writes the checkpoint's files while it is open.
+            let mapping = Arc::new(unsafe { Mmap::map(&File::open(&path)?)? });
+            let file = SafeTensors::deserialize(&mapping[..])
+                .map_err(|error| invalid(&path, error.to_string()))?;
+            for (name, view) in file.tensors() {
+                let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
+                let dtype = Dtype::from_safetensors(view.dtype())
+                    .map_err(|error| invalid(&path, format!("{name}: {error}")))?;
+                let stored = Tensor::from_mapped(
+                    dtype,
+                    view.shape().to_vec(),
+                    mapping.clone(),
+                    start..start + view.data().len(),
+                );
                 let name = format!("{prefix}{name}");
                 if tensors.insert(name.clone(), stored).is_some() {
                     return Err(invalid(&path, format!("{name} is in another file too")));
@@ -141,137 +211,9 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
     Ok(tensors)
 }
 
-/// The refusal of the file or folder at `path` for `reason`.
-fn invalid(path: &Path, reason: impl fmt::Display) -> Error {
-    Error::InvalidData {
-        name: path.display().to_string(),
-        reason: reason.to_string(),
-    }
-}
-
-/// The JSON document at `path`, if there is a file.
-fn parse(path: &Path) -> Result<Option<Value>, Error> {
-    match fs::read(path) {
-        Ok(bytes) => parse_json(&bytes)
-            .map(Some)
-            .map_err(|error| invalid(path, error)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// The folders below a pipeline's directory `dir`, hidden ones left out, by their paths in it with
-/// `/` between names; none for a model's directory.
-fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
-    fn below(place: &Path, prefix: &str) -> Result<Vec<String>, Error> {
-        let mut entries = fs::read_dir(place)?
-            .map(|entry| Ok(entry?.path()))
-            .collect::<io::Result<Vec<PathBuf>>>()?;
-        entries.sort();
-        let hidden = |path: &PathBuf| {
-            path.file_name()
-                .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."))
-        };
-        entries.retain(|path| path.is_dir() && !hidden(path));
-        let nested = entries.iter().map(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| invalid(path, "a name not in UTF-8"))?;
-            let folder = format!("{prefix}{name}");
-            let below = below(path, &format!("{folder}/"))?;
-            Ok([vec![folder], below].concat())
-        });
-        Ok(nested.collect::<Result<Vec<_>, Error>>()?.concat())
-    }
-    match dir.join(PIPELINE).try_exists()? {
-        true => below(dir, "").map(Some),
-        false => Ok(None),
-    }
-}
-
-/// The safetensors files of the folder `place` of the checkpoint `root`: those its index names, each
-/// inside the checkpoint, else all it holds.
-fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
-    // A hub snapshot may also hold the indexed weights under another layout, which Transformers
-    // does not read (`consolidated.safetensors`).
-    let index = place.join("model.safetensors.index.json");
-    let Some(document) = parse(&index)? else {
-        let entries = fs::read_dir(place)?.map(|entry| Ok(entry?.path()));
-        return entries
-            .filter(|path: &io::Result<PathBuf>| {
-                path.as_ref().map_or(true, |path| {
-                    path.extension().is_some_and(|e| e == "safetensors")
-                })
-            })
-            .collect::<io::Result<_>>()
-            .map_err(Error::from);
-    };
-    let shards = document["weight_map"]
-        .as_object()
-        .ok_or_else(|| invalid(&index, "holds no weight_map of names to files"))?;
-    let root = root.canonicalize()?;
-    let blobs = blobs(&root);
-    let files: BTreeSet<&str> = shards
-        .values()
-        .map(|file| {
-            file.as_str()
-                .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
-        })
-        .collect::<Result<_, _>>()?;
-    files
-        .into_iter()
-        .map(|file| {
-            let outside = || invalid(&index, format!("{file:?} is outside the checkpoint"));
-            let mut parts = Path::new(file).components().peekable();
-            if parts.peek().is_none() || !parts.all(|part| matches!(part, Component::Normal(_))) {
-                return Err(outside());
-            }
-            let shard = place.join(file).canonicalize()?;
-            let inside = |folder: &PathBuf| shard.starts_with(folder);
-            match inside(&root) || blobs.iter().any(inside) {
-                true => Ok(shard),
-                false => Err(outside()),
-            }
-        })
-        .collect()
-}
-
-/// Where the Hugging Face cache keeps the files that the snapshot `root` links to: the `blobs` of its
-/// repository, `<cache>/<repository>/snapshots/<revision>`, and those the cache's repositories share.
-fn blobs(root: &Path) -> Vec<PathBuf> {
-    let snapshots = root.parent();
-    let Some(snapshots) = snapshots.filter(|folder| folder.ends_with("snapshots")) else {
-        return Vec::new();
-    };
-    (snapshots.ancestors().skip(1).take(2))
-        .filter_map(|folder| folder.join("blobs").canonicalize().ok())
-        .collect()
-}
-
-/// The tensors of the safetensors file at `path` by name, their bytes mapped.
-fn map_tensors(path: &Path) -> Result<Vec<(String, Tensor<host::Storage>)>, Error> {
-    // SAFETY: nothing writes the checkpoint's files while it is open.
-    let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
-    let file = SafeTensors::deserialize(&mapping[..]).map_err(|error| invalid(path, error))?;
-    let mapped = file.tensors().into_iter().map(|(name, view)| {
-        let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
-        let dtype = Dtype::from_safetensors(view.dtype())
-            .map_err(|error| invalid(path, format!("{name}: {error}")))?;
-        let stored = Tensor::from_mapped(
-            dtype,
-            view.shape().to_vec(),
-            mapping.clone(),
-            start..start + view.data().len(),
-        );
-        Ok((name, stored))
-    });
-    mapped.collect()
-}
-
 /// `bytes` parsed as the JSON Python's `json` writes, which spells an infinite float as a bare
 /// `Infinity` or `-Infinity` outside strings; a bare `NaN` stays refused.
-fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
+pub fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut normalized = Vec::with_capacity(bytes.len());
     let (mut quoted, mut escaped, mut boundary, mut index) = (false, false, true, 0);
     while index < bytes.len() {
@@ -320,87 +262,66 @@ fn parse_json(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice(&normalized)
 }
 
-static NO_CONFIG: Value = Value::Null;
-
-static NO_CONFIGS: BTreeMap<String, Value> = BTreeMap::new();
-
-/// The documents and tensors one load borrows, with the quantization that load applies.
-#[derive(Clone, Copy)]
-pub(crate) struct View<'a> {
-    configs: &'a BTreeMap<String, Value>,
-    /// The document the load reads as its config.
-    document: &'a str,
-    tensors: &'a BTreeMap<String, Tensor<host::Storage>>,
-    quantization: Option<Quantization>,
-}
-
+/// What a load and a check of a checkpoint read.
 impl Checkpoint {
-    pub(crate) fn floats(view: &TensorView<'_>) -> Option<Vec<f32>> {
-        view.floats()
-    }
+    /// The document that configures a model.
+    pub(crate) const CONFIG: &str = "config.json";
 
-    /// This checkpoint as a load reads it, its weights as stored.
-    pub(crate) fn view(&self) -> View<'_> {
-        View {
-            configs: &self.configs,
-            ..View::from_tensors(&self.tensors)
-        }
-    }
-}
-
-impl<'a> View<'a> {
-    /// `tensors` alone, with a null config.
-    pub(crate) fn from_tensors(tensors: &'a BTreeMap<String, Tensor<host::Storage>>) -> Self {
+    /// `tensors` alone, without a document.
+    pub(crate) fn from_tensors(tensors: BTreeMap<String, Tensor<host::Storage>>) -> Self {
         Self {
-            configs: &NO_CONFIGS,
-            document: "config.json",
+            configs: BTreeMap::new(),
             tensors,
-            quantization: None,
         }
     }
 
-    /// The same checkpoint, whose config is its document `name`, `Missing` when it holds none.
-    pub(crate) fn configured(self, name: &str) -> Result<Self, Error> {
-        let (document, _) = self
-            .configs
-            .get_key_value(name)
-            .ok_or_else(|| Error::Missing(vec![name.into()]))?;
-        Ok(Self { document, ..self })
-    }
-
-    /// The same checkpoint, whose BF16 projections the load quantizes as `quantization` says. A
-    /// config that declares a quantization is refused: such a checkpoint loads its own weights.
-    pub(crate) fn quantized(self, quantization: Quantization) -> Result<Self, Error> {
-        if self.declaration()?.is_some() {
+    /// The architectures the checkpoint names: those of its config's `architectures` and
+    /// `_class_name`, then the pipeline of its `model_index.json`.
+    pub(crate) fn architectures(&self) -> Result<Vec<&str>, Error> {
+        let config = self.config();
+        let index = self.configs.get(pipeline::INDEX);
+        let names: Vec<&str> = config["architectures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain([&config["_class_name"]])
+            .chain(index.map(|index| &index["_class_name"]))
+            .filter_map(Value::as_str)
+            .collect();
+        if names.is_empty() {
+            let name = match index {
+                Some(_) => "model_index.json:_class_name",
+                None => "config.json:architectures",
+            };
             return Err(Error::InvalidData {
-                name: "config.json:quantization_config".into(),
-                reason: "the checkpoint is quantized already, so it loads its own weights".into(),
+                name: name.into(),
+                reason: "the config names no architecture".into(),
             });
         }
-        if !matches!(
-            quantization,
-            Quantization::Fp8Tensor | Quantization::Fp8Channel
-        ) {
-            return Err(Error::Unsupported {
-                name: "quantization".into(),
-                reason: format!("a load quantizes to FP8 by tensor or channel, not {quantization}"),
-            });
+        Ok(names)
+    }
+
+    /// The document [`Self::CONFIG`], null when the checkpoint holds none.
+    pub(crate) fn config(&self) -> &Value {
+        self.configs.get(Self::CONFIG).unwrap_or(&Value::Null)
+    }
+
+    /// The document `name`, refused unless it is an object.
+    pub(crate) fn object(&self, name: &str) -> Result<&Value, Error> {
+        let document = (self.configs.get(name)).ok_or_else(|| Error::Missing(vec![name.into()]))?;
+        match document.is_object() {
+            true => Ok(document),
+            false => Err(Error::InvalidData {
+                name: name.into(),
+                reason: "expected a configuration object".into(),
+            }),
         }
-        Ok(Self {
-            quantization: Some(quantization),
-            ..self
-        })
     }
 
-    /// How the load quantizes the projections the checkpoint stores in BF16, if it does.
-    pub(crate) fn quantization(self) -> Option<Quantization> {
-        self.quantization
-    }
-
-    /// The quantization the config declares for the stored weights: none when its
+    /// The quantization the config declares for the stored parameters: none when its
     /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
     /// frameworks also look, which a load would take for BF16, is refused.
-    pub(crate) fn declaration(self) -> Result<Option<&'a Value>, Error> {
+    pub(crate) fn declaration(&self) -> Result<Option<&Value>, Error> {
         let config = self.config();
         let declared = |key: &str| config.pointer(key).filter(|found| !found.is_null());
         if let Some(declaration) = declared("/quantization_config") {
@@ -409,51 +330,11 @@ impl<'a> View<'a> {
         let misplaced = ["/text_config/quantization_config", "/compression_config"];
         match misplaced.into_iter().find(|key| declared(key).is_some()) {
             Some(key) => Err(Error::Unsupported {
-                name: format!("config.json:{}", key[1..].replace('/', ".")),
+                name: format!("{}:{}", Self::CONFIG, key[1..].replace('/', ".")),
                 reason: "a quantization is read only from the top-level quantization_config".into(),
             }),
             None => Ok(None),
         }
-    }
-
-    /// The document the load reads as its config, null when the checkpoint holds none.
-    pub(crate) fn config(self) -> &'a Value {
-        self.document(self.document).unwrap_or(&NO_CONFIG)
-    }
-
-    /// The name of the document [`View::config`] reads.
-    pub(crate) fn config_name(self) -> &'a str {
-        self.document
-    }
-
-    /// The document `name`, if the checkpoint holds it.
-    pub(crate) fn document(self, name: &str) -> Option<&'a Value> {
-        self.configs.get(name)
-    }
-
-    /// The names of every tensor, in order.
-    pub(crate) fn names(self) -> impl Iterator<Item = &'a str> {
-        self.tensors.keys().map(String::as_str)
-    }
-
-    pub(crate) fn contains(self, name: &str) -> bool {
-        self.header(name).is_some()
-    }
-
-    /// Another handle to tensor `name`.
-    pub(crate) fn stored(self, name: &str) -> Option<Tensor<host::Storage>> {
-        self.tensors.get(name).cloned()
-    }
-
-    /// Tensor `name`'s values, borrowed with their dtype and shape.
-    pub(crate) fn tensor(self, name: &str) -> Option<TensorView<'a>> {
-        self.tensors.get(name).map(Tensor::view)
-    }
-
-    /// Tensor `name`'s dtype and shape, read without its values.
-    pub(crate) fn header(self, name: &str) -> Option<(Dtype, &'a [usize])> {
-        let stored = self.tensors.get(name)?;
-        Some((stored.dtype(), stored.shape()))
     }
 }
 
@@ -462,51 +343,87 @@ pub(crate) trait Load: Sized {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error>;
 }
 
-/// The reads of one node's children, in visit order. A non-`Missing` error ends traversal;
-/// otherwise every missing checkpoint name across all children is reported together.
-#[derive(Default)]
-pub(crate) struct Children {
-    missing: Vec<String>,
-    /// The error that ended the traversal of a tree its [`Loader`] builds.
-    failed: Option<Error>,
-}
-
-impl Children {
-    /// Records missing names from `read` and returns `Ok(None)`, or propagates any other error.
-    pub(crate) fn ask<T>(&mut self, read: Result<T, Error>) -> Result<Option<T>, Error> {
-        match read {
-            Ok(value) => Ok(Some(value)),
-            Err(Error::Missing(names)) => {
-                self.missing.extend(names);
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Returns the assembled node or `Missing` containing every absent name recorded.
-    pub(crate) fn node<T>(self, node: Option<T>) -> Result<T, Error> {
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
-        node.ok_or_else(|| Error::missing(self.missing))
+impl<T: Load, const N: usize> Load for [T; N] {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let mut children = Children::default();
+            let built = (0..N)
+                .map(|index| children.ask(l.field(&index.to_string(), T::load)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let built = children.node(built.into_iter().collect::<Option<Vec<T>>>())?;
+            Ok(built.try_into().ok().expect("one element per index"))
+        })
     }
 }
 
-/// Parses `source` strictly into `T`, copying no weight bytes and using no device.
-#[cfg(test)]
-pub(crate) fn load<T: Load>(source: View<'_>) -> Result<T, Error> {
-    Loader::new(source).strict(T::load)
+/// Both load under the pair's own name.
+impl<A: Load, B: Load> Load for (A, B) {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(&[], |l| {
+            let first = Child::<A>::child(l, "");
+            let second = Child::<B>::child(l, "");
+            first.zip(second)
+        })
+    }
 }
 
-/// Parses `source` strictly under prefix `scope` into `T`.
-pub(crate) fn load_at<T: Load>(source: View<'_>, scope: &str) -> Result<T, Error> {
-    Loader::new(source).field("", scope, |l| l.strict(T::load))
+impl Load for () {
+    fn load(_: &mut Loader<'_>) -> Result<Self, Error> {
+        Ok(())
+    }
 }
 
-/// Parses the tensors of `updates`, a part of a checkpoint, under prefix `scope` into `T`.
-pub(crate) fn load_delta_at<T: Load>(updates: View<'_>, scope: &str) -> Result<T, Error> {
-    Loader::delta(updates).field("", scope, |l| l.strict(T::load))
+impl<T: ?Sized> Load for PhantomData<T> {
+    fn load(_: &mut Loader<'_>) -> Result<Self, Error> {
+        Ok(PhantomData)
+    }
+}
+
+/// The JSON document at `path`, if there is a file.
+fn parse(path: &Path) -> Result<Option<Value>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => parse_json(&bytes)
+            .map(Some)
+            .map_err(|error| Error::InvalidData {
+                name: path.display().to_string(),
+                reason: error.to_string(),
+            }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The folders below a pipeline's directory `dir`, hidden ones left out, by their paths in it with
+/// `/` between names; none for a model's directory.
+fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
+    fn below(place: &Path, prefix: &str) -> Result<Vec<String>, Error> {
+        let mut entries = fs::read_dir(place)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<io::Result<Vec<PathBuf>>>()?;
+        entries.sort();
+        let hidden = |path: &PathBuf| {
+            path.file_name()
+                .is_none_or(|name| name.as_encoded_bytes().starts_with(b"."))
+        };
+        entries.retain(|path| path.is_dir() && !hidden(path));
+        let nested = entries.iter().map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::InvalidData {
+                    name: path.display().to_string(),
+                    reason: "a name not in UTF-8".into(),
+                })?;
+            let folder = format!("{prefix}{name}");
+            let below = below(path, &format!("{folder}/"))?;
+            Ok([vec![folder], below].concat())
+        });
+        Ok(nested.collect::<Result<Vec<_>, Error>>()?.concat())
+    }
+    match dir.join(pipeline::INDEX).try_exists()? {
+        true => below(dir, "").map(Some),
+        false => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -528,7 +445,7 @@ mod tests {
     }
 
     /// A model's directory gives the documents it holds under their file names, infinite floats
-    /// included, without its weights' index or any file no load reads.
+    /// included, without its tensors' index or any file no load reads.
     #[test]
     fn reads_the_documents_of_a_model() -> Result<(), Error> {
         let folder = tempfile::tempdir()?;
@@ -675,5 +592,29 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A bare infinity is an infinite float wherever a value stands, and one inside text or a
+    /// longer word is no number; a bare `NaN` is refused.
+    #[test]
+    fn reads_the_infinities_python_writes() {
+        let read = |text: &str| parse_json(text.as_bytes());
+        let floats = |value: &Value| super::config::parse::<Vec<f64>>(value).unwrap();
+        let found = read(r#"{"a": [-Infinity, 1.5, Infinity ], "b":Infinity}"#).unwrap();
+        assert_eq!(floats(&found["a"]), [f64::NEG_INFINITY, 1.5, f64::INFINITY]);
+        assert_eq!(super::config::parse::<f64>(&found["b"]), Ok(f64::INFINITY));
+        let text = r#"{"Infinity": "-Infinity, \"Infinity\"", "b": ["Infinity"]}"#;
+        let expected = json!({"Infinity": "-Infinity, \"Infinity\"", "b": ["Infinity"]});
+        assert_eq!(read(text).unwrap(), expected);
+        for refused in [
+            "NaN",
+            "[NaN]",
+            "[Infinity2]",
+            "[+Infinity]",
+            "[--Infinity]",
+            "{Infinity: 1}",
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
     }
 }

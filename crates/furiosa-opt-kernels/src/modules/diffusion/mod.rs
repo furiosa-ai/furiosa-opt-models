@@ -1,15 +1,7 @@
-//! Diffusion pipelines, numerical trajectories and condition-modulated transformer blocks.
+//! Condition-modulated diffusion transformer layers and timestep embeddings.
 
-pub use block::{Adaptive, Single};
-pub use denoiser::{DualStream, Head, Time, Transformer};
-pub use modulation::{AdaptiveNorm, Gates, Modulated, Modulation};
-pub use pipeline::Pipeline;
-pub use stream::{DropExtra, Dual, Stream};
-pub use trajectory::{Guider, Sampler, Values, ddim, flow_match};
+pub use denoiser::{Time, Transformer};
+pub use modulation::AdaptiveNorm;
 
-mod block;
 mod denoiser;
 mod modulation;
-mod pipeline;
-mod stream;
-mod trajectory;

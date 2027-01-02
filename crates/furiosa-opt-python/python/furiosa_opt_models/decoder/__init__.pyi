@@ -28,12 +28,12 @@ __all__ = [
 @typing.final
 class AdapterLimits:
     r"""
-    What LoRA adapters one call of a decoder may run.
+    What LoRA adapters a call of a decoder may run.
     """
     @property
     def slots(self) -> builtins.int:
         r"""
-        Distinct adapters one call runs at most.
+        Distinct adapters one part of a call runs at most.
         """
     @property
     def rank(self) -> builtins.int:
@@ -51,8 +51,9 @@ class Input:
     @staticmethod
     def ids(ids: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Input:
         r"""
-        One-dimensional I32 token IDs across all appended tokens of a call. No call checks an ID's
-        range, so the framework keeps every ID within the model's vocabulary.
+        One-dimensional I32 token IDs across all appended tokens of a call, which refuses an ID
+        outside the model's vocabulary. It knows the range of IDs copied from the host and of those a
+        `CausalLM` returned, also after `Device.copy` joined them; it waits for any others.
 
         Raises:
             ValueError: `ids` are not one-dimensional I32 IDs.
@@ -173,15 +174,38 @@ class Metadata(typing.Generic[_M]):
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    @typing.overload
     def to_device(
-        self: Metadata[furiosa_opt_models.host.Dram], device: furiosa_opt_models.Device
-    ) -> Metadata[furiosa_opt_models.device.Dram]:
+        self: Metadata[furiosa_opt_models.host.Dram],
+        device: furiosa_opt_models.Device,
+        out: None = None,
+    ) -> Metadata[furiosa_opt_models.device.Dram]: ...
+    @typing.overload
+    def to_device(
+        self: Metadata[furiosa_opt_models.host.Dram],
+        device: furiosa_opt_models.Device,
+        out: Metadata[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Submitted:
         r"""
-        Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
-        reads the metadata waits for it on the device.
+        Copy to the memory of `device` in one transfer: into new memory, returned once the copy is
+        submitted, or into `out`, returning a `Submitted` handle. A call that reads the metadata waits
+        for it on the device.
 
         Raises:
-            TypeError: This metadata is already in `device.Dram`.
+            TypeError: This metadata is already in `device.Dram`, or `out` is not.
+            ValueError: `out` lies on another device or has no room for this metadata.
+            RuntimeError: The device fails.
+        """
+    @staticmethod
+    def empty(
+        device: furiosa_opt_models.Device, packed: Metadata[furiosa_opt_models.host.Dram]
+    ) -> Metadata[furiosa_opt_models.device.Dram]:
+        r"""
+        Uninitialized memory of `device` that holds what `packed` does, which `to_device` of packed
+        metadata fills as its `out`; a call refuses it before.
+
+        Raises:
+            TypeError: `packed` is not in `host.Dram`.
             RuntimeError: The device fails.
         """
 
@@ -281,7 +305,7 @@ class Spec:
     @property
     def precision(self) -> builtins.str:
         r"""
-        The dtype of the projection weights.
+        The dtype of the projections' parameters.
         """
     @property
     def kv_cache(self) -> builtins.str:
@@ -301,12 +325,12 @@ class Spec:
     @property
     def rows(self) -> builtins.int:
         r"""
-        Rows of one call at most, across its requests.
+        Rows one part of a call runs at most, across its requests; a call of more runs in parts.
         """
     @property
     def prompt_slots(self) -> builtins.int | None:
         r"""
-        Multi-row requests per call, or `None` when only the row budget applies.
+        Multi-row requests one part of a call runs at most, or `None` when only `rows` bounds them.
         """
     @property
     def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Spec]:
@@ -316,7 +340,7 @@ class Spec:
     @property
     def adapters(self) -> AdapterLimits | None:
         r"""
-        What LoRA adapters one call may run, or `None` for a model that runs none.
+        What LoRA adapters a call may run, or `None` for a model that runs none.
         """
     @property
     def num_labels(self) -> builtins.int | None:

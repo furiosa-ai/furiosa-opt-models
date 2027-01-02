@@ -1,0 +1,32 @@
+src/models/decoder/gemma4/schedule.rs: .relabel x6
+src/models/decoder/gemma4/schedule.rs: .reshape
+src/models/decoder/gemma4/schedule.rs: .tile x21
+src/models/decoder/gemma4/schedule.rs: unsafe
+src/models/decoder/llama/mod.rs: .reshape x4
+src/models/decoder/llama/mod.rs: .tile x5
+src/models/decoder/llama/mod.rs: unsafe x4
+src/models/decoder/llama/schedule.rs: .relabel x33
+src/models/decoder/llama/schedule.rs: .reshape x8
+src/models/decoder/llama/schedule.rs: .tile x38
+src/models/decoder/llama/schedule.rs: unsafe x7
+src/models/decoder/muse_glimmer/schedule.rs: .relabel x6
+src/models/decoder/muse_glimmer/schedule.rs: .tile x6
+src/models/diffusion/autoencoder_kl.rs: .reshape
+src/models/diffusion/autoencoder_kl.rs: .tile
+src/models/diffusion/autoencoder_kl.rs: unsafe
+src/models/diffusion/minimax_h3/audio_vae.rs: .reshape x6
+src/models/diffusion/minimax_h3/audio_vae.rs: .tile x3
+src/models/diffusion/minimax_h3/audio_vae.rs: unsafe x6
+src/models/diffusion/minimax_h3/text_encoder.rs: .alias
+src/models/diffusion/minimax_h3/text_encoder.rs: .reshape
+src/models/diffusion/minimax_h3/text_encoder.rs: .tile
+src/models/diffusion/minimax_h3/text_encoder.rs: unsafe
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .relabel x51
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .reshape x16
+src/models/diffusion/minimax_h3/transformer/schedule.rs: .tile x99
+src/models/diffusion/minimax_h3/transformer/schedule.rs: unsafe x16
+src/models/vision_language/gemma4/schedule.rs: .pad
+src/models/vision_language/gemma4/schedule.rs: .relabel x2
+src/models/vision_language/gemma4/schedule.rs: .reshape x2
+src/models/vision_language/gemma4/schedule.rs: .tile x2
+src/models/vision_language/gemma4/schedule.rs: unsafe x2

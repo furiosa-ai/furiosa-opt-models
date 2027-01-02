@@ -5,18 +5,13 @@
 //! - The head reads the embedding's table, and the residual rows stay in FP32.
 
 use crate::Module;
-use crate::modules::recurrent::Gate;
-use crate::modules::recurrent::{Convolution, InputProjection};
+use crate::modules::activation::Softplus;
+use crate::modules::elementwise::Add;
+use crate::modules::linear;
+use crate::modules::normalization::RmsNorm;
+use crate::modules::recurrent::{CausalConvolution, Ssm};
 use crate::modules::{language, recurrent, residual};
-use crate::ops::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{add::Add, cast::Convert as Cast, softplus::Softplus},
-    recurrent::SelectiveScan,
-};
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 pub type Model<
@@ -35,21 +30,27 @@ pub type Model<
 >;
 
 #[derive(DeviceSend)]
-pub struct CastEmbedding<Embedding, Scalar = f32> {
+pub struct CastEmbedding<Embedding, Out = f32> {
     pub lookup: Embedding,
-    pub scalar: PhantomData<Scalar>,
+    pub scalar: PhantomData<Out>,
 }
 
-impl<I, Y, Z, Embedding, Scalar> Module<I> for CastEmbedding<Embedding, Scalar>
+impl<
+    I,
+    In: crate::tensor::prelude::Scalar,
+    Out: crate::tensor::prelude::Scalar,
+    Rows: AxisName,
+    Width: AxisName,
+    Embedding,
+> Module<I> for CastEmbedding<Embedding, Out>
 where
-    Embedding: Module<I, Output = Y>,
-    Cast<Scalar>: for<'y> Module<&'y Y, Output = Z>,
+    Embedding: Module<I, Output = HbmTensor<In, m![1], m![Rows, Width]>>,
 {
-    type Output = Z;
+    type Output = HbmTensor<Out, m![1], m![Rows, Width]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Z {
-        let embedded = self.lookup.forward(&mut *device, input);
-        Cast::<Scalar>::default().forward(device, &embedded)
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        let _embedded = self.lookup.forward(device, input);
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -59,20 +60,20 @@ pub struct ResidualBranch<Norm, Mixer> {
     pub mixer: Mixer,
 }
 
-impl<I, A, B, C, O, Norm, Mixer, Env, S> Module<(I, Env, S)> for ResidualBranch<Norm, Mixer>
+impl<Rows: AxisName, Width: AxisName, B, C, Norm, Mixer, Env, S>
+    Module<(&HbmTensor<f32, m![1], m![Rows, Width]>, Env, S)> for ResidualBranch<Norm, Mixer>
 where
-    Cast<bf16>: Module<I, Output = A>,
-    Norm: for<'a> Module<&'a A, Output = B>,
+    Norm: for<'a> Module<&'a HbmTensor<bf16, m![1], m![Rows, Width]>, Output = B>,
     Mixer: for<'b> Module<(&'b B, Env, S), Output = C>,
-    Cast<f32>: for<'c> Module<&'c C, Output = O>,
 {
-    type Output = O;
+    type Output = HbmTensor<f32, m![1], m![Rows, Width]>;
 
-    fn forward(&self, device: &mut Device, (input, env, state): (I, Env, S)) -> O {
-        let hidden = Cast::<bf16>::default().forward(&mut *device, input);
-        let hidden = self.norm.forward(&mut *device, &hidden);
-        let hidden = self.mixer.forward(&mut *device, (&hidden, env, state));
-        Cast::<f32>::default().forward(device, &hidden)
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (&HbmTensor<f32, m![1], m![Rows, Width]>, Env, S),
+    ) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -122,18 +123,18 @@ pub struct CastHead<Projection> {
     pub projection: Projection,
 }
 
-impl<I, A, B, O, Projection> Module<I> for CastHead<Projection>
+impl<Rows: AxisName, Width: AxisName, Out: AxisName, Projection>
+    Module<&HbmTensor<f32, m![1], m![Rows, Width]>> for CastHead<Projection>
 where
-    Cast<bf16>: Module<I, Output = A>,
-    Projection: for<'a> Module<&'a A, Output = B>,
-    Cast<f32>: for<'b> Module<&'b B, Output = O>,
+    Projection: for<'a> Module<
+            &'a HbmTensor<bf16, m![1], m![Rows, Width]>,
+            Output = HbmTensor<bf16, m![1], m![Rows, Out]>,
+        >,
 {
-    type Output = O;
+    type Output = HbmTensor<f32, m![1], m![Rows, Out]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let hidden = Cast::<bf16>::default().forward(&mut *device, input);
-        let logits = self.projection.forward(&mut *device, &hidden);
-        Cast::<f32>::default().forward(device, &logits)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -148,14 +149,20 @@ pub type Decoder<
     const BIAS: usize = 0,
     const CONVOLUTION_BIAS: usize = 1,
 > = Body<
-    CastEmbedding<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>>,
+    CastEmbedding<
+        language::Embedding<
+            Vocabulary,
+            Width,
+            m![1],
+            HbmTensor<bf16, m![1], m![Vocabulary, Width]>,
+        >,
+    >,
     [Layer<Width, Intermediate, Kernel, State, Rank, BIAS, CONVOLUTION_BIAS>; LAYERS],
     Norm<Width>,
 >;
 
 /// Embeds the tokens, runs the layers unrolled, each with its own state, and normalizes.
-pub type Body<Embedding, Layers, Norm> =
-    language::Normalized<language::Backbone<Embedding, Layers>, Norm>;
+pub type Body<Embedding, Layers, Norm> = language::Backbone<Embedding, Layers, Norm>;
 
 /// The cast and norm of the residual rows are composite, so they lead the branch: a residual's norm
 /// place holds one norm.
@@ -176,7 +183,7 @@ type Layer<
     Add,
 >;
 
-pub type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
+pub type Norm<Width> = RmsNorm<Width, Scalar<f32>, m![1], HbmTensor<bf16, m![1], m![Width]>>;
 
 /// The time steps are `softplus(dt_proj(x_proj(x)))`, as HF's slow path computes them.
 pub type Mixer<
@@ -187,27 +194,24 @@ pub type Mixer<
     Rank,
     const BIAS: usize,
     const CONVOLUTION_BIAS: usize,
-> = recurrent::Mamba<
-    InputProjection<
+> = Mamba<
+    linear::Linear<
         HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
         [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
     >,
-    Convolution<
+    CausalConvolution<
         HbmTensor<bf16, m![1], m![Intermediate, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![Intermediate]>; CONVOLUTION_BIAS],
     >,
     Selection<Linear<Intermediate, Rank>, Linear<Intermediate, State>, Linear<Intermediate, State>>,
     TimeStep<Linear<Rank, Intermediate, 1>>,
-    SelectiveScan<
-        HbmTensor<f32, m![1], m![Intermediate, State]>,
-        HbmTensor<f32, m![1], m![Intermediate]>,
-    >,
-    Gate,
+    Ssm<HbmTensor<f32, m![1], m![Intermediate, State]>, HbmTensor<f32, m![1], m![Intermediate]>>,
+    SiluGate,
     Linear<Intermediate, Width, BIAS>,
 >;
 
 pub type Linear<In, Out, const BIAS: usize = 0, D = bf16> =
-    Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; BIAS]>;
+    linear::Linear<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; BIAS]>;
 
 pub type Head<Width, Vocabulary> = CastHead<Linear<Width, Vocabulary>>;
 
@@ -218,7 +222,7 @@ pub type State<Width, Kernel, Recurrence> = recurrent::Ssm<
 
 /// The mixer's axes, and those its rows' width fixes.
 pub mod axis {
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::prelude::*;
     use std::marker::PhantomData;
 
     axes![State = 16, Kernel = 4, Vocabulary = 50280];
@@ -242,3 +246,81 @@ pub mod axis {
         const SIZE: usize = H::SIZE.div_ceil(16);
     }
 }
+
+/// Projects and convolves segmented input, selects its time-step rank and B and C, scans, then
+/// gates and projects the scan output.
+#[derive(DeviceSend)]
+pub struct Mamba<Projection, Convolution, Selection, Time, Recurrence, Gate, Output> {
+    pub projection: Projection,
+    pub convolution: Convolution,
+    /// The time-step rank, B and C of each convolved row.
+    pub selection: Selection,
+    /// The time steps from their rank.
+    pub time: Time,
+    pub recurrence: Recurrence,
+    pub gate: Gate,
+    pub output: Output,
+}
+
+/// The env is the segment lengths every recurrent layer reads; the state is the layer's state.
+impl<
+    's,
+    'c,
+    'e,
+    X,
+    L,
+    H,
+    R,
+    Y,
+    G,
+    Z,
+    K,
+    B,
+    C,
+    T,
+    V,
+    W,
+    O,
+    Projection,
+    Convolution,
+    Selection,
+    Time,
+    Recurrence,
+    Gate,
+    Output,
+> Module<(&X, &'e L, &'s mut &'c mut Ssm<H, R>)>
+    for Mamba<Projection, Convolution, Selection, Time, Recurrence, Gate, Output>
+where
+    Projection: for<'x> Module<&'x X, Output = (Y, G)>,
+    Convolution: for<'a, 'b> Module<(&'a Y, &'e L, &'b mut H), Output = Z>,
+    Selection: for<'z> Module<&'z Z, Output = (K, B, C)>,
+    Time: for<'k> Module<&'k K, Output = T>,
+    Recurrence: for<'a, 'b> Module<((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R), Output = V>,
+    Gate: for<'a, 'b> Module<(&'a V, &'b G), Output = W>,
+    Output: for<'x> Module<&'x W, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, segments, state): (&X, &'e L, &'s mut &'c mut Ssm<H, R>),
+    ) -> O {
+        let (hidden, gate) = self.projection.forward(&mut *device, hidden);
+        let hidden = self
+            .convolution
+            .forward(&mut *device, (&hidden, segments, &mut state.convolution));
+        let (rank, b, c) = self.selection.forward(&mut *device, &hidden);
+        let time = self.time.forward(&mut *device, &rank);
+        let hidden = self.recurrence.forward(
+            &mut *device,
+            ((&hidden, &time, &b, &c), segments, &mut state.recurrence),
+        );
+        let hidden = self.gate.forward(&mut *device, (&hidden, &gate));
+        self.output.forward(device, &hidden)
+    }
+}
+
+/// Multiply FP32 recurrence output by SiLU(gate), rounding once to BF16.
+#[derive(Default, DeviceSend)]
+pub struct SiluGate;

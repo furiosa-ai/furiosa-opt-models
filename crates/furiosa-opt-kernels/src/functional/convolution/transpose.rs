@@ -1,0 +1,262 @@
+//! Transposed convolution, torch's `conv_transpose1d`: one leaf, dense
+//! over phases or depthwise as a band.
+//!
+//! - Dense: `y[s m + p]` for each phase `p` reads `x[m - 1 ..= m + 1]` only, so one three-tap
+//!   convolution with `s` times the output channels computes every phase of a row, and the phases
+//!   of a row are its consecutive samples.
+//! - Depthwise by two: an output block of four input rows times two phases takes eight lanes, and a
+//!   window pair of sixteen input rows covers its reach (`x[t + 2 ..= t + 8]`). Its output is the
+//!   signal's fixed-point copy, which SnakeBeta reads.
+use super::frames::{Blocks, FrameAxis, Frames, Groups, LEAD, Phase, Span, Stereo, Upsampled};
+use super::tiling::Narrow;
+use super::{Chunks, Flit, Interpolate, Lag, Packet, Split, Term};
+use crate::primitives::contract::{LaneMode, Nest};
+use crate::primitives::order::{Interleaved, Packets, ReadAs};
+use crate::primitives::{Contract, Transport, contract, contramap};
+use crate::tensor::{Chip, Parameter, prelude::*, scalar::Bf16In, view};
+use core::marker::PhantomData;
+
+axes![Three = 3, Quad = 4, Half = 2];
+
+type Group<S> = Symbol<Groups<S>>;
+
+/// Every phase of every output channel, phase outermost.
+#[derive(Debug)]
+pub struct Phased<O, const STRIDE: usize>(PhantomData<O>);
+
+impl<O, const STRIDE: usize> Clone for Phased<O, STRIDE> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O, const STRIDE: usize> Copy for Phased<O, STRIDE> {}
+
+impl<O: AxisName, const STRIDE: usize> AxisName for Phased<O, STRIDE> {
+    const NAME: Ident = Ident::new("Phased");
+    const SIZE: usize = STRIDE * O::SIZE;
+}
+
+impl<O: AxisName, const STRIDE: usize> Phased<O, STRIDE> {
+    /// The phases of `phased` as consecutive rows of `output`.
+    #[inline(always)]
+    pub(super) fn unfold<
+        S: AxisName,
+        const ROWS: usize,
+        const BLOCK: usize,
+        const LIVE: usize,
+        P: M,
+    >(
+        device: &mut Device,
+        phased: &Frames<f32, Self, S, P>,
+        output: &mut Frames<f32, O, Span<ROWS, BLOCK, LIVE>, P>,
+    ) {
+        let rows: HbmTensorView<'_, f32, P, m![Stereo, { Scaled<S, STRIDE> }, O]> =
+            view::relabel(phased.view());
+        let rows = Span::<ROWS, BLOCK, LIVE>::within(rows, LEAD * STRIDE);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows, Span::interior(output)));
+    }
+}
+
+/// Dense coefficients `[phase * out, tap, in]`: phase `p`, tap `k` holds the transposed kernel's
+/// coefficient `s (1 - k) + p + padding`, zero outside it; held as `T`, owned or borrowed.
+pub type Coefficients<
+    I,
+    O,
+    const STRIDE: usize,
+    P = Chip,
+    T = HbmTensor<bf16, P, m![{ Symbol<Phased<O, STRIDE>> }, Three, I]>,
+> = Parameter<m![{ Symbol<Phased<O, STRIDE>> }, Three, I], P, T>;
+
+/// An FP32 bias per output channel of dense coefficients, repeated for every phase.
+pub type Bias<O, const STRIDE: usize, P = Chip> =
+    HbmTensor<f32, P, m![{ Symbol<Phased<O, STRIDE>> }]>;
+
+/// A frame's rows counted in up-sampled rows.
+type Scaled<S, const STRIDE: usize> = Symbol<Phased<FrameAxis<S>, STRIDE>>;
+
+/// Integer bits of the fixed-point copy of the up-sampled signal: `|u| < 2^9`.
+pub(crate) const INTEGER: u32 = 10;
+
+/// Depthwise coefficients by two: lane `(row % 4, phase)` and group `row / 4 % 2` weigh the 16
+/// window-pair rows from 5 before the block's first input, a BF16 sum of two (`Split`).
+pub type UpBand<P = Chip> = HbmTensor<bf16, P, m![Quad, Phase, Half, Split, Term, Lag]>;
+
+/// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
+/// every row of each block; `input` repeats its edge samples over its padding rows.
+impl<D: Bf16In, C: AxisName, const ROWS: usize, const BLOCK: usize, const LIVE: usize, P: M>
+    Interpolate<Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, P>>
+    for (&Frames<D, C, Span<ROWS, BLOCK, LIVE>, P>, &UpBand<P>)
+{
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Upsampled<i32, C, Span<ROWS, BLOCK, LIVE>, P> {
+        let (input, weight) = self;
+        let band: &UpBand<P> = weight;
+        type Rows<D, C, S, P> = DmTensor<D, P, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
+        let near: Rows<D, C, Span<ROWS, BLOCK, LIVE>, P> =
+            view::relabel(Span::read(&mut *device, input, LEAD - 5));
+        let far: Rows<D, C, Span<ROWS, BLOCK, LIVE>, P> =
+            view::relabel(Span::read(&mut *device, input, LEAD - 5 + 8));
+        let band = contramap::<
+            DmTensor<
+                bf16,
+                P,
+                m![Stereo],
+                Blocks<Span<ROWS, BLOCK, LIVE>>,
+                m![Quad, Phase, Half, Split, Term, Lag],
+            >,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, band);
+        let register: TrfTensor<
+            bf16,
+            P,
+            m![Stereo],
+            Blocks<Span<ROWS, BLOCK, LIVE>>,
+            m![Quad, Phase],
+            m![Half, Split, Term, Lag],
+        > = contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![Quad, Phase, Half, Split], m![Term, Lag]>,
+            _,
+        >(device, band.view());
+        // Every window row streams once for each of the coefficients' two BF16 parts.
+        type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
+        type Summed<C, S> = m![
+            { Group<S> },
+            { Chunks<C> },
+            Half,
+            Quad,
+            Phase,
+            C % ({ Symbol<Narrow<C>> }) / 8
+        ];
+        let fixed: DmTensor<
+            i32,
+            P,
+            m![Stereo],
+            Blocks<Span<ROWS, BLOCK, LIVE>>,
+            m![{ Group<Span<ROWS, BLOCK, LIVE>> }, Half, Quad, Phase, C],
+        > = contract(
+            device,
+            Contract::<
+                DmTensor<i32, _, _, _, _>,
+                { Transport::Direct(Tu::Main) },
+                Nest<
+                    Interleaved<
+                        Term,
+                        ReadAs<
+                            bf16,
+                            Packets<
+                                Time<C, Span<ROWS, BLOCK, LIVE>>,
+                                Flit<C>,
+                                Flit<C>,
+                                Time<C, Span<ROWS, BLOCK, LIVE>>,
+                                Packet<C>,
+                            >,
+                        >,
+                    >,
+                    Packets<Time<C, Span<ROWS, BLOCK, LIVE>>, Flit<C>>,
+                    Packets<m![{ Group<Span<ROWS, BLOCK, LIVE>> }, { Chunks<C> }, Half], Packet<C>>,
+                    Packets<Summed<C, Span<ROWS, BLOCK, LIVE>>, m![C % 8]>,
+                >,
+            >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
+            ((near.view(), far.view()), &register, ()),
+        );
+        view::relabel(fixed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::frames::{FrameRows, Frames, LEAD, Span, Stereo};
+    use super::Phased;
+    use crate::tensor::Chip;
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
+
+    struct Fixture;
+
+    axes![Wide = 512, Narrow = 8];
+
+    impl Fixture {
+        /// Each phase of a row is written as the row's consecutive samples, for a stride of two and
+        /// five.
+        async fn unfolds<O: AxisName, const STRIDE: usize, S: AxisName, U: AxisName>(
+            run: impl AsyncFnOnce(&mut Device, &Frames<f32, Phased<O, STRIDE>, S>) -> Frames<f32, O, U>,
+            device: &mut Device,
+        ) {
+            let (channels, rows) = (O::SIZE, LEAD + S::SIZE + LEAD);
+            let values: Vec<f32> = (0..2 * rows * STRIDE * channels)
+                .map(|i| i as f32)
+                .collect();
+            let phased = HostTensor::<
+                f32,
+                m![Stereo, { FrameRows<S> }, { Symbol<Phased<O, STRIDE>> }],
+            >::from_vec(values.clone())
+            .to_hbm::<Chip, m![Stereo, { FrameRows<S> }, { Symbol<Phased<O, STRIDE>> }]>(
+                &mut device.pdma,
+            )
+            .await
+            .unwrap();
+            let output = run(device, &phased).await;
+            let actual = output
+                .to_host::<m![Stereo, { FrameRows<U> }, O]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let out_rows = LEAD + U::SIZE + LEAD;
+            let mut bad = 0;
+            for b in 0..2 {
+                for s in 0..S::SIZE {
+                    for p in 0..STRIDE {
+                        for c in 0..channels {
+                            let want = values[((b * rows + LEAD + s) * STRIDE + p) * channels + c];
+                            let got = actual[(b * out_rows + LEAD + s * STRIDE + p) * channels + c];
+                            if got != want {
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(bad, 0, "{bad} misplaced samples for stride {STRIDE}");
+        }
+    }
+
+    #[device(chip = 1)]
+    fn wide(
+        device: &mut Device,
+        phased: &Frames<f32, Phased<Wide, 5>, Span<208, 8, 207>>,
+    ) -> Frames<f32, Wide, Span<1040, 8, 1035>> {
+        let mut output = Frames::new();
+        Phased::unfold(device, phased, &mut output);
+        output
+    }
+    #[device(chip = 1)]
+    fn narrow(
+        device: &mut Device,
+        phased: &Frames<f32, Phased<Narrow, 2>, Span<208, 8, 207>>,
+    ) -> Frames<f32, Narrow, Span<416, 8, 414>> {
+        let mut output = Frames::new();
+        Phased::unfold(device, phased, &mut output);
+        output
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn unfold_places_phases() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(wide.topology());
+        Fixture::unfolds::<Narrow, 2, Span<208, 8, 207>, Span<416, 8, 414>>(
+            async |device, phased| launch(narrow, (device, phased)).await.unwrap(),
+            &mut device,
+        )
+        .await;
+        Fixture::unfolds::<Wide, 5, Span<208, 8, 207>, Span<1040, 8, 1035>>(
+            async |device, phased| launch(wide, (device, phased)).await.unwrap(),
+            &mut device,
+        )
+        .await;
+    }
+}

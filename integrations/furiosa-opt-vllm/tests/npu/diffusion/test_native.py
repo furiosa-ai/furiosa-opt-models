@@ -1,0 +1,322 @@
+"""Opt-in external-reference and native callback contracts.
+
+Run this module with --checkpoint PATH (local FL2VA directory or repository root),
+--references (the parent of the private reference tag directory, defaulting to the XDG cache), and
+four leased RNGD chips. This suite uses vLLM to construct captured conditioning for the bindings.
+All inputs are local and comparisons stay in memory.
+"""
+
+from __future__ import annotations
+
+import gc
+from collections.abc import Iterator
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+import torch
+from support.capture import MODEL, REFERENCE_TAG, read_reference, tensor
+from tests.integrations.device import Device
+from torch import nn
+
+from furiosa_opt_vllm.diffusion.inputs import CHIPS, Step
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.worker.utils import StepRequestState
+
+    import furiosa_opt_models as engine
+
+
+pytestmark = pytest.mark.checkpoint(id=MODEL, source="local")
+CAPTURED = [0, 31, 62, 93, 123]
+# Raw-output bounds account for the reference run's sensitivity to BF16 rounding of initial noise.
+FRAMES, WAVEFORM = (0.975045, 0.2231), (0.970748, 0.2419)
+
+
+@dataclass(repr=False)
+class Captured:
+    inputs: dict[str, torch.Tensor]
+    outputs: dict[str, torch.Tensor]
+
+
+@dataclass(repr=False)
+class Loaded:
+    model: MiniMaxH3Pipeline
+    transformer: engine.diffusion.Denoiser
+    text: engine.diffusion.Text
+    video: engine.diffusion.Vae
+    audio: engine.diffusion.Vae
+    device: engine.Device
+
+
+@dataclass(repr=False)
+class Forward:
+    kwargs: dict[str, object]
+
+
+@pytest.fixture(scope="module")
+def reference_tag() -> str:
+    """Use the private capture's fixed tag independently of the public inventory."""
+    return REFERENCE_TAG
+
+
+@pytest.fixture(scope="module")
+def captured(reference: Path) -> Captured:
+    return Captured(*read_reference(reference))
+
+
+@pytest.fixture(scope="module")
+def distributed(checkpoint: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    import huggingface_hub.constants
+    import vllm.platforms
+    import vllm_omni.platforms
+    from vllm.platforms.cpu import CpuPlatform
+    from vllm.utils import mem_utils
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    from furiosa_opt_vllm.diffusion.platform import Platform
+
+    del checkpoint  # Validated before the device opens.
+    rendezvous = tmp_path_factory.mktemp("distributed") / "rendezvous"
+    with ExitStack() as stack:
+        environment = stack.enter_context(pytest.MonkeyPatch.context())
+        device = stack.enter_context(Device.open(CHIPS))
+        stack.enter_context(device.bind())
+        stack.enter_context(patch.object(vllm.platforms, "_current_platform", CpuPlatform()))
+        stack.enter_context(patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()))
+        stack.enter_context(patch.object(mem_utils, "current_platform", Platform()))
+        environment.setenv("HF_HUB_OFFLINE", "1")
+        environment.setenv("TRANSFORMERS_OFFLINE", "1")
+        environment.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+        try:
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                local_rank=0,
+                backend="gloo",
+                distributed_init_method=rendezvous.as_uri(),
+            )
+            initialize_model_parallel(
+                data_parallel_size=1, sequence_parallel_size=1, backend="gloo"
+            )
+            yield
+        finally:
+            # Runs after the loaded fixture's cached value is released, including framework
+            # cycles that would otherwise retain native views and their chips.
+            _ = gc.collect()
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.fixture(scope="module")
+def loaded(checkpoint: Path, distributed: None) -> Iterator[Loaded]:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
+
+    import furiosa_opt_models as engine
+    from furiosa_opt_vllm.diffusion.config import Pipeline
+    from furiosa_opt_vllm.diffusion.runner import Adapter, Runner, compose, construct
+
+    del distributed
+    configuration = OmniDiffusionConfig(
+        model=str(checkpoint),
+        model_class_name="MiniMaxH3Pipeline",
+        trust_remote_code=True,
+        enforce_eager=True,
+    )
+    runner = Runner(
+        create_base_diffusion_vllm_config(torch.device("cpu"), configuration),
+        configuration,
+        torch.device("cpu"),
+    )
+    # Runner opens the selected four-chip/all-eight-PE context before preparing host weights.
+    runner.load_model()
+    model = runner.pipeline
+    if not isinstance(model, MiniMaxH3Pipeline):
+        pytest.fail("Runner did not load the framework pipeline", pytrace=False)
+    # Composition replaced the modules described by the upstream pipeline's annotations.
+    views: list[Adapter] = []
+    for view in (
+        model.transformer,
+        model.text_encoder,
+        model.video_vae.model,
+        model.audio_vae.model,
+    ):
+        assert isinstance(view, Adapter)
+        views.append(view)
+    transformer, text, video, audio = (view.component for view in views)
+    if not (
+        isinstance(transformer, engine.diffusion.Denoiser)
+        and isinstance(text, engine.diffusion.Text)
+        and isinstance(video, engine.diffusion.Vae)
+        and isinstance(audio, engine.diffusion.Vae)
+    ):
+        pytest.fail("Runner components are not the public diffusion native bindings", pytrace=False)
+    device = views[0].npu
+    if any(view.npu is not device for view in views):
+        pytest.fail("adapters do not share the pipeline's device", pytrace=False)
+    loaded = Loaded(model, transformer, text, video, audio, device)
+    # Preserve recorded()'s external-conditioning path while retaining the same owner's
+    # text view for component checks. This constructs a framework wrapper, not another engine.
+    external = OmniDiffusionConfig(
+        model=str(checkpoint),
+        model_class_name="MiniMaxH3Pipeline",
+        trust_remote_code=True,
+        enforce_eager=True,
+        model_loaded={"text_encoder": False, "vae_encoder": False},
+    )
+    components = {
+        "transformer": loaded.transformer,
+        "video_vae": loaded.video,
+        "audio_vae": loaded.audio,
+    }
+    path = Pipeline.served(external).directory()
+    wrapper = compose(construct(external, path, components), components, device)
+    if not isinstance(wrapper, MiniMaxH3Pipeline):
+        pytest.fail("external-conditioning wrapper is another pipeline", pytrace=False)
+    loaded.model = wrapper
+    runner.pipeline = wrapper
+    del model, views
+    try:
+        yield loaded
+    finally:
+        device.synchronize()
+
+
+def recorded(inputs: dict[str, torch.Tensor]) -> StepRequestState:
+    """Use supplied conditioning with Omni scheduling and noise."""
+    from vllm_omni.diffusion.worker.utils import StepRequestState
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
+
+    conditioning = MiniMaxH3EncoderConditioning(
+        hidden_states=inputs["text_embeddings"],
+        token_tags=inputs["text_tags"],
+        task="t2va",
+        height=768,
+        width=1344,
+        num_frames=124,
+        latent_t=37,
+        audio_t=207,
+    )
+    return StepRequestState(
+        request_id="reference",
+        sampling=OmniDiffusionSamplingParams(seed=424242424251, num_inference_steps=50, fps=24),
+        prompt={"additional_information": {"encoder_output": conditioning.to_omni_payload()}},
+    )
+
+
+def compare(
+    actual: torch.Tensor, expected: torch.Tensor, bounds: tuple[float, float], name: str
+) -> None:
+    actual, expected = actual.double().flatten(), expected.double().flatten()
+    squared = (expected * expected).sum()
+    cosine = float((actual * expected).sum() / ((actual * actual).sum() * squared).sqrt())
+    relative = float((((actual - expected) ** 2).sum() / squared).sqrt())
+    print(f"{name}: cosine={cosine:.9f}, relative L2={relative:.9f}", flush=True)
+    if not (cosine >= bounds[0] and relative <= bounds[1]):
+        pytest.fail(f"{name}: cosine={cosine:.9f}, relative L2={relative:.9f}", pytrace=False)
+
+
+def test_raw_reference(loaded: Loaded, captured: Captured) -> None:
+    from vllm_omni.diffusion.worker.input_batch import InputBatch
+
+    request = recorded(captured.inputs)
+    with torch.inference_mode():
+        _ = loaded.model.prepare_encode(request)
+        for _ in range(50):
+            noise = loaded.model.denoise_step(InputBatch.make_batch([request]), states=[request])
+            if not isinstance(noise, torch.Tensor) or not bool(torch.isfinite(noise).all()):
+                pytest.fail("denoising returned no finite noise tensor", pytrace=False)
+            loaded.model.step_scheduler(request, noise)
+        output = loaded.model.post_decode(request).output
+    if not isinstance(output, tuple) or len(output) != 2:
+        pytest.fail("raw request returned no video/audio pair", pytrace=False)
+    video = tensor(output[0], (1, 124, 768, 1344, 3), torch.uint8, "generated video")
+    waveform = tensor(output[1], (1, 2, 165600), torch.float32, "generated waveform")
+    compare(video[0, CAPTURED], captured.outputs["frames"], FRAMES, "video")
+    compare(waveform, captured.outputs["waveform"], WAVEFORM, "audio")
+
+
+@pytest.fixture(scope="module")
+def forward(loaded: Loaded) -> Forward:
+    from vllm_omni.diffusion.worker.input_batch import InputBatch
+
+    # Lifecycle checks need valid operands, not an external numerical reference.
+    inputs = {
+        "text_embeddings": torch.randn(77, 5120, generator=torch.Generator().manual_seed(0)).to(
+            torch.bfloat16
+        ),
+        "text_tags": torch.zeros(77, dtype=torch.int64),
+    }
+    captured = Forward({})
+
+    def capture(module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        del module
+        if args:
+            pytest.fail("the transformer no longer receives keyword arguments", pytrace=False)
+        prompt = tensor(kwargs.get("prompt_embeds"), (77, 5120), torch.bfloat16, "forward prompt")
+        if not torch.equal(prompt, inputs["text_embeddings"]):
+            pytest.fail("Omni did not preserve the supplied conditioning", pytrace=False)
+        captured.kwargs = deepcopy(kwargs)
+
+    request = recorded(inputs)
+    with torch.inference_mode():
+        _ = loaded.model.prepare_encode(request)
+        handle = loaded.model.transformer.register_forward_pre_hook(capture, with_kwargs=True)
+        try:
+            _ = loaded.model.denoise_step(InputBatch.make_batch([request]), states=[request])
+        finally:
+            handle.remove()
+    if not captured.kwargs:
+        pytest.fail("framework transformer hook captured no forward arguments", pytrace=False)
+    return captured
+
+
+def test_submodules_match_full_denoiser(loaded: Loaded, forward: Forward) -> None:
+    """Running `embed -> blocks[0..N] -> head` over device tensors matches `Denoiser.forward`."""
+    import furiosa_opt_models as engine
+
+    native, device = loaded.transformer, loaded.device
+    step = Step.parse(**forward.kwargs)
+    prompt = engine.diffusion.Input(
+        condition=engine.Tensor.from_dlpack(step.condition).to_device(device),
+        position=engine.Tensor.from_dlpack(step.position),
+    )
+    metadata = native.metadata(prompt).to_device(device)
+    operands = step.to_engine(device)
+    expected = native.forward(device, operands, metadata)
+
+    hidden, time = native.embed().forward(device, operands, metadata)
+    for layer in native.blocks():
+        hidden = layer.forward(device, hidden, time, metadata)
+    actual = native.head().forward(device, hidden, time, metadata)
+
+    assert expected.audio is not None and actual.audio is not None
+    for left, right in ((actual.video, expected.video), (actual.audio, expected.audio)):
+        actual_host = left.to_host(device).numpy()
+        expected_host = right.to_host(device).numpy()
+        if not bool(np.isfinite(actual_host).all()):
+            pytest.fail("native submodule path returned a nonfinite tensor", pytrace=False)
+        if not np.array_equal(actual_host, expected_host):
+            pytest.fail("embed -> blocks -> head diverged from Denoiser.forward", pytrace=False)
+
+    tokens = engine.Tensor([1], dtype="int32").to_device(device)
+    _ = tensor(
+        torch.from_dlpack(loaded.text.forward(device, tokens).to_host(device)),
+        (1, 5120),
+        torch.bfloat16,
+        "text encoder",
+    )

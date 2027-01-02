@@ -14,28 +14,36 @@
 //!   `cache::Table` for each; it borrows the views its decoder keeps of them.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
-//!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
-//!   onto a device, where the root runs calls against them.
+//!   device; `to_host` stages kernel-layout parameters in host memory, and `to_device` loads
+//!   parameters onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `metadata` deduplicates shared adapters into the call's adapter slots.
+//! - The registry lists each decoder as an `Entry`, whose [`Ops`] names no decoder type.
+//!   `metadata::split` partitions a call into conflict-free parts within all limits, and
+//!   `metadata::paged` / `metadata::windowed` pack and launch each part's batches.
+//! - A request's rows run in position order, so a later launch reads the keys and values that an
+//!   earlier one wrote.
 
 mod adapters;
 pub mod cache;
-mod launch;
 mod metadata;
 mod model;
 
 pub use adapters::Adapter;
+pub(crate) use adapters::SLOTS;
 pub use cache::Cache;
 pub use metadata::Metadata;
+pub(crate) use metadata::{Batch, paged, windowed};
 pub use model::{CausalLM, Classifier, Decoder, Model};
 
-pub(crate) use launch::{Args, Calls, Held};
-
 use crate::Error;
-use crate::checkpoint::Quantization;
-use crate::models;
-use crate::tensor::{Dtype, Tensor};
+use crate::checkpoint::{Checkpoint, Quantization};
+use crate::models::arrays::Array;
+use crate::models::{self, parameters};
+use crate::registry;
+use crate::tensor::{Dtype, Tensor, host};
+use furiosa_opt_std::prelude::{Device, HbmBuffer};
+use std::any::Any;
 use std::marker::ConstParamTy;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -53,6 +61,38 @@ pub enum Keep {
     Range(Range<usize>),
 }
 
+/// A decoder the registry lists.
+pub(crate) type Entry = registry::Entry<Ops>;
+
+/// Refuses a checkpoint that a decoder does not serve.
+pub(crate) type Check = fn(&Checkpoint) -> Result<(), Error>;
+
+/// What the calls of one decoder return and may hold, and the functions of its type that run them.
+#[derive(Debug)]
+pub(crate) struct Ops {
+    pub(crate) kind: Kind,
+    /// The element type of the cached keys and values.
+    pub(crate) kv_cache: Dtype,
+    /// What a call may hold, batch-invariant or not.
+    pub(crate) limits: fn(bool) -> Limits,
+    /// The adapter a checkpoint holds, for a decoder whose projections take one.
+    pub(crate) adapter: Option<fn(&Checkpoint) -> Result<Adapter<host::Storage>, Error>>,
+    /// The batches of one validated, conflict-free part in the order they run, each after the
+    /// arrays it reads, given the part's starting flat input row and kept-output index.
+    pub(crate) pack: fn(&[Sequence], usize, usize, bool) -> Result<Vec<(Vec<Array>, Batch)>, Error>,
+    /// How its parameters move, read by a prefix and a quantization.
+    pub(crate) parameters: &'static parameters::Ops,
+    /// Runs a call on its loaded parameters, its token IDs, its metadata and the caches its limits
+    /// list, and returns the kept rows once the device accepted its launches.
+    pub(crate) forward: fn(
+        &dyn Any,
+        &mut Device,
+        &HbmBuffer,
+        &Metadata,
+        &mut [&mut Cache],
+    ) -> Result<Tensor, Error>,
+}
+
 /// What one call of a decoder may hold; a [`Spec`] states it flat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
@@ -62,6 +102,8 @@ pub(crate) struct Limits {
     pub rows: usize,
     /// Multi-row requests per call, or none when each of their rows is a work item.
     pub prompt_slots: Option<usize>,
+    /// Compiled wide waves for itemized rows of one batch, or none when rows alone bound it.
+    pub waves: Option<usize>,
     /// The caches the calls take, in order.
     pub cache: Vec<cache::Spec>,
     /// What adapters a call may run; none for a decoder whose projections take no adapter terms.
@@ -109,10 +151,41 @@ pub struct Spec {
     pub adapters: Option<AdapterLimits>,
     /// Labels each kept row is scored on; none for a model that returns no scores.
     pub num_labels: Option<usize>,
+    /// Tokens the checkpoint's config declares, whose IDs count from 0.
+    pub vocabulary: usize,
+}
+
+impl Spec {
+    /// `ids` in host memory as the I32 `[tokens]` an [`Input`] takes on a device; refuses one
+    /// outside the vocabulary, as a launch reads other device memory for one past its table.
+    pub fn tokens(&self, ids: impl IntoIterator<Item = i64>) -> Result<Tensor<host::Dram>, Error> {
+        let ids = (ids.into_iter())
+            .map(|id| {
+                i32::try_from(id)
+                    .ok()
+                    .filter(|_| usize::try_from(id).is_ok_and(|id| id < self.vocabulary))
+                    .ok_or_else(|| self.refuse_token(id))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        Tensor::<host::Dram>::from_bytes(&bytes, vec![ids.len()], Dtype::I32)
+    }
+
+    /// Why a call takes no token `id`, which is outside the vocabulary.
+    fn refuse_token(&self, id: i64) -> Error {
+        let tokens = self.vocabulary;
+        Error::invalid(format!(
+            "token ID {id} is outside the vocabulary of {tokens} tokens"
+        ))
+    }
 }
 
 /// The input of a call's rows, those of each sequence in turn: I32 token IDs `[tokens]`, token IDs
 /// of which some rows take embeddings instead, or BF16 embeddings `[tokens, hidden]`.
+///
+/// A call refuses an ID outside the vocabulary. It knows the range of IDs copied from the host and
+/// of those a causal decoder selected, also once joined on the device; it waits for any others and
+/// reads them back.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -162,7 +235,7 @@ pub struct Sequence {
 }
 
 /// Choices for building a decoder root; a choice the registry refuses is reported before any
-/// weight is read.
+/// parameter is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     model: models::Options,
@@ -249,8 +322,11 @@ impl Options {
             let reason = format!("the implementation runs on {} chips", spec.chips);
             ("chips", reason)
         } else if self.kv_cache.is_some_and(|dtype| dtype != spec.kv_cache) {
-            let reason = "every implementation caches keys and values in BF16";
-            ("kv_cache", reason.to_owned())
+            let reason = format!(
+                "the implementation caches keys and values in {}",
+                spec.kv_cache
+            );
+            ("kv_cache", reason)
         } else if self.adapters && spec.adapters.is_none() {
             let reason = format!("the {architecture} {size} implementation takes no adapter");
             ("adapters", reason)
@@ -295,6 +371,7 @@ mod tests {
             cache: Vec::new(),
             adapters: Some(AdapterLimits { slots: 2, rank: 8 }),
             num_labels: None,
+            vocabulary: 8,
         };
         let quantized = Spec {
             precision: Dtype::F8E4M3,

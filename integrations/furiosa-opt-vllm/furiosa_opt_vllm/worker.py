@@ -29,7 +29,8 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.cache import LAYOUTS
-from furiosa_opt_vllm.decoder.runner import Causal, Pooling
+from furiosa_opt_vllm.decoder.causal import Causal
+from furiosa_opt_vllm.decoder.pooling import Pooling
 from furiosa_opt_vllm.decoder.speculative import Speculation
 from furiosa_opt_vllm.encoder.runner import Encoder
 
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
 
 
 @final
-class FuriosaWorker(WorkerBase):
+class Worker(WorkerBase):
     """vLLM worker whose calls go to the runner it creates in `init_device`."""
 
     def __init__(
@@ -136,8 +137,8 @@ class FuriosaWorker(WorkerBase):
 
     def reset_encoder_cache(self) -> None:
         runner = self._runner()
-        if isinstance(runner, Encoder) and runner.model is not None:
-            runner.model.transfers.clear()
+        if isinstance(runner, Encoder):
+            runner.transfers.clear()
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Take the context length vLLM fits to cache memory for `--max-model-len -1`, before the

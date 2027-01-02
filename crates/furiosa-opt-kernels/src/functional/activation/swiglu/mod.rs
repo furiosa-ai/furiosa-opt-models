@@ -1,0 +1,285 @@
+//! The gated MLP with packed gate/up weights: `down(swiglu(gate_up(x)))`, its SwiGLU rounding
+//! the SiLU of the gate to BF16 before the up half multiplies it.
+//!
+//! - Rows in HBM run the projections over rows and their SwiGLU in turn.
+//! - A span's rows on chip run three stages its weight forms implement: the gate/up
+//!   projections, the SwiGLU, and the down projection, which takes its product in two steps
+//!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
+
+use super::Swiglu;
+use crate::primitives::order::Packets;
+use crate::primitives::stage::Stash;
+use crate::primitives::zip_with::Interleave;
+use crate::primitives::{Map, Transport, Unit, ZipWith, contramap, map, zip_with};
+use crate::tensor::{dm, layout::Flat, prelude::*, scalar::Float, view};
+use core::marker::PhantomData;
+
+pub(crate) mod rows;
+
+/// Intermediate feature axis shared by dense feed-forward implementations.
+#[derive(Clone, Debug)]
+pub struct Intermediate<const N: usize, const PADDED: usize = N>;
+
+impl<const N: usize, const PADDED: usize> AxisName for Intermediate<N, PADDED> {
+    const NAME: Ident = Ident::new("Intermediate");
+    const SIZE: usize = N;
+}
+
+/// The two weight matrices packed as gate followed by up.
+#[derive(Debug, Clone)]
+pub struct GateUp<I>(PhantomData<I>);
+
+impl<I: AxisName> AxisName for GateUp<I> {
+    const NAME: Ident = Ident::new("GateUp");
+    const SIZE: usize = I::SIZE * 2;
+}
+
+// Gate then up in the packed projection.
+axes![Term = 2];
+
+#[derive(Clone, Debug)]
+struct SwiGluVrf<E>(PhantomData<E>);
+
+impl<E: M + 'static> AxisName for SwiGluVrf<E> {
+    const NAME: Ident = Ident::new("SwiGluVrf");
+    const SIZE: usize = {
+        let mut step = E::SIZE;
+        while step > 1536 || !E::SIZE.is_multiple_of(step) || !step.is_multiple_of(8) {
+            if step <= 8 {
+                break;
+            }
+            step -= 8;
+        }
+        step
+    };
+}
+
+/// Elements a pass that zips two sources takes of one before the other: a pass that changes source
+/// at every packet runs at a third of its rate.
+#[derive(Clone, Debug)]
+struct Run<E>(PhantomData<E>);
+
+impl<E: M + 'static> AxisName for Run<E> {
+    const NAME: Ident = Ident::new("Run");
+    const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
+}
+
+/// `bf16(bf16(silu(gate)) * up)` into `output`, a tile of `O` outputs eight at a time over `Time`.
+impl<O: AxisName, Time: M, P: M, C: M, S: M, E: M> Swiglu
+    for (
+        (&DmTensor<bf16, P, C, S, E>, &DmTensor<bf16, P, C, S, E>),
+        &mut DmTensor<bf16, P, C, S, E>,
+        PhantomData<(O, Time)>,
+    )
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) {
+        let ((gate, up), output, _) = self;
+        let active = map(
+            &mut *device,
+            Map::<DmTensor<bf16, P, C, S, E>, Packets<Time, m![O % 8]>>::fours(|x| {
+                x.stash().sigmoid().mul(Stash)
+            }),
+            gate.view(),
+        );
+        let up = contramap::<
+            VrfTensor<f32, P, C, S, E>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<Time, m![O % 8]>,
+            _,
+        >(&mut *device, up.view());
+        map(
+            device,
+            Map::<DmTensor<bf16, P, C, S, E>, Packets<Time, m![O % 8]>>::fours(|x| x.mul(&up)),
+            (active.view(), output.view_mut()),
+        );
+    }
+}
+
+/// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
+impl<const UNIT: Tu, D: Float, P: M, C: M, S: Cells, E: Cells> Swiglu
+    for (
+        Unit<UNIT>,
+        (&DmTensor<D, P, C, S, E>, &DmTensor<D, P, C, S, E>),
+    )
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
+    type Output = DmTensor<D, P, C, S, E>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        let (_, (gate, up)) = self;
+        const {
+            assert!(
+                E::SIZE > 0 && E::SIZE.is_multiple_of(8),
+                "SwiGlu requires a positive multiple of 8 elements per slice"
+            );
+        }
+        type Step<E> = Symbol<SwiGluVrf<E>>;
+        type Chunks<E> = m![{ Symbol<Flat<E>> } / ({ Step<E> })];
+        type Chunk<E> = m![{ Symbol<Flat<E>> } % ({ Step<E> })];
+
+        if const {
+            SwiGluVrf::<E>::SIZE <= 1536
+                && E::SIZE.is_multiple_of(SwiGluVrf::<E>::SIZE)
+                && SwiGluVrf::<E>::SIZE.is_multiple_of(8)
+                && E::SIZE / SwiGluVrf::<E>::SIZE <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
+        } {
+            type Chunked<'a, D, P, C, S, E> =
+                DmTensorView<'a, D, P, C, S, m![{ Chunks<E> }, { Chunk<E> }]>;
+            let gate: Chunked<_, _, _, _, E> = view::relabel(gate.view());
+            let up: Chunked<_, _, _, _, E> = view::relabel(up.view());
+            let mut out: DmTensor<D, P, C, S, m![{ Chunks<E> }, { Chunk<E> }]> = dm();
+            #[unroll]
+            for c in 0..const { E::SIZE / SwiGluVrf::<E>::SIZE } {
+                let up_c = view::tile::<
+                    Chunks<E>,
+                    1,
+                    m![{ Chunks<E> } = 1 # ({ Chunks<E> }), { Chunk<E> }],
+                    _,
+                >(up.clone(), c)
+                .unpad::<m![{ Chunk<E> }]>();
+                let gate_c = view::tile::<
+                    Chunks<E>,
+                    1,
+                    m![{ Chunks<E> } = 1 # ({ Chunks<E> }), { Chunk<E> }],
+                    _,
+                >(gate.clone(), c)
+                .unpad::<m![{ Chunk<E> }]>();
+                type Eights<E> = Packets<m![{ Chunk<E> } / 8], m![{ Chunk<E> } % 8]>;
+                let up = contramap::<
+                    VrfTensor<f32, P, C, S, m![{ Chunk<E> }]>,
+                    { Transport::Direct(Tu::Sub) },
+                    Eights<E>,
+                    _,
+                >(&mut *device, up_c);
+                type Place<E> = m![{ Chunks<E> } = 1 #{!} ({ Chunks<E> }), { Chunk<E> }];
+                map(
+                    &mut *device,
+                    Map::<DmTensor<D, P, C, S, Place<E>>, Eights<E>, UNIT>::fours(|x| {
+                        x.stash().sigmoid().mul(Stash).mul1(&up)
+                    }),
+                    (
+                        gate_c,
+                        view::tile::<Chunks<E>, 1, Place<E>, _>(out.view_mut(), c),
+                    ),
+                );
+            }
+            return view::relabel(out);
+        }
+        type Elements<E> = m![{ Symbol<Flat<E>> }];
+        type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
+        let gate = view::relabel::<DmTensorView<_, P, C, S, Elements<E>>, _>(gate.view());
+        let up = view::relabel::<DmTensorView<_, P, C, S, Elements<E>>, _>(up.view());
+        type Values<D, P, C, S, E> = DmTensor<D, P, C, S, Elements<E>>;
+        let activated = map(
+            &mut *device,
+            Map::<
+                Values<D, P, C, S, E>,
+                Packets<m![{ Elements<E> } / 8], m![{ Elements<E> } % 8]>,
+                UNIT,
+            >::fours(|x| x.stash().sigmoid().mul(Stash)),
+            gate,
+        );
+        let product = zip_with(
+            device,
+            ZipWith::<
+                Values<D, P, C, S, E>,
+                Interleave<Runs<E>, m![{ Elements<E> } % ({ Symbol<Run<E>> }) / 8]>,
+                UNIT,
+            >::on(|pair| pair.zip_mul()),
+            (activated.view(), up),
+        );
+        view::relabel(product)
+    }
+}
+
+impl<D: Float, P: M, C: M, S: Cells, E: Cells> Swiglu
+    for (&DmTensor<D, P, C, S, E>, &DmTensor<D, P, C, S, E>)
+{
+    type Output = DmTensor<D, P, C, S, E>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        (Unit::<{ Tu::Main }>, self).forward(device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Module;
+    use crate::functional::normalization;
+    use crate::modules::activation::SwiGlu;
+    use crate::tensor::{Chip, live::Rows};
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::runtime::launch;
+
+    struct Fixture;
+
+    impl Fixture {
+        fn silu(x: f64) -> f64 {
+            x / (1.0 + (-x).exp())
+        }
+
+        fn rounded(x: f64) -> f64 {
+            f64::from(bf16::from_f32(x as f32).to_f32())
+        }
+    }
+
+    /// `R` gate/up rows in HBM, every `stride`-th row checked against the reference with the SiLU
+    /// rounded to BF16 first.
+    impl Fixture {
+        async fn gated_rows_match<R: AxisName>(stride: usize) {
+            let _lease = DEVICE.lock().await;
+            type I = Intermediate<14336>;
+            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+            let width = I::SIZE;
+            let packed: Vec<bf16> =
+                normalization::tests::random(R::SIZE * 2 * width, 0x2545_f491_4f6c_dd1d)
+                    .iter()
+                    .map(|v| bf16::from_f32(v.to_f32() * 6.0))
+                    .collect();
+            let input = HostTensor::<bf16, m![R, { Symbol<GateUp<I>> }]>::from_vec(packed.clone())
+                .to_hbm::<Chip, m![R, { Symbol<GateUp<I>> }]>(&mut device.pdma)
+                .await
+                .unwrap();
+            let output = launch(gated_rows, (&mut device, &input))
+                .await
+                .unwrap()
+                .to_host::<m![R, I]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for (index, got) in output.iter().enumerate() {
+                let (row, column) = (index / width, index % width);
+                if row % stride != 0 {
+                    continue;
+                }
+                let gate = f64::from(packed[row * 2 * width + column].to_f32());
+                let up = f64::from(packed[row * 2 * width + width + column].to_f32());
+                let expected = Self::rounded(Self::silu(gate)) * up;
+                let got = f64::from(got.to_f32());
+                assert!(
+                    (got - expected).abs() <= expected.abs() / 128.0 + 1e-3,
+                    "row {row} column {column}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+    #[device(chip = 1)]
+    fn gated_rows<I: AxisName, R: AxisName>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chip, m![R, { Symbol<GateUp<I>> }]>,
+    ) -> HbmTensor<bf16, Chip, m![R, I]> {
+        Module::forward(&SwiGlu, device, input)
+    }
+    /// Rows in HBM take `bf16(bf16(silu(gate)) * up)` of their two halves, the SiLU rounded first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rows_in_hbm_round_the_silu_first() {
+        Fixture::gated_rows_match::<Rows<128>>(1).await;
+    }
+}

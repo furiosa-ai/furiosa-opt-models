@@ -1,20 +1,19 @@
-"""One scheduled step on a decoder: the scheduled tokens, and the calls it splits into.
+"""One scheduled step on a decoder, run in one engine call.
 
 - A call of `engine.CausalLM` returns each kept row's greedy token, one of `engine.Decoder` its
   hidden values and one of `engine.Classifier` its label scores.
-- `forward` runs a step's rows and returns once its calls are submitted, without waiting for them. A
-  greedy step (`Sampled`) leaves its tokens on the device: the plugin's hook reads them as SGLang
-  processes the step, and each request's next decode row takes its token on the device, so the next
-  step need not wait for this one.
+- `Inputs.forward` runs a step's rows and returns once submitted, without waiting for useful
+  outputs. A greedy step (`Sampled`) leaves its tokens on the device: the plugin's hook reads them
+  as SGLang processes the step, and each request's next decode row takes its `Token` on the device,
+  so the next step need not wait for this one.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import groupby, islice
-from operator import itemgetter
-from typing import TYPE_CHECKING, Self, TypeAlias, TypeVar, final
+from itertools import islice
+from typing import TYPE_CHECKING, Self, final
 
 import numpy as np
 import torch
@@ -23,63 +22,12 @@ from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.cache import RELEASED
-from furiosa_opt_sglang.decoder.config import verify_ids
+from furiosa_opt_sglang.decoder.config.request import verify_ids
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
     from furiosa_opt_sglang.decoder.runner import Runner
-
-    # One engine call's output rows, with the (request, row) pair each holds.
-    Output: TypeAlias = tuple[list[tuple[int, int]], engine.Tensor[engine.device.Dram]]
-
-Identity = TypeVar("Identity")
-
-
-def upload(
-    ids: Sequence[int], vocabulary: int, device: engine.Device
-) -> engine.Tensor[engine.device.Dram]:
-    """The token operand of a call on `device`, after verifying its IDs."""
-    verify_ids(ids, vocabulary)
-    return engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
-
-
-@dataclass(frozen=True, slots=True)
-class Token:
-    """A selected token: row `row` of a call's output on the device."""
-
-    output: engine.Tensor[engine.device.Dram]
-    row: int
-
-    def operand(self) -> engine.Tensor[engine.device.Dram]:
-        return self.output[self.row : self.row + 1]
-
-
-def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engine.device.Dram]:
-    """The selected `tokens` in order as a call's I32 input, without a copy through the host;
-    consecutive rows of one output are a view of it."""
-    first = tokens[0]
-    if all(
-        token.output is first.output and token.row == first.row + offset
-        for offset, token in enumerate(tokens)
-    ):
-        return first.output[first.row : first.row + len(tokens)]
-    joined = engine.Tensor.empty([len(tokens)], "int32", device=device)
-    _ = device.copy([(token.operand(), joined[row : row + 1]) for row, token in enumerate(tokens)])
-    return joined
-
-
-def read(
-    tokens: Mapping[Identity, Sequence[Token]], device: engine.Device
-) -> dict[Identity, list[int]]:
-    """Each sequence's `tokens` on `device` read to the host, in order; each call output is copied
-    once."""
-    outputs = {id(token.output): token.output for rows in tokens.values() for token in rows}
-    hosts = {key: output.to_host(device).numpy() for key, output in outputs.items()}
-    return {
-        sequence: [int(hosts[id(token.output)][token.row]) for token in rows]
-        for sequence, rows in tokens.items()
-    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,14 +63,58 @@ class Inputs:
             tuple(total - length for length, total in zip(lengths, totals, strict=True)),
         )
 
+    def forward(
+        self, runner: Runner, batch: ScheduleBatch, *, every: bool, feed: Mapping[int, Token]
+    ) -> engine.Tensor[engine.device.Dram] | None:
+        """The output rows of `batch`'s requests in order, every one or each request's last: hidden
+        values, sequence scores or a causal decoder's greedy token; none of an empty batch. A
+        request in `feed` takes its one row's token on the device."""
+        if not self.tokens:
+            return None
+        decoder, storage = runner.model.decoder, runner.model.pool.storage
+        loaded, device, block = decoder.active, decoder.device, decoder.cache.block_size
+        if storage is None:
+            raise RuntimeError(RELEASED)
+        keep = engine.decoder.Keep.All() if every else engine.decoder.Keep.Last()
+        sequences: list[engine.decoder.Sequence] = []
+        for request, tokens, past in zip(batch.reqs, self.tokens, self.cached, strict=True):
+            # A block's first slot names the block.
+            slots = runner.req_to_token_pool.req_to_token[
+                request.kv.req_pool_idx, : past + len(tokens) : block
+            ]
+            table = engine.decoder.cache.Table.Paged((slots // block).tolist())
+            sequences.append(engine.decoder.Sequence(len(tokens), past, [table], keep=keep))
+        ids: list[int] = []
+        fed: dict[int, Token] = {}
+        for i, tokens in enumerate(self.tokens):
+            if (token := feed.get(i)) is None:
+                ids += tokens
+            else:
+                # The uploaded ID of a row that takes a selected token is never read.
+                fed[len(ids)] = token
+                ids.append(0)
+        if len(fed) == len(ids):
+            operand = Token.gather(list(fed.values()), device)
+        else:
+            operand = Token.upload(ids, decoder.vocabulary, device)
+            if fed:
+                _ = device.copy(
+                    [(token.operand(), operand[row : row + 1]) for row, token in fed.items()]
+                )
+        metadata = loaded.metadata(sequences, [storage]).to_device(device)
+        return loaded.forward(device, engine.decoder.Input.ids(operand), metadata, [storage])
+
 
 @final
 class Sampled(GenerationBatchResult):
-    """A greedy step whose tokens stay on `device` until SGLang processes the step."""
+    """A greedy step of `size` requests, whose `output` holds each one's token on `device` until
+    SGLang processes the step."""
 
     next_token_ids: torch.Tensor
 
-    def __init__(self, calls: tuple[Output, ...], size: int, device: engine.Device) -> None:
+    def __init__(
+        self, output: engine.Tensor[engine.device.Dram] | None, size: int, device: engine.Device
+    ) -> None:
         # SGLang copies and relays these zeros before it processes the step; the decode rows that
         # follow take the device's tokens instead.
         super().__init__(
@@ -130,70 +122,48 @@ class Sampled(GenerationBatchResult):
             next_token_ids=torch.zeros(size, dtype=torch.int64),
             can_run_cuda_graph=False,
         )
-        self.size = size
-        self.calls = calls
+        self.output = output
         self.device = device
 
     def collect(self) -> None:
         """Replace the step's tokens in the result SGLang is about to process, once."""
-        if not self.calls:
+        if self.output is None:
             return
-        ids = torch.zeros(self.size, dtype=torch.int64)
-        for kept, tokens in self.calls:
-            rows = torch.tensor([i for i, _ in kept])
-            host = tokens.to_host(self.device).numpy()
-            ids[rows] = torch.tensor(host[: len(kept)], dtype=torch.int64)
-        self.next_token_ids = ids
-        self.calls = ()
+        host = self.output.to_host(self.device).numpy()
+        self.next_token_ids = torch.tensor(host, dtype=torch.int64)
+        self.output = None
 
 
-def forward(
-    runner: Runner,
-    batch: ScheduleBatch,
-    snapshot: Inputs,
-    *,
-    every: bool,
-    feed: Mapping[int, Token],
-) -> Iterator[Output]:
-    """Each call's kept rows, every one or each request's last, with their request rows: hidden
-    values, sequence scores or a causal decoder's greedy token. A request in `feed` takes its one
-    row's token on the device."""
-    decoder, pool = runner.model.decoder, runner.req_to_token_pool
-    storage, loaded = runner.model.pool.storage, decoder.active
-    if storage is None:
-        raise RuntimeError(RELEASED)
-    inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
-    queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
-    for start in range(0, len(queries), decoder.rows):
-        rows = queries[start : start + decoder.rows]
-        sequences: list[engine.decoder.Sequence] = []
-        kept: list[tuple[int, int]] = []
-        for i, run in groupby(rows, key=itemgetter(0)):
-            offsets = [offset for _, offset in run]
-            past = snapshot.cached[i] + offsets[0]
-            end = past + len(offsets)
-            blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
-            if every:
-                keep = engine.decoder.Keep.All()
-                kept.extend((i, offset) for offset in offsets)
-            elif offsets[-1] + 1 == len(inputs[i]):
-                keep = engine.decoder.Keep.Last()
-                kept.append((i, offsets[-1]))
-            else:
-                keep = engine.decoder.Keep.Nothing()
-            table = engine.decoder.cache.Table.Paged(blocks.tolist())
-            sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
-        fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
-        if len(fed) == len(rows):
-            tokens = gather([token for _, token in fed], device)
-        else:
-            # Rows that take a selected token read none of the uploaded IDs.
-            ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
-            tokens = upload(ids, decoder.vocabulary, device)
-            if fed:
-                _ = device.copy([(token.operand(), tokens[row : row + 1]) for row, token in fed])
-        metadata = loaded.metadata(sequences, [storage]).to_device(device)
-        yield (
-            kept,
-            loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage]),
+@dataclass(frozen=True, slots=True)
+class Token:
+    """A selected token: row `row` of a call's output on the device."""
+
+    output: engine.Tensor[engine.device.Dram]
+    row: int
+
+    def operand(self) -> engine.Tensor[engine.device.Dram]:
+        return self.output[self.row : self.row + 1]
+
+    @staticmethod
+    def upload(
+        ids: Sequence[int], vocabulary: int, device: engine.Device
+    ) -> engine.Tensor[engine.device.Dram]:
+        """The token operand of a call on `device`, after verifying its IDs."""
+        verify_ids(ids, vocabulary)
+        return engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
+
+    @staticmethod
+    def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engine.device.Dram]:
+        """The selected `tokens` in order as a call's I32 input, without a copy through the host;
+        consecutive rows of one output are a view of it."""
+        first = tokens[0]
+        if all(
+            token.output is first.output and token.row == first.row + offset
+            for offset, token in enumerate(tokens)
+        ):
+            return first.output[first.row : first.row + len(tokens)]
+        joined = engine.Tensor.empty([len(tokens)], "int32", device=device)
+        _ = device.copy(
+            [(token.operand(), joined[row : row + 1]) for row, token in enumerate(tokens)]
         )
+        return joined

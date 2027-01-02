@@ -1,10 +1,10 @@
-"""Resolve a checkpoint and map it for the engine."""
+"""A framework model's checkpoint, opened from the `Source` that the framework names."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import huggingface_hub
 from pydantic import JsonValue, TypeAdapter
@@ -12,59 +12,71 @@ from pydantic import JsonValue, TypeAdapter
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from sglang.srt.configs.model_config import ModelConfig
 
 
-@dataclass(frozen=True, slots=True)
-class Location:
-    """A checkpoint's local directory and the `config.json` it loads under, which every map of it
-    keeps, as SGLang keeps the config it resolved at startup."""
+@dataclass(slots=True)
+class Source:
+    """A checkpoint as SGLang names it: a directory, or a Hub repository at `revision` that
+    downloads into `cache`. `overrides` replace fields of its own config.
 
-    directory: str
-    config: dict[str, JsonValue]
+    Its config stays as first read and its files where they were first found, as SGLang keeps the
+    config it resolved at startup, so a decoder that wakes or reloads opens the same checkpoint."""
+
+    model: str
+    revision: str | None
+    overrides: Mapping[str, JsonValue]
+    cache: str | None = None
+    # The directory of its files: a repository has none until it is opened.
+    directory: Path | None = field(init=False)
+    _config: dict[str, JsonValue] | None = field(default=None, init=False, repr=False)
+
+    @classmethod
+    def of(cls, model: ModelConfig, cache: str | None = None) -> Self:
+        """The checkpoint of `model` under the user's overrides."""
+        # The checkpoint's own config retains head geometry that SGLang rewrites for its kernels.
+        return cls(model.model_path, model.revision, model.model_override_args or {}, cache)
+
+    def __post_init__(self) -> None:
+        path = Path(self.model)
+        self.directory = path.resolve() if path.is_dir() else None
+
+    def config(self) -> engine.Checkpoint:
+        """The checkpoint as its config alone: no weight is mapped or downloaded."""
+        if self._config is None:
+            path = (
+                huggingface_hub.hf_hub_download(
+                    self.model, "config.json", revision=self.revision, cache_dir=self.cache
+                )
+                if self.directory is None
+                else self.directory / "config.json"
+            )
+            own = TypeAdapter(dict[str, JsonValue]).validate_json(Path(path).read_bytes())
+            self._config = own | dict(self.overrides)
+        return engine.Checkpoint({"config.json": dict(self._config)}, {})
 
     def open(self) -> engine.Checkpoint:
-        """The checkpoint's tensors, mapped from its files as they are now."""
-        checkpoint = engine.Checkpoint.open(self.directory)
-        checkpoint.configs["config.json"] = self.config
+        """The checkpoint's tensors, mapped from its files as they are now. The first open of a
+        repository downloads its safetensors, else its binary weights."""
+        if self.directory is None:
+
+            def download(suffix: str) -> Path:
+                patterns = ["config.json", f"*.{suffix}*", "*.pt"]
+                return Path(
+                    huggingface_hub.snapshot_download(
+                        self.model,
+                        revision=self.revision,
+                        cache_dir=self.cache,
+                        allow_patterns=patterns,
+                    )
+                )
+
+            directory = download("safetensors")
+            if not any(directory.glob("*.safetensors")):
+                directory = download("bin")
+            self.directory = directory.resolve()
+        checkpoint = engine.Checkpoint.open(str(self.directory))
+        checkpoint.configs |= self.config().configs
         return checkpoint
-
-
-def read_config(model: ModelConfig) -> engine.Checkpoint:
-    """The checkpoint of `model`, local or on the Hub, as its config alone: no weight is mapped or
-    downloaded."""
-    path = Path(model.model_path) / "config.json"
-    if not path.parent.is_dir():
-        path = Path(
-            huggingface_hub.hf_hub_download(
-                model.model_path, "config.json", revision=model.revision
-            )
-        )
-    return engine.Checkpoint({"config.json": overridden(path, model)}, {})
-
-
-def locate(model: ModelConfig) -> Location:
-    """Where the checkpoint of `model` is, in its directory or downloaded from the Hub."""
-    directory = Path(checkout(model.model_path, model.revision))
-    # The checkpoint config retains head geometry that SGLang rewrites for its own kernels.
-    return Location(str(directory.resolve()), overridden(directory / "config.json", model))
-
-
-def overridden(config: Path, model: ModelConfig) -> dict[str, JsonValue]:
-    """The file `config` with SGLang's overrides of `model`, whose field types it does not keep."""
-    values = TypeAdapter(dict[str, JsonValue]).validate_json(config.read_bytes())
-    return values | (model.model_override_args or {})
-
-
-def checkout(directory: str, revision: str | None) -> str:
-    """A local checkpoint directory, downloading safetensors, else binary weights, when remote."""
-    if Path(directory).is_dir():
-        return directory
-
-    def fetch(suffix: str) -> str:
-        return huggingface_hub.snapshot_download(
-            directory, revision=revision, allow_patterns=["config.json", f"*.{suffix}*", "*.pt"]
-        )
-
-    local = fetch("safetensors")
-    return local if any(Path(local).glob("*.safetensors")) else fetch("bin")

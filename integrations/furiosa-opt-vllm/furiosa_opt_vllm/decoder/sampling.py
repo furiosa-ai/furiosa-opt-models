@@ -1,5 +1,8 @@
 """Draw each request's next token on the host as vLLM draws it, under a server's watermark and a
-request's trace replay."""
+request's trace replay.
+
+It draws from the scores of the vocabulary. A decoder call returns none yet, so startup and
+`validate_request` refuse what needs it, and no step draws here until one does."""
 
 from __future__ import annotations
 
@@ -27,6 +30,115 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import InputBatch
 
     from furiosa_opt_vllm.decoder.inputs import State
+
+
+@dataclass(frozen=True, slots=True)
+class Sampling:
+    """vLLM's sampler, which draws each request's next token from its one sampled row, or vLLM's
+    watermark token for a request that keeps a server's watermark."""
+
+    sampler: Sampler
+    watermark: Watermark | None = None
+    # Whether vLLM asks for the tokens each sampled row could have drawn.
+    masks: bool = False
+
+    @classmethod
+    def parse(cls, config: VllmConfig) -> Sampling:
+        """vLLM's sampler as `config` samples, under its watermark if it sets one."""
+        model, settings = config.model_config, config.watermark_config
+        return cls(
+            Sampler(model.logprobs_mode, model.use_fp64_gumbel),
+            None
+            if settings is None
+            else Watermark(create_watermarker(settings), settings, model.use_fp64_gumbel),
+            model.return_sampling_mask,
+        )
+
+    def draw(
+        self, scores: Mapping[str, torch.Tensor], state: State
+    ) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
+        """The token of each request that `scores` gives a row of the vocabulary, the logprobs of
+        every batch row, and its supports if vLLM asks for them. A seeded request's `state` keeps
+        its random stream before the draw, and no other request's stream advances."""
+        batch, ids = state.batch, state.batch.req_ids
+        # The sampler draws for every batch row: a request without scores takes a zero row, made
+        # only for it.
+        logits = torch.stack([scores.get(req_id, torch.zeros(batch.vocab_size)) for req_id in ids])
+        sampled = {row for row, req_id in enumerate(ids) if req_id in scores}
+        streams = {row: generator.get_state() for row, generator in batch.generators.items()}
+        for row in streams.keys() & sampled:
+            position = len(state.requests[ids[row]].output_token_ids)
+            state.draws.setdefault(ids[row], {})[position] = streams[row]
+        drawn, logprobs, masks = self.sample(logits, state, sampled)
+        for row in streams.keys() - sampled:
+            _ = batch.generators[row].set_state(streams[row])
+        return {ids[row]: drawn[row] for row in sampled}, logprobs, masks
+
+    def sample(
+        self, logits: torch.Tensor, state: State, sampled: Set[int]
+    ) -> tuple[list[list[int]], LogprobsLists | None, SamplingMaskLists | None]:
+        """Each request's token from its one row of `logits`, in batch order, and its logprobs, with
+        the supports of the `sampled` rows if vLLM asks for them; other rows only fill it."""
+        forced = replayed(state, sampled)
+        support = None
+        if self.watermark is None and not forced and not self.masks:
+            result = self.sampler.forward(logits, state.batch.sampling_metadata)
+        else:
+            steered = _Steered(self, state, forced)
+            result = steered.forward(logits, state.batch.sampling_metadata)
+            if self.masks and steered.processed is not None:
+                support = supports(steered.processed, sampled)
+        logprobs = result.logprobs_tensors
+        return (
+            result.sampled_token_ids.tolist(),
+            None if logprobs is None else logprobs.tolists(),
+            support,
+        )
+
+
+@final
+class _Steered(Sampler):
+    """vLLM's sampler for one step, whose tokens the watermark draws and then a trace forces."""
+
+    def __init__(self, sampling: Sampling, state: State, forced: Mapping[int, int]) -> None:
+        base = sampling.sampler
+        super().__init__(base.logprobs_mode, base.use_fp64_gumbel)
+        # vLLM then returns the scores it samples from, which the watermark and masks read.
+        self.topk_topp_sampler = TopKTopPSampler("processed_logits", base.use_fp64_gumbel)
+        self.watermark = sampling.watermark
+        self.state = state
+        self.forced = forced
+        self.processed: torch.Tensor | None = None
+
+    @override
+    def sample(
+        self,
+        logits: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+        logprobs_mode_override: LogprobsMode | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        tokens, distribution = super().sample(logits, sampling_metadata)
+        if sampling_metadata.all_greedy:
+            processed = logits
+        else:
+            assert distribution is not None
+            processed = distribution
+            if self.watermark is not None:
+                tokens = self.watermark.apply(processed, tokens, self.state)
+        for row, token in self.forced.items():
+            tokens[row] = token
+        self.processed = processed
+        if sampling_metadata.max_num_logprobs is None and not sampling_metadata.logprob_token_ids:
+            return tokens, None
+        match mode := logprobs_mode_override or self.logprobs_mode:
+            case "raw_logits" | "raw_logprobs":
+                return tokens, None
+            case "processed_logits":
+                return tokens, processed
+            case "processed_logprobs":
+                return tokens, Sampler.compute_logprobs(processed)
+            case _:
+                assert_never(mode)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,92 +238,3 @@ def supports(distribution: torch.Tensor, sampled: Set[int]) -> SamplingMaskLists
     offsets = np.zeros(len(rows) + 1, dtype=np.int64)
     _ = np.cumsum([len(tokens) for tokens in rows], out=offsets[1:])
     return SamplingMaskLists(np.concatenate(rows), offsets)
-
-
-@dataclass(frozen=True, slots=True)
-class Sampling:
-    """vLLM's sampler, which draws each request's next token from its one sampled row, or vLLM's
-    watermark token for a request that keeps a server's watermark."""
-
-    sampler: Sampler
-    watermark: Watermark | None = None
-    # Whether vLLM asks for the tokens each sampled row could have drawn.
-    masks: bool = False
-
-    @classmethod
-    def parse(cls, config: VllmConfig) -> Sampling:
-        """vLLM's sampler as `config` samples, under its watermark if it sets one."""
-        model, settings = config.model_config, config.watermark_config
-        return cls(
-            Sampler(model.logprobs_mode, model.use_fp64_gumbel),
-            None
-            if settings is None
-            else Watermark(create_watermarker(settings), settings, model.use_fp64_gumbel),
-            model.return_sampling_mask,
-        )
-
-    def sample(
-        self, logits: torch.Tensor, state: State, sampled: Set[int]
-    ) -> tuple[list[list[int]], LogprobsLists | None, SamplingMaskLists | None]:
-        """Each request's token from its one row of `logits`, in batch order, and its logprobs, with
-        the supports of the `sampled` rows if vLLM asks for them; other rows only fill it."""
-        forced = replayed(state, sampled)
-        support = None
-        if self.watermark is None and not forced and not self.masks:
-            result = self.sampler.forward(logits, state.batch.sampling_metadata)
-        else:
-            steered = _Steered(self, state, forced)
-            result = steered.forward(logits, state.batch.sampling_metadata)
-            if self.masks and steered.processed is not None:
-                support = supports(steered.processed, sampled)
-        logprobs = result.logprobs_tensors
-        return (
-            result.sampled_token_ids.tolist(),
-            None if logprobs is None else logprobs.tolists(),
-            support,
-        )
-
-
-@final
-class _Steered(Sampler):
-    """vLLM's sampler for one step, whose tokens the watermark draws and then a trace forces."""
-
-    def __init__(self, sampling: Sampling, state: State, forced: Mapping[int, int]) -> None:
-        base = sampling.sampler
-        super().__init__(base.logprobs_mode, base.use_fp64_gumbel)
-        # vLLM then returns the scores it samples from, which the watermark and masks read.
-        self.topk_topp_sampler = TopKTopPSampler("processed_logits", base.use_fp64_gumbel)
-        self.watermark = sampling.watermark
-        self.state = state
-        self.forced = forced
-        self.processed: torch.Tensor | None = None
-
-    @override
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-        logprobs_mode_override: LogprobsMode | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        tokens, distribution = super().sample(logits, sampling_metadata)
-        if sampling_metadata.all_greedy:
-            processed = logits
-        else:
-            assert distribution is not None
-            processed = distribution
-            if self.watermark is not None:
-                tokens = self.watermark.apply(processed, tokens, self.state)
-        for row, token in self.forced.items():
-            tokens[row] = token
-        self.processed = processed
-        if sampling_metadata.max_num_logprobs is None and not sampling_metadata.logprob_token_ids:
-            return tokens, None
-        match mode := logprobs_mode_override or self.logprobs_mode:
-            case "raw_logits" | "raw_logprobs":
-                return tokens, None
-            case "processed_logits":
-                return tokens, processed
-            case "processed_logprobs":
-                return tokens, Sampler.compute_logprobs(processed)
-            case _:
-                assert_never(mode)

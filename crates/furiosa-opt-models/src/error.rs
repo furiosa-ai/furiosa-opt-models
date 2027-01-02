@@ -82,6 +82,11 @@ impl From<furiosa_opt_kernels::Error> for Error {
 }
 
 impl Error {
+    /// `InvalidInput` for `reason`.
+    pub(crate) fn invalid(reason: impl Into<String>) -> Self {
+        Self::InvalidInput(reason.into())
+    }
+
     /// `Missing` of `names`, each once, in the order they were first missed.
     pub(crate) fn missing(names: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();

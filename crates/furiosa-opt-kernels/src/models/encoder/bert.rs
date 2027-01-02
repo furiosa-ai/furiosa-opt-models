@@ -1,24 +1,17 @@
 //! Bidirectional token encoding with separately callable, rowwise prediction heads.
 
-use super::Unpositioned;
 use crate::Module;
-use crate::modules::{attention, feedforward, language, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::index::gather::Gather;
-use crate::ops::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{
-        activation::{Gelu, Tanh},
-        add::Add,
-        cast::Convert as Cast,
-    },
+use crate::functional::embedding::embedding;
+use crate::modules::activation::{Gelu, Tanh};
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::elementwise::Add;
+use crate::modules::linear;
+use crate::modules::normalization::LayerNorm;
+use crate::modules::{attention, feedforward, language};
+use crate::tensor::memory::{Ids, Rows};
+use crate::tensor::{
+    memory::Transfer, prelude::Device, prelude::DeviceSend, prelude::*, scalar::Scalar,
 };
-pub use crate::tensor::memory::Ids;
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// A pooler consumes rows selected by the caller; it does not select CLS implicitly.
@@ -78,7 +71,7 @@ where
     Layer: for<'c> Module<
             (
                 Rows<bf16, Count, Width>,
-                &'c attention::Context<&'static (), (), &'x Bias<Count>>,
+                &'c (&'static (), (), &'x Bias<Count>),
             ),
             Output = Rows<bf16, Count, Width>,
         >,
@@ -90,16 +83,12 @@ where
             &mut *device,
             (&input.tokens, &input.positions, &input.segments),
         );
-        let context = attention::Context {
-            positions: &(),
-            write: (),
-            read: &input.bias,
-        };
+        let context = (&(), (), &input.bias);
         self.layers.forward(device, (hidden, &context))
     }
 }
 
-pub type Embeddings<Vocabulary, Positions, Segments, Width> = language::Embeddings<
+pub type Embeddings<Vocabulary, Positions, Segments, Width> = SummedEmbeddings<
     Embedding<Vocabulary, Width>,
     Embedding<Positions, Width>,
     Embedding<Segments, Width>,
@@ -107,15 +96,17 @@ pub type Embeddings<Vocabulary, Positions, Segments, Width> = language::Embeddin
     Norm<Width>,
 >;
 
-pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>;
+pub type Embedding<Vocabulary, Width> =
+    language::Embedding<Vocabulary, Width, m![1], HbmTensor<bf16, m![1], m![Vocabulary, Width]>>;
 
 pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scalar<f32>>;
 
-pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
-    attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
-        Attention<PhantomData<Heads>, Scalar<f32>>,
+pub type Layer<Width, Intermediate, Heads> = PostNorm<
+    attention::Attention<
+        attention::Projection<Linear<Width, Width>>,
+        DotProduct<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
+        "out_proj",
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Gelu, Linear<Intermediate, Width>>,
     Norm<Width>,
@@ -124,31 +115,49 @@ pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
 >;
 
 pub type Linear<In, Out, D = bf16> =
-    Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; 1]>;
+    linear::Linear<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; 1]>;
 
 /// Caller-selected feature rows passed to a sequence head.
-pub type Selected<Head> = language::SequenceHead<Gather, Head>;
+#[derive(DeviceSend)]
+pub struct Selected<Head>(pub Head);
+
+impl<W: AxisName, N: AxisName, C: AxisName, D: MaterializableScalar, Out, Head>
+    Module<(
+        &HbmTensor<D, m![1], m![N, W]>,
+        &HbmTensor<i32, m![1], m![C]>,
+    )> for Selected<Head>
+where
+    Head: for<'x> Module<&'x HbmTensor<D, m![1], m![C, W]>, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: (
+            &HbmTensor<D, m![1], m![N, W]>,
+            &HbmTensor<i32, m![1], m![C]>,
+        ),
+    ) -> Out {
+        let selected = embedding(&mut *device, input);
+        self.0.forward(device, &selected)
+    }
+}
 
 /// F32 dense projection and tanh applied to selected rows.
 #[derive(DeviceSend)]
 pub struct Pooler<Width: AxisName> {
-    pub cast: Cast<f32>,
     pub dense: Linear<Width, Width, f32>,
     pub activation: Tanh,
 }
 
-impl<I, CastOut, DenseOut, Out, Width: AxisName> Module<I> for Pooler<Width>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    Linear<Width, Width, f32>: for<'x> Module<&'x CastOut, Output = DenseOut>,
-    Tanh: for<'x> Module<&'x DenseOut, Output = Out>,
+impl<In: crate::tensor::prelude::Scalar, Rows: AxisName, Width: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for Pooler<Width>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, Width]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        let dense = self.dense.forward(&mut *device, &cast);
-        self.activation.forward(device, &dense)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -175,29 +184,23 @@ where
 /// Every token row projected to F32 label logits.
 #[derive(DeviceSend)]
 pub struct TokenClassifier<Width: AxisName, Labels: AxisName> {
-    pub cast: Cast<f32>,
     pub head: Linear<Width, Labels, f32>,
 }
 
-impl<I, CastOut, Out, Width: AxisName, Labels: AxisName> Module<I>
-    for TokenClassifier<Width, Labels>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    Linear<Width, Labels, f32>: for<'x> Module<&'x CastOut, Output = Out>,
+impl<In: crate::tensor::prelude::Scalar, Rows: AxisName, Width: AxisName, Labels: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for TokenClassifier<Width, Labels>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, Labels]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        self.head.forward(device, &cast)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
 /// Dense GELU and normalization followed by vocabulary logits for each token.
 #[derive(DeviceSend)]
 pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
-    pub cast: Cast<f32>,
-    pub head: language::MaskedHead<
+    pub head: PredictionHead<
         Linear<Width, Width, f32>,
         Gelu,
         Norm<Width, f32>,
@@ -205,22 +208,13 @@ pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
     >,
 }
 
-impl<I, CastOut, Out, Width: AxisName, Vocabulary: AxisName> Module<I>
-    for MaskedHead<Width, Vocabulary>
-where
-    Cast<f32>: Module<I, Output = CastOut>,
-    language::MaskedHead<
-        Linear<Width, Width, f32>,
-        Gelu,
-        Norm<Width, f32>,
-        Linear<Width, Vocabulary, f32>,
-    >: for<'x> Module<&'x CastOut, Output = Out>,
+impl<In: crate::tensor::prelude::Scalar, Rows: AxisName, Width: AxisName, Vocabulary: AxisName>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for MaskedHead<Width, Vocabulary>
 {
-    type Output = Out;
+    type Output = HbmTensor<f32, m![1], m![Rows, Vocabulary]>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, input);
-        self.head.forward(device, &cast)
+    fn forward(&self, _: &mut Device, _: &HbmTensor<In, m![1], m![Rows, Width]>) -> Self::Output {
+        todo!("NPU element conversion, with identity conversion elided")
     }
 }
 
@@ -254,12 +248,19 @@ pub enum Head {
 }
 
 pub(super) type BertBody<Embedding, Attention, Mlp, Norm, Add, const DEPTH: usize> =
-    Encoder<Embedding, [transformer::PostNorm<Attention, Mlp, Norm, Norm, Add>; DEPTH]>;
+    Encoder<Embedding, [PostNorm<Attention, Mlp, Norm, Norm, Add>; DEPTH]>;
 
 /// Source: vLLM `vllm/model_executor/models/bert.py`.
 pub type BertModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, const DEPTH: usize> =
     language::Pooler<
-        BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
+        BertBody<
+            Embedding,
+            attention::Attention<Qkv, Attend, Project, "out_proj">,
+            Mlp,
+            Norm,
+            Add,
+            DEPTH,
+        >,
         Pool,
     >;
 
@@ -278,8 +279,15 @@ pub type BertForMaskedLM<
     Vocabulary,
     const DEPTH: usize,
 > = language::Readout<
-    BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
-    language::MaskedHead<Projection, Activation, HeadNorm, Vocabulary>,
+    BertBody<
+        Embedding,
+        attention::Attention<Qkv, Attend, Project, "out_proj">,
+        Mlp,
+        Norm,
+        Add,
+        DEPTH,
+    >,
+    PredictionHead<Projection, Activation, HeadNorm, Vocabulary>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/bert.py`.
@@ -302,7 +310,7 @@ pub type BertForSequenceClassification<
     Mlp,
     Norm,
     Add,
-    language::SequenceHead<Pool, Score>,
+    language::Readout<Pool, Score>,
     DEPTH,
 >;
 
@@ -318,6 +326,155 @@ pub type BertForTokenClassification<
     Classify,
     const DEPTH: usize,
 > = language::Readout<
-    BertBody<Embedding, attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add, DEPTH>,
+    BertBody<
+        Embedding,
+        attention::Attention<Qkv, Attend, Project, "out_proj">,
+        Mlp,
+        Norm,
+        Add,
+        DEPTH,
+    >,
     Classify,
 >;
+
+/// Projects hidden features, applies an activation and normalization, then computes logits.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct PredictionHead<Projection, Activation, Norm, Head> {
+    pub projection: Projection,
+    pub activation: Activation,
+    pub norm: Norm,
+    pub head: Head,
+}
+
+impl<I, P, A, N, O, Projection, Activation, Norm, Head> Module<I>
+    for PredictionHead<Projection, Activation, Norm, Head>
+where
+    Projection: Module<I, Output = P>,
+    Activation: for<'p> Module<&'p P, Output = A>,
+    Norm: for<'a> Module<&'a A, Output = N>,
+    Head: for<'n> Module<&'n N, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        let activated = self.activation.forward(&mut *device, &projected);
+        let normalized = self.norm.forward(&mut *device, &activated);
+        self.head.forward(device, &normalized)
+    }
+}
+
+/// Sums token, segment and position embeddings in a shared hidden space, then normalizes.
+#[derive(DeviceSend)]
+pub struct SummedEmbeddings<Token, Position, Segment, Add, Norm> {
+    pub token: Token,
+    pub position: Position,
+    pub segment: Segment,
+    pub add: Add,
+    pub norm: Norm,
+}
+
+impl<I, J, K, X, O, Token, Position, Segment, Add, Norm> Module<(I, J, K)>
+    for SummedEmbeddings<Token, Position, Segment, Add, Norm>
+where
+    Token: Module<I, Output = X>,
+    Position: Module<J, Output = X>,
+    Segment: Module<K, Output = X>,
+    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
+    Norm: for<'x> Module<&'x X, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (tokens, positions, segments): (I, J, K)) -> O {
+        let tokens = self.token.forward(&mut *device, tokens);
+        let positions = self.position.forward(&mut *device, positions);
+        let segments = self.segment.forward(&mut *device, segments);
+        let hidden = self.add.forward(&mut *device, (&tokens, &segments));
+        let hidden = self.add.forward(&mut *device, (&hidden, &positions));
+        self.norm.forward(device, &hidden)
+    }
+}
+
+/// Normalizes each residual sum after attention and after feed-forward. Each child reads under the
+/// names its family gives it, as an encoder's checkpoint nests a sum's norm in its branch.
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> {
+    pub attention: Attention,
+    pub attention_add: Add,
+    pub attention_norm: AttentionNorm,
+    pub feedforward: FeedForward,
+    pub feedforward_add: Add,
+    pub feedforward_norm: FeedForwardNorm,
+}
+
+impl<X, A, AS, H, F, FS, O, Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add, Ctx>
+    Module<(X, Ctx)> for PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+where
+    Attention: for<'x> Module<(&'x X, Ctx), Output = A>,
+    AttentionNorm: for<'a> Module<&'a AS, Output = H>,
+    FeedForward: for<'h> Module<&'h H, Output = F>,
+    FeedForwardNorm: for<'f> Module<&'f FS, Output = O>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = AS>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = FS>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+        let branch = self.attention.forward(&mut *device, (&input, ctx));
+        let summed = self.attention_add.forward(&mut *device, (&input, &branch));
+        let hidden = self.attention_norm.forward(&mut *device, &summed);
+        let branch = self.feedforward.forward(&mut *device, &hidden);
+        let summed = self
+            .feedforward_add
+            .forward(&mut *device, (&hidden, &branch));
+        self.feedforward_norm.forward(device, &summed)
+    }
+}
+
+impl<
+    's,
+    X,
+    A,
+    AS,
+    H,
+    F,
+    FS,
+    O,
+    AttentionState,
+    Attention,
+    FeedForward,
+    AttentionNorm,
+    FeedForwardNorm,
+    Add,
+    Env,
+> Module<(X, Env, &'s mut AttentionState)>
+    for PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+where
+    Attention: for<'x> Module<(&'x X, Env, &'s mut AttentionState), Output = A>,
+    AttentionNorm: for<'a> Module<&'a AS, Output = H>,
+    FeedForward: for<'h> Module<&'h H, Output = F>,
+    FeedForwardNorm: for<'f> Module<&'f FS, Output = O>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = AS>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = FS>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
+    ) -> O {
+        let branch = self
+            .attention
+            .forward(&mut *device, (&input, env, attention));
+        let summed = self.attention_add.forward(&mut *device, (&input, &branch));
+        let hidden = self.attention_norm.forward(&mut *device, &summed);
+        let branch = self.feedforward.forward(&mut *device, &hidden);
+        let summed = self
+            .feedforward_add
+            .forward(&mut *device, (&hidden, &branch));
+        self.feedforward_norm.forward(device, &summed)
+    }
+}

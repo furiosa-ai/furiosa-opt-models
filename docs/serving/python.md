@@ -31,7 +31,8 @@ The root names what a call returns of each row it keeps, and refuses a checkpoin
 | `Decoder` | A base model, such as `architecture="Qwen3Model"` on a causal checkpoint | Hidden values |
 | `Classifier` | `Qwen3ForSequenceClassification` | Scores, whose leading `spec.num_labels` columns are the labels |
 
-`model.spec` holds what the root serves: one call takes at most `spec.rows` rows, and a request reaches at most `spec.window` positions.
+`model.spec` holds what the root serves: one launch takes at most `spec.rows` rows, and a request reaches at most `spec.window` positions.
+A call that holds more rows than one launch takes runs as several launches in order, which `metadata` packs.
 It is the same before the weights load, so a caller can allocate a large contiguous `Cache(spec, device, count)` for each `spec` of `stored.spec.cache` on clean HBM before calling `stored.to_device(device)`.
 
 No model or tensor keeps its `Device`: every call and transfer takes the device, and the caller keeps it for as long as anything lies on it.
@@ -56,8 +57,10 @@ token = model.forward(device, furiosa_opt_models.decoder.Input.ids(prompt), meta
 3. Three tokens appended, no position cached yet, in block `0` of the one cache. `Keep.Last()`, the default, returns the last row's greedy token.
 4. What the call reads beside its token IDs: `metadata` packs it on the host alone, and `to_device` starts its copy ([Metadata](../design/architecture.md#metadata)).
 
-!!! warning "Keep token IDs within the vocabulary"
-    furiosa-opt-models never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
+!!! note "Token IDs stay within the vocabulary"
+    `forward` raises `ValueError` for an ID outside the model's vocabulary.
+    It knows the range of IDs copied from the host and of those a `CausalLM` returned, also after `device.copy` joined them.
+    It waits for IDs of any other origin and reads them back.
 
 ## Append the next token
 
@@ -96,7 +99,7 @@ submitted.wait()
 2. `to_host` copies the first chip's values. The batched `device.to_host(pairs)` copies every chip's in turn, into a host tensor of `layer.nbytes` for each chip.
 
 `torch.from_dlpack(tensor)` or `np.from_dlpack(tensor)` shares the memory of a `Tensor` in `host.Dram`, and so does `memoryview(tensor)`: each reads and writes the bytes in place once the copies on them ended.
-While such an export is held, a copy from or into that memory raises `BufferError`; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
+While such an export is held, a copy from or into that memory raises `BufferError`, and so does `numpy()` or another export of the same bytes; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
 NumPy has no `bfloat16`, so `tensor.numpy()` copies those values as `float32` instead.
 `torch.frombuffer(host)` keeps no export, so give it `memoryview(host)` to have the tensor hold one.
 
@@ -106,12 +109,12 @@ A model in host memory or on the device takes new tensors by their checkpoint na
 
 ```python
 delta = furiosa_opt_models.Checkpoint.open("/path/to/delta")
-updated = model.replace(device, delta.tensors)  # (1)!
+updated = model.replace(delta.tensors, device=device)  # (1)!
 ```
 
-1. A new model that shares every tensor `delta` does not name; `model.overwrite(device, delta.tensors)` writes into `model`'s own memory instead.
+1. A new model that shares every tensor `delta` does not name; `model.overwrite(delta.tensors, device=device)` writes into `model`'s own memory instead.
 
-A model in `host.Dram` runs no device copy, so its `replace(updates)` and `overwrite(updates)` take no device.
+A model in `host.Dram` runs no device copy, so its `replace(updates)` and `overwrite(updates)` take no `device`.
 
 ## Run sequences with LoRA adapters
 
@@ -130,13 +133,13 @@ token = model.forward(device, furiosa_opt_models.decoder.Input.ids(prompt), meta
 1. The directory holds `adapter_model.safetensors` and its `adapter_config.json`; an adapter of a rank above `spec.adapters.rank`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
 2. The sequence runs with `adapter`; one with `adapter=None` runs the base model alone.
 
-A call holds at most `spec.adapters.slots` distinct adapters, and each costs its updates on every row of the call.
+A call may name more distinct adapters than `spec.adapters.slots`: `metadata` splits it into launches that each hold at most that many, and each adapter costs its updates on every row of its launch.
 An adapter never changes: a call reads it where it lies, so binding it on a sequence copies nothing, and distinct sequences can reuse or swap adapters between calls.
 
 ## Errors and limits
 
 A root raises `ValueError` for a config that no listed model serves and `NotImplementedError` for an architecture or option the model list refuses, or a checkpoint another root serves, before any weight is read.
-`metadata` raises `ValueError` for sequences that break a rule of the call, such as exceeding its limit of distinct adapters, and `NotImplementedError` for one that asks for what the model does not serve, before anything reaches the device.
+`metadata` raises `ValueError` for sequences that break a rule of the call, such as a request beyond `spec.window`, and `NotImplementedError` for one that asks for what the model does not serve, before anything reaches the device.
 `forward` raises `ValueError` for an input or caches that do not fit the metadata, or for a model, cache or tensor on another device.
 Both raise `TypeError` on a model outside `device.Dram`, and `forward` on metadata outside it.
 A launch that fails on the device raises `RuntimeError` from `forward`, or later from `wait()` or `to_host(device)` of a tensor it writes.

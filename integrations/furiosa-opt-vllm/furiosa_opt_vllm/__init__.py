@@ -35,4 +35,4 @@ def refusing(option: str) -> Iterator[None]:
 
 def register() -> str:
     # vLLM imports this entry point during initialization, so importing vLLM here can cycle.
-    return "furiosa_opt_vllm.platform.FuriosaPlatform"
+    return "furiosa_opt_vllm.platform.Platform"

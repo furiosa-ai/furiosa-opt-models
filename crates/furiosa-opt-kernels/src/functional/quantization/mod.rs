@@ -1,0 +1,149 @@
+//! FP8 codes and their FP32 scales: a row's largest magnitude, the scale that takes it to the largest
+//! finite code, and the codes under it.
+
+use crate::primitives::order::{Dense, Lanes, Packets};
+use crate::primitives::reduce::Along;
+use crate::primitives::{Command, Contramap, Map, Reduce, Transport, Unit, contramap, map, reduce};
+use crate::tensor::layout::{AxisFactor, FetchWidth, same_mapping};
+use crate::tensor::quantization::{Quantization, Scaled};
+use crate::tensor::{prelude::*, scalar::Finite, view};
+
+pub(crate) mod nvfp4;
+
+/// Values, and the scales that a caller holds for them, by how they lie: [`quantize`].
+pub trait Quantize<Out> {
+    fn forward(self, device: &mut Device) -> Out;
+}
+
+type Dm<D, P, C, S, E> = DmTensor<D, P, C, S, E>;
+
+/// Rows of `K` features, fetched as wide as they lie together.
+type Order<R, K> = Packets<
+    m![{ R }, { K } / 8],
+    m![{ K } % 8],
+    m![{ K } % 8],
+    m![{ R }, { K } / ({ Symbol<FetchWidth<bf16, K>> })],
+    m![{ K } % ({ Symbol<FetchWidth<bf16, K>> })],
+>;
+
+/// The least scale of a row, so that a row of zeros divides.
+const FLOOR: f32 = 1.0 / (f8e4m3::LARGEST * 512.0);
+
+/// Scales each row by its largest magnitude, that of every slice which `ScaleS` joins, and encodes it.
+impl<const T: Tu, P, C, S, ScaleS, Lead, K>
+    Quantize<
+        Scaled<
+            Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+            Dm<f32, P, C, ScaleS, Lead>,
+            { Quantization::Fp8Channel },
+        >,
+    > for (Unit<T>, &Dm<bf16, P, C, S, Pair<Lead, K>>)
+where
+    Device: AsMut<TuContext<T>>,
+    P: M + 'static,
+    C: M + 'static,
+    S: Cells,
+    ScaleS: Cells,
+    Lead: Cells,
+    K: AxisFactor + 'static,
+    Contramap<VrfTensor<f32, P, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
+        for<'b> Command<&'b Dm<f32, P, C, ScaleS, Lead>, Output = VrfTensor<f32, P, C, S, Lead>>,
+{
+    #[inline(always)]
+    fn forward(
+        self,
+        device: &mut Device,
+    ) -> Scaled<
+        Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+        Dm<f32, P, C, ScaleS, Lead>,
+        { Quantization::Fp8Channel },
+    > {
+        let (_, rows) = self;
+        const {
+            assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
+            assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
+        }
+        let scales: Dm<f32, P, C, ScaleS, Lead> = if const { same_mapping::<S, ScaleS>() } {
+            let scales = reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    Dm<f32, P, C, S, Lead>,
+                    Along<K::Axis, Order<Lead, K>, Lead, Dense>,
+                    T,
+                >::on(
+                    |x| x.abs().fours(),
+                    |largest| largest.div(f8e4m3::LARGEST).pad().max(FLOOR),
+                ),
+                rows.view(),
+            );
+            view::relabel(scales)
+        } else {
+            reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Max },
+                    Dm<f32, P, C, ScaleS, Lead>,
+                    Along<K::Axis, Order<Lead, K>, Lead, Dense, true>,
+                    T,
+                >::on(
+                    |x| x.abs().fours(),
+                    |largest| largest.div(f8e4m3::LARGEST).pad().max(FLOOR),
+                ),
+                rows.view(),
+            )
+        };
+        let held = contramap::<VrfTensor<f32, P, C, S, Lead>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device, &scales,
+        );
+        let codes = map(
+            device,
+            Map::<Dm<f8e4m3, P, C, S, Pair<Lead, K>>, Order<Lead, K>, T>::on(|x| {
+                x.fp(|x| x.div(&held))
+            }),
+            rows.view(),
+        );
+        Scaled {
+            codes,
+            scales,
+            extra: (),
+        }
+    }
+}
+
+impl<P, C, S, ScaleS, Lead, K>
+    Quantize<
+        Scaled<
+            Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+            Dm<f32, P, C, ScaleS, Lead>,
+            { Quantization::Fp8Channel },
+        >,
+    > for &Dm<bf16, P, C, S, Pair<Lead, K>>
+where
+    P: M + 'static,
+    C: M + 'static,
+    S: Cells,
+    ScaleS: Cells,
+    Lead: Cells,
+    K: AxisFactor + 'static,
+    Contramap<VrfTensor<f32, P, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:
+        for<'b> Command<&'b Dm<f32, P, C, ScaleS, Lead>, Output = VrfTensor<f32, P, C, S, Lead>>,
+{
+    #[inline(always)]
+    fn forward(
+        self,
+        device: &mut Device,
+    ) -> Scaled<
+        Dm<f8e4m3, P, C, S, Pair<Lead, K>>,
+        Dm<f32, P, C, ScaleS, Lead>,
+        { Quantization::Fp8Channel },
+    > {
+        (Unit::<{ Tu::Main }>, self).forward(device)
+    }
+}
+
+/// Values rounded to the codes of a narrow format, under one scale a row or a group.
+#[inline(always)]
+pub fn quantize<Out, A: Quantize<Out>>(device: &mut Device, args: A) -> Out {
+    args.forward(device)
+}

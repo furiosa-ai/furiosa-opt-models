@@ -1,4 +1,4 @@
-"""The MiniMax H3 profile the engine serves, and its operands of SGLang's transformer call."""
+"""The one request shape the engine compiles, and its operands of SGLang's transformer call."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import torch
 
 CHIPS: Final = 4
 COMPONENTS: Final = ("transformer", "text_encoder", "video_vae", "audio_vae")
-REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
 # The one video shape the engine compiles.
 WIDTH: Final = 1344
 HEIGHT: Final = 768
@@ -19,19 +18,6 @@ SAMPLE_RATE: Final = 32_000
 # The token tags of the rows a video and an audio latent take.
 VIDEO: Final = 0
 AUDIO: Final = 2
-
-
-class Rows(TypedDict):
-    """The sequence rows one modality takes."""
-
-    position_ids: torch.Tensor
-
-
-class Packed(TypedDict):
-    """The bounds of the requests packed into one sequence."""
-
-    cu_seqlens_q: torch.Tensor
-    max_seqlen_q: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,3 +111,16 @@ class Step:
             audio=audio_x[0, audio],
             selected=[unpacked[row] for row in selected],
         )
+
+
+class Rows(TypedDict):
+    """The sequence rows one modality takes."""
+
+    position_ids: torch.Tensor
+
+
+class Packed(TypedDict):
+    """The bounds of the requests packed into one sequence."""
+
+    cu_seqlens_q: torch.Tensor
+    max_seqlen_q: int

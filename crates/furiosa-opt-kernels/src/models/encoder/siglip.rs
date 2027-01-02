@@ -1,21 +1,18 @@
 //! SigLIP: text and image encoders, their pairwise logits, and the image tower on its own.
-use super::clip;
-use super::clip::Linear;
-use super::clip::vision::{Body, Layer, Mlp, NoNorm, Norm, Patches, RowNorm};
+use super::clip::text_model::{self, Linear};
+use super::clip::vision_model::{Body, Layer, Mlp, Norm, Patches, RowNorm};
+use super::{FeatureHead, L2Norm, clip};
 use crate::Module;
-use crate::modules::language::{self, Readout, SelectRow};
+use crate::functional::attention::table::Offset;
+use crate::functional::embedding::embedding;
+use crate::modules::activation::NewGelu;
+use crate::modules::attention::dot_product::DotProduct;
+use crate::modules::elementwise::Add;
+use crate::modules::identity::Identity;
+use crate::modules::language::Readout;
 use crate::modules::residual::Residual;
 use crate::modules::vision::{self, Patch};
-use crate::ops;
-use crate::ops::lanes::Single;
-use crate::ops::{
-    index::{gather::Gather, table::Offset},
-    normalization::Normalize,
-    pointwise::{activation::NewGelu, add::Add},
-};
-use crate::tensor::memory::Rows;
-use crate::tensor::scalar::Scalar;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::{layout::Single, memory::Rows, prelude::*, scalar::Scalar};
 use std::marker::PhantomData;
 
 /// Source: vLLM `vllm/model_executor/models/siglip.py`.
@@ -42,65 +39,90 @@ pub type SiglipModel<
 
 /// SigLIP's final text row projected and normalized per input.
 pub type Text<V, P, W, I, H, O, const N: usize> =
-    Readout<Readout<clip::Text<V, P, W, I, H, N, NewGelu>, TextHead<W, O>>, Normalize>;
+    Readout<Readout<text_model::Text<V, P, W, I, H, N, NewGelu>, TextHead<W, O>>, L2Norm>;
 
 /// Final text row selection followed by linear projection.
 #[derive(DeviceSend)]
 pub struct TextHead<W: AxisName, O: AxisName> {
-    pub select: SelectRow<Gather, Offset>,
+    pub offset: Offset,
     pub projection: Linear<W, O, 1>,
 }
 
-impl<I, Selected, Out, W: AxisName, O: AxisName> Module<I> for TextHead<W, O>
-where
-    SelectRow<Gather, Offset>: Module<I, Output = Selected>,
-    Linear<W, O, 1>: for<'x> Module<&'x Selected, Output = Out>,
-{
-    type Output = Out;
+impl<R: AxisName, W: AxisName, O: AxisName> Module<&Rows<f32, R, W>> for TextHead<W, O> {
+    type Output = Rows<f32, Single, O>;
 
-    fn forward(&self, device: &mut Device, input: I) -> Out {
-        let selected = self.select.forward(&mut *device, input);
+    fn forward(&self, device: &mut Device, input: &Rows<f32, R, W>) -> Self::Output {
+        let selected: Rows<f32, Single, W> = embedding(&mut *device, (input, &self.offset));
         self.projection.forward(device, &selected)
     }
 }
 
 /// Attention-pooled SigLIP image features normalized per image.
 pub type Image<C, H, W, P, D, I, A, const N: usize> =
-    Readout<Readout<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>, Normalize>;
+    Readout<Readout<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>, L2Norm>;
 
 /// SigLIP text operands; its fixed final-row pooling needs no caller offset.
-pub type Input<W, P, const N: usize> = clip::Operands<W, P, N>;
+pub type Input<W, P, const N: usize> = text_model::Operands<W, P, N>;
 
 /// SigLIP patch features paired with their attention-pooled vector.
 pub type Vision<C, H, W, P, D, I, A, const N: usize> =
-    language::FeatureHead<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>;
+    FeatureHead<VisionBody<C, H, W, P, D, I, A, N>, VisionHead<D, I, A>>;
 
 /// SigLIP patch encoding with no class token and a final normalization.
 pub type VisionBody<C, H, W, P, D, I, A, const N: usize> = Body<
-    vision::Embedding<Patch<C, D, P, P>, NoPrefix, Rows<f32, Patches<H, W, P>, D>, NoNorm, Add>,
+    vision::Embedding<Patch<C, D, P, P>, Identity, Rows<f32, Patches<H, W, P>, D>, Identity, Add>,
     [Layer<D, I, A, NewGelu>; N],
     RowNorm<D>,
 >;
 
 /// Learned-probe attention pooling followed by a residual feed-forward layer.
-pub type VisionHead<D, I, A> = vision::Pool<
+pub type VisionHead<D, I, A> = AttentionPool<
     Rows<f32, Single, D>,
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    ops::attention::Attention<PhantomData<A>, Scalar<f32>>,
+    DotProduct<PhantomData<A>, Scalar<f32>>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;
 
-/// Leaves patch rows unchanged when an image tower has no class token.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct NoPrefix;
+/// Pools hidden features with learned queries, then applies a residual transformation.
+#[derive(DeviceSend)]
+pub struct AttentionPool<Probe, Query, Key, Value, Attend, Project, Residual> {
+    /// Learned input to the query projection.
+    pub probe: Probe,
+    /// Projects the learned probe into attention queries.
+    pub query: Query,
+    /// Projects hidden features into attention keys.
+    pub key: Key,
+    /// Projects hidden features into attention values.
+    pub value: Value,
+    /// Attention from learned queries to the hidden features.
+    pub attend: Attend,
+    /// Output projection of the attended values.
+    pub project: Project,
+    /// Residual transformation of the pooled output.
+    pub residual: Residual,
+}
 
-impl<X> Module<X> for NoPrefix {
-    type Output = X;
+impl<X, Probe, Q, K, V, A, Y, O, Query, Key, Value, Attend, Project, Residual> Module<&X>
+    for AttentionPool<Probe, Query, Key, Value, Attend, Project, Residual>
+where
+    Query: for<'x> Module<&'x Probe, Output = Q>,
+    Key: for<'x> Module<&'x X, Output = K>,
+    Value: for<'x> Module<&'x X, Output = V>,
+    Attend: for<'a, 'b, 'c> Module<(&'a Q, &'b K, &'c V), Output = A>,
+    Project: for<'x> Module<&'x A, Output = Y>,
+    Residual: for<'y> Module<&'y Y, Output = O>,
+{
+    type Output = O;
 
-    fn forward(&self, _: &mut Device, input: X) -> X {
-        input
+    fn forward(&self, device: &mut Device, hidden: &X) -> O {
+        let query = self.query.forward(&mut *device, &self.probe);
+        let key = self.key.forward(&mut *device, hidden);
+        let value = self.value.forward(&mut *device, hidden);
+        let attended = self.attend.forward(&mut *device, (&query, &key, &value));
+        let pooled = self.project.forward(&mut *device, &attended);
+        self.residual.forward(device, &pooled)
     }
 }

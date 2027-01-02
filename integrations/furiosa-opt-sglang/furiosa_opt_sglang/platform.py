@@ -10,13 +10,13 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
-from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang import config
+from furiosa_opt_sglang.bindings import RECURRENT
 from furiosa_opt_sglang.decoder import config as decoder
-from furiosa_opt_sglang.decoder.config import refuse
+from furiosa_opt_sglang.decoder.config import cache, drafting
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
-    from transformers import PretrainedConfig
 
 
 @final
@@ -47,15 +47,16 @@ class Platform(SRTPlatform):
 
         from furiosa_opt_sglang.encoder import config as encoder
 
-        decoder.refuse_unserved(server_args)
-        speculation = decoder.speculation(server_args)
+        config.refuse_unserved(server_args)
+        drafting.refuse_unserved(server_args)
+        speculation = drafting.speculation(server_args)
         speculative = speculation is not None
         raw: dict[str, Any] = server_args._raw_input
         # One scheduler drives every chip of a split model, which SGLang's ranks would each load
         # whole, so each data-parallel replica starts that many chips past the last one.
         tensor: int = raw.get("tp_size") or 1
         if server_args.encoder_only:
-            refuse(encoder.ENCODER_ONLY, server_args)
+            config.refuse(encoder.ENCODER_ONLY, server_args)
         server_args.gpu_id_step = tensor
         server_args.tp_size = 1
         # The engine allocates each chip's cache whole, so a model split over chips needs the
@@ -70,6 +71,7 @@ class Platform(SRTPlatform):
         if server_args.encoder_only:
             encoder.verify(model_config)
         else:
+            decoder.verify_prefixes(server_args, model_config)
             loads = decoder.options(
                 model_config,
                 tensor,
@@ -80,23 +82,11 @@ class Platform(SRTPlatform):
             decoder.verify_checkpoint(model_config, loads, "model_path")
         if speculation == "STANDALONE":
             decoder.verify_draft(server_args, tensor)
-        hf_config: PretrainedConfig = model_config.hf_config
-        model_type = hf_config.model_type
-        quantization_config = getattr(hf_config, "quantization_config", None) or {}
-        if (
-            model_type == "llama"
-            and quantization_config.get("format") == "naive-quantized"
-            and not server_args.disable_radix_cache
-        ):
-            raise Refused(
-                "disable_radix_cache",
-                "requires --disable-radix-cache for Llama 3.1 FP8 dynamic",
-            )
-        state = model_type in ("mamba", "mamba2", "bamba")
+        state = model_config.hf_config.model_type in RECURRENT
         if state:
-            refuse(decoder.RECURRENT, server_args)
+            config.refuse(cache.RECURRENT, server_args)
         if server_args.enable_hierarchical_cache:
-            refuse(decoder.HIERARCHICAL, server_args)
+            config.refuse(cache.HIERARCHICAL, server_args)
         server_args.page_size = 1 if state else 16
         # A generation step returns before the device ends it; recurrent state, embeddings and
         # verified drafts are read back within the step, so overlapping only delays their results.

@@ -1,0 +1,196 @@
+//! [`Transport::Direct`]: a pass whose values stay in their slice, into data memory or vector
+//! registers, here, or into contraction registers, in `registers`.
+
+use furiosa_opt_std::prelude::*;
+
+use super::Contramap;
+use crate::primitives::Command;
+use crate::primitives::hardware::engine::{Transport, VRF};
+use crate::primitives::hardware::ve::{Order, Sink};
+use crate::tensor::layout::Packet;
+use crate::tensor::quantization::{Quantization, Scaled};
+
+mod registers;
+
+const MAIN: Transport = Transport::Direct(Tu::Main);
+const SUB: Transport = Transport::Direct(Tu::Sub);
+
+impl<SrcD, DstD, Chips, SrcCluster, DstCluster, SrcSlice, DstSlice, SrcElem, DstElem>
+    Command<&DmTensor<SrcD, Chips, SrcCluster, SrcSlice, SrcElem>>
+    for Contramap<VrfTensor<DstD, Chips, DstCluster, DstSlice, DstElem>, { SUB }>
+where
+    SrcD: MaterializableScalar + FetchCast<DstD>,
+    DstD: VeScalar,
+    Chips: M,
+    SrcCluster: M,
+    DstCluster: M,
+    SrcSlice: M,
+    DstSlice: M,
+    SrcElem: M,
+    DstElem: M,
+{
+    type Output = VrfTensor<DstD, Chips, DstCluster, DstSlice, DstElem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        input: &DmTensor<SrcD, Chips, SrcCluster, SrcSlice, SrcElem>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                SrcCluster::SIZE == DstCluster::SIZE
+                    && SrcSlice::SIZE == DstSlice::SIZE
+                    && SrcElem::SIZE == DstElem::SIZE,
+                "Direct Dm -> Vrf cluster, slice, and element counts must match"
+            );
+        }
+        Self::check();
+        // SAFETY: equivalent physical cluster/slice/element counts; preserves per-slice elements.
+        let view = unsafe {
+            input
+                .view()
+                .reshape::<Chips, DstCluster, DstSlice, DstElem>()
+        };
+        self.execute(device, view)
+    }
+}
+
+impl<
+    C,
+    D,
+    Chips,
+    SrcCluster,
+    DstCluster,
+    SrcSlice,
+    DstSlice,
+    SrcElem,
+    DstElem,
+    const Q: Quantization,
+> Command<&Scaled<C, DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>, Q>>
+    for Contramap<VrfTensor<D, Chips, DstCluster, DstSlice, DstElem>, { SUB }>
+where
+    D: MaterializableScalar + VeScalar,
+    Chips: M,
+    SrcCluster: M,
+    DstCluster: M,
+    SrcSlice: M,
+    DstSlice: M,
+    SrcElem: M,
+    DstElem: M,
+{
+    type Output = VrfTensor<D, Chips, DstCluster, DstSlice, DstElem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        input: &Scaled<C, DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>, Q>,
+    ) -> Self::Output {
+        self.execute(device, &input.scales)
+    }
+}
+
+/// Values can widen on their way.
+impl<'a, D, V: VeScalar, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<DmTensorView<'a, D, X, C, S, Source>>
+    for Contramap<VrfTensor<V, X, C, S, Elem>, { SUB }, O>
+where
+    D: MaterializableScalar + FetchCast<V>,
+    O: Order<D, VrfTensor<V, X, C, S, Elem>>,
+{
+    type Output = VrfTensor<V, X, C, S, Elem>;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        source: DmTensorView<'a, D, X, C, S, Source>,
+    ) -> Self::Output {
+        device
+            .sub
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_cast::<V>()
+            .collect::<O::Time, O::Packet>()
+            .to_vrf()
+    }
+}
+
+/// Values can widen on their way.
+impl<'a, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
+    for Contramap<DmTensor<V, X, C, S, Elem>, { MAIN }, O>
+where
+    K: Sink<V, X, C, S, Elem, Output = R>,
+    D: MaterializableScalar + FetchCast<V>,
+    V: MaterializableScalar,
+    O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
+{
+    type Output = R;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
+    ) -> R {
+        Self::copy(&mut device.main, source, sink)
+    }
+}
+
+/// Values can widen on their way.
+impl<'a, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O>
+    Command<(DmTensorView<'a, D, X, C, S, Source>, K)>
+    for Contramap<DmTensor<V, X, C, S, Elem>, { SUB }, O>
+where
+    K: Sink<V, X, C, S, Elem, Output = R>,
+    D: MaterializableScalar + FetchCast<V>,
+    V: MaterializableScalar,
+    O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
+{
+    type Output = R;
+
+    fn execute(
+        self,
+        device: &mut Device,
+        (source, sink): (DmTensorView<'a, D, X, C, S, Source>, K),
+    ) -> R {
+        Self::copy(&mut device.sub, source, sink)
+    }
+}
+
+impl<V: MaterializableScalar, X: M, C: M, S: M, Elem: M, O, const BY: Transport>
+    Contramap<DmTensor<V, X, C, S, Elem>, BY, O>
+{
+    /// The packets of `source` stored by `unit`.
+    fn copy<const T: Tu, D, Source: M, K>(
+        unit: &mut TuContext<T>,
+        source: DmTensorView<'_, D, X, C, S, Source>,
+        sink: K,
+    ) -> K::Output
+    where
+        O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
+        D: MaterializableScalar + FetchCast<V>,
+        K: Sink<V, X, C, S, Elem>,
+    {
+        let stream = unit
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_cast::<V>()
+            .collect::<O::Time, O::Packet>();
+        sink.commit(stream.commit_trim::<O::Kept>())
+    }
+}
+
+impl<V: VeScalar, X: M, C: M, S: M, Elem: M, O, const BY: Transport>
+    Contramap<VrfTensor<V, X, C, S, Elem>, BY, O>
+{
+    /// Refuses what a slice's registers do not hold in whole packets.
+    pub(super) fn check() {
+        const {
+            let bytes = Elem::SIZE * V::BITS / 8;
+            assert!(bytes <= VRF, "VRF transfer exceeds 8 KiB per slice");
+            assert!(
+                Elem::SIZE.is_multiple_of(Packet::<V>::SIZE),
+                "VRF transfer must be flit-aligned"
+            );
+        }
+    }
+}

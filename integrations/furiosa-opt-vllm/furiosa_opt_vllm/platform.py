@@ -9,10 +9,12 @@ from typing import TYPE_CHECKING, final
 import psutil
 import torch
 from typing_extensions import override
-from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
+from vllm.platforms import interface
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder import config
+from furiosa_opt_vllm import bindings, config
+from furiosa_opt_vllm.decoder import config as decoder
+from furiosa_opt_vllm.decoder.config import offloading, request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -25,10 +27,10 @@ if TYPE_CHECKING:
 
 
 @final
-class FuriosaPlatform(Platform):
+class Platform(interface.Platform):
     """vLLM platform for RNGD: host tensors, the plugin worker and no attention backend."""
 
-    _enum: PlatformEnum = PlatformEnum.OOT
+    _enum: interface.PlatformEnum = interface.PlatformEnum.OOT
     # vLLM's process groups place their tensors on this torch device; framework tensors are on
     # the host.
     device_name: str = "cpu"
@@ -44,7 +46,7 @@ class FuriosaPlatform(Platform):
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
         from vllm.model_executor.models import ModelRegistry
 
-        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.cache:Bamba")
+        ModelRegistry.register_model(bindings.HYBRID, "furiosa_opt_vllm.decoder.cache:Hybrid")
 
     @classmethod
     @override
@@ -61,7 +63,7 @@ class FuriosaPlatform(Platform):
     @classmethod
     @override
     def device_id_to_physical_device_id(cls, device_id: int) -> int:
-        if get_assigned_physical_gpu_ids() is not None:
+        if interface.get_assigned_physical_gpu_ids() is not None:
             # A worker publishes the chips vLLM assigned its replica, whose ranks index them.
             return super().device_id_to_physical_device_id(device_id)
         pes = range(engine.Placement.PE_COUNT)
@@ -86,11 +88,12 @@ class FuriosaPlatform(Platform):
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
         _ = config.Section.parse(vllm_config)
-        if (offloading := config.offloading_transfer(vllm_config)) is not None:
-            vllm_config.kv_transfer_config = offloading
+        if (transfer := offloading.offloading_transfer(vllm_config)) is not None:
+            vllm_config.kv_transfer_config = transfer
             # vLLM derives its own connector's config after this check, from a size it still sees.
             vllm_config.cache_config.kv_offloading_size = None
         config.refuse_unserved(vllm_config)
+        decoder.refuse_unserved(vllm_config)
         if vllm_config.speculative_config is not None:
             # Its proposers need the platform that vLLM is resolving as this module loads.
             from furiosa_opt_vllm.decoder.speculative import speculative
@@ -99,7 +102,7 @@ class FuriosaPlatform(Platform):
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
         if model_config:
-            if model_config.hf_text_config.model_type in config.RECURRENT:
+            if model_config.hf_text_config.model_type in bindings.RECURRENT:
                 vllm_config.cache_config.mamba_cache_dtype = "float32"
                 vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
             if vllm_config.is_mm_encoder_only:
@@ -107,16 +110,16 @@ class FuriosaPlatform(Platform):
 
                 verify(vllm_config)
             else:
-                config.verify(vllm_config)
+                decoder.verify(vllm_config)
         if parallel_config.worker_cls == "auto":
-            parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
+            parallel_config.worker_cls = "furiosa_opt_vllm.worker.Worker"
 
     @classmethod
     @override
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         if (
             vllm_config.model_config
-            and vllm_config.model_config.hf_text_config.model_type == "bamba"
+            and vllm_config.model_config.hf_text_config.model_type == bindings.HYBRID_TYPE
         ):
             from vllm.v1.attention.backend import AttentionBackend
 
@@ -144,7 +147,7 @@ class FuriosaPlatform(Platform):
     @override
     def get_device_total_memory(cls, device_id: int = 0) -> int:
         raise NotImplementedError(
-            "furiosa-opt-vllm sizes KV through FuriosaWorker.determine_available_memory"
+            "furiosa-opt-vllm sizes KV through Worker.determine_available_memory"
         )
 
     @classmethod
@@ -180,4 +183,4 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        config.validate_request(processed_inputs, params)
+        request.validate_request(processed_inputs, params)

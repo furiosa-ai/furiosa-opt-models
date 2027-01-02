@@ -4,8 +4,7 @@ Importing a support helper in a test does not register its pytest hooks or fixtu
 This conftest provides that scoped entry point while support stays explicitly importable.
 """
 
-from integrations.vllm_test_support import (  # noqa: F401
-    adapters,
+from support import (  # noqa: F401
     flags,
     options,
     platform_env,
@@ -20,3 +19,7 @@ from integrations.vllm_test_support import (  # noqa: F401
     serving,
     tokenizer,
 )
+from support.host import host_engine  # noqa: F401
+from support.lora import adapters  # noqa: F401
+
+pytest_plugins = ["tests.integrations.conftest"]

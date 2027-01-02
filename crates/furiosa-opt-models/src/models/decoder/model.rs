@@ -1,13 +1,14 @@
 //! The decoder root: a model of one [`Kind`] in one memory.
 
-use super::launch::{Call, Calls, Constants, Root};
-use super::metadata::{self, Metadata};
-use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
+use super::metadata::Metadata;
+use super::{Adapter, Cache, Entry, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, View};
-use crate::models::{self, Moves};
-use crate::registry::{self, Candidate, erased::HostTensors};
-use crate::tensor::{Dtype, Tensor, device, host};
+use crate::checkpoint::Checkpoint;
+use crate::checkpoint::config::common::{classifier::Tokens, quantization::QuantConfig};
+use crate::checkpoint::load::quantization::online::Online;
+use crate::models::{self, HostTensors, Parameters};
+use crate::registry;
+use crate::tensor::{Dtype, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_std::prelude::Device;
 use std::borrow::{Borrow, BorrowMut};
@@ -24,7 +25,7 @@ pub type CausalLM<X = device::Dram> = Model<{ Kind::Tokens }, X>;
 /// Sequence classifier root in memory `X`, whose calls return scores.
 pub type Classifier<X = device::Dram> = Model<{ Kind::Scores }, X>;
 
-impl<const K: Kind, X> Model<K, X> {
+impl<const K: Kind, X: Memory> Model<K, X> {
     /// Capabilities, topology and compiled limits of this model.
     pub fn spec(&self) -> &Spec {
         &self.kind.spec
@@ -33,82 +34,111 @@ impl<const K: Kind, X> Model<K, X> {
     /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run with; a
     /// model whose spec holds no adapter refuses it as unsupported.
     pub fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        (self.kind.listed.calls.adapter)(checkpoint)
+        match self.kind.listed.ops.adapter {
+            Some(stored) => stored(checkpoint),
+            None => Err(Error::Unsupported {
+                name: "adapters".into(),
+                reason: "the decoder's projections take no adapter".into(),
+            }),
+        }
     }
 }
 
 impl<const K: Kind> Model<K, host::Storage> {
     /// Select and validate an implementation from `checkpoint`'s config and `options`, reading no
-    /// weights and opening no device; refuses a checkpoint of another root.
+    /// parameters and opening no device; refuses a checkpoint of another root.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        checkpoint::read_quantized(checkpoint.view(), options.quantization, |source| {
-            let listed = registry::select(registry::DECODERS, source, &options)?;
-            let calls = &listed.calls;
-            if calls.kind != K {
-                let served = match K {
-                    Kind::Hidden => "hidden states",
-                    Kind::Tokens => "a causal language model",
-                    Kind::Scores => "a sequence classifier",
-                };
-                return Err(Error::Unsupported {
-                    name: "kind".into(),
-                    reason: format!("checkpoint does not serve {served}"),
-                });
-            }
-            let Limits {
-                window,
-                rows,
-                prompt_slots,
-                cache,
-                adapters,
-            } = (calls.limits)(options.batch_invariant);
-            let spec = Spec {
-                architecture: listed.architecture,
-                size: listed.size,
-                precision: checkpoint::precision(source)?,
-                kv_cache: Dtype::Bf16,
-                chips: listed.chips,
-                window,
-                rows,
-                prompt_slots,
-                cache,
-                adapters,
-                num_labels: match K {
-                    Kind::Hidden | Kind::Tokens => None,
-                    Kind::Scores => Some(labels(source, listed.scope)?),
-                },
+        let quantization = options.quantization;
+        let quantized = Online::of(checkpoint, quantization)?;
+        let listed = registry::select(registry::DECODERS, checkpoint, &options, quantization)?;
+        if listed.ops.kind != K {
+            let served = match K {
+                Kind::Hidden => "hidden states",
+                Kind::Tokens => "a causal language model",
+                Kind::Scores => "a sequence classifier",
             };
-            if let Some(refusal) = options.refusal(&spec) {
-                return Err(refusal);
-            }
-            let decoding = Decoding {
-                spec,
-                listed,
-                batch_invariant: options.batch_invariant,
-                root: (calls.open)(checkpoint.clone(), listed.scope, options.quantization),
-                constants: None,
-            };
-            Ok(Self::from_kind(decoding, Decoding::MOVES))
-        })
+            return Err(Error::Unsupported {
+                name: "kind".into(),
+                reason: format!("checkpoint does not serve {served}"),
+            });
+        }
+        let Limits {
+            window,
+            rows,
+            prompt_slots,
+            waves: _,
+            cache,
+            adapters,
+        } = (listed.ops.limits)(options.batch_invariant);
+        let source = checkpoint.clone().unnest_language()?;
+        let declared = source.config().get("vocab_size");
+        let spec = Spec {
+            architecture: listed.architecture,
+            size: listed.size,
+            precision: match quantized {
+                Some(_) => Dtype::F8E4M3,
+                None => QuantConfig::precision(checkpoint)?,
+            },
+            kv_cache: listed.ops.kv_cache,
+            chips: listed.chips,
+            window,
+            rows,
+            prompt_slots,
+            cache,
+            adapters,
+            num_labels: match K {
+                Kind::Hidden | Kind::Tokens => None,
+                Kind::Scores => Some(Decoding::<K>::labels(checkpoint, listed.scope)?),
+            },
+            vocabulary: (declared.and_then(|tokens| tokens.as_u64()))
+                .and_then(|tokens| usize::try_from(tokens).ok())
+                .ok_or_else(|| Error::InvalidData {
+                    name: "config.json:vocab_size".into(),
+                    reason: "expected a token count".into(),
+                })?,
+        };
+        if let Some(refusal) = options.refusal(&spec) {
+            return Err(refusal);
+        }
+        let decoding = Decoding {
+            spec,
+            listed,
+            batch_invariant: options.batch_invariant,
+        };
+        let parameters =
+            Parameters::new(source, (listed.scope, quantization), listed.ops.parameters);
+        let updated = (K == Kind::Scores).then_some(Decoding::updated as _);
+        Ok(Self::from_kind(decoding, parameters, updated))
     }
 }
 
 impl<const K: Kind> Model<K, device::Dram> {
     /// Pack the call of `sequences` on `caches`, one for each cache of the root's `spec` in order,
     /// on the host alone; refuses sequences that break a rule of the call or that the decoder does
-    /// not serve.
+    /// not serve. They may hold more rows, prompts and adapters than one launch, and read what the
+    /// ones before them write: the call then runs as several launches in their order.
     pub fn metadata(
         &self,
         sequences: &[Sequence],
         caches: &[impl Borrow<Cache>],
     ) -> Result<Metadata<host::Dram>, Error> {
         let caches: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        (self.kind.listed.calls.pack)(sequences, &caches, self.kind.batch_invariant)
+        let Decoding {
+            listed,
+            batch_invariant,
+            ..
+        } = self.kind;
+        let limits = (listed.ops.limits)(batch_invariant);
+        Metadata::pack(sequences, &limits, &caches, |part, input, returned| {
+            (listed.ops.pack)(part, input, returned, batch_invariant)
+        })
     }
 
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
     /// on the caches it was packed on. It returns what the root's [`Kind`] names of the kept rows
-    /// once the device accepted the launch, and waits for no transfer.
+    /// once the device accepted the launches. It waits for no transfer, but for the last launch when
+    /// that returns no row, as nothing else tells the caller when its cache writes end, and for
+    /// token IDs whose range only their values tell (see [`Input`]).
     pub fn forward(
         &self,
         device: &mut Device,
@@ -116,212 +146,136 @@ impl<const K: Kind> Model<K, device::Dram> {
         metadata: &Metadata,
         caches: &mut [impl BorrowMut<Cache>],
     ) -> Result<Tensor, Error> {
-        let Decoding {
-            spec,
-            root,
-            constants,
-            ..
-        } = &self.kind;
-        let layout = metadata.layout();
+        let Decoding { spec, listed, .. } = &self.kind;
         let held: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        metadata::fit(&spec.cache, &held)?;
+        Cache::check_all(&spec.cache, &held)?;
         if !held
             .iter()
             .map(|cache| cache.count())
-            .eq(layout.counts.iter().copied())
+            .eq(metadata.counts.iter().copied())
         {
             return Err(Error::InvalidInput(
                 "the metadata was packed on caches of other sizes".into(),
             ));
         }
-        if spec.adapters.is_none() && !layout.adapters.is_empty() {
+        if spec.adapters.is_none() && metadata.batches.iter().any(|own| !own.adapters.is_empty()) {
             return Err(Error::Unsupported {
                 name: "metadata".into(),
                 reason: "adapters are not served".into(),
             });
         }
-        let Some(constants) = constants else {
-            unreachable!("a root on a device holds its launches' constants")
+        let ids = input.ids(&metadata.sequences)?;
+        let parameters = self.parameters.loaded()?;
+        if let Some(id) = ids.outside(device, spec.vocabulary)? {
+            return Err(spec.refuse_token(id.into()));
+        }
+        let mut run = |caches: &mut [&mut Cache]| {
+            (listed.ops.forward)(parameters, device, ids.buffer(), metadata, caches)
         };
-        let call = Call {
-            tokens: metadata.tokens(device, input)?,
-            metadata,
-            caches: caches.iter_mut().map(BorrowMut::borrow_mut).collect(),
-            constants,
-        };
-        root.forward(device, call)
+        let output = match caches {
+            [only] => run(&mut [only.borrow_mut()]),
+            [first, second] => run(&mut [first.borrow_mut(), second.borrow_mut()]),
+            more => {
+                let mut more: Vec<&mut Cache> =
+                    more.iter_mut().map(BorrowMut::borrow_mut).collect();
+                run(&mut more)
+            }
+        }?;
+        if K == Kind::Tokens {
+            output.set_end(Some(spec.vocabulary));
+        }
+        Ok(output)
     }
 }
 
-/// What a decoder root holds.
+/// What a decoder root holds beside its parameters.
+#[derive(Clone, Debug)]
 pub struct Decoding<const K: Kind> {
     spec: Spec,
-    listed: &'static Candidate<Options, Calls>,
+    listed: &'static Entry,
     batch_invariant: bool,
-    root: Root,
-    /// What every launch reads alike, in the memory of the root's device; none in host memory.
-    constants: Option<Constants>,
 }
 
 impl<const K: Kind> Decoding<K> {
-    const MOVES: Moves<Self> = Moves {
-        spec: |kind| &kind.spec,
-        to_host: Self::to_host,
-        to_device: Self::to_device,
-        replace: Self::replace,
-        overwrite: Self::overwrite,
-    };
-
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
-        Ok(self.with(self.spec.clone(), self.root.to_host(device)?, None))
-    }
-
-    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
-        let constants = (self.listed.calls.constants)(device)?;
-        let root = self.root.to_device(device)?;
-        Ok(self.with(self.spec.clone(), root, Some(constants)))
-    }
-
-    fn replace(
-        &self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<Self, Error> {
-        let spec = self.updated(updates)?;
-        let root = self.root.replace(device, updates)?;
-        Ok(self.with(spec, root, self.constants.clone()))
-    }
-
-    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
-        let spec = self.updated(updates)?;
-        self.root.overwrite(device, updates)?;
-        self.spec = spec;
-        Ok(())
-    }
-
-    fn with(&self, spec: Spec, root: Root, constants: Option<Constants>) -> Self {
-        Self {
-            spec,
-            listed: self.listed,
-            batch_invariant: self.batch_invariant,
-            root,
-            constants,
+    /// A classifier's once `updates` replaced parameters: this one unless they hold another score
+    /// head.
+    fn updated(&self, updates: HostTensors<'_>) -> Result<Self, Error> {
+        let mut updated = self.clone();
+        let found = Self::score_labels(&updates.checkpoint()?, self.listed.scope)?;
+        if let Some((name, count)) = found {
+            updated.spec.num_labels = Some(Self::checked_labels(&name, count)?);
         }
+        Ok(updated)
     }
 
-    /// The spec once `updates` replaced weights: this one unless they hold another score head.
-    fn updated(&self, updates: HostTensors<'_>) -> Result<Spec, Error> {
-        let mut spec = self.spec.clone();
-        if let Some(num_labels) = &mut spec.num_labels {
-            let found = updates.read(|source| score_labels(source, self.listed.scope))?;
-            if let Some((name, count)) = found {
-                *num_labels = checked_labels(&name, count)?;
-            }
-        }
-        Ok(spec)
-    }
-}
-
-/// `count` labels, refused under `name` unless a head compiles a column for each.
-fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
-    if !(1..=COLUMNS).contains(&count) {
-        return Err(Error::Unsupported {
-            name: name.into(),
-            reason: format!("{count} labels, a head compiles 1 to {COLUMNS}"),
-        });
-    }
-    Ok(count)
-}
-
-/// The labels of the score head under `scope` as its tokens or its weights select them, with what
-/// says so; none when only the config may declare them.
-fn explicit_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
-    let config = source.config();
-    let invalid = |name: &str, reason: String| Error::InvalidData {
-        name: name.into(),
-        reason,
-    };
-    if let Some(tokens) = config.get("classifier_from_token") {
-        let key = "config.json:classifier_from_token";
-        let tokens = tokens
-            .as_array()
-            .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
-        for token in tokens {
-            if token.as_str().is_none() {
-                return Err(invalid(key, format!("{token} is no token")));
-            }
-        }
-        let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
-        let method = match config["method"].as_str() {
-            Some(method) => method,
-            None if original => "from_2_way_softmax",
-            None => "no_post_processing",
+    /// The label count of a score head: the rows its tokens or parameters select, else the one
+    /// `source`'s config declares.
+    fn labels(source: &Checkpoint, scope: &str) -> Result<usize, Error> {
+        let config = source.config();
+        let explicit = match Tokens::read(config)? {
+            Some(tokens) => Some((Tokens::KEY.into(), tokens.labels())),
+            None => Self::score_labels(source, scope)?,
         };
-        let count = match (method, tokens.len()) {
-            ("no_post_processing", count) => count,
-            ("from_2_way_softmax", 2) => 1,
-            (method, count) => {
-                return Err(Error::Unsupported {
-                    name: "config.json:method".into(),
-                    reason: format!("{method} of {count} tokens"),
-                });
-            }
-        };
-        return Ok(Some((key.into(), count)));
-    }
-    score_labels(source, scope)
-}
-
-/// The labels the score head under `scope` holds a row for, if `source` holds one.
-fn score_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
-    let weight_name = match scope {
-        "" => "score.weight".to_owned(),
-        prefix => format!("{prefix}.score.weight"),
-    };
-    if let Some((_, shape)) = source.header(&weight_name) {
-        let &[rows, _] = shape else {
-            return Err(Error::InvalidData {
-                name: weight_name,
-                reason: format!("shape {shape:?}, expected 2D score weight"),
-            });
-        };
-        return Ok(Some((weight_name, rows)));
-    }
-    Ok(None)
-}
-
-/// The label count of a score head: the rows its tokens or weights select, else the one `source`'s
-/// config declares.
-fn labels(source: View<'_>, scope: &str) -> Result<usize, Error> {
-    let config = source.config();
-    let (name, count) = match explicit_labels(source, scope)? {
-        Some(found) => found,
-        None => match config.get("num_labels") {
-            Some(value) if !value.is_null() => {
-                let count = value
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| Error::InvalidData {
-                        name: "config.json:num_labels".into(),
-                        reason: format!("{value} is no label count"),
-                    })?;
-                ("config.json:num_labels".into(), count)
-            }
-            _ => match config.get("id2label") {
+        let (name, count) = match explicit {
+            Some(found) => found,
+            None => match config.get("num_labels") {
                 Some(value) if !value.is_null() => {
-                    let count = value.as_object().map(serde_json::Map::len).ok_or_else(|| {
-                        Error::InvalidData {
-                            name: "config.json:id2label".into(),
-                            reason: format!("{value} is no label map"),
-                        }
-                    })?;
-                    ("config.json:id2label".into(), count)
+                    let count = value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| Error::InvalidData {
+                            name: "config.json:num_labels".into(),
+                            reason: format!("{value} is no label count"),
+                        })?;
+                    ("config.json:num_labels".into(), count)
                 }
-                _ => ("config.json:num_labels".into(), 2),
+                _ => match config.get("id2label") {
+                    Some(value) if !value.is_null() => {
+                        let count =
+                            value.as_object().map(serde_json::Map::len).ok_or_else(|| {
+                                Error::InvalidData {
+                                    name: "config.json:id2label".into(),
+                                    reason: format!("{value} is no label map"),
+                                }
+                            })?;
+                        ("config.json:id2label".into(), count)
+                    }
+                    _ => ("config.json:num_labels".into(), 2),
+                },
             },
-        },
-    };
-    checked_labels(&name, count)
+        };
+        Self::checked_labels(&name, count)
+    }
+
+    /// The labels the score head under `scope` holds a row for, if `source` holds one.
+    fn score_labels(source: &Checkpoint, scope: &str) -> Result<Option<(String, usize)>, Error> {
+        let weight_name = match scope {
+            "" => "score.weight".to_owned(),
+            prefix => format!("{prefix}.score.weight"),
+        };
+        if let Some(stored) = source.tensors.get(&weight_name) {
+            let shape = stored.shape();
+            let &[rows, _] = shape else {
+                return Err(Error::InvalidData {
+                    name: weight_name,
+                    reason: format!("shape {shape:?}, expected 2D score weight"),
+                });
+            };
+            return Ok(Some((weight_name, rows)));
+        }
+        Ok(None)
+    }
+
+    /// `count` labels, refused under `name` unless a head compiles a column for each.
+    fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
+        if !(1..=COLUMNS).contains(&count) {
+            return Err(Error::Unsupported {
+                name: name.into(),
+                reason: format!("{count} labels, a head compiles 1 to {COLUMNS}"),
+            });
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -329,12 +283,13 @@ mod tests {
     use super::*;
     use crate::checkpoint::Quantization;
     use crate::models::decoder::adapters::SLOTS;
-    use crate::models::decoder::{AdapterLimits, cache};
-    use crate::registry::erased::Erased;
+    use crate::models::decoder::{AdapterLimits, Keep, Mask, Position, cache};
+    use crate::tensor::copy;
     use furiosa_opt_kernels::models::decoder::RANK;
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
 
     /// The adapters a call of a dense BF16 decoder may run.
     const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
@@ -540,36 +495,87 @@ mod tests {
         ));
     }
 
-    /// A delta whose label count no head compiles is refused before a weight changes.
+    /// Token IDs are those the config's vocabulary counts, though the compiled table has more rows.
     #[test]
-    fn refuses_a_bad_label_count_before_overwriting() {
-        struct Untouched;
+    fn takes_token_ids_of_the_vocabulary_alone() {
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
+            ..Default::default()
+        };
+        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
+        let spec = decoder.spec();
+        assert_eq!(spec.vocabulary, 151936);
 
-        impl Erased<Call<'static>, Tensor> for Untouched {
-            fn to_host(&self, _: Option<&mut Device>) -> Result<Root, Error> {
-                unreachable!("no weight is staged")
-            }
+        let tokens = spec.tokens([0, 151935]).unwrap();
+        assert_eq!((tokens.dtype(), tokens.shape()), (Dtype::I32, &[2][..]));
+        let bytes: Vec<u8> = [0i32, 151935].map(i32::to_le_bytes).concat();
+        assert_eq!(tokens.bytes().unwrap(), bytes);
 
-            fn to_device(&self, _: &mut Device) -> Result<Root, Error> {
-                unreachable!("no weight is loaded")
-            }
+        let wrapped = (1 << 32) + 1;
+        for id in [-1, 151936, i32::MAX.into(), wrapped, i64::MIN, i64::MAX] {
+            assert!(
+                matches!(
+                    spec.tokens([0, id]),
+                    Err(Error::InvalidInput(reason)) if reason.contains(&format!("token ID {id} "))
+                ),
+                "{id}"
+            );
+        }
+    }
 
-            fn replace(&self, _: Option<&mut Device>, _: HostTensors<'_>) -> Result<Root, Error> {
-                unreachable!("no weight is replaced")
-            }
-
-            fn overwrite(&mut self, _: &mut Device, _: HostTensors<'_>) -> Result<(), Error> {
-                panic!("the refused delta reached the loaded weights")
-            }
-
-            fn forward<'a>(&'a self, _: &'a mut Device, _: Call<'a>) -> Result<Tensor, Error> {
-                unreachable!("no call is launched")
+    /// A call refuses a token ID outside the vocabulary before a launch reads it, also one that the
+    /// host never saw.
+    #[tokio::test]
+    async fn refuses_token_ids_outside_the_vocabulary() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let checkpoint = Checkpoint {
+            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
+            ..Default::default()
+        };
+        let kind = CausalLM::<host::Storage>::new(&checkpoint, Options::new())?.kind;
+        let (spec, parameters) = (kind.spec.clone(), kind.listed.ops.parameters);
+        // Parameters of no decoder's type, which a launch would fail to read.
+        let decoder =
+            CausalLM::<device::Dram>::from_kind(kind, Parameters::hold((), parameters), None);
+        let mut cache = Cache::new(&device, &spec.cache[0], 1)?;
+        let sequence = Sequence {
+            len: NonZeroUsize::new(2).unwrap(),
+            past: 0,
+            cache: vec![cache::Table::Paged(vec![0])],
+            position: Position::Sequential,
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        };
+        let metadata = decoder.metadata(&[sequence], &[&cache])?;
+        let metadata = metadata.to_device(&mut device).await?;
+        for id in [spec.vocabulary as i32, -1] {
+            let bytes = [0, id].map(i32::to_le_bytes).concat();
+            let stored = Tensor::<host::Storage>::from_bytes(bytes.clone(), vec![2], Dtype::I32)?;
+            let known = stored.to_device(&mut device).await?;
+            let untyped = Tensor::<host::Storage>::from_bytes(bytes, vec![8], Dtype::U8)?;
+            let untyped = untyped.to_device(&mut device).await?;
+            let mut unknown = Tensor::<device::Dram>::empty(&device, vec![2], Dtype::I32)?;
+            copy(&mut device, [(&untyped, &mut unknown)])?.await?;
+            for ids in [known, unknown] {
+                let input = Input::Ids(ids);
+                let refused = decoder.forward(&mut device, &input, &metadata, &mut [&mut cache]);
+                assert!(
+                    matches!(&refused, Err(Error::InvalidInput(reason))
+                        if reason.contains(&format!("token ID {id} "))),
+                    "{refused:?}"
+                );
             }
         }
+        Ok(())
+    }
 
+    /// A delta whose label count no head compiles is refused before a parameter changes.
+    #[test]
+    fn refuses_a_bad_label_count_before_overwriting() {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let listed = (registry::DECODERS.iter())
-            .find(|listed| listed.calls.kind == Kind::Scores)
+            .find(|listed| listed.ops.kind == Kind::Scores)
             .unwrap();
         let decoding = Decoding {
             listed,
@@ -586,11 +592,13 @@ mod tests {
                 cache: Vec::new(),
                 adapters: None,
                 num_labels: Some(2),
+                vocabulary: 8,
             },
-            root: Box::new(Untouched),
-            constants: None,
         };
-        let mut decoder = Classifier::<device::Dram>::from_kind(decoding, Decoding::MOVES);
+        // Parameters of no decoder's type, which a delta that reached them would fail to write.
+        let parameters = Parameters::hold((), listed.ops.parameters);
+        let mut decoder =
+            Classifier::<device::Dram>::from_kind(decoding, parameters, Some(Decoding::updated));
         let labels = COLUMNS + 1;
         let score =
             Tensor::<host::Storage>::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16)

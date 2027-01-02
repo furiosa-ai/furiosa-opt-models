@@ -1,78 +1,125 @@
-//! Input embeddings that add segment, position, condition or n-gram features to token embeddings.
+//! Token embedding tables.
 
 use crate::Module;
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::functional::elementwise::mul;
+use crate::functional::embedding;
+use crate::functional::embedding::{Ids, Vectors};
+use crate::functional::normalization::{Blocked, Spread};
+use crate::primitives::{Transport, contramap};
+use crate::tensor::{
+    Parameter,
+    layout::{Packets, Single},
+    live::Live,
+    memory::Transfer,
+    prelude::*,
+};
+use std::borrow::Borrow;
+use std::marker::PhantomData;
 
-/// Sums token, segment and position embeddings in a shared hidden space, then normalizes.
-#[derive(DeviceSend)]
-pub struct Embeddings<Token, Position, Segment, Add, Norm> {
-    pub token: Token,
-    pub position: Position,
-    pub segment: Segment,
-    pub add: Add,
-    pub norm: Norm,
-}
-
-impl<I, J, K, X, O, Token, Position, Segment, Add, Norm> Module<(I, J, K)>
-    for Embeddings<Token, Position, Segment, Add, Norm>
-where
-    Token: Module<I, Output = X>,
-    Position: Module<J, Output = X>,
-    Segment: Module<K, Output = X>,
-    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
-    Norm: for<'x> Module<&'x X, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (tokens, positions, segments): (I, J, K)) -> O {
-        let tokens = self.token.forward(&mut *device, tokens);
-        let positions = self.position.forward(&mut *device, positions);
-        let segments = self.segment.forward(&mut *device, segments);
-        let hidden = self.add.forward(&mut *device, (&tokens, &segments));
-        let hidden = self.add.forward(&mut *device, (&hidden, &positions));
-        self.norm.forward(device, &hidden)
-    }
-}
-
-/// Adds a separately embedded condition to the input embedding; its children read under their own
-/// names.
+/// Look up token features by token IDs.
 #[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct ConditionedEmbedding<Embedding, Condition, Add> {
-    pub embedding: Embedding,
-    pub condition: Condition,
-    pub add: Add,
+#[transfer(manual)]
+pub struct Embedding<
+    Vocabulary: AxisName,
+    Hidden: AxisName,
+    P: M = m![1],
+    Table = Parameter<m![Vocabulary, Hidden], P>,
+> {
+    pub weight: Table,
+    pub features: PhantomData<(Vocabulary, Hidden, P)>,
 }
 
-impl<I, J, X, Y, O, Embedding, Condition, Add> Module<&(I, J)>
-    for ConditionedEmbedding<Embedding, Condition, Add>
-where
-    Embedding: for<'x> Module<&'x I, Output = X>,
-    Condition: for<'x> Module<&'x J, Output = Y>,
-    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, condition): &(I, J)) -> O {
-        let hidden = self.embedding.forward(&mut *device, input);
-        let condition = self.condition.forward(&mut *device, condition);
-        self.add.forward(device, (&hidden, &condition))
+impl<Vocabulary: AxisName, Hidden: AxisName, P: M, Table> Embedding<Vocabulary, Hidden, P, Table> {
+    pub const fn new(weight: Table) -> Self {
+        Self {
+            weight,
+            features: PhantomData,
+        }
     }
 }
 
-impl<I, J, X, Y, O, Embedding, Condition, Add> Module<(I, J)>
-    for ConditionedEmbedding<Embedding, Condition, Add>
+/// Select the row of one token ID, at the byte offset of its row.
+impl<Vocabulary: AxisName, Hidden: AxisName, P: M, Table> Module<&HbmTensor<i32, P, m![1]>>
+    for Embedding<Vocabulary, Hidden, P, Table>
 where
-    Embedding: Module<I, Output = X>,
-    Condition: Module<J, Output = Y>,
-    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
+    Table: Borrow<HbmTensor<bf16, P, m![Vocabulary, Hidden]>>,
 {
-    type Output = O;
+    type Output = HbmTensor<bf16, P, m![Hidden]>;
 
-    fn forward(&self, device: &mut Device, (input, context): (I, J)) -> Self::Output {
-        let hidden = self.embedding.forward(&mut *device, input);
-        let condition = self.condition.forward(&mut *device, context);
-        self.add.forward(device, (&hidden, &condition))
+    fn forward(&self, device: &mut Device, id: &HbmTensor<i32, P, m![1]>) -> Self::Output {
+        let stride = const { (Hidden::SIZE * bf16::BITS / 8) as i32 };
+        let offset = mul(&mut *device, (id, stride));
+        let offset = contramap::<HbmTensor<i32, P, m![Single]>, { Transport::Tdma }, (), _>(
+            &mut *device,
+            &offset,
+        );
+        embedding::embedding(device, (&offset, self.weight.borrow()))
+    }
+}
+
+impl<'x, Vocabulary: AxisName, Hidden: AxisName, R: AxisName, Table, P: M + 'static>
+    Module<&'x HbmTensor<i32, P, Packets<R>>> for Embedding<Vocabulary, Hidden, P, Table>
+where
+    Table: Borrow<HbmTensor<bf16, P, m![Vocabulary, Hidden]>>,
+{
+    type Output = Vectors<Hidden, R, P>;
+
+    fn forward(&self, device: &mut Device, ids: &'x HbmTensor<i32, P, Packets<R>>) -> Self::Output {
+        embedding::embedding(device, (ids, self.weight.borrow()))
+    }
+}
+
+/// The rows of a launch's tokens in the decoder's feature mapping, with the launch's live rows.
+impl<'x, Vocabulary: AxisName, Hidden: AxisName, R: AxisName, Table, P: M + 'static>
+    Module<(&'x Ids<R, P>, Live<(), R>)> for Embedding<Vocabulary, Hidden, P, Table>
+where
+    Table: Borrow<HbmTensor<bf16, P, m![Vocabulary, Hidden]>>,
+{
+    type Output = Live<Spread<Hidden, R, P>, R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (ids, tiles): (&'x Ids<R, P>, Live<(), R>),
+    ) -> Self::Output {
+        let rows = tiles.with(Module::forward(&self, &mut *device, ids));
+        rows.reorder(device)
+    }
+}
+
+/// The features of a launch's live tokens, written in the rows given.
+impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Table, P: M + 'static>
+    Module<(
+        &Ids<Capacity, P>,
+        Live<(), Capacity>,
+        &mut HbmTensor<bf16, P, Blocked<Hidden, Capacity>>,
+    )> for Embedding<Vocabulary, Hidden, P, Table>
+where
+    Table: Borrow<HbmTensor<bf16, P, m![Vocabulary, Hidden]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: (
+            &Ids<Capacity, P>,
+            Live<(), Capacity>,
+            &mut HbmTensor<bf16, P, Blocked<Hidden, Capacity>>,
+        ),
+    ) {
+        embedding::embedding(device, (input, self.weight.borrow()))
+    }
+}
+
+/// The rows of a table of either float type, one a token ID.
+impl<D: Scalar, Vocabulary: AxisName, Hidden: AxisName, R: AxisName, P: M + 'static>
+    Module<&HbmTensor<i32, P, m![R]>>
+    for Embedding<Vocabulary, Hidden, P, HbmTensor<D, P, m![Vocabulary, Hidden]>>
+{
+    type Output = HbmTensor<D, P, m![R, Hidden]>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<i32, P, m![R]>) -> Self::Output {
+        todo!("NPU embedding lookup into contiguous rows")
     }
 }

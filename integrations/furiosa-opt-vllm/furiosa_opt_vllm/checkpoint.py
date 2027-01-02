@@ -1,109 +1,87 @@
-"""Resolve a framework model's checkpoint, map it for the engine and refuse one it cannot load."""
+"""A framework model's checkpoint, opened from the `Source` that the framework names."""
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Self
 
 import huggingface_hub
+from pydantic import JsonValue, TypeAdapter
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, refusing
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Mapping
 
-    from vllm.config import LoadConfig, ModelConfig
-
-Stored = TypeVar("Stored")
+    from vllm.config import ModelConfig
 
 
-def checkout(model: str, revision: str | None, download_dir: str | None) -> str:
-    """The local directory of checkpoint `model`: its path, or its config and safetensors, else
-    binary weights, downloaded from the Hub into `download_dir`."""
-    if Path(model).is_dir():
-        return model
+@dataclass(slots=True)
+class Source:
+    """A checkpoint as vLLM names it: a directory, or a Hub repository at `revision` that downloads
+    into `cache`. `overrides` replace fields of its own config.
 
-    def fetch(suffix: str) -> str:
-        return huggingface_hub.snapshot_download(
-            model,
-            revision=revision,
-            cache_dir=download_dir,
-            allow_patterns=["config.json", f"*.{suffix}*", "*.pt"],
-        )
+    `config` decides whether a model serves it before `open` fetches a weight.
+    """
 
-    directory = fetch("safetensors")
-    return directory if any(Path(directory).glob("*.safetensors")) else fetch("bin")
+    model: str
+    revision: str | None
+    overrides: Mapping[str, JsonValue]
+    cache: str | None = None
+    # The directory and the configs of the first `open`, which every later one keeps, as vLLM keeps
+    # the config it resolved at startup.
+    pinned: tuple[Path, dict[str, JsonValue]] | None = field(default=None, init=False)
 
+    @classmethod
+    def of(cls, model: ModelConfig, cache: str | None = None) -> Self:
+        """The checkpoint of `model` under the user's Hugging Face overrides."""
+        # vLLM's resolved config renames fields, and a callable rewrites it for its own classes.
+        overrides = {} if callable(model.hf_overrides) else model.hf_overrides
+        return cls(model.model, model.revision, overrides, cache)
 
-@dataclass(frozen=True, slots=True)
-class Location:
-    """A checkpoint's local directory and the `config.json` it loads under, which every map of it
-    keeps, as vLLM keeps the config it resolved at startup."""
-
-    directory: str
-    config: dict[str, object]
+    def config(self) -> engine.Checkpoint:
+        """The checkpoint as its configs alone: no weight is mapped or downloaded."""
+        configs = self._configs() if self.pinned is None else self.pinned[1]
+        return engine.Checkpoint(dict(configs), {})
 
     def open(self) -> engine.Checkpoint:
-        """The checkpoint's tensors, mapped from its files as they are now."""
-        checkpoint = engine.Checkpoint.open(self.directory)
-        checkpoint.configs["config.json"] = self.config
-        return checkpoint
+        """The checkpoint's tensors, mapped from its files as they are now. The first call downloads
+        them; a directory gone since then is an `OSError`."""
+        if self.pinned is None:
+            self.pinned = self._fetch()
+        directory, configs = self.pinned
+        return engine.Checkpoint(
+            engine.checkpoint.configs(directory) | configs, engine.checkpoint.tensors(directory)
+        )
 
-
-def read_config(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
-    """The checkpoint of `model` as its config alone, from its directory or the Hub, with the
-    user's Hugging Face overrides: no weight is mapped or downloaded."""
-    path = Path(model.model) / "config.json"
-    if not path.parent.is_dir():
-        path = Path(
-            huggingface_hub.hf_hub_download(
-                model.model, "config.json", revision=model.revision, cache_dir=download_dir
+    def _configs(self) -> dict[str, JsonValue]:
+        path = Path(self.model) / "config.json"
+        if not Path(self.model).is_dir():
+            path = Path(
+                huggingface_hub.hf_hub_download(
+                    self.model, "config.json", revision=self.revision, cache_dir=self.cache
+                )
             )
-        )
-    config = json.loads(path.read_bytes()) | overrides(model)
-    return engine.Checkpoint({"config.json": config}, {})
+        return self._parse(path)
 
+    def _fetch(self) -> tuple[Path, dict[str, JsonValue]]:
+        """The directory of the files, downloading safetensors, else binary weights."""
+        directory = Path(self.model)
+        if not directory.is_dir():
+            for suffix in ("safetensors", "bin"):
+                directory = Path(
+                    huggingface_hub.snapshot_download(
+                        self.model,
+                        revision=self.revision,
+                        cache_dir=self.cache,
+                        allow_patterns=["config.json", f"*.{suffix}*", "*.pt"],
+                    )
+                )
+                if any(directory.glob("*.safetensors")):
+                    break
+        return directory.resolve(), self._parse(directory / "config.json")
 
-def locate(model: ModelConfig, download_dir: str | None) -> Location:
-    """Where the checkpoint of `model` is, in its directory or downloaded into `download_dir`,
-    under its own config with the user's Hugging Face overrides."""
-    directory = checkout(model.model, model.revision, download_dir)
-    config = json.loads((Path(directory) / "config.json").read_bytes())
-    return Location(directory, config | overrides(model))
-
-
-def overrides(model: ModelConfig) -> dict[str, object]:
-    """The user's Hugging Face overrides of `model`'s own config, which vLLM's resolved config
-    renames; a callable override rewrites it for vLLM's model classes alone."""
-    return {} if callable(model.hf_overrides) else model.hf_overrides
-
-
-def online_quantization(model: ModelConfig, scope: str = "") -> str | None:
-    """The method vLLM's options ask a load to quantize the checkpoint of `model` by, or none; a
-    quantized checkpoint refuses one, naming the option within `scope`."""
-    if model.model_arch_config.quantization_config is None:
-        return model.quantization
-    # vLLM itself refuses a --quantization other than the checkpoint's own method.
-    if model.quantization_config is not None:
-        raise Refused(
-            f"{scope}quantization_config",
-            "quantizes no layer a quantized checkpoint leaves unquantized",
-        )
-    return None
-
-
-def verify(
-    model: ModelConfig,
-    load: LoadConfig,
-    option: str,
-    build: Callable[[engine.Checkpoint], Stored],
-) -> Stored:
-    """The stored engine model `build` constructs from the checkpoint of `model`, where `load`
-    finds it, refused under `option` if it cannot. The config alone decides first, so a refused
-    checkpoint downloads no weight."""
-    with refusing(option):
-        _ = build(read_config(model, load.download_dir))
-        return build(locate(model, load.download_dir).open())
+    def _parse(self, path: Path) -> dict[str, JsonValue]:
+        own = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+        return {"config.json": own | dict(self.overrides)}

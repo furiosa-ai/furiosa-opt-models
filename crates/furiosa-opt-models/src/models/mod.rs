@@ -7,30 +7,31 @@
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
 //! - Nothing loads an entry before a call, so loading a tree compiles and binds none; a binary that
 //!   opens roots through the registry contains the kernels of every listed model.
-//! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its weights,
-//!   and each kind adds `new` and the calls it serves.
-//! - [`Parameters`] are a root's, wherever they lie; they move between memories and refuse writes
-//!   to shared or torn ones. [`Options`] is what every root takes when it opens.
-//! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
-//!   device, so a framework prepares a call while the one before it runs.
+//! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its
+//!   parameters, and each kind adds `new` and the calls it serves.
+//! - [`Parameters`] are a root's in one memory, their type erased: the [`parameters::Ops`] of the
+//!   model move them between memories, and they refuse writes to shared or torn ones.
+//! - [`Options`] is what every root takes when it opens.
+//! - The `Metadata` of a kind is what its call reads beside the input: a root packs it on the host
+//!   without the device, so a framework prepares a call while the one before it runs.
 
+mod arrays;
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
-mod metadata;
 mod model;
-mod parameters;
+pub(crate) mod parameters;
 
-pub use metadata::Metadata;
-pub(crate) use metadata::viewed;
 pub use model::Model;
-pub(crate) use parameters::Parameters;
-
-use furiosa_opt_kernels::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend, device};
-use furiosa_opt_std::runtime::DeviceOutput;
-use model::Moves;
+pub use parameters::HostTensors;
+#[cfg(test)]
 use parameters::SHARED;
+pub(crate) use parameters::{Constants, Erased, Parameters, typed};
+
+use crate::Error;
+use furiosa_opt_kernels::Module;
+use furiosa_opt_std::prelude::{Device, DeviceSend, device, launch};
+use furiosa_opt_std::runtime::DeviceOutput;
 
 // --8<-- [start:entry]
 /// Runs a module on the topology it declares, on the arguments its launch passes.
@@ -48,8 +49,28 @@ where
 }
 // --8<-- [end:entry]
 
+/// Launches `module` on `args`, which writes `output`, and returns once the device accepted it.
+pub(crate) fn submit<M, Args, O>(
+    device: &mut Device,
+    module: &M,
+    args: Args,
+    output: &mut O,
+) -> Result<(), Error>
+where
+    M: DeviceSend + Module<Args, Output = O>,
+    Args: DeviceSend,
+    O: DeviceOutput,
+{
+    launch(forward, (device, module, args))
+        .output(output)
+        .submit()
+        .accepted()
+        .map(drop)?;
+    Ok(())
+}
+
 /// Choices for opening a root, which every kind of model takes; a choice the registry refuses is
-/// reported before any weight is read.
+/// reported before any parameter is read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub(crate) chips: Option<usize>,
@@ -94,19 +115,15 @@ mod tests {
 
     type Scalar = HbmTensor<f32, m![1], m![1]>;
 
-    /// Returns a copy of its input; its call also reads an env and borrows a state.
+    /// Returns a scalar; its call reads an input and an env and borrows a state.
     #[derive(DeviceSend)]
     struct Echo;
 
     impl<'a> Module<(&'a Scalar, &'a Scalar, &'a mut Scalar)> for Echo {
         type Output = Scalar;
 
-        fn forward(
-            &self,
-            device: &mut Device,
-            (input, _, _): (&'a Scalar, &'a Scalar, &'a mut Scalar),
-        ) -> Scalar {
-            input.to_hbm(&mut device.tdma)
+        fn forward(&self, _: &mut Device, _: (&'a Scalar, &'a Scalar, &'a mut Scalar)) -> Scalar {
+            HbmTensor::new()
         }
     }
 

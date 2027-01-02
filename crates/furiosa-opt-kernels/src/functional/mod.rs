@@ -1,0 +1,22 @@
+//! The functions of a model over the [`primitives`](super::primitives), one module a group of
+//! `torch.nn.functional`: what each computes, its tiles, the registers it holds and what moves them.
+//!
+//! - A function takes the device, then a tuple of its operands, and by the types of those tells how
+//!   it runs.
+//! - A [`Unit`](super::primitives::Unit) before the operands names the Tensor Unit, where that is
+//!   not `Main`.
+//! - Where the operands leave the output open, the caller names its type: `reshape::<Out, _>`.
+
+#![deny(clippy::arbitrary_source_item_ordering)]
+
+pub mod activation;
+pub mod attention;
+pub mod collective;
+pub mod convolution;
+pub mod elementwise;
+pub mod embedding;
+pub mod linear;
+pub mod normalization;
+pub mod quantization;
+pub mod routing;
+pub mod shape;

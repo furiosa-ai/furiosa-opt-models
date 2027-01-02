@@ -1,104 +1,59 @@
-//! The low-rank adapters a layer's projections run with, each projection's as `ops::linear::lora`
-//! adds them to its output.
+//! Low-rank adaptation (LoRA): a projection's output plus the update `B (A x)` of the adapter a
+//! row runs with, read from adapters the caller holds.
+//!
+//! - One adapter's update of one projection is a [`Term`]: PEFT's `lora_A`, `[rank, inputs]`, and
+//!   `lora_B`, `[outputs, rank]`, each a linear. The host loader applies a PEFT checkpoint's
+//!   configuration once, folds the scale into `lora_B`, zero-pads the rank, and uploads.
+//! - In a call that runs adapters, their rank columns follow one another ([`Ranks`]), and each row
+//!   keeps the columns of the adapter it runs with; the model's schedule multiplies by them.
+//! - A feed-forward computes its gate and up rows at once, and one term updates both: its rank
+//!   holds the gate's columns, then the up projection's ([`Rank`]), and an output row reads the
+//!   columns of its own part.
 
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
+use crate::modules::linear::Linear;
+use crate::tensor::{memory::Transfer, prelude::*};
 
-/// What each of a layer's projections holds, its adapters in a call or its terms of one adapter: its
-/// query, key, value and output projections' and its feed-forward's packed gate/up and down
-/// projections'.
+/// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, as a
+/// contraction takes 32 inputs a packet.
+pub const RANK: usize = 32;
+
+/// The rank columns of a term adapting `N` modules at once: one, or the gate and up projections a
+/// packed projection computes.
+#[derive(Clone, Debug)]
+pub struct Rank<const N: usize>;
+
+impl<const N: usize> AxisName for Rank<N> {
+    const NAME: Ident = Ident::new("Rank");
+    const SIZE: usize = N * RANK;
+}
+
+/// One adapter's update of a projection, `lora_B (lora_A x)`: `A` holds `[Rank, In]` and `B`
+/// `[Out, Rank]`, the adapter's scale folded in.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct Term<A, B> {
+    pub lora_a: Linear<A, ()>,
+    pub lora_b: Linear<B, ()>,
+}
+
+/// The rank columns of a call's `N` adapters, each adapter's in turn.
+#[derive(Clone, Debug)]
+pub struct Ranks<const N: usize>;
+
+impl<const N: usize> AxisName for Ranks<N> {
+    const NAME: Ident = Ident::new("Ranks");
+    const SIZE: usize = N * RANK;
+}
+
+/// One adapter's terms of a layer: its query, key, value and output projections' and its
+/// feed-forward's packed gate/up and down projections'.
 #[derive(Clone, Copy, DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Layer<Q, K, V, O, G, D> {
-    pub query: Q,
-    pub key: K,
-    pub value: V,
-    pub output: O,
+    pub q_proj: Q,
+    pub k_proj: K,
+    pub v_proj: V,
+    pub o_proj: O,
     pub gate_up: G,
-    pub down: D,
-}
-
-/// The states of a layer's projections in a call: `()` for every one when the call runs no
-/// adapter, else a [`Layer`] of their adapters.
-pub trait States: Copy {
-    type Query;
-    type Key;
-    type Value;
-    type Output;
-    type GateUp;
-    type Down;
-
-    fn query(&mut self) -> &mut Self::Query;
-    fn key(&mut self) -> &mut Self::Key;
-    fn value(&mut self) -> &mut Self::Value;
-    fn output(&mut self) -> &mut Self::Output;
-    fn gate_up(&mut self) -> &mut Self::GateUp;
-    fn down(&mut self) -> &mut Self::Down;
-}
-
-/// A call without adapters: every projection's state is `()`.
-impl States for () {
-    type Query = ();
-    type Key = ();
-    type Value = ();
-    type Output = ();
-    type GateUp = ();
-    type Down = ();
-
-    fn query(&mut self) -> &mut () {
-        self
-    }
-
-    fn key(&mut self) -> &mut () {
-        self
-    }
-
-    fn value(&mut self) -> &mut () {
-        self
-    }
-
-    fn output(&mut self) -> &mut () {
-        self
-    }
-
-    fn gate_up(&mut self) -> &mut () {
-        self
-    }
-
-    fn down(&mut self) -> &mut () {
-        self
-    }
-}
-
-impl<Q: Copy, K: Copy, V: Copy, O: Copy, G: Copy, D: Copy> States for Layer<Q, K, V, O, G, D> {
-    type Query = Q;
-    type Key = K;
-    type Value = V;
-    type Output = O;
-    type GateUp = G;
-    type Down = D;
-
-    fn query(&mut self) -> &mut Q {
-        &mut self.query
-    }
-
-    fn key(&mut self) -> &mut K {
-        &mut self.key
-    }
-
-    fn value(&mut self) -> &mut V {
-        &mut self.value
-    }
-
-    fn output(&mut self) -> &mut O {
-        &mut self.output
-    }
-
-    fn gate_up(&mut self) -> &mut G {
-        &mut self.gate_up
-    }
-
-    fn down(&mut self) -> &mut D {
-        &mut self.down
-    }
+    pub down_proj: D,
 }

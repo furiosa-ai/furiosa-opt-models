@@ -6,65 +6,38 @@
 //!   slices share; one on a device also names the [`Mapping`]s of its chips and elements.
 //! - [`Rows`] types the rows a device tensor stores.
 //! - [`VisibleChips`] are the chips a process opens devices on.
-//! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 //! - A copy of one tensor between a host and a device is [`Prepared`] work: `.await` runs it,
 //!   `.submit()` only starts it, and [`Prepared::output`] writes it into an existing tensor. It moves
 //!   the tensor's values once, whichever chips hold them.
 //! - [`to_host`], [`to_device`] and [`copy`] move the bytes of many tensors on every chip in one
 //!   batch.
 
+mod bounds;
 mod dtype;
 mod placement;
 mod rows;
 mod transfer;
 
 pub use dtype::Dtype;
-pub(crate) use dtype::dtype;
 pub use placement::VisibleChips;
 pub(crate) use rows::Rows;
-pub(crate) use transfer::{Running, copy_buffers};
+pub(crate) use transfer::{Running, accepted, block_on};
 pub use transfer::{ToDevice, ToHost, copy, to_device, to_host};
 
+use std::any::Any;
 use std::fmt;
 use std::io;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{
-    self, Device, HbmBuffer, HbmTensor, HostBuffer, Ident, M, Mapping, Scalar,
+    self, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, Ident, M, Mapping, Scalar,
 };
 use furiosa_opt_std::runtime::Prepared;
 
-use crate::Error;
+use crate::{Checkpoint, Error};
+use bounds::Bounds;
 use sealed::Backing;
-
-/// A stored tensor's values, borrowed with their dtype and shape.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TensorView<'a> {
-    dtype: Dtype,
-    shape: Vec<usize>,
-    data: &'a [u8],
-}
-
-impl<'a> TensorView<'a> {
-    /// Views little-endian `data`, refused unless it is exactly `shape` elements of `dtype`.
-    pub(crate) fn new(dtype: Dtype, shape: Vec<usize>, data: &'a [u8]) -> Result<Self, Error> {
-        check_size(dtype, &shape, data.len())?;
-        Ok(Self { dtype, shape, data })
-    }
-
-    pub(crate) fn dtype(&self) -> Dtype {
-        self.dtype
-    }
-
-    pub(crate) fn shape(&self) -> &[usize] {
-        &self.shape
-    }
-
-    pub(crate) fn data(&self) -> &'a [u8] {
-        self.data
-    }
-}
 
 /// Memories the host reads.
 pub mod host {
@@ -79,9 +52,7 @@ pub mod host {
 
 /// Memories a device reads.
 pub mod device {
-    /// The device's own memory, its HBM.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Dram;
+    pub use furiosa_opt_kernels::tensor::memory::Dram;
 }
 
 /// The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory.
@@ -104,9 +75,10 @@ impl fmt::Debug for StorageBuffer {
 mod sealed {
     use std::fmt;
 
-    /// What holds a tensor's bytes in a memory.
+    /// What holds a tensor's bytes, and a root's parameters with their type erased, in a memory.
     pub trait Backing {
         type Buffer: fmt::Debug + Send + Sync;
+        type Parameters: Send + Sync;
 
         /// Another owner of the same bytes.
         fn share(buffer: &Self::Buffer) -> Self::Buffer;
@@ -115,6 +87,7 @@ mod sealed {
 
 impl Backing for host::Storage {
     type Buffer = StorageBuffer;
+    type Parameters = Checkpoint;
 
     fn share(buffer: &StorageBuffer) -> StorageBuffer {
         buffer.clone()
@@ -124,6 +97,7 @@ impl Backing for host::Storage {
 /// Host memory for transfers: page-locked by default, or pageable when requested explicitly.
 impl Backing for host::Dram {
     type Buffer = Arc<HostBuffer>;
+    type Parameters = Box<dyn Any + Send + Sync>;
 
     fn share(buffer: &Arc<HostBuffer>) -> Arc<HostBuffer> {
         Arc::clone(buffer)
@@ -137,6 +111,7 @@ pub struct DeviceBuffer {
     /// The mappings of the chips and of the elements each holds, shared so that enums of tensors
     /// stay small.
     mapping: Arc<(Mapping, Mapping)>,
+    bounds: Bounds,
 }
 
 impl DeviceBuffer {
@@ -147,51 +122,62 @@ impl DeviceBuffer {
         };
         Self {
             buffer,
-            mapping: Arc::new((chip, axes(shape, 0))),
+            mapping: Arc::new((chip, Self::axes(shape, 0))),
+            bounds: Bounds::default(),
         }
     }
-}
 
-/// The axes of `shape`, the first of which is axis `from` of a tensor's shape, in row-major order.
-fn axes(shape: &[usize], from: usize) -> Mapping {
-    Mapping::pairs((from..).zip(shape).map(|(at, &size)| axis(at, size)))
-}
-
-/// Axis `at` of a tensor's shape, of `size` cells.
-fn axis(at: usize, size: usize) -> Mapping {
-    let symbol = Ident::try_from(format!("d{at}").as_str()).expect("a letter and digits");
-    Mapping::Symbol { symbol, size }
-}
-
-/// Distinct chip shards `chip` addresses: `1` when broadcast across chips, or the shard count.
-fn chip_shards(chip: &Mapping) -> usize {
-    match chip {
-        Mapping::Broadcast { .. } => 1,
-        Mapping::Symbol { .. } | Mapping::Stride { .. } => chip.size(),
-        Mapping::Pair { left, right } => chip_shards(left) * chip_shards(right),
-        _ => 1,
+    /// `size` uninitialized bytes on each chip of `device`.
+    fn alloc(device: &Device, size: usize) -> Result<HbmBuffer, prelude::Error> {
+        // The runtime allocates whole words, also for a tensor without elements.
+        HbmBuffer::alloc(device, size.max(size_of::<u64>())).and_then(|buffer| buffer.alias(..size))
     }
-}
 
-/// `element` with `rows` cells of its leading axis.
-fn lead(element: &Mapping, rows: usize) -> Mapping {
-    match element {
-        Mapping::Pair { left, right } => lead(left, rows).pair((**right).clone()),
-        Mapping::Symbol { symbol, .. } => Mapping::Symbol {
-            symbol: *symbol,
-            size: rows,
-        },
-        _ => unreachable!("the leading axis of a tensor is a symbol"),
+    /// Distinct shards of the elements that the chips hold: one when every chip holds the same.
+    fn shards(&self) -> usize {
+        fn of(chip: &Mapping) -> usize {
+            match chip {
+                Mapping::Symbol { .. } | Mapping::Stride { .. } => chip.size(),
+                Mapping::Pair { left, right } => of(left) * of(right),
+                _ => 1,
+            }
+        }
+        of(&self.mapping.0)
+    }
+
+    /// The axes of `shape`, the first of which is axis `from` of a tensor's shape, in row-major order.
+    fn axes(shape: &[usize], from: usize) -> Mapping {
+        Mapping::pairs((from..).zip(shape).map(|(at, &size)| Self::axis(at, size)))
+    }
+
+    /// Axis `at` of a tensor's shape, of `size` cells.
+    fn axis(at: usize, size: usize) -> Mapping {
+        let symbol = Ident::try_from(format!("d{at}").as_str()).expect("a letter and digits");
+        Mapping::Symbol { symbol, size }
+    }
+
+    /// `element` with `rows` cells of its leading axis.
+    fn lead(element: &Mapping, rows: usize) -> Mapping {
+        match element {
+            Mapping::Pair { left, right } => Self::lead(left, rows).pair((**right).clone()),
+            Mapping::Symbol { symbol, .. } => Mapping::Symbol {
+                symbol: *symbol,
+                size: rows,
+            },
+            _ => unreachable!("the leading axis of a tensor is a symbol"),
+        }
     }
 }
 
 impl Backing for device::Dram {
     type Buffer = DeviceBuffer;
+    type Parameters = Box<dyn Any + Send + Sync>;
 
     fn share(buffer: &DeviceBuffer) -> DeviceBuffer {
         DeviceBuffer {
             buffer: share(&buffer.buffer),
             mapping: Arc::clone(&buffer.mapping),
+            bounds: buffer.bounds.clone(),
         }
     }
 }
@@ -227,6 +213,11 @@ impl<X: Memory> Tensor<X> {
         self.dtype
     }
 
+    /// Bytes the values span, on each chip.
+    pub fn nbytes(&self) -> usize {
+        self.shape.iter().product::<usize>() * self.dtype.size()
+    }
+
     /// The tensor `buffer` of `size` bytes holds, refused unless they are exactly `shape` of
     /// `dtype`.
     fn checked(
@@ -235,7 +226,7 @@ impl<X: Memory> Tensor<X> {
         shape: Vec<usize>,
         dtype: Dtype,
     ) -> Result<Self, Error> {
-        check_size(dtype, &shape, size)?;
+        dtype.check_bytes(&shape, size)?;
         Ok(Self {
             buffer,
             shape,
@@ -256,7 +247,7 @@ impl<X: Memory> Tensor<X> {
 impl Tensor<host::Storage> {
     /// Constructs a stored tensor from raw little-endian `bytes`, refusing a length mismatch.
     pub fn from_bytes(bytes: Vec<u8>, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        check_size(dtype, &shape, bytes.len())?;
+        dtype.check_bytes(&shape, bytes.len())?;
         let range = 0..bytes.len();
         Ok(Self::from_mapped(dtype, shape, Arc::new(bytes), range))
     }
@@ -264,14 +255,6 @@ impl Tensor<host::Storage> {
     /// The tensor's little-endian bytes.
     pub fn bytes(&self) -> &[u8] {
         &(*self.buffer.bytes).as_ref()[self.buffer.range.clone()]
-    }
-
-    pub(crate) fn view(&self) -> TensorView<'_> {
-        TensorView {
-            dtype: self.dtype,
-            shape: self.shape.clone(),
-            data: self.bytes(),
-        }
     }
 
     /// This tensor with its bytes copied into host memory, which no later change to its checkpoint
@@ -287,9 +270,10 @@ impl Tensor<host::Storage> {
         Tensor::<host::Dram>::from_bytes(self.bytes(), self.shape.clone(), self.dtype)
     }
 
-    /// Stages the bytes in page-locked memory and prepares their copy to every chip of `device`.
+    /// Prepares a copy of the bytes, through page-locked memory of its own, to every chip of
+    /// `device`.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a>> {
-        ToDevice::staged(self.bytes(), &self.shape, self.dtype, device)
+        ToDevice::from_bytes(self.bytes(), &self.shape, self.dtype, device)
     }
 
     pub(crate) fn from_mapped(
@@ -309,13 +293,13 @@ impl Tensor<host::Storage> {
 impl Tensor<host::Dram> {
     /// A zeroed tensor of `shape` in page-locked host memory.
     pub fn empty(shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let size = byte_size(dtype, &shape)?;
+        let size = dtype.nbytes(&shape)?;
         Self::new(HostBuffer::zero(size)?, shape, dtype)
     }
 
     /// A zeroed tensor of `shape` in ordinary (pageable) host memory.
     pub fn pageable(shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let size = byte_size(dtype, &shape)?;
+        let size = dtype.nbytes(&shape)?;
         Self::new(HostBuffer::from_vec(vec![0; size]), shape, dtype)
     }
 
@@ -374,7 +358,7 @@ impl Tensor<host::Dram> {
 impl Tensor<device::Dram> {
     /// An uninitialized tensor of `shape` on each chip of `device`.
     pub fn empty(device: &Device, shape: Vec<usize>, dtype: Dtype) -> Result<Self, Error> {
-        let buffer = allocate(device, byte_size(dtype, &shape)?)?;
+        let buffer = DeviceBuffer::alloc(device, dtype.nbytes(&shape)?)?;
         Self::new(device, buffer, shape, dtype)
     }
 
@@ -388,17 +372,21 @@ impl Tensor<device::Dram> {
     ) -> Result<Self, Error> {
         let chips = usize::from(device.topology().chips);
         let (split, inner) = shape.split_at(outer);
-        let split = axes(split, 0);
+        let split = DeviceBuffer::axes(split, 0);
         if split.size() == 0 || !split.size().is_multiple_of(chips) {
             return Err(Error::InvalidInput(format!(
                 "the first {outer} axes of {shape:?} do not split over {chips} chips"
             )));
         }
         let held = split.size() / chips;
-        let element = split.clone().modulo(held).pair(axes(inner, outer));
+        let element = split
+            .clone()
+            .modulo(held)
+            .pair(DeviceBuffer::axes(inner, outer));
         let buffer = DeviceBuffer {
-            buffer: allocate(device, byte_size(dtype, &shape)? / chips)?,
+            buffer: DeviceBuffer::alloc(device, dtype.nbytes(&shape)? / chips)?,
             mapping: Arc::new((split.stride(held), element)),
+            bounds: Bounds::default(),
         };
         Self::mapped(buffer, shape, dtype)
     }
@@ -422,7 +410,7 @@ impl Tensor<device::Dram> {
 
     /// The rows `rows` of the leading axis, sharing this tensor's storage.
     pub fn slice(&self, rows: Range<usize>) -> Result<Self, Error> {
-        if chip_shards(&self.buffer.mapping.0) > 1 {
+        if self.buffer.shards() > 1 {
             return Err(Error::InvalidInput(
                 "cannot slice rows of a chip-sharded tensor".into(),
             ));
@@ -435,32 +423,75 @@ impl Tensor<device::Dram> {
                 "rows {rows:?} are outside a tensor of {leading} rows"
             )));
         }
-        let row = byte_size(self.dtype, inner)?;
+        let row = self.dtype.nbytes(inner)?;
         let buffer = self.buffer().alias(rows.start * row..rows.end * row);
         let (chip, element) = self.mapping();
         let buffer = DeviceBuffer {
             buffer: buffer?,
-            mapping: Arc::new((chip.clone(), lead(element, rows.len()))),
+            mapping: Arc::new((chip.clone(), DeviceBuffer::lead(element, rows.len()))),
+            bounds: self.buffer.bounds.clone(),
         };
         let shape = [&[rows.len()], inner].concat();
         Self::mapped(buffer, shape, self.dtype)
     }
 
+    /// An I32 value of this tensor outside `0..end`, if one is. It waits for the values and reads
+    /// them only when the copies and launches that wrote them did not tell their range.
+    pub(crate) fn outside(&self, device: &mut Device, end: usize) -> Result<Option<i32>, Error> {
+        if self.known_end().is_some_and(|known| known <= end) {
+            return Ok(None);
+        }
+        let chips = usize::from(device.topology().chips);
+        let mut host = HostBuffer::zero(self.buffer().size() * chips)?;
+        block_on(to_host(device, [(self, host.slice_mut(..)?)])?)?;
+        let mut values = (host.as_chunks::<4>().0.iter()).map(|&word| i32::from_le_bytes(word));
+        let found = values.find(|&value| value < 0 || value as usize >= end);
+        if found.is_none() {
+            self.set_end(Some(end));
+        }
+        Ok(found)
+    }
+
+    /// Notes that the last write left I32 values of `0..end` here, or unknown ones.
+    pub(crate) fn set_end(&self, end: Option<usize>) {
+        self.buffer.bounds.write(self.span(), end);
+    }
+
+    /// An `end` that the values, if they are I32, are known to lie below, from 0.
+    fn known_end(&self) -> Option<usize> {
+        (self.buffer.bounds.end(self.span())).filter(|_| self.dtype == Dtype::I32)
+    }
+
+    /// What `set_end` notes once a copy of `source` fills this tensor.
+    fn end_of(&self, source: &HostBufferSlice<'_>) -> Option<usize> {
+        match self.dtype {
+            Dtype::I32 => source.bytes().ok().map(|bytes| Bounds::of(&bytes)),
+            _ => None,
+        }
+    }
+
+    /// The device addresses of the values, the same on each chip.
+    fn span(&self) -> Range<usize> {
+        let start = self.buffer().addr();
+        start..start + self.buffer().size()
+    }
+
     /// Whether every chip holds the same elements (not sharded across chips).
     pub(crate) fn is_replicated(&self) -> bool {
-        chip_shards(&self.buffer.mapping.0) == 1
+        self.buffer.shards() == 1
     }
 
     /// Wraps a typed `HbmTensor`, preserving its exact chip and element mappings.
-    pub(crate) fn from_hbm<D: Scalar, C: M, E: M>(
+    pub(crate) fn from_dram<D: Scalar, C: M, E: M>(
         tensor: HbmTensor<D, C, E>,
         shape: Vec<usize>,
     ) -> Result<Self, Error> {
         let buffer = DeviceBuffer {
             buffer: tensor.into_buffer(),
             mapping: Arc::new((C::to_value(), E::to_value())),
+            bounds: Bounds::default(),
         };
-        Self::mapped(buffer, shape, dtype::<D>()?)
+        Self::mapped(buffer, shape, Dtype::of::<D>()?)
     }
 
     /// The tensor `buffer` holds in row-major order on each chip of `device`, refused unless a
@@ -481,7 +512,7 @@ impl Tensor<device::Dram> {
         let size = buffer
             .buffer
             .size()
-            .checked_mul(chip_shards(&buffer.mapping.0))
+            .checked_mul(buffer.shards())
             .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))?;
         Self::checked(buffer, size, shape, dtype)
     }
@@ -497,6 +528,16 @@ impl Tensor<device::Dram> {
     pub fn to_host<'a>(&'a self, device: &'a mut Device) -> Prepared<ToHost<'a>> {
         ToHost::new(self, device)
     }
+
+    /// Refuses the tensor unless it has the `shape` and `dtype` of the values a copy moves.
+    fn check_alike(&self, shape: &[usize], dtype: Dtype) -> Result<(), prelude::Error> {
+        if self.shape != shape || self.dtype != dtype {
+            return Err(prelude::Error::Invalid(
+                "the host and device tensors differ in shape or dtype",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The tensor's memory, without a copy unless another owner shares it.
@@ -504,31 +545,6 @@ impl From<Tensor<host::Dram>> for HostBuffer {
     fn from(tensor: Tensor<host::Dram>) -> Self {
         Arc::unwrap_or_clone(tensor.buffer)
     }
-}
-
-/// `size` uninitialized bytes on each chip of `device`.
-fn allocate(device: &Device, size: usize) -> Result<HbmBuffer, prelude::Error> {
-    // The runtime allocates whole words, also for a tensor without elements.
-    HbmBuffer::alloc(device, size.max(size_of::<u64>())).and_then(|buffer| buffer.alias(..size))
-}
-
-/// The bytes `shape` elements of `dtype` span.
-fn byte_size(dtype: Dtype, shape: &[usize]) -> Result<usize, Error> {
-    shape
-        .iter()
-        .try_fold(dtype.size(), |bytes, &axis| bytes.checked_mul(axis))
-        .filter(|&bytes| isize::try_from(bytes).is_ok())
-        .ok_or_else(|| Error::InvalidInput("tensor size overflows".into()))
-}
-
-/// Refuses `size` bytes that do not hold exactly `shape` elements of `dtype`.
-fn check_size(dtype: Dtype, shape: &[usize], size: usize) -> Result<(), Error> {
-    if byte_size(dtype, shape).ok() != Some(size) {
-        return Err(Error::InvalidInput(format!(
-            "{size} bytes do not hold {dtype} elements of shape {shape:?}"
-        )));
-    }
-    Ok(())
 }
 
 /// Another owner of `buffer`'s whole storage.
@@ -548,7 +564,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, Tensor, device, host, to_host};
+    use super::{Dtype, Tensor, copy, device, host, to_device, to_host};
     use crate::Error;
     use furiosa_opt_std::prelude::{self, HbmBuffer, Ident, Mapping, Topology};
     use std::sync::Arc;
@@ -633,6 +649,42 @@ mod tests {
 
         let scalar = Tensor::<device::Dram>::empty(&device, vec![], Dtype::I32)?;
         assert_eq!(scalar.mapping(), (&chips, &Mapping::identity()));
+        Ok(())
+    }
+
+    /// Copies from the host, slices and joins on the device keep the range of I32 values known;
+    /// values of unknown range are read back.
+    #[tokio::test]
+    async fn finds_values_outside_a_range() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let bytes = |values: &[i32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let stored = Tensor::<host::Storage>::from_bytes(bytes(&[3, 9]), vec![2], Dtype::I32)?;
+        let placed = stored.to_device(&mut device).await?;
+        assert_eq!(placed.slice(1..2)?.clone().known_end(), Some(10));
+        assert_eq!(placed.outside(&mut device, 10)?, None);
+        assert_eq!(placed.outside(&mut device, 9)?, Some(9));
+
+        let joined = Tensor::<device::Dram>::empty(&device, vec![3], Dtype::I32)?;
+        let mut rows = [joined.slice(0..2)?, joined.slice(2..3)?];
+        copy(&mut device, [(&placed, &mut rows[0])])?.await?;
+        assert_eq!(joined.known_end(), None);
+        copy(&mut device, [(&placed.slice(0..1)?, &mut rows[1])])?.await?;
+        assert_eq!(joined.known_end(), Some(10));
+
+        let raw = Tensor::<host::Dram>::from_bytes(&bytes(&[1, -5]), vec![8], Dtype::U8)?;
+        let mut untyped = Tensor::<device::Dram>::empty(&device, vec![8], Dtype::U8)?;
+        to_device(&mut device, [(&raw, &mut untyped)])?.await?;
+        copy(&mut device, [(&untyped, &mut rows[0])])?.await?;
+        assert_eq!(joined.known_end(), None);
+        assert_eq!(rows[1].known_end(), Some(10));
+        assert_eq!(joined.outside(&mut device, 10)?, Some(-5));
+        stored.to_device(&mut device).output(&mut rows[0]).await?;
+        assert_eq!(joined.outside(&mut device, 10)?, None);
         Ok(())
     }
 

@@ -1,27 +1,17 @@
-//! MiniMax H3 FL2VA configuration, component weight trees and request metadata.
+//! MiniMax H3 FL2VA configuration, component weight trees and device programs.
 //!
 //! Checked inputs describe the supported geometry. Input projections and final heads compose
-//! public numerical leaves; packing and positions describe runtime work. The engine sequences
-//! the component calls on one four-chip pipeline with separately owned request state. Latent
+//! public numerical leaves. The engine packs a request's rows and positions, and sequences the
+//! component calls on one four-chip pipeline with separately owned request state. Latent
 //! statistics are retained without changing the normalization boundary or folding them into
 //! decoder parameters.
 
 #[doc(inline)]
-pub use crate::ops::index::packed::{RowInputs, RowPlan, Span};
+pub use crate::modules::rotary::Rotation;
 #[doc(inline)]
-pub use crate::ops::rotary::Rotation;
-use crate::tensor::parallel::Parallel;
+pub use transformer::RowInputs;
 
-pub mod audio;
-pub mod denoiser;
-pub mod embeddings;
-pub mod joint;
-pub mod packing;
-pub mod positions;
-pub mod request;
-pub mod text;
+pub mod audio_vae;
+pub mod text_encoder;
 pub mod transformer;
-pub mod video;
-
-/// Placement of the served H3 pipeline.
-pub type Placement = Parallel<4>;
+pub mod video_vae;

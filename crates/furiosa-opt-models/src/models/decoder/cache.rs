@@ -11,7 +11,8 @@
 
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, device};
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_kernels::tensor::cache::Block;
+use furiosa_opt_std::prelude::{AxisName, Device, HbmBuffer};
 use std::any::Any;
 use std::fmt;
 
@@ -60,6 +61,16 @@ pub enum Table {
 }
 
 impl Spec {
+    /// Keys and values in blocks of [`Block`] positions, of `block_bytes` in each of `layers`.
+    pub(super) fn paged(layers: Vec<usize>, block_bytes: usize, window: Window) -> Self {
+        Self::Paged {
+            layers,
+            block_size: Block::SIZE,
+            block_bytes,
+            window,
+        }
+    }
+
     /// The model layers the cache holds, in storage order.
     pub fn layers(&self) -> &[usize] {
         match self {
@@ -102,17 +113,17 @@ impl Spec {
             Self::Paged { block_size: 0, .. } => "cache blocks hold no position",
             _ => return Ok(()),
         };
-        Err(invalid(reason))
+        Err(Error::invalid(reason))
     }
 
     /// Refuses no entry a layer, and more than `capacity`.
     fn admit(&self, count: usize) -> Result<(), Error> {
         self.check()?;
         if count == 0 {
-            return Err(invalid("a cache holds at least one entry"));
+            return Err(Error::invalid("a cache holds at least one entry"));
         }
         if count > self.capacity() {
-            return Err(invalid("cache entries pass I32 byte offsets"));
+            return Err(Error::invalid("cache entries pass I32 byte offsets"));
         }
         Ok(())
     }
@@ -148,7 +159,7 @@ impl Cache {
     pub fn new(device: &Device, spec: &Spec, count: usize) -> Result<Self, Error> {
         spec.admit(count)?;
         let entries = (count.checked_mul(spec.layers().len()))
-            .ok_or_else(|| invalid("cache size overflows usize"))?;
+            .ok_or_else(|| Error::invalid("cache size overflows usize"))?;
         let backing =
             Tensor::<device::Dram>::empty(device, vec![entries, spec.entry_bytes()], Dtype::U8)?;
         let layers = (0..entries)
@@ -166,16 +177,20 @@ impl Cache {
     pub fn from_layers(spec: &Spec, layers: Vec<Tensor>) -> Result<Self, Error> {
         spec.check()?;
         if layers.len() != spec.layers().len() {
-            return Err(invalid("a cache holds a tensor for each layer of its spec"));
+            return Err(Error::invalid(
+                "a cache holds a tensor for each layer of its spec",
+            ));
         }
         let entries = |layer: &Tensor| match (layer.dtype(), layer.shape()) {
             (Dtype::U8, &[count, bytes]) if bytes == spec.entry_bytes() => Ok(count),
-            _ => Err(invalid("a cache layer is a U8 tensor of whole entries")),
+            _ => Err(Error::invalid(
+                "a cache layer is a U8 tensor of whole entries",
+            )),
         };
         let count = entries(&layers[0])?;
         for layer in &layers {
             if entries(layer)? != count {
-                return Err(invalid("cache layers have unequal sizes"));
+                return Err(Error::invalid("cache layers have unequal sizes"));
             }
         }
         spec.admit(count)?;
@@ -183,7 +198,9 @@ impl Cache {
             pair[0].buffer().addr() + pair[0].buffer().size() != pair[1].buffer().addr()
         };
         if matches!(spec, Spec::Paged { .. }) && layers.windows(2).any(apart) {
-            return Err(invalid("paged cache layers do not follow one another"));
+            return Err(Error::invalid(
+                "paged cache layers do not follow one another",
+            ));
         }
         Ok(Self {
             layers,
@@ -219,23 +236,34 @@ impl Cache {
         self.layers.get(at)
     }
 
-    /// The views `build` makes of the layers: the first call that asks for views of type `V` builds
-    /// them, and they stay until a call asks for another type.
-    pub(super) fn views_mut<V: Send + Sync + 'static>(
+    /// The blocks that `bind` splits every layer's storage into: the first call that asks for blocks of
+    /// type `V` binds them, and they stay until a call asks for another type.
+    pub(super) fn blocks_mut<V: Send + Sync + 'static, E>(
         &mut self,
-        build: impl FnOnce(&[Tensor]) -> Result<V, Error>,
-    ) -> Result<&mut V, Error> {
+        bind: impl FnOnce(Vec<HbmBuffer>) -> Result<V, E>,
+    ) -> Result<&mut V, Error>
+    where
+        Error: From<E>,
+    {
         if !self.views.as_ref().is_some_and(|views| views.is::<V>()) {
-            self.views = Some(Box::new(build(&self.layers)?));
+            let layers = self.layers.iter().map(|layer| layer.clone().into_buffer());
+            self.views = Some(Box::new(bind(layers.collect())?));
         }
         Ok((self.views.as_mut())
             .and_then(|views| views.downcast_mut::<V>())
             .unwrap_or_else(|| unreachable!("the cache holds views of the type just built")))
     }
-}
 
-fn invalid(message: &str) -> Error {
-    Error::InvalidInput(message.into())
+    /// Refuses `caches` unless they hold one for each of `specs`, in order.
+    pub(super) fn check_all(specs: &[Spec], caches: &[&Self]) -> Result<(), Error> {
+        if caches.len() != specs.len() {
+            return Err(Error::invalid("call holds a cache for each cache spec"));
+        }
+        if (caches.iter().zip(specs)).any(|(cache, spec)| cache.spec() != spec) {
+            return Err(Error::invalid("cache was allocated for another model"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -339,7 +367,7 @@ mod tests {
         let apart = "paged cache layers do not follow one another";
         for (layers, message) in [
             (vec![], missing),
-            (slices(&[0..2])?, missing),
+            (slices(&[Range { start: 0, end: 2 }])?, missing),
             (slices(&[0..2, 2..3])?, "cache layers have unequal sizes"),
             (vec![words.clone(), words], whole),
             (vec![partial.clone(), partial], whole),
