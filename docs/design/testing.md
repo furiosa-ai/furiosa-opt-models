@@ -81,7 +81,7 @@ Every framework integration suite splits its tests into two mutually exclusive, 
 - `tests/npu/`: hardware contracts that open RNGD devices and run on accelerator runners.
 
 Public exports of the installed `furiosa_opt_models` wheel are checked against its type stubs at build time by `mypy.stubtest` (Level 1/2), so they need no separate Python export test.
-Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
+Optional feature dependencies belong in named plugin extras and stay out of default product dependencies. The plugin's `test` extra holds shared test dependencies; the shared Python action adds a backend extra only to the suite that exercises it, such as NIXL for NPU tests.
 Shared test infrastructure lives in `integrations/test_*.py` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
 
 ### Hardware

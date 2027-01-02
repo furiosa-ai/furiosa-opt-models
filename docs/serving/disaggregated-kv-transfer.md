@@ -14,7 +14,7 @@ The shared Python serving package owns page leases and uses `PagePool` and `Page
 - SGLang's engine-backed HiCache can reload source prefixes before transfer and reload remotely received decode pages. Its memory saver can release and reallocate the device cache while retaining the registered staging pages; combining memory saver with HiCache remains refused because that host tier is bound to the cache generation it was built over.
 - The adapters do not connect vLLM to SGLang. MoRIIO, LMCache and other KV-transfer backends are not adapted.
 
-Install the framework plugin and the backend runtime required by that framework. The vLLM plugin's `[mooncake]` extra installs its non-CUDA Mooncake transfer engine; the SGLang plugin's `[mooncake]` extra does the same. Install NIXL using the pinned framework's NIXL instructions.
+Install the framework plugin and the optional backend extra for the transport you select. For NIXL, install `furiosa-opt-vllm[nixl]` or `furiosa-opt-sglang[nixl]`; the `[nixl]` extra supplies the NIXL runtime without making it a default product dependency. For Mooncake, install the corresponding `[mooncake]` extra, which supplies the non-CUDA transfer engine.
 
 ## vLLM
 
