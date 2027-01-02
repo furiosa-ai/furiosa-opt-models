@@ -11,7 +11,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    EngineError, RequestId,
+    RequestId,
+    http::HttpError,
     protocol::ChatToolParser,
     request::{GenerateInput, RequestMetadata, ServiceRequest},
     text::TextGenerationStream,
@@ -40,8 +41,10 @@ async fn collect_response(
     created: u64,
     choice_count: usize,
     tool_context: Option<&ToolResponseContext>,
-) -> Result<ChatCompletion, EngineError> {
-    let generated = collect_generations(stream, choice_count).await?;
+) -> Result<ChatCompletion, HttpError> {
+    let generated = collect_generations(stream, choice_count)
+        .await
+        .map_err(HttpError::from)?;
     let choices = generated
         .choices
         .into_iter()
@@ -60,7 +63,7 @@ async fn collect_response(
                 finish_reason: assistant.finish_reason,
             })
         })
-        .collect::<Result<Vec<_>, EngineError>>()?;
+        .collect::<Result<Vec<_>, HttpError>>()?;
     Ok(ChatCompletion {
         id: chat_id(&generated.id),
         object: "chat.completion",
@@ -76,8 +79,10 @@ async fn collect_text_completion(
     model: String,
     created: u64,
     choice_count: usize,
-) -> Result<TextCompletion, EngineError> {
-    let generated = collect_generations(stream, choice_count).await?;
+) -> Result<TextCompletion, HttpError> {
+    let generated = collect_generations(stream, choice_count)
+        .await
+        .map_err(HttpError::from)?;
     let choices = generated
         .choices
         .into_iter()
@@ -278,10 +283,10 @@ enum MessageContent {
     Parts(Vec<Value>),
 }
 
-fn requested_choices(n: Option<usize>) -> Result<usize, EngineError> {
+fn requested_choices(n: Option<usize>) -> Result<usize, crate::http::HttpError> {
     match n.unwrap_or(1) {
-        0 => Err(EngineError::InvalidRequest(
-            "n must be greater than zero".into(),
+        0 => Err(crate::http::HttpError::invalid_request(
+            "n must be greater than zero",
         )),
         choices => Ok(choices),
     }

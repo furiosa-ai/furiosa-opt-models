@@ -2,11 +2,7 @@
 
 use crate::metrics::{record_task_input_tokens, record_task_outcome};
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use futures_util::StreamExt;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -26,7 +22,7 @@ use crate::{
     },
 };
 
-use super::{GenerationStream, ServingEngine, TaskExecutors};
+use super::{Engine, GenerationStream, TaskExecutors};
 
 struct ChoiceGenerationRequest {
     request: ServiceRequest<GenerateInput>,
@@ -35,9 +31,14 @@ struct ChoiceGenerationRequest {
     prompt_group: usize,
 }
 
-impl ServingEngine {
-    pub(super) fn executors(&self, alias: &str) -> Result<&TaskExecutors, EngineError> {
-        self.executors
+impl Engine {
+    pub(super) fn executors<'a>(
+        &self,
+        state: &'a super::EngineState,
+        alias: &str,
+    ) -> Result<&'a TaskExecutors, EngineError> {
+        state
+            .executors
             .get(alias)
             .ok_or_else(|| EngineError::NotFound(alias.to_owned()))
     }
@@ -47,10 +48,10 @@ impl ServingEngine {
         request: ServiceRequest<GenerateInput>,
         cancel: CancellationToken,
     ) -> Result<GenerationStream, EngineError> {
-        self.ensure_accepting()?;
+        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
-        let executors = self.executors(&model)?;
+        let executors = self.executors(&state, &model)?;
         preflight_generation(&input, &self.config.limits().input)?;
         let executor = executors.generation().ok_or_else(|| {
             EngineError::Unsupported(format!("model {:?} does not support generation", model))
@@ -67,7 +68,10 @@ impl ServingEngine {
         choices: usize,
         cancel: CancellationToken,
     ) -> Result<GenerationStream, EngineError> {
-        self.ensure_accepting()?;
+        if choices == 1 {
+            return self.generate(request, cancel).await;
+        }
+        let state = self.admit().await?;
         if choices == 0 {
             return Err(EngineError::InvalidRequest(
                 "n must be greater than zero".into(),
@@ -79,14 +83,10 @@ impl ServingEngine {
                 self.config.limits().max_choices
             )));
         }
-        if choices == 1 {
-            return self.generate(request, cancel).await;
-        }
-
         let (alias, mut metadata, input) = request.into_parts();
         let response_id = metadata.ensure_id().clone();
         let model = alias.as_str();
-        let executors = self.executors(&model)?;
+        let executors = self.executors(&state, &model)?;
         preflight_generation(&input, &self.config.limits().input)?;
         let executor = executors.generation().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support generation"))
@@ -99,7 +99,7 @@ impl ServingEngine {
 
         let requests = build_choice_requests(alias.as_str(), input, metadata, choices)?;
 
-        let engine = self;
+        let engine = Arc::clone(&self);
         Ok(fanout_stream(cancel, move |child_cancel, sender| {
             merge_choice_streams(engine, requests, response_id, child_cancel, sender)
         }))
@@ -147,7 +147,6 @@ impl ServingEngine {
         choices_per_prompt: usize,
         cancel: CancellationToken,
     ) -> Result<GenerationStream, EngineError> {
-        self.ensure_accepting()?;
         let output_count = self.validate_prompt_batch_bounds(prompts.len(), choices_per_prompt)?;
         if prompts.len() == 1 {
             return self
@@ -159,8 +158,9 @@ impl ServingEngine {
                 )
                 .await;
         }
+        let state = self.admit().await?;
 
-        let executors = self.executors(&model)?;
+        let executors = self.executors(&state, &model)?;
         for prompt in &prompts {
             preflight_generation(prompt, &self.config.limits().input)?;
         }
@@ -194,7 +194,7 @@ impl ServingEngine {
             }
         }
 
-        let engine = self;
+        let engine = Arc::clone(&self);
         Ok(fanout_stream(cancel, move |child_cancel, sender| {
             merge_choice_streams(engine, requests, response_id, child_cancel, sender)
         }))
@@ -220,12 +220,12 @@ impl ServingEngine {
         request: ServiceRequest<EmbeddingInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<EmbeddingResponse>, EngineError> {
-        self.ensure_accepting()?;
+        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_embedding(&input, self.config.limits())?;
         let count = input.count();
-        let executors = self.executors(model)?;
+        let executors = self.executors(&state, model)?;
         let executor = executors.embedding().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support embeddings"))
         })?;
@@ -265,13 +265,13 @@ impl ServingEngine {
         request: ServiceRequest<RerankInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<RerankResponse>, EngineError> {
-        self.ensure_accepting()?;
+        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_rerank(&input, self.config.limits())?;
         let document_count = input.pair_tokens().len();
         let top_n = input.top_n();
-        let executors = self.executors(model)?;
+        let executors = self.executors(&state, model)?;
         let executor = executors.reranking().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support reranking"))
         })?;
@@ -302,13 +302,13 @@ impl ServingEngine {
         request: ServiceRequest<ClassificationInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<ClassificationResponse>, EngineError> {
-        self.ensure_accepting()?;
+        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_classification(&input, self.config.limits())?;
         let input_count = input.token_ids().len();
         let use_activation = input.use_activation();
-        let executors = self.executors(model)?;
+        let executors = self.executors(&state, model)?;
         let executor = executors.classification().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support classification"))
         })?;
@@ -336,11 +336,11 @@ impl ServingEngine {
         request: ServiceRequest<EncodeInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<EncodeResponse>, EngineError> {
-        self.ensure_accepting()?;
+        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_encode(&input, self.config.limits())?;
-        let executors = self.executors(model)?;
+        let executors = self.executors(&state, model)?;
         let executor = executors.encoding().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support media encoding"))
         })?;
@@ -368,11 +368,11 @@ impl ServingEngine {
         request: ServiceRequest<VideoGenerationInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<VideoLatents>, EngineError> {
-        self.ensure_accepting()?;
+        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_video_generation(&input, self.config.limits())?;
-        let executors = self.executors(model)?;
+        let executors = self.executors(&state, model)?;
         let executor = executors.video_generation().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support video generation"))
         })?;
@@ -382,35 +382,49 @@ impl ServingEngine {
         Ok(ServiceResponse::new(alias, response))
     }
 
-    pub(crate) fn model_aliases(&self) -> impl Iterator<Item = &str> + '_ {
-        self.executors.keys().map(String::as_str)
+    /// Return aliases for the models with registered task executors.
+    pub fn model_aliases(&self) -> impl Iterator<Item = &str> + '_ {
+        self.config
+            .models()
+            .iter()
+            .map(|model| model.alias.as_str())
     }
 
-    /// Stop new requests, then drain every registered executor before returning.
+    /// Exclude new API calls, then drain work accepted by each executor.
     pub async fn shutdown(&self) -> Result<(), EngineError> {
-        crate::lifecycle::shutdown_workers(
-            &self.accepting,
-            &self.shutdown_complete,
-            self.executors.values().map(TaskExecutors::shutdown),
-        )
-        .await
-    }
-
-    fn ensure_accepting(&self) -> Result<(), EngineError> {
-        if self.accepting.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            Err(EngineError::ModelUnavailable(
-                "serving engine is shutting down".into(),
-            ))
+        let mut state = self.state.write().await;
+        match &state.lifecycle {
+            crate::lifecycle::LifecycleState::Running
+            | crate::lifecycle::LifecycleState::ShuttingDown => {}
+            crate::lifecycle::LifecycleState::Complete => return Ok(()),
+            crate::lifecycle::LifecycleState::Failed(message) => {
+                return Err(EngineError::Internal(format!(
+                    "previous shutdown failed: {message}"
+                )));
+            }
         }
+        state.lifecycle = crate::lifecycle::LifecycleState::ShuttingDown;
+        let results =
+            futures_util::future::join_all(state.executors.values().map(TaskExecutors::shutdown))
+                .await;
+        let result = crate::lifecycle::collect_shutdown_results(results);
+        state.lifecycle = match &result {
+            Ok(()) => crate::lifecycle::LifecycleState::Complete,
+            Err(error) => crate::lifecycle::LifecycleState::Failed(error.to_string()),
+        };
+        result
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
-        self.accepting.load(Ordering::Acquire)
+    /// Report whether every configured model executor is ready to accept work.
+    pub fn is_ready(&self) -> bool {
+        let Ok(state) = self.state.try_read() else {
+            return false;
+        };
+        matches!(&state.lifecycle, crate::lifecycle::LifecycleState::Running)
             && !self.config.models().is_empty()
             && self.config.models().iter().all(|model| {
-                self.executors
+                state
+                    .executors
                     .get(&model.alias)
                     .is_some_and(TaskExecutors::is_ready)
             })
@@ -452,7 +466,7 @@ where
 
 /// Merge child generations, remap local choice indexes, and count each prompt once.
 async fn merge_choice_streams(
-    engine: Arc<ServingEngine>,
+    engine: Arc<Engine>,
     requests: Vec<ChoiceGenerationRequest>,
     response_id: RequestId,
     cancel: CancellationToken,

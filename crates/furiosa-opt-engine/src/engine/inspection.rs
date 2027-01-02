@@ -1,6 +1,6 @@
 //! Inspect configured and loaded models through their validated native root metadata.
 
-use super::{ServingEngine, TaskExecutors};
+use super::{Engine, TaskExecutors};
 use crate::{
     config::{EngineConfig, ModelConfig},
     error::EngineError,
@@ -31,7 +31,7 @@ pub struct InspectionReport {
     pub models: Vec<InspectionModel>,
 }
 
-impl ServingEngine {
+impl Engine {
     pub async fn inspect_config(
         config: &EngineConfig,
         alias: Option<&str>,
@@ -63,8 +63,13 @@ impl ServingEngine {
     }
 
     pub fn inspect(&self, alias: Option<&str>) -> Result<InspectionReport, EngineError> {
+        let state = self.state.try_read().map_err(|_| {
+            EngineError::ModelUnavailable("serving engine state is being shut down".into())
+        })?;
         if let Some(alias) = alias {
-            self.executors(alias)?;
+            if !state.executors.contains_key(alias) {
+                return Err(EngineError::NotFound(alias.to_owned()));
+            }
         }
         let models = self
             .config
@@ -72,7 +77,7 @@ impl ServingEngine {
             .iter()
             .filter(|model| alias.is_none_or(|alias| model.alias == alias))
             .map(|config| {
-                let executor = self.executors.get(&config.alias);
+                let executor = state.executors.get(&config.alias);
                 InspectionModel {
                     model: self.model_info[&config.alias].clone(),
                     loaded: executor.is_some_and(TaskExecutors::is_loaded),
@@ -83,10 +88,15 @@ impl ServingEngine {
                 }
             })
             .collect();
-        Ok(InspectionReport {
-            ready: self.is_ready(),
-            models,
-        })
+        let ready = matches!(&state.lifecycle, crate::lifecycle::LifecycleState::Running)
+            && !self.config.models().is_empty()
+            && self.config.models().iter().all(|model| {
+                state
+                    .executors
+                    .get(&model.alias)
+                    .is_some_and(TaskExecutors::is_ready)
+            });
+        Ok(InspectionReport { ready, models })
     }
 }
 impl From<&ModelConfig> for TopologyInfo {

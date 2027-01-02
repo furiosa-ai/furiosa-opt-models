@@ -10,7 +10,7 @@ mod generation;
 mod input;
 mod processor;
 mod reasoning;
-pub use detokenizer::IncrementalDetokenizer;
+pub(crate) use detokenizer::IncrementalDetokenizer;
 pub use generation::{TextGenerationEvent, TextGenerationStream, detokenize_generation};
 pub(crate) use input::validate_chat_conversation;
 pub use input::{
@@ -18,7 +18,7 @@ pub use input::{
     ChatToolCall, ChatToolDefinition, ContentPart, ImageDetail, Prompt,
 };
 pub use processor::PreparedGeneration;
-pub use processor::{GenerationSettings, Processor, RerankPairTemplate, TextModelProcessor};
+pub use processor::{GenerationSettings, RerankPairTemplate, TextModelProcessor, TextProcessor};
 pub use reasoning::ReasoningParser;
 pub(crate) use reasoning::{ReasoningStream, split as split_reasoning};
 
@@ -26,11 +26,11 @@ pub(crate) use reasoning::{ReasoningStream, split as split_reasoning};
 mod tests;
 
 use crate::{
-    EngineError, ServeInputLimits,
+    EngineError, ProcessingInputLimits,
     checkpoint::{CheckpointRevision, CheckpointSnapshot},
-    engine::ServingEngine,
+    engine::Engine,
+    processing_config::ProcessingConfig,
     request::GenerateInput,
-    serve_config::ServeConfig,
     tasks::TaskKind,
 };
 use processor::TextModelProcessor as LoadedTextModelProcessor;
@@ -41,7 +41,7 @@ pub struct TextProcessors {
 }
 
 impl TextProcessors {
-    pub async fn load(engine: &ServingEngine, config: &ServeConfig) -> Result<Self, EngineError> {
+    pub async fn load(engine: &Engine, config: &ProcessingConfig) -> Result<Self, EngineError> {
         let report = engine.inspect(None)?;
         config.validate_for(engine, &report)?;
         let mut models = HashMap::new();
@@ -76,7 +76,7 @@ impl TextProcessors {
                 .with_overrides(&model.hf_overrides);
             let processor_snapshot = snapshot.clone();
             let processor =
-                tokio::task::spawn_blocking(move || Processor::load(&processor_snapshot))
+                tokio::task::spawn_blocking(move || TextProcessor::load(&processor_snapshot))
                     .await
                     .map_err(|error| {
                         EngineError::Internal(format!(
@@ -96,7 +96,7 @@ impl TextProcessors {
                     .transpose()?;
                 let draft_snapshot = CheckpointSnapshot::resolve(checkpoint, revision).await?;
                 let draft_processor =
-                    tokio::task::spawn_blocking(move || Processor::load(&draft_snapshot))
+                    tokio::task::spawn_blocking(move || TextProcessor::load(&draft_snapshot))
                         .await
                         .map_err(|error| {
                             EngineError::Internal(format!(
@@ -137,7 +137,7 @@ impl TextProcessors {
     pub(crate) fn with_test_model(alias: &str) -> Self {
         Self::with_test_model_config(
             alias,
-            crate::ServeModelConfig {
+            crate::ModelProcessingConfig {
                 tool_parser: Some(crate::protocol::ChatToolParser::Qwen3),
                 reasoning_parser: Some(ReasoningParser::Qwen3),
                 rerank_pair_template: Some(RerankPairTemplate::Qwen3),
@@ -146,14 +146,17 @@ impl TextProcessors {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_model_config(alias: &str, config: crate::ServeModelConfig) -> Self {
-        let processor = Arc::new(Processor::test());
+    pub(crate) fn with_test_model_config(
+        alias: &str,
+        config: crate::ModelProcessingConfig,
+    ) -> Self {
+        let processor = Arc::new(TextProcessor::test());
         Self {
             models: HashMap::from([(
                 alias.to_owned(),
                 TextModelProcessor {
                     processor,
-                    input_limits: ServeInputLimits::default(),
+                    input_limits: ProcessingInputLimits::default(),
                     max_prompt_tokens: furiosa_opt_engine::InputLimits::default().max_prompt_tokens,
                     rerank_template: config.rerank_pair_template,
                     tool_parser: config.tool_parser,

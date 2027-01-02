@@ -2,15 +2,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use crate::http::HttpError;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{
-    EngineError,
-    text::{
-        ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatToolCall,
-        ChatToolDefinition, ContentPart,
-    },
+use crate::text::{
+    ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatToolCall,
+    ChatToolDefinition, ContentPart,
 };
 
 #[derive(Deserialize)]
@@ -48,20 +46,20 @@ struct FunctionTool {
     strict: Option<bool>,
 }
 
-pub(super) fn function_tools(values: &[Value]) -> Result<Vec<ChatToolDefinition>, EngineError> {
+pub(super) fn function_tools(values: &[Value]) -> Result<Vec<ChatToolDefinition>, HttpError> {
     let functions = values
         .iter()
         .map(|value| {
             let kind = value.get("type").and_then(Value::as_str).ok_or_else(|| {
-                EngineError::InvalidRequest("Responses tools require a string type".into())
+                HttpError::invalid_request("Responses tools require a string type".into())
             })?;
             if kind != "function" {
-                return Err(EngineError::Unsupported(
+                return Err(HttpError::unsupported_operation(
                     "Responses supports only function tools".into(),
                 ));
             }
             let tool: FunctionTool = serde_json::from_value(value.clone()).map_err(|error| {
-                EngineError::InvalidRequest(format!("invalid Responses function tool: {error}"))
+                HttpError::invalid_request(format!("invalid Responses function tool: {error}"))
             })?;
             let _ = tool.kind;
             Ok(ChatFunctionDefinition {
@@ -71,7 +69,7 @@ pub(super) fn function_tools(values: &[Value]) -> Result<Vec<ChatToolDefinition>
                 strict: tool.strict,
             })
         })
-        .collect::<Result<Vec<_>, EngineError>>()?;
+        .collect::<Result<Vec<_>, HttpError>>()?;
     super::super::input::function_tools(functions)
 }
 
@@ -97,14 +95,14 @@ struct FunctionOutput {
     output: Value,
 }
 
-fn item_metadata(id: Option<&str>, status: Option<&str>) -> Result<(), EngineError> {
+fn item_metadata(id: Option<&str>, status: Option<&str>) -> Result<(), HttpError> {
     if id.is_some_and(|id| id.trim().is_empty()) {
-        return Err(EngineError::InvalidRequest(
+        return Err(HttpError::invalid_request(
             "Responses item id must be nonempty".into(),
         ));
     }
     if status.is_some_and(|status| !matches!(status, "completed" | "incomplete")) {
-        return Err(EngineError::Unsupported(
+        return Err(HttpError::unsupported_operation(
             "Responses input items must be completed or incomplete text history".into(),
         ));
     }
@@ -114,7 +112,7 @@ fn item_metadata(id: Option<&str>, status: Option<&str>) -> Result<(), EngineErr
 pub(super) fn messages(
     input: Value,
     instructions: Option<&str>,
-) -> Result<Vec<ChatConversationMessage>, EngineError> {
+) -> Result<Vec<ChatConversationMessage>, HttpError> {
     let mut messages = Vec::new();
     let mut calls = HashSet::new();
     let mut outputs = HashSet::new();
@@ -128,18 +126,18 @@ pub(super) fn messages(
                 match item.get("type").and_then(Value::as_str) {
                     Some("function_call") => {
                         let call: FunctionCall = serde_json::from_value(item).map_err(|error| {
-                            EngineError::InvalidRequest(format!(
+                            HttpError::invalid_request(format!(
                                 "invalid Responses function_call: {error}"
                             ))
                         })?;
                         item_metadata(call.id.as_deref(), call.status.as_deref())?;
                         if call.call_id.trim().is_empty() {
-                            return Err(EngineError::InvalidRequest(
+                            return Err(HttpError::invalid_request(
                                 "Responses function_call requires call_id".into(),
                             ));
                         }
                         if !calls.insert(call.call_id.clone()) {
-                            return Err(EngineError::InvalidRequest(
+                            return Err(HttpError::invalid_request(
                                 "Responses function call IDs must be unique within input history"
                                     .into(),
                             ));
@@ -150,7 +148,7 @@ pub(super) fn messages(
                                 name: call.name,
                                 arguments: serde_json::from_str(&call.arguments).map_err(
                                     |error| {
-                                        EngineError::InvalidRequest(format!(
+                                        HttpError::invalid_request(format!(
                                             "tool call arguments must be valid JSON: {error}"
                                         ))
                                     },
@@ -176,20 +174,20 @@ pub(super) fn messages(
                     Some("function_call_output") => {
                         let output: FunctionOutput =
                             serde_json::from_value(item).map_err(|error| {
-                                EngineError::InvalidRequest(format!(
+                                HttpError::invalid_request(format!(
                                     "invalid Responses function_call_output: {error}"
                                 ))
                             })?;
                         item_metadata(output.id.as_deref(), None)?;
                         if output.call_id.trim().is_empty() {
-                            return Err(EngineError::InvalidRequest(
+                            return Err(HttpError::invalid_request(
                                 "Responses function_call_output requires call_id".into(),
                             ));
                         }
                         if !calls.contains(&output.call_id)
                             || !outputs.insert(output.call_id.clone())
                         {
-                            return Err(EngineError::InvalidRequest("Responses function outputs require one preceding call with the same call_id in input history".into()));
+                            return Err(HttpError::invalid_request("Responses function outputs require one preceding call with the same call_id in input history".into()));
                         }
                         let content = text_content(output.output)?;
                         messages.push(ChatConversationMessage {
@@ -208,19 +206,19 @@ pub(super) fn messages(
                     .and_then(Value::as_str)
                     .is_some_and(|kind| kind != "message")
                 {
-                    return Err(EngineError::Unsupported(
+                    return Err(HttpError::unsupported_operation(
                         "Responses input supports only text message items".into(),
                     ));
                 }
                 let item: InputMessage = serde_json::from_value(item).map_err(|error| {
-                    EngineError::InvalidRequest(format!("invalid Responses message: {error}"))
+                    HttpError::invalid_request(format!("invalid Responses message: {error}"))
                 })?;
                 item_metadata(item.id.as_deref(), item.status.as_deref())?;
                 if !item.unsupported.is_empty()
                     || item.kind.as_deref().is_some_and(|kind| kind != "message")
                     || item.role == "tool"
                 {
-                    return Err(EngineError::Unsupported("Responses input message fields, tool messages, and item references are unsupported".into()));
+                    return Err(HttpError::unsupported_operation("Responses input message fields, tool messages, and item references are unsupported".into()));
                 }
                 let content = text_content(item.content)?;
                 messages.push(ChatConversationMessage {
@@ -233,7 +231,7 @@ pub(super) fn messages(
             }
         }
         _ => {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "Responses input must be a string or nonempty message array".into(),
             ));
         }
@@ -251,24 +249,24 @@ fn message(role: String, text: String) -> ChatConversationMessage {
     }
 }
 
-fn text_content(content: Value) -> Result<Vec<ContentPart>, EngineError> {
+fn text_content(content: Value) -> Result<Vec<ContentPart>, HttpError> {
     Ok(match content {
         Value::String(text) => vec![ContentPart::Text(text)],
         Value::Array(parts) if !parts.is_empty() => {
             let mut text_parts = Vec::with_capacity(parts.len());
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).ok_or_else(|| {
-                    EngineError::InvalidRequest(
+                    HttpError::invalid_request(
                         "Responses content parts require a string type".into(),
                     )
                 })?;
                 if !matches!(kind, "input_text" | "output_text") {
-                    return Err(EngineError::Unsupported(
+                    return Err(HttpError::unsupported_operation(
                         "Responses input supports only input_text or output_text content".into(),
                     ));
                 }
                 let part: TextPart = serde_json::from_value(part).map_err(|error| {
-                    EngineError::InvalidRequest(format!("invalid Responses text part: {error}"))
+                    HttpError::invalid_request(format!("invalid Responses text part: {error}"))
                 })?;
                 if !part.unsupported.is_empty()
                     || !matches!(part.kind.as_str(), "input_text" | "output_text")
@@ -281,7 +279,7 @@ fn text_content(content: Value) -> Result<Vec<ContentPart>, EngineError> {
                         .as_ref()
                         .is_some_and(|values| !values.is_empty())
                 {
-                    return Err(EngineError::Unsupported(
+                    return Err(HttpError::unsupported_operation(
                         "Responses text-part extensions are unsupported".into(),
                     ));
                 }
@@ -290,7 +288,7 @@ fn text_content(content: Value) -> Result<Vec<ContentPart>, EngineError> {
             text_parts
         }
         _ => {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "Responses message content must be text or nonempty text parts".into(),
             ));
         }

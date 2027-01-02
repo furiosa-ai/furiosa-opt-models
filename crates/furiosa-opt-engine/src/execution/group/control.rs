@@ -1,4 +1,5 @@
 //! Model management runs only with no live requests or accepted device step.
+use super::super::control::{pause_group_for_mutation, resume_group_after_mutation};
 use super::WorkerState;
 use crate::{
     EngineError,
@@ -13,19 +14,12 @@ pub(super) async fn handle(
 ) -> (WorkerState, Result<ModelGroupStatus, EngineError>) {
     match command {
         ControlCommand::CheckIdle => {
-            state.paused = true;
-            if !state.sequences.is_empty() {
-                return (
-                    state,
-                    Err(EngineError::Capacity(
-                        "model management requires no active requests".into(),
-                    )),
-                );
+            let idle = state.sequences.is_empty();
+            if let Err(error) = pause_group_for_mutation(&mut state.paused, idle) {
+                return (state, Err(error));
             }
         }
-        ControlCommand::Resume => {
-            state.paused = !state.group.is_ready();
-        }
+        ControlCommand::Resume => resume_group_after_mutation(&mut state.paused),
         ControlCommand::Operate(operation) => return operate(state, operation).await,
     }
     let status = state.group.status(0);

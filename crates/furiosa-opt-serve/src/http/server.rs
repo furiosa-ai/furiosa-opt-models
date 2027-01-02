@@ -23,10 +23,10 @@ use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 
 use crate::{
-    EngineError, ServeConfig, ServeState, engine::ServingEngine, metrics::prometheus_handle,
+    EngineError, ProcessingConfig, ServeState, engine::Engine, metrics::prometheus_handle,
 };
 
-use super::{HttpServerConfig, encode, native_generate, ready};
+use super::{HttpConfig, HttpError, encode, native_generate, ready};
 use crate::protocol::{classify, embeddings, models, rerank, videos_sync};
 
 #[derive(Clone, Copy)]
@@ -49,13 +49,13 @@ impl Drop for HttpResponseTiming {
 /// Run the HTTP listener until a process shutdown signal or server exit.
 ///
 /// The caller owns the engine lifecycle and should pass a cloned `Arc` when it needs to call
-/// [`ServingEngine::shutdown`] after this function returns.
+/// [`Engine::shutdown`] after this function returns.
 pub async fn serve(
-    engine: Arc<ServingEngine>,
-    config: HttpServerConfig,
-    serve_config: ServeConfig,
-) -> Result<(), EngineError> {
-    let (listener, app, metrics) = bind(engine, config, serve_config).await?;
+    engine: Arc<Engine>,
+    config: HttpConfig,
+    processing_config: ProcessingConfig,
+) -> Result<(), HttpError> {
+    let (listener, app, metrics) = bind(engine, config, processing_config).await?;
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .into_future();
@@ -64,7 +64,7 @@ pub async fn serve(
     loop {
         tokio::select! {
             result = &mut server => {
-                return result.map_err(|error| EngineError::Transport(error.to_string()));
+                return result.map_err(HttpError::from);
             }
             _ = upkeep.tick() => metrics.run_upkeep(),
         }
@@ -72,14 +72,14 @@ pub async fn serve(
 }
 
 async fn bind(
-    engine: Arc<ServingEngine>,
-    config: HttpServerConfig,
-    serve_config: ServeConfig,
-) -> Result<(TcpListener, Router, PrometheusHandle), EngineError> {
+    engine: Arc<Engine>,
+    config: HttpConfig,
+    processing_config: ProcessingConfig,
+) -> Result<(TcpListener, Router, PrometheusHandle), HttpError> {
     let auth = auth_state(&config)?;
     let listener = TcpListener::bind(config.bind()).await?;
     let metrics = prometheus_handle()?;
-    let state = Arc::new(ServeState::new(engine, &serve_config).await?);
+    let state = Arc::new(ServeState::new(engine, &processing_config).await?);
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/ready", get(ready))
@@ -130,14 +130,20 @@ async fn shutdown_signal() {
     ctrl_c.await;
 }
 
-pub(super) fn auth_state(config: &HttpServerConfig) -> Result<AuthState, EngineError> {
+pub(super) fn auth_state(config: &HttpConfig) -> Result<AuthState, HttpError> {
     let api_key_hash = if let Some(name) = config.api_key_env() {
         let key = std::env::var(name).map_err(|_| {
-            EngineError::Config(format!("API-key environment variable {name:?} is not set"))
+            HttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                format!("API-key environment variable {name:?} is not set"),
+            )
         })?;
         if key.is_empty() || key.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
-            return Err(EngineError::Config(
-                "API key must contain visible ASCII characters only".into(),
+            return Err(HttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "API key must contain visible ASCII characters only",
             ));
         }
         Some(Sha256::digest(key.as_bytes()).into())
@@ -301,8 +307,8 @@ mod tests {
         bind: &str,
         api_key_env: Option<String>,
         max_request_bytes: usize,
-    ) -> HttpServerConfig {
-        HttpServerConfig::new(bind.parse().unwrap(), api_key_env, max_request_bytes).unwrap()
+    ) -> HttpConfig {
+        HttpConfig::new(bind.parse().unwrap(), api_key_env, max_request_bytes).unwrap()
     }
 
     #[test]
@@ -340,10 +346,10 @@ mod tests {
     #[tokio::test]
     async fn serve_bind_failure_leaves_engine_shutdown_to_caller() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http = HttpServerConfig::new(
+        let http = HttpConfig::new(
             occupied.local_addr().unwrap(),
             None,
-            HttpServerConfig::default().max_request_bytes(),
+            HttpConfig::default().max_request_bytes(),
         )
         .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -352,10 +358,11 @@ mod tests {
             Arc::new(ShutdownProbe(calls.clone())),
         ));
         assert!(engine.is_ready());
-        let result = serve(Arc::clone(&engine), http, ServeConfig::default()).await;
-        assert!(
-            matches!(result, Err(EngineError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
-        );
+        let result = serve(Arc::clone(&engine), http, ProcessingConfig::default()).await;
+        assert!(matches!(
+            result,
+            Err(error) if error.status() == StatusCode::INTERNAL_SERVER_ERROR
+        ));
         assert_eq!(calls.load(Ordering::Acquire), 0);
         assert!(engine.is_ready());
         engine.shutdown().await.unwrap();
@@ -366,13 +373,13 @@ mod tests {
     #[test]
     fn construction_rejects_unauthenticated_network_binds() {
         assert!(matches!(
-            HttpServerConfig::new("0.0.0.0:0".parse().unwrap(), None, 1024),
+            HttpConfig::new("0.0.0.0:0".parse().unwrap(), None, 1024),
             Err(EngineError::Config(_))
         ));
     }
 
     #[tokio::test]
-    async fn serve_configuration_failure_leaves_engine_shutdown_to_caller() {
+    async fn processing_configuration_failure_leaves_engine_shutdown_to_caller() {
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = Arc::new(crate::engine::test_support::engine(
             EngineConfig::default(),
@@ -384,8 +391,8 @@ mod tests {
             1024,
         );
         assert!(matches!(
-            serve(Arc::clone(&engine), http, ServeConfig::default()).await,
-            Err(EngineError::Config(_))
+            serve(Arc::clone(&engine), http, ProcessingConfig::default()).await,
+            Err(error) if error.status() == StatusCode::INTERNAL_SERVER_ERROR
         ));
         assert_eq!(calls.load(Ordering::Acquire), 0);
         assert!(engine.is_ready());
@@ -399,7 +406,7 @@ mod tests {
         assert!(auth_state(&loopback).unwrap().api_key_hash.is_none());
 
         assert!(matches!(
-            HttpServerConfig::new("0.0.0.0:8000".parse().unwrap(), None, 1024),
+            HttpConfig::new("0.0.0.0:8000".parse().unwrap(), None, 1024),
             Err(EngineError::Config(_))
         ));
     }
@@ -452,7 +459,7 @@ mod tests {
             Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
         ));
         let config = http_config("127.0.0.1:0", Some(key_name), 16 * 1024 * 1024);
-        let (listener, app, _) = bind(Arc::clone(&engine), config, ServeConfig::default())
+        let (listener, app, _) = bind(Arc::clone(&engine), config, ProcessingConfig::default())
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
@@ -528,7 +535,7 @@ mod tests {
             Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
         ));
         let config = http_config("127.0.0.1:0", None, 128);
-        let (listener, app, _) = bind(Arc::clone(&engine), config, ServeConfig::default())
+        let (listener, app, _) = bind(Arc::clone(&engine), config, ProcessingConfig::default())
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
@@ -576,7 +583,7 @@ mod tests {
 
     #[cfg(backend = "npu")]
     mod npu_tests {
-        use crate::{EngineConfig, HttpServerConfig, ServingEngine};
+        use crate::{Engine, EngineConfig, HttpConfig};
         use furiosa_opt_std::prelude::Topology;
         use reqwest::{Client, StatusCode};
         use serde_json::{Value, json};
@@ -598,15 +605,18 @@ mod tests {
                 .map(usize::from)
                 .collect();
             let engine = Arc::new(
-                ServingEngine::new_with_devices(config(chips), vec![device])
+                Engine::new_with_devices(config(chips), vec![device])
                     .await
                     .expect("the pinned Qwen3 HTTP model loads"),
             );
             let http = super::http_config("127.0.0.1:0", None, 16 * 1024 * 1024);
-            let (listener, app, _metrics) =
-                super::bind(Arc::clone(&engine), http, crate::ServeConfig::default())
-                    .await
-                    .expect("the HTTP listener starts");
+            let (listener, app, _metrics) = super::bind(
+                Arc::clone(&engine),
+                http,
+                crate::ProcessingConfig::default(),
+            )
+            .await
+            .expect("the HTTP listener starts");
             let address = listener.local_addr().unwrap();
             let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
             let client = Client::builder()
@@ -659,10 +669,9 @@ mod tests {
         }
 
         fn config(chips: Vec<usize>) -> EngineConfig {
-            let fixtures: Value = serde_json::from_str(include_str!(
-                "../../../tests/serving_processor_fixtures.json"
-            ))
-            .unwrap();
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../tests/serving_processor_fixtures.json"))
+                    .unwrap();
             let row = fixtures["models"]
                 .as_array()
                 .unwrap()

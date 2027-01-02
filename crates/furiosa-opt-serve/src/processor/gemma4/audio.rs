@@ -3,14 +3,14 @@
 use super::Gemma4MediaProfile;
 use furiosa_opt_engine::EngineError;
 
-use crate::{MediaInput, ServeInputLimits};
+use crate::{MediaInput, ProcessingInputLimits};
 
 const RESAMPLE_CHECK_INTERVAL: usize = 16_384;
 
 pub(super) fn process_audio(
     input: MediaInput,
     profile: Gemma4MediaProfile,
-    limits: &ServeInputLimits,
+    limits: &ProcessingInputLimits,
     check: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<Vec<f32>, EngineError> {
     let decoded = crate::codec::audio::decode_audio(&input, limits.max_audio_seconds, check)?;
@@ -177,7 +177,7 @@ mod tests {
                 audio_samples_per_token: 640,
                 audio_sampling_rate: 16_000,
             },
-            &ServeInputLimits::default(),
+            &ProcessingInputLimits::default(),
             &mut || Ok(()),
         )
         .unwrap();

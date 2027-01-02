@@ -20,11 +20,10 @@ use super::{
 };
 use crate::protocol::ChatToolParser;
 use crate::{
-    EngineError,
+    http::HttpError,
     request::{GenerateInput, RequestMetadata, ServiceRequest},
-    text::{Processor, TextProcessors},
+    text::{TextProcessor, TextProcessors},
 };
-
 mod input;
 mod stream;
 #[cfg(test)]
@@ -96,13 +95,13 @@ impl ResponsesRequest {
         (
             ServiceRequest<GenerateInput>,
             ResponseSettings,
-            Arc<Processor>,
+            Arc<TextProcessor>,
             bool,
         ),
-        EngineError,
+        HttpError,
     > {
         if !self.unsupported.is_empty() {
-            return Err(EngineError::Unsupported(format!(
+            return Err(HttpError::unsupported_operation(format!(
                 "Responses fields are unsupported: {}",
                 self.unsupported
                     .keys()
@@ -113,12 +112,12 @@ impl ResponsesRequest {
         }
         // Both pinned vLLM and SGLang schemas default store to true. Require explicit opt-out.
         if self.store != Some(false) {
-            return Err(EngineError::Unsupported(
+            return Err(HttpError::unsupported_operation(
                 "Responses storage is unavailable; set store to false".into(),
             ));
         }
         if self.background.unwrap_or(false) {
-            return Err(EngineError::Unsupported(
+            return Err(HttpError::unsupported_operation(
                 "Responses background generation is unsupported".into(),
             ));
         }
@@ -128,7 +127,7 @@ impl ResponsesRequest {
             None => "auto",
             Some(Value::String(choice)) if matches!(choice.as_str(), "none" | "auto") => choice,
             _ => {
-                return Err(EngineError::Unsupported(
+                return Err(HttpError::unsupported_operation(
                     "Responses tool_choice supports none or auto; forced calls require constrained generation".into(),
                 ));
             }
@@ -143,7 +142,7 @@ impl ResponsesRequest {
         let tool_context = if !tools.is_empty() && choice != RequestedToolChoice::None {
             Some(ToolResponseContext {
                 parser: parser.ok_or_else(|| {
-                    EngineError::Unsupported(
+                    HttpError::unsupported_operation(
                         "Responses function tools require a configured model tool parser".into(),
                     )
                 })?,
@@ -160,7 +159,7 @@ impl ResponsesRequest {
             .as_ref()
             .is_some_and(|text| text != &json!({"format": {"type": "text"}}))
         {
-            return Err(EngineError::Unsupported(
+            return Err(HttpError::unsupported_operation(
                 "Responses supports only text.format.type=text".into(),
             ));
         }
@@ -169,7 +168,7 @@ impl ResponsesRequest {
             .as_deref()
             .is_some_and(|value| value != "disabled")
         {
-            return Err(EngineError::Unsupported(
+            return Err(HttpError::unsupported_operation(
                 "Responses automatic truncation is unsupported".into(),
             ));
         }
@@ -178,7 +177,7 @@ impl ResponsesRequest {
             .as_ref()
             .is_some_and(|include| !include.is_empty())
         {
-            return Err(EngineError::Unsupported(
+            return Err(HttpError::unsupported_operation(
                 "Responses include expansions are unsupported".into(),
             ));
         }
@@ -188,12 +187,12 @@ impl ResponsesRequest {
             || !top_p.is_finite()
             || !(0.0..=1.0).contains(&top_p)
         {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "invalid Responses sampling controls".into(),
             ));
         }
         if temperature != 0.0 && self.top_k != Some(1) {
-            return Err(EngineError::Unsupported(
+            return Err(HttpError::unsupported_operation(
                 "Responses uses greedy output; nonzero temperature requires top_k=1".into(),
             ));
         }
@@ -229,7 +228,9 @@ impl ResponsesRequest {
             .prepare_generation(&self.model, prompt, max_output_tokens, sampling, cancel)
             .await?;
         let processor = prepared.processor.ok_or_else(|| {
-            EngineError::Unsupported("Responses requires a configured text processor".into())
+            HttpError::unsupported_operation(
+                "Responses requires a configured text processor".into(),
+            )
         })?;
         let skip_special_tokens = prepared.skip_special_tokens;
         let input = prepared.input;
@@ -264,7 +265,7 @@ impl ResponsesRequest {
 pub(crate) async fn responses(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<ResponsesRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, EngineError> {
+) -> Result<Response, HttpError> {
     let wire = crate::http::parse_json(request)?;
     let streaming = wire.stream.unwrap_or(false);
     let parser = engine.text_processors.get(&wire.model)?.tool_parser();
@@ -281,7 +282,9 @@ pub(crate) async fn responses(
             .reasoning_parser()
             .is_some()
     {
-        return Err(EngineError::Unsupported("Responses reasoning profiles require reasoning-token usage that the generation API does not expose; use Chat Completions".into()));
+        return Err(HttpError::unsupported_operation(
+            "Responses reasoning profiles require reasoning-token usage that the generation API does not expose; use Chat Completions",
+        ));
     }
     let cancel = CancellationToken::new();
     let (request, settings, processor, skip_special_tokens) = wire
@@ -296,11 +299,11 @@ pub(crate) async fn responses(
     // Cancellation also covers an interrupted admission future, before a stream is returned.
     let cancel_on_drop = cancel.clone().drop_guard();
     let generation = engine.generate(request, cancel.clone()).await?;
+    let generation = crate::http::relay_generation_stream(generation, cancel.clone(), 1);
     let generation = crate::text::detokenize_generation(generation, processor, skip_special_tokens);
     if streaming {
         return Ok(stream::response(
             generation,
-            cancel,
             cancel_on_drop,
             settings,
             created,
@@ -385,22 +388,22 @@ impl ResponseSettings {
         &self,
         generated: CollectedGeneration,
         created: u64,
-    ) -> Result<TextResponse, EngineError> {
+    ) -> Result<TextResponse, HttpError> {
         if generated.id != self.id {
-            return Err(EngineError::Internal(
+            return Err(HttpError::server_error(
                 "Responses generation returned a different request ID".into(),
             ));
         }
         let mut choices = generated.choices.into_iter();
         let choice = choices.next().ok_or_else(|| {
-            EngineError::Internal("Responses generation returned no choice".into())
+            HttpError::server_error("Responses generation returned no choice".into())
         })?;
         let status = match choice.finish_reason {
             "stop" => "completed",
             "length" => "incomplete",
             "tool_calls" if self.tool_context.is_some() => "completed",
             _ => {
-                return Err(EngineError::Unsupported(
+                return Err(HttpError::server_error(
                     "Responses requires text output without tool calls".into(),
                 ));
             }

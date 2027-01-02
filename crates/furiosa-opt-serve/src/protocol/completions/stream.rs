@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    EngineError, RequestId, request::FinishReason, text::TextGenerationEvent as GenerationEvent,
-    text::TextGenerationStream,
+    EngineError, RequestId, http::HttpError, request::FinishReason,
+    text::TextGenerationEvent as GenerationEvent, text::TextGenerationStream,
 };
 
 use super::super::input::parse_tool_output;
@@ -18,9 +18,9 @@ use super::{ToolResponseContext, chat_id, completion_id, finish_reason_name};
 
 pub(super) trait StreamFormat: Send + 'static {
     fn started(&mut self, id: &RequestId) -> Option<Value>;
-    fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, EngineError>;
+    fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, HttpError>;
 
-    fn finished(&mut self, choice: usize, reason: FinishReason) -> Result<Vec<Value>, EngineError>;
+    fn finished(&mut self, choice: usize, reason: FinishReason) -> Result<Vec<Value>, HttpError>;
     fn usage(&mut self, prompt_tokens: usize, completion_tokens: usize) -> Value;
 }
 
@@ -87,11 +87,11 @@ impl StreamFormat for ChatCompletionStream {
         }))
     }
 
-    fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, EngineError> {
+    fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, HttpError> {
         if let Some(reasoning) = self
             .reasoning_streams
             .get_mut(choice)
-            .ok_or_else(|| EngineError::Internal(format!("unknown tool choice {choice}")))?
+            .ok_or_else(|| HttpError::server_error(format!("unknown tool choice {choice}")))?
             .as_mut()
         {
             let (reasoning, content) = reasoning.push_owned(text);
@@ -116,7 +116,7 @@ impl StreamFormat for ChatCompletionStream {
         if self.tool_context.is_some() {
             self.buffered_text
                 .get_mut(choice)
-                .ok_or_else(|| EngineError::Internal(format!("unknown tool choice {choice}")))?
+                .ok_or_else(|| HttpError::server_error(format!("unknown tool choice {choice}")))?
                 .push_str(&text);
             return Ok(None);
         }
@@ -129,7 +129,7 @@ impl StreamFormat for ChatCompletionStream {
         })))
     }
 
-    fn finished(&mut self, choice: usize, reason: FinishReason) -> Result<Vec<Value>, EngineError> {
+    fn finished(&mut self, choice: usize, reason: FinishReason) -> Result<Vec<Value>, HttpError> {
         let Some(context) = &self.tool_context else {
             return Ok(vec![json!({
                 "id": self.id,
@@ -142,7 +142,7 @@ impl StreamFormat for ChatCompletionStream {
         let incremental = self
             .reasoning_streams
             .get_mut(choice)
-            .ok_or_else(|| EngineError::Internal(format!("unknown tool choice {choice}")))?
+            .ok_or_else(|| HttpError::server_error(format!("unknown tool choice {choice}")))?
             .as_mut()
             .map(crate::text::ReasoningStream::finish);
         let (reasoning, content) = if let Some(split) = incremental {
@@ -151,7 +151,7 @@ impl StreamFormat for ChatCompletionStream {
             let text = self
                 .buffered_text
                 .get(choice)
-                .ok_or_else(|| EngineError::Internal(format!("unknown tool choice {choice}")))?;
+                .ok_or_else(|| HttpError::server_error(format!("unknown tool choice {choice}")))?;
             context
                 .reasoning
                 .map(|parser| crate::text::split_reasoning(parser, text, true))
@@ -275,7 +275,7 @@ impl StreamFormat for TextCompletionStream {
         }
     }
 
-    fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, EngineError> {
+    fn delta(&mut self, choice: usize, text: String) -> Result<Option<Value>, HttpError> {
         Ok(Some(json!({
             "id": self.id,
             "object": "text_completion",
@@ -285,7 +285,7 @@ impl StreamFormat for TextCompletionStream {
         })))
     }
 
-    fn finished(&mut self, choice: usize, reason: FinishReason) -> Result<Vec<Value>, EngineError> {
+    fn finished(&mut self, choice: usize, reason: FinishReason) -> Result<Vec<Value>, HttpError> {
         Ok(vec![json!({
             "id": self.id,
             "object": "text_completion",
@@ -312,14 +312,13 @@ impl StreamFormat for TextCompletionStream {
 }
 
 pub(super) fn stream_response<F: StreamFormat>(
-    mut stream: TextGenerationStream,
+    stream: TextGenerationStream,
     cancel: CancellationToken,
     mut format: F,
     include_usage: bool,
     choice_count: usize,
 ) -> Response {
     let cancel_on_drop = cancel.clone().drop_guard();
-    stream = crate::http::relay_generation_stream(stream, cancel, choice_count);
     let events = async_stream::stream! {
         let _cancel_on_drop = cancel_on_drop;
         let mut failed = false;
@@ -330,14 +329,14 @@ pub(super) fn stream_response<F: StreamFormat>(
             let values = match item {
                 Ok(GenerationEvent::Started { id }) => {
                     if std::mem::replace(&mut started, true) || !finished.is_empty() || usage.is_some() {
-                        Err(EngineError::Internal("generation emitted an invalid started event".into()))
+                        Err(HttpError::server_error("generation emitted an invalid started event".into()))
                     } else {
                         Ok(format.started(&id).into_iter().collect::<Vec<_>>())
                     }
                 }
                 Ok(GenerationEvent::Delta { choice, text, .. }) => {
                     if !started || usage.is_some() || choice >= choice_count || finished.contains(&choice) {
-                        Err(EngineError::Internal(format!(
+                        Err(HttpError::server_error(format!(
                             "generation returned invalid or finished choice {choice}"
                         )))
                     } else {
@@ -352,7 +351,7 @@ pub(super) fn stream_response<F: StreamFormat>(
                 }) => {
                     if !started || finished.len() != choice_count || usage.replace((prompt_tokens, completion_tokens)).is_some() {
                         failed = true;
-                        yield error_sse(&EngineError::Internal(
+                        yield error_sse(&HttpError::server_error(
                             "generation emitted invalid or duplicate usage".into(),
                         ));
                         break;
@@ -361,14 +360,14 @@ pub(super) fn stream_response<F: StreamFormat>(
                 }
                 Ok(GenerationEvent::Finished { choice, reason }) => {
                     if !started || usage.is_some() || choice >= choice_count || !finished.insert(choice) {
-                        Err(EngineError::Internal(format!(
+                        Err(HttpError::server_error(format!(
                             "generation finished invalid choice {choice} more than once"
                         )))
                     } else {
                         format.finished(choice, reason)
                     }
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(HttpError::from(error)),
             };
             let values = match values {
                 Ok(values) => values,
@@ -407,7 +406,7 @@ pub(super) fn stream_response<F: StreamFormat>(
             }
             yield Ok(Event::default().data("[DONE]"));
         } else if !failed {
-            let error = EngineError::Internal(format!(
+            let error = HttpError::server_error(format!(
                 "generation stream ended without start/usage or after {} of {choice_count} choices finished",
                 finished.len()
             ));
@@ -422,11 +421,11 @@ fn sse_value(value: Value) -> std::io::Result<Event> {
     Ok(Event::default().data(data))
 }
 
-fn error_sse(error: &EngineError) -> std::io::Result<Event> {
+fn error_sse(error: &HttpError) -> std::io::Result<Event> {
     let body = json!({
         "error": {
             "message": error.to_string(),
-            "type": crate::protocol::error::error_type(error)
+            "type": error.error_type()
         }
     });
     let data = serde_json::to_string(&body).map_err(std::io::Error::other)?;

@@ -1,9 +1,6 @@
-//! Owns model executors, typed task dispatch, request admission, and engine lifecycle.
+//! Construct configured model executors and manage their serving lifecycle.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     config::EngineConfig,
@@ -25,62 +22,59 @@ pub use crate::ports::{
 use executors::{ExecutorRegistration, TaskExecutors};
 pub use inspection::{InspectionModel, InspectionReport, TopologyInfo};
 
-/// Typed task requests, admission, scheduling, routing, cancellation, and lifecycle.
-///
-/// Share the engine with HTTP serving through `Arc` when needed. Call [`Self::shutdown`] to close
-/// admission and drain accepted work before releasing model/cache resources. The HTTP listener
-/// runs through [`crate::serve`]. Dropping without successful shutdown warns, but does not drain
-/// accepted work.
-pub struct ServingEngine {
-    config: EngineConfig,
-    model_info: BTreeMap<String, ModelInfo>,
+struct EngineState {
+    lifecycle: crate::lifecycle::LifecycleState,
     executors: BTreeMap<String, TaskExecutors>,
-    accepting: AtomicBool,
-    shutdown_complete: tokio::sync::Mutex<crate::lifecycle::ShutdownState>,
 }
 
-impl Drop for ServingEngine {
+/// Typed task requests, admission, scheduling, routing, cancellation, and lifecycle.
+///
+/// Pass an `Arc` to a transport adapter when needed. Call [`Self::shutdown`] to close admission
+/// and drain accepted work before releasing model and cache resources. The HTTP listener runs
+/// through `furiosa-opt-serve`. Dropping without successful shutdown warns but does not drain
+/// accepted work.
+pub struct Engine {
+    config: EngineConfig,
+    model_info: BTreeMap<String, ModelInfo>,
+    state: tokio::sync::RwLock<EngineState>,
+}
+
+impl Drop for Engine {
     fn drop(&mut self) {
-        match self.shutdown_complete.try_lock() {
-            Ok(state) => {
-                if let Some(reason) = shutdown_drop_warning(&state) {
-                    tracing::warn!(%reason, "ServingEngine dropped without a successful shutdown");
-                }
-            }
-            Err(_) => {
-                tracing::warn!("ServingEngine dropped while shutdown completion was unconfirmed");
-            }
+        let lifecycle = self
+            .state
+            .try_read()
+            .map(|state| state.lifecycle.clone())
+            .unwrap_or(crate::lifecycle::LifecycleState::ShuttingDown);
+        if let Some(reason) = shutdown_drop_warning(&lifecycle) {
+            tracing::warn!(%reason, "Engine dropped without a successful shutdown");
         }
     }
 }
 
-fn shutdown_drop_warning(state: &crate::lifecycle::ShutdownState) -> Option<&str> {
+fn shutdown_drop_warning(state: &crate::lifecycle::LifecycleState) -> Option<&str> {
     match state {
-        crate::lifecycle::ShutdownState::Running => Some("shutdown was not completed"),
-        crate::lifecycle::ShutdownState::Complete => None,
-        crate::lifecycle::ShutdownState::Failed(error) => Some(error),
+        crate::lifecycle::LifecycleState::Running => Some("shutdown was not completed"),
+        crate::lifecycle::LifecycleState::ShuttingDown => {
+            Some("shutdown completion was unconfirmed")
+        }
+        crate::lifecycle::LifecycleState::Complete => None,
+        crate::lifecycle::LifecycleState::Failed(error) => Some(error),
     }
 }
 
-#[cfg(test)]
-mod drop_tests {
-    use super::shutdown_drop_warning;
-    use crate::lifecycle::ShutdownState;
-
-    #[test]
-    fn drop_warning_distinguishes_incomplete_complete_and_failed_shutdown() {
-        assert_eq!(
-            shutdown_drop_warning(&ShutdownState::Running),
-            Some("shutdown was not completed")
-        );
-        assert_eq!(shutdown_drop_warning(&ShutdownState::Complete), None);
-
-        let failed = ShutdownState::Failed("worker drain failed".into());
-        assert_eq!(shutdown_drop_warning(&failed), Some("worker drain failed"));
+impl Engine {
+    async fn admit(&self) -> Result<tokio::sync::RwLockReadGuard<'_, EngineState>, EngineError> {
+        let state = self.state.read().await;
+        if matches!(&state.lifecycle, crate::lifecycle::LifecycleState::Running) {
+            Ok(state)
+        } else {
+            Err(EngineError::ModelUnavailable(
+                "serving engine is shutting down".into(),
+            ))
+        }
     }
-}
 
-impl ServingEngine {
     /// Read the validated configuration used to construct this engine.
     pub fn config(&self) -> &EngineConfig {
         &self.config
@@ -234,23 +228,11 @@ impl ServingEngine {
         Ok(Self {
             config,
             model_info,
-            executors,
-            accepting: AtomicBool::new(true),
-            shutdown_complete: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
+            state: tokio::sync::RwLock::new(EngineState {
+                lifecycle: crate::lifecycle::LifecycleState::Running,
+                executors,
+            }),
         })
-    }
-}
-
-#[cfg(test)]
-mod construction_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn active_engine_requires_at_least_one_model() {
-        assert!(matches!(
-            ServingEngine::new(EngineConfig::default()).await,
-            Err(EngineError::Config(message)) if message.contains("at least one model")
-        ));
     }
 }
 
@@ -262,45 +244,88 @@ async fn shutdown_executors(executors: &BTreeMap<String, TaskExecutors>) {
     }
 }
 
+#[cfg(test)]
+mod construction_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn active_engine_requires_at_least_one_model() {
+        assert!(matches!(
+            Engine::new(EngineConfig::default()).await,
+            Err(EngineError::Config(message)) if message.contains("at least one model")
+        ));
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use super::*;
-    pub fn engine(config: EngineConfig, executor: Arc<dyn GenerationExecutor>) -> ServingEngine {
+
+    pub fn engine_with_generation_aliases(
+        config: EngineConfig,
+        executor: Arc<dyn GenerationExecutor>,
+    ) -> Engine {
+        assert!(!config.models().is_empty());
+        let executors = config
+            .models()
+            .iter()
+            .map(|model| {
+                let mut tasks = TaskExecutors::default();
+                tasks
+                    .register(
+                        &model.alias,
+                        ExecutorRegistration::Generate(Arc::clone(&executor)),
+                    )
+                    .unwrap();
+                (model.alias.clone(), tasks)
+            })
+            .collect();
+        Engine {
+            config,
+            model_info: BTreeMap::new(),
+            state: tokio::sync::RwLock::new(EngineState {
+                lifecycle: crate::lifecycle::LifecycleState::Running,
+                executors,
+            }),
+        }
+    }
+
+    pub fn engine(config: EngineConfig, executor: Arc<dyn GenerationExecutor>) -> Engine {
         engine_with_registration(config, ExecutorRegistration::Generate(executor))
     }
 
     pub fn video_engine(
         config: EngineConfig,
         executor: Arc<dyn VideoGenerationExecutor>,
-    ) -> ServingEngine {
+    ) -> Engine {
         engine_with_registration(config, ExecutorRegistration::Video(executor))
     }
 
     pub fn embedding_engine(
         config: EngineConfig,
         executor: Arc<dyn crate::ports::EmbeddingExecutor>,
-    ) -> ServingEngine {
+    ) -> Engine {
         engine_with_registration(config, ExecutorRegistration::Embed(executor))
     }
 
     pub fn rerank_engine(
         config: EngineConfig,
         executor: Arc<dyn crate::ports::RerankExecutor>,
-    ) -> ServingEngine {
+    ) -> Engine {
         engine_with_registration(config, ExecutorRegistration::Rerank(executor))
     }
 
     pub fn classify_engine(
         config: EngineConfig,
         executor: Arc<dyn crate::ports::ClassificationExecutor>,
-    ) -> ServingEngine {
+    ) -> Engine {
         engine_with_registration(config, ExecutorRegistration::Classify(executor))
     }
 
     fn engine_with_registration(
         config: EngineConfig,
         registration: ExecutorRegistration,
-    ) -> ServingEngine {
+    ) -> Engine {
         let config = if config.models().is_empty() {
             config
                 .with_model(
@@ -318,12 +343,179 @@ pub mod test_support {
         assert_eq!(config.models()[0].alias, "transport-fixture");
         let mut tasks = TaskExecutors::default();
         tasks.register("transport-fixture", registration).unwrap();
-        ServingEngine {
+        Engine {
             config,
             model_info: BTreeMap::new(),
-            executors: BTreeMap::from([("transport-fixture".into(), tasks)]),
-            accepting: AtomicBool::new(true),
-            shutdown_complete: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
+            state: tokio::sync::RwLock::new(EngineState {
+                lifecycle: crate::lifecycle::LifecycleState::Running,
+                executors: BTreeMap::from([("transport-fixture".into(), tasks)]),
+            }),
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::shutdown_drop_warning;
+    use crate::lifecycle::LifecycleState;
+
+    #[test]
+    fn drop_warning_distinguishes_incomplete_complete_and_failed_shutdown() {
+        assert_eq!(
+            shutdown_drop_warning(&LifecycleState::Running),
+            Some("shutdown was not completed")
+        );
+        assert_eq!(shutdown_drop_warning(&LifecycleState::Complete), None);
+
+        let failed = LifecycleState::Failed("worker drain failed".into());
+        assert_eq!(shutdown_drop_warning(&failed), Some("worker drain failed"));
+    }
+}
+
+#[cfg(test)]
+mod state_lock_tests {
+    use super::*;
+    use crate::{
+        error::EngineError,
+        ports::{Executor, GenerationExecutor, GenerationStream},
+        request::{
+            GenerateInput, GenerationEvent, RequestContext, SamplingOptions, ServiceRequest,
+        },
+    };
+    use async_trait::async_trait;
+    use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+    use tokio::sync::{Semaphore, oneshot};
+    use tokio_util::sync::CancellationToken;
+
+    struct BlockingExecutor {
+        generation_entered: Mutex<Option<oneshot::Sender<()>>>,
+        generation_release: Semaphore,
+        shutdown_entered: Mutex<Option<oneshot::Sender<()>>>,
+        shutdown_release: Semaphore,
+    }
+
+    impl BlockingExecutor {
+        fn signal(slot: &Mutex<Option<oneshot::Sender<()>>>) {
+            if let Some(sender) = slot.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Executor for BlockingExecutor {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), EngineError> {
+            Self::signal(&self.shutdown_entered);
+            self.shutdown_release
+                .acquire()
+                .await
+                .map_err(|error| EngineError::Internal(error.to_string()))?
+                .forget();
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl GenerationExecutor for BlockingExecutor {
+        fn context_window(&self) -> usize {
+            32
+        }
+
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: RequestContext,
+            _: CancellationToken,
+        ) -> Result<GenerationStream, EngineError> {
+            Self::signal(&self.generation_entered);
+            self.generation_release
+                .acquire()
+                .await
+                .map_err(|error| EngineError::Internal(error.to_string()))?
+                .forget();
+            Ok(Box::pin(futures_util::stream::empty::<
+                Result<GenerationEvent, EngineError>,
+            >()))
+        }
+    }
+
+    fn engine(executor: Arc<BlockingExecutor>) -> Engine {
+        let mut tasks = TaskExecutors::default();
+        tasks
+            .register("m", ExecutorRegistration::Generate(executor))
+            .unwrap();
+        Engine {
+            config: EngineConfig::default(),
+            model_info: BTreeMap::new(),
+            state: tokio::sync::RwLock::new(EngineState {
+                lifecycle: crate::lifecycle::LifecycleState::Running,
+                executors: BTreeMap::from([("m".into(), tasks)]),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_state_read_guard_covers_executor_admission_and_shutdown_drain() {
+        let (generation_entered, generation_entered_rx) = oneshot::channel();
+        let (shutdown_entered, mut shutdown_entered_rx) = oneshot::channel();
+        let executor = Arc::new(BlockingExecutor {
+            generation_entered: Mutex::new(Some(generation_entered)),
+            generation_release: Semaphore::new(0),
+            shutdown_entered: Mutex::new(Some(shutdown_entered)),
+            shutdown_release: Semaphore::new(0),
+        });
+        let engine = Arc::new(engine(Arc::clone(&executor)));
+        let request = ServiceRequest::new(
+            "m",
+            GenerateInput::new(vec![1], 1, SamplingOptions::default(), Vec::new()).unwrap(),
+        )
+        .unwrap();
+        let request_engine = Arc::clone(&engine);
+        let generation = tokio::spawn(async move {
+            request_engine
+                .generate(request, CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), generation_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let shutdown_engine = Arc::clone(&engine);
+        let shutdown = tokio::spawn(async move { shutdown_engine.shutdown().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut shutdown_entered_rx)
+                .await
+                .is_err()
+        );
+
+        executor.generation_release.add_permits(1);
+        let stream = tokio::time::timeout(Duration::from_secs(5), generation)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), shutdown_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut later_admission = Box::pin(engine.admit());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut later_admission)
+                .await
+                .is_err()
+        );
+        executor.shutdown_release.add_permits(1);
+        shutdown.await.unwrap().unwrap();
+        assert!(matches!(
+            later_admission.await,
+            Err(EngineError::ModelUnavailable(_))
+        ));
+        drop(stream);
     }
 }

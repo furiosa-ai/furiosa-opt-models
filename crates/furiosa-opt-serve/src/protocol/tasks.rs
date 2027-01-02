@@ -1,10 +1,10 @@
 //! OpenAI task DTOs and handlers, including scoring and media extensions.
 
 use crate::codec::H3_VIDEO_PROFILE;
+use crate::http::HttpError;
 use crate::http::parse_json;
 use crate::{
     EngineError, RequestId,
-    engine::ServingEngine,
     request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
         RequestMetadata, RerankInput, RerankResponse, ServiceRequest, SigmaShifts,
@@ -179,8 +179,8 @@ impl CancelableJsonWriter {
         self.bytes
     }
 
-    fn check(&self) -> Result<(), EngineError> {
-        crate::lifecycle::check_lifecycle(&self.cancel, self.deadline)
+    fn check(&self) -> Result<(), HttpError> {
+        crate::lifecycle::check_lifecycle(&self.cancel, self.deadline).map_err(HttpError::from)
     }
 }
 
@@ -261,11 +261,11 @@ pub(crate) async fn models(
 pub(crate) async fn embeddings(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<OpenAiEmbeddingRequest>, JsonRejection>,
-) -> Result<Response, EngineError> {
+) -> Result<Response, HttpError> {
     let wire = parse_json(request)?;
     let encoding_format = wire.encoding_format.as_deref().unwrap_or("float");
     if !matches!(encoding_format, "float" | "base64") {
-        return Err(EngineError::Unsupported(format!(
+        return Err(HttpError::unsupported_operation(format!(
             "unsupported encoding_format {encoding_format:?}; expected \"float\" or \"base64\""
         )));
     }
@@ -314,7 +314,7 @@ pub(crate) async fn embeddings(
     let bytes = crate::lifecycle::wait_with_lifecycle(serialization, &cancel, deadline)
         .await?
         .map_err(|error| {
-            EngineError::Internal(format!("embedding JSON serialization task: {error}"))
+            HttpError::server_error(format!("embedding JSON serialization task: {error}"))
         })??;
     let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
@@ -330,7 +330,7 @@ fn serialize_embedding_response(
     base64_format: bool,
     cancel: CancellationToken,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<Vec<u8>, HttpError> {
     let data = output
         .embeddings
         .into_iter()
@@ -355,7 +355,7 @@ fn serialize_embedding_response(
                 embedding,
             })
         })
-        .collect::<Result<Vec<_>, EngineError>>()?;
+        .collect::<Result<Vec<_>, HttpError>>()?;
     let response = OpenAiEmbeddingResponse {
         object: "list",
         model,
@@ -367,8 +367,9 @@ fn serialize_embedding_response(
         token_embeddings: output.token_embeddings,
     };
     let mut writer = CancelableJsonWriter::new(cancel, deadline);
-    serde_json::to_writer(&mut writer, &response)
-        .map_err(|error| EngineError::Internal(format!("serialize embedding response: {error}")))?;
+    serde_json::to_writer(&mut writer, &response).map_err(|error| {
+        HttpError::server_error(format!("serialize embedding response: {error}"))
+    })?;
     writer.check()?;
     Ok(writer.into_bytes())
 }
@@ -376,7 +377,7 @@ fn serialize_embedding_response(
 pub(crate) async fn rerank(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<OpenAiRerankRequest>, JsonRejection>,
-) -> Result<Json<OpenAiRerankResponse>, EngineError> {
+) -> Result<Json<OpenAiRerankResponse>, HttpError> {
     let wire = parse_json(request)?;
     let documents = match wire.documents {
         OpenAiRerankDocuments::One(document) => vec![document],
@@ -441,7 +442,7 @@ fn openai_rerank_response(
 pub(crate) async fn classify(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<OpenAiClassificationRequest>, JsonRejection>,
-) -> Result<Json<OpenAiClassificationResponse>, EngineError> {
+) -> Result<Json<OpenAiClassificationResponse>, HttpError> {
     let wire = parse_json(request)?;
     let inputs = match wire.input {
         OpenAiClassificationInput::One(input) => vec![input],
@@ -515,7 +516,7 @@ fn openai_classification_response(
 pub(crate) async fn videos_sync(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<OpenAiVideoGenerationRequest>, JsonRejection>,
-) -> Result<Response, EngineError> {
+) -> Result<Response, HttpError> {
     let wire = parse_json(request)?;
     let expected_size = format!("{}x{}", H3_VIDEO_PROFILE.width, H3_VIDEO_PROFILE.height);
     let expected_seconds = H3_VIDEO_PROFILE.seconds.to_string();
@@ -534,7 +535,7 @@ pub(crate) async fn videos_sync(
             .num_frames
             .is_some_and(|frames| frames != H3_VIDEO_PROFILE.frames)
     {
-        return Err(EngineError::Unsupported(format!(
+        return Err(HttpError::unsupported_operation(format!(
             "the H3 synchronous profile fixes size={expected_size}, seconds={}, fps={}, num_frames={}",
             H3_VIDEO_PROFILE.seconds, H3_VIDEO_PROFILE.fps, H3_VIDEO_PROFILE.frames
         )));
@@ -568,13 +569,13 @@ pub(crate) async fn videos_sync(
     .await?;
     let elapsed_seconds = format!("{:.3}", started.elapsed().as_secs_f64());
     let model = HeaderValue::try_from(model.as_str()).map_err(|error| {
-        EngineError::Internal(format!("model alias is not a valid HTTP header: {error}"))
+        HttpError::server_error(format!("model alias is not a valid HTTP header: {error}"))
     })?;
     let request_id = HeaderValue::try_from(id.to_string()).map_err(|error| {
-        EngineError::Internal(format!("request ID is not a valid HTTP header: {error}"))
+        HttpError::server_error(format!("request ID is not a valid HTTP header: {error}"))
     })?;
     let elapsed = HeaderValue::try_from(elapsed_seconds).map_err(|error| {
-        EngineError::Internal(format!(
+        HttpError::server_error(format!(
             "inference duration is not a valid HTTP header: {error}"
         ))
     })?;
@@ -795,15 +796,16 @@ mod wire_conformance_fixtures {
         }
     }
 
-    const EMBEDDING_REQUEST: &str = include_str!("../../../fixtures/http/embeddings.request.json");
-    const RERANK_REQUEST: &str = include_str!("../../../fixtures/http/rerank.request.json");
-    const RERANK_RESPONSE: &str = include_str!("../../../fixtures/http/rerank.response.json");
-    const CLASSIFY_REQUEST: &str = include_str!("../../../fixtures/http/classify.request.json");
-    const CLASSIFY_RESPONSE: &str = include_str!("../../../fixtures/http/classify.response.json");
+    const EMBEDDING_REQUEST: &str = include_str!("../../fixtures/http/embeddings.request.json");
+    const RERANK_REQUEST: &str = include_str!("../../fixtures/http/rerank.request.json");
+    const RERANK_RESPONSE: &str = include_str!("../../fixtures/http/rerank.response.json");
+    const CLASSIFY_REQUEST: &str = include_str!("../../fixtures/http/classify.request.json");
+    const CLASSIFY_RESPONSE: &str = include_str!("../../fixtures/http/classify.response.json");
 
     #[tokio::test]
     async fn api_errors_serialize_openai_type_field() {
-        let response = EngineError::Unsupported("unsupported input".into()).into_response();
+        let response =
+            HttpError::from(EngineError::Unsupported("unsupported input".into())).into_response();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -827,9 +829,11 @@ mod wire_conformance_fixtures {
         .unwrap();
         let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
         let result = videos_sync(State(state), Ok(Json(request))).await;
-        assert!(
-            matches!(result, Err(EngineError::Unsupported(message)) if message.contains("size=1344x768"))
-        );
+        assert!(matches!(
+            result,
+            Err(error) if error.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
+                && error.to_string().contains("size=1344x768")
+        ));
         engine.shutdown().await.unwrap();
     }
 
@@ -855,7 +859,10 @@ mod wire_conformance_fixtures {
             let request: OpenAiVideoGenerationRequest = serde_json::from_value(request).unwrap();
             let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
             let result = videos_sync(State(state), Ok(Json(request))).await;
-            assert!(matches!(result, Err(EngineError::Unsupported(_))));
+            assert!(matches!(
+                result,
+                Err(error) if error.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
+            ));
             engine.shutdown().await.unwrap();
         }
     }
@@ -876,7 +883,10 @@ mod wire_conformance_fixtures {
 
         let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
         let result = videos_sync(State(state), Ok(Json(request))).await;
-        assert!(matches!(result, Err(EngineError::InvalidRequest(_))));
+        assert!(matches!(
+            result,
+            Err(error) if error.status() == axum::http::StatusCode::BAD_REQUEST
+        ));
         assert!(executor.captured.lock().unwrap().is_none());
         engine.shutdown().await.unwrap();
     }
@@ -904,9 +914,11 @@ mod wire_conformance_fixtures {
 
         let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
         let result = videos_sync(State(state), Ok(Json(request))).await;
-        assert!(
-            matches!(result, Err(EngineError::Device(message)) if message.contains("unexpected video/audio profile"))
-        );
+        assert!(matches!(
+            result,
+            Err(error) if error.status() == axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                && error.to_string().contains("unexpected video/audio profile")
+        ));
         let captured = executor.captured.lock().unwrap().clone().unwrap();
         assert_eq!(captured.0, [0, 0, 0, 0]);
         assert_eq!(captured.1, Some(991));
@@ -1006,7 +1018,7 @@ mod wire_conformance_fixtures {
         );
         let capture = executor.capture.lock().unwrap();
         let (input, context) = capture.embedding.as_ref().unwrap();
-        assert_eq!(input.token_ids().unwrap(), [vec![11, 12], vec![13]]);
+        assert_eq!(input.token_ids(), [vec![11, 12], vec![13]]);
         assert_eq!(input.dimensions(), Some(2));
         assert_eq!(context.tenant(), Some("tenant-token-batch"));
         drop(capture);
@@ -1133,15 +1145,17 @@ mod wire_conformance_fixtures {
             crate::EngineConfig::default(),
             executor.clone(),
         ));
-        let rerank: OpenAiRerankRequest = serde_json::from_value(serde_json::json!({
+        let rerank_request: OpenAiRerankRequest = serde_json::from_value(serde_json::json!({
             "model": "transport-fixture",
             "query": "query",
             "documents": "single document"
         }))
         .unwrap();
-        assert_eq!(rerank.top_n, None);
+        assert_eq!(rerank_request.top_n, None);
         let state = crate::ServeState::with_test_text(rerank_engine.clone(), "transport-fixture");
-        let Json(response) = rerank(State(state), Ok(Json(rerank))).await.unwrap();
+        let Json(response) = rerank(State(state), Ok(Json(rerank_request)))
+            .await
+            .unwrap();
         assert_eq!(response.results.len(), 1);
         assert_eq!(response.results[0].index, 0);
         assert_eq!(response.results[0].document.text, "single document");
@@ -1155,14 +1169,17 @@ mod wire_conformance_fixtures {
             crate::EngineConfig::default(),
             executor.clone(),
         ));
-        let classify: OpenAiClassificationRequest = serde_json::from_value(serde_json::json!({
-            "model": "transport-fixture",
-            "input": "single classification"
-        }))
-        .unwrap();
-        assert!(classify.use_activation);
+        let classify_request: OpenAiClassificationRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "transport-fixture",
+                "input": "single classification"
+            }))
+            .unwrap();
+        assert!(classify_request.use_activation);
         let state = crate::ServeState::with_test_text(classify_engine.clone(), "transport-fixture");
-        let Json(response) = classify(State(state), Ok(Json(classify))).await.unwrap();
+        let Json(response) = classify(State(state), Ok(Json(classify_request)))
+            .await
+            .unwrap();
         assert_eq!(response.data.len(), 1);
         let capture = executor.capture.lock().unwrap();
         let (input, _) = capture.classification.as_ref().unwrap();

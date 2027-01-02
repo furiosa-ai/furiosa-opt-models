@@ -4,9 +4,9 @@ mod gemma4;
 
 use std::collections::HashMap;
 
-use crate::ServeInputLimits;
+use crate::ProcessingInputLimits;
 use furiosa_opt_engine::{
-    CheckpointRevision, CheckpointSnapshot, EncodeItem, EngineError, ProcessedMedia, ServingEngine,
+    CheckpointRevision, CheckpointSnapshot, EncodeItem, Engine, EngineError, ProcessedMedia,
     TaskKind,
 };
 use gemma4::Gemma4Processor;
@@ -18,7 +18,7 @@ pub(crate) struct MediaProcessors {
 }
 
 impl MediaProcessors {
-    pub(crate) async fn load(engine: &ServingEngine) -> Result<Self, EngineError> {
+    pub(crate) async fn load(engine: &Engine) -> Result<Self, EngineError> {
         let report = engine.inspect(None)?;
         let mut gemma4 = HashMap::new();
         for model in engine.config().models() {
@@ -57,7 +57,7 @@ impl MediaProcessors {
         &self,
         alias: &str,
         items: Vec<EncodeItem>,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         cancel: CancellationToken,
     ) -> Result<Vec<ProcessedMedia>, EngineError> {
         let processor = self.gemma4.get(alias).copied().ok_or_else(|| {

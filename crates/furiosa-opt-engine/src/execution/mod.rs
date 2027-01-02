@@ -79,8 +79,7 @@ fn task_for_output(
 pub(crate) struct DecoderExecutor {
     workers: Vec<DecoderGroupHandle>,
     limits: RequestLimits,
-    accepting: Arc<AtomicBool>,
-    shutdown_lock: Arc<tokio::sync::Mutex<crate::lifecycle::ShutdownState>>,
+    lifecycle: Arc<crate::lifecycle::Lifecycle>,
     router: Arc<Mutex<DpRouter>>,
     context_window: usize,
     output_width: Option<usize>,
@@ -94,7 +93,6 @@ struct DecoderGroupHandle {
     id: GroupId,
     commands: mpsc::Sender<WorkerMessage>,
     healthy: Arc<AtomicBool>,
-    accepting: Arc<AtomicBool>,
     stopped: tokio::sync::watch::Receiver<bool>,
     failure: tokio::sync::watch::Receiver<Option<String>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -221,7 +219,7 @@ impl DecoderExecutor {
         let mut workers = Vec::with_capacity(model.data_parallel);
         let mut route_states = Vec::with_capacity(model.data_parallel);
         let mut common_info = None;
-        let accepting = Arc::new(AtomicBool::new(true));
+        let lifecycle = Arc::new(crate::lifecycle::Lifecycle::new());
 
         for group_index in 0..model.data_parallel {
             let group_placement = placement.decoder_group(group_index)?.clone();
@@ -269,7 +267,6 @@ impl DecoderExecutor {
                 id: GroupId::new(group_index as u32),
                 commands,
                 healthy,
-                accepting: accepting.clone(),
                 stopped: stopped_receiver,
                 failure: failure_receiver,
                 task: Mutex::new(Some(task)),
@@ -304,10 +301,7 @@ impl DecoderExecutor {
             Arc::new(Self {
                 workers,
                 limits,
-                accepting,
-                shutdown_lock: Arc::new(tokio::sync::Mutex::new(
-                    crate::lifecycle::ShutdownState::Running,
-                )),
+                lifecycle,
                 router: Arc::new(Mutex::new(router)),
                 context_window: info.window,
                 output_width: info.output_width,
@@ -422,14 +416,13 @@ impl DecoderExecutor {
 impl Executor for DecoderExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
-            &self.accepting,
+            &self.lifecycle,
             self.workers.iter().map(|worker| worker.healthy.as_ref()),
         )
     }
     async fn shutdown(&self) -> Result<(), EngineError> {
         crate::lifecycle::shutdown_workers(
-            &self.accepting,
-            &self.shutdown_lock,
+            &self.lifecycle,
             self.workers.iter().map(|worker| async move {
                 let _ = worker.commands.send(WorkerMessage::Shutdown).await;
                 let mut stopped = worker.stopped.clone();

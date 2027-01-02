@@ -15,7 +15,7 @@ use crate::{
     },
 };
 
-/// Readiness and shutdown belong to the executor that owns the workers.
+/// Each executor reports readiness and drains its workers during shutdown.
 #[async_trait]
 pub trait Executor: Send + Sync + 'static {
     fn is_ready(&self) -> bool;

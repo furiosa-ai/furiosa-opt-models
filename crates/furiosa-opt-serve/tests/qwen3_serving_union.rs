@@ -1,9 +1,9 @@
 //! Native coverage of the serving capabilities also exposed by the repository's plugins.
 
 use furiosa_opt_engine::{
-    DecoderOutputMode, EmbeddingInput, EmbeddingPooling, EngineError, GenerateInput,
+    DecoderOutputMode, EmbeddingInput, EmbeddingPooling, Engine, EngineError, GenerateInput,
     GenerationEvent, ModelControl, ResidencyTag, SamplingOptions, SchedulerConfig, ServiceRequest,
-    ServingEngine, SleepLevel, SpeculationConfig, TaskKind,
+    SleepLevel, SpeculationConfig, TaskKind,
 };
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,7 @@ const PROMPT: [u32; 25] = [
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
 
-async fn generate(engine: &ServingEngine, prompt: Vec<u32>) -> (Vec<u32>, usize) {
+async fn generate(engine: &Engine, prompt: Vec<u32>) -> (Vec<u32>, usize) {
     let input = GenerateInput::new(prompt, 4, SamplingOptions::default(), Vec::new()).unwrap();
     let mut stream = engine
         .generate(
@@ -67,7 +67,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
             models[0].chips = inspection.models[0].configured_topology.chips.clone();
         })
         .unwrap();
-    let offline = ServingEngine::inspect_config(&config, Some("qwen3"))
+    let offline = Engine::inspect_config(&config, Some("qwen3"))
         .await
         .unwrap();
     assert!(!offline.models[0].loaded);
@@ -84,7 +84,7 @@ async fn known_prefill_lookahead_and_draft_model_preserve_greedy_tokens() {
         Err(EngineError::NotFound(_))
     ));
     assert!(matches!(
-        ServingEngine::inspect_config(&config, Some("missing")).await,
+        Engine::inspect_config(&config, Some("missing")).await,
         Err(EngineError::NotFound(_))
     ));
     let expected = generate(&baseline, PROMPT.to_vec()).await.0;

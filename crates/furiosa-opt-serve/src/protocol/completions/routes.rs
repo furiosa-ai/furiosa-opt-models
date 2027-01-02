@@ -1,20 +1,22 @@
 //! OpenAI routes translate wire requests into typed service calls.
 
 use super::*;
+use crate::http::HttpError;
 use std::sync::Arc;
 
 pub(crate) async fn chat_completions(
     axum::extract::State(engine): axum::extract::State<Arc<crate::ServeState>>,
     request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, EngineError> {
+) -> Result<Response, HttpError> {
     let wire = crate::http::parse_json(request)?;
     if wire.logprobs.unwrap_or(false)
         || wire.top_logprobs.is_some_and(|value| value != 0)
         || wire.prompt_logprobs.is_some()
     {
-        return Err(EngineError::Unsupported(
+        return Err(HttpError::unsupported_operation(
             "logprobs are unsupported by this greedy serving engine".into(),
-        ));
+        )
+        .into());
     }
     let request_id = parse_request_id(wire.request_id)?;
     let echo_prefix = chat_echo_prefix(&wire.messages, wire.echo.unwrap_or(false))?;
@@ -37,7 +39,7 @@ pub(crate) async fn chat_completions(
             .get(&wire.model)?
             .tool_parser()
             .ok_or_else(|| {
-                EngineError::Unsupported(format!(
+                HttpError::unsupported_operation(format!(
                     "model {:?} has no configured chat tool parser",
                     wire.model
                 ))
@@ -72,14 +74,16 @@ pub(crate) async fn chat_completions(
         .is_some_and(|context| !context.tools.is_empty())
     {
         if structured_output_requested {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "response_format cannot be combined with active tools".into(),
-            ));
+            )
+            .into());
         }
         if wire.echo.unwrap_or(false) {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "echo cannot be combined with active tools".into(),
-            ));
+            )
+            .into());
         }
         if matches!(
             tool_context.as_ref().map(|context| &context.choice),
@@ -112,9 +116,10 @@ pub(crate) async fn chat_completions(
     sampling.chat_template_kwargs = wire.chat_template_kwargs.unwrap_or_default();
 
     if structured_output_requested {
-        return Err(EngineError::Unsupported(
+        return Err(HttpError::unsupported_operation(
             "structured generation is unsupported by this greedy serving engine".into(),
-        ));
+        )
+        .into());
     }
     let prompt = prompt(
         wire.messages,
@@ -125,9 +130,10 @@ pub(crate) async fn chat_completions(
     )?;
     let max_output_tokens = match (wire.max_tokens, wire.max_completion_tokens) {
         (Some(old), Some(new)) if old != new => {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "max_tokens and max_completion_tokens must agree when both are set".into(),
-            ));
+            )
+            .into());
         }
         (_, Some(new)) => new,
         (Some(old), None) => old,
@@ -147,7 +153,9 @@ pub(crate) async fn chat_completions(
         .prepare_generation(&model, prompt, max_output_tokens, sampling, &cancel)
         .await?;
     let processor = prepared.processor.ok_or_else(|| {
-        EngineError::Unsupported("chat completions require a configured text processor".into())
+        HttpError::unsupported_operation(
+            "chat completions require a configured text processor".into(),
+        )
     })?;
     let skip_special_tokens = prepared.skip_special_tokens;
     let input = prepared.input;
@@ -162,6 +170,7 @@ pub(crate) async fn chat_completions(
     let generation = Arc::clone(&engine.engine)
         .generate_choices(request, choice_count, cancel.clone())
         .await?;
+    let generation = crate::http::relay_generation_stream(generation, cancel.clone(), choice_count);
     let generation = crate::text::detokenize_generation(generation, processor, skip_special_tokens);
     if streaming {
         Ok(stream_response(
@@ -201,12 +210,13 @@ pub(crate) async fn chat_completions(
 pub(crate) async fn completions(
     axum::extract::State(engine): axum::extract::State<Arc<crate::ServeState>>,
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, EngineError> {
+) -> Result<Response, HttpError> {
     let wire = crate::http::parse_json(request)?;
     if wire.logprobs.is_some() || wire.prompt_logprobs.is_some() {
-        return Err(EngineError::Unsupported(
+        return Err(HttpError::unsupported_operation(
             "logprobs are unsupported by this greedy serving engine".into(),
-        ));
+        )
+        .into());
     }
     let request_id = parse_request_id(wire.request_id)?;
     let choice_count = requested_choices(wire.n)?;
@@ -285,6 +295,7 @@ pub(crate) async fn completions(
             cancel.clone(),
         )
         .await?;
+    let generation = crate::http::relay_generation_stream(generation, cancel.clone(), output_count);
     let generation = crate::text::detokenize_generation(generation, processor, skip_special_tokens);
     if streaming {
         Ok(stream_response(

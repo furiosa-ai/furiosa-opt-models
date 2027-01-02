@@ -32,8 +32,7 @@ pub(crate) struct H3VideoExecutor {
     tea_cache: Option<crate::profiles::TeaCacheConfig>,
     workers: Vec<VideoGroupHandle>,
     next_group: AtomicUsize,
-    accepting: Arc<AtomicBool>,
-    shutdown_lock: tokio::sync::Mutex<crate::lifecycle::ShutdownState>,
+    lifecycle: crate::lifecycle::Lifecycle,
 }
 
 struct VideoGroupHandle {
@@ -45,7 +44,6 @@ struct VideoGroupHandle {
 impl VideoGroupHandle {
     async fn generate(
         &self,
-        accepting: &AtomicBool,
         tokens: Vec<i32>,
         input: VideoGenerationInput,
         tea_cache: Option<crate::profiles::TeaCacheConfig>,
@@ -54,7 +52,7 @@ impl VideoGroupHandle {
     ) -> Result<VideoLatents, EngineError> {
         let deadline = context.deadline();
         let mut pipeline = wait_with_lifecycle(self.pipeline.lock(), &cancel, deadline).await?;
-        if !accepting.load(Ordering::Acquire) || !self.healthy.load(Ordering::Acquire) {
+        if !self.healthy.load(Ordering::Acquire) {
             return Err(EngineError::ModelUnavailable(format!(
                 "video pipeline for model {:?} stopped before accepting work",
                 self.alias
@@ -102,7 +100,7 @@ impl H3VideoExecutor {
         mut devices: crate::devices::Devices,
     ) -> Result<(Arc<Self>, crate::devices::Devices), EngineError> {
         let placement = model.resolve_placement()?;
-        let accepting = Arc::new(AtomicBool::new(true));
+        let lifecycle = crate::lifecycle::Lifecycle::new();
         let mut workers = Vec::with_capacity(model.data_parallel);
         for group in 0..model.data_parallel {
             let group_chips = placement.group_chips(group)?.to_vec();
@@ -143,20 +141,13 @@ impl H3VideoExecutor {
                 tea_cache: model.tea_cache,
                 workers,
                 next_group: AtomicUsize::new(0),
-                accepting,
-                shutdown_lock: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
+                lifecycle,
             }),
             devices,
         ))
     }
 
     fn select_worker(&self) -> Result<&VideoGroupHandle, EngineError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EngineError::ModelUnavailable(format!(
-                "video pipeline for model {:?} is shutting down",
-                self.alias
-            )));
-        }
         round_robin_healthy(&self.next_group, &self.workers, |worker| {
             worker.healthy.load(Ordering::Acquire)
         })
@@ -178,14 +169,13 @@ impl H3VideoExecutor {
 impl Executor for H3VideoExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
-            &self.accepting,
+            &self.lifecycle,
             self.workers.iter().map(|worker| &worker.healthy),
         )
     }
     async fn shutdown(&self) -> Result<(), EngineError> {
         shutdown_workers(
-            &self.accepting,
-            &self.shutdown_lock,
+            &self.lifecycle,
             self.workers.iter().map(VideoGroupHandle::shutdown),
         )
         .await
@@ -200,12 +190,6 @@ impl VideoGenerationExecutor for H3VideoExecutor {
         context: RequestContext,
         cancel: CancellationToken,
     ) -> Result<VideoLatents, EngineError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EngineError::ModelUnavailable(format!(
-                "video pipeline for model {:?} is shutting down",
-                self.alias
-            )));
-        }
         check_lifecycle(&cancel, context.deadline())?;
         let token_ids = input.prompt_tokens();
         if token_ids.len() > H3_MAX_PROMPT_TOKENS {
@@ -228,14 +212,7 @@ impl VideoGenerationExecutor for H3VideoExecutor {
             .collect::<Result<Vec<_>, _>>()?;
         let worker = self.select_worker()?;
         worker
-            .generate(
-                &self.accepting,
-                tokens,
-                input,
-                self.tea_cache.clone(),
-                context,
-                cancel,
-            )
+            .generate(tokens, input, self.tea_cache.clone(), context, cancel)
             .await
     }
 }

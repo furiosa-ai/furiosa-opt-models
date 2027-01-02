@@ -2,7 +2,7 @@
 
 mod collect;
 mod completions;
-mod error;
+pub(crate) mod error;
 mod generation;
 mod input;
 mod responses;

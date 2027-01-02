@@ -18,7 +18,7 @@ pub use id::RequestId;
 pub use options::SamplingOptions;
 pub use task::*;
 
-/// A nonempty model alias that ServingEngine resolves against its validated configuration.
+/// A nonempty model alias that Engine resolves against its validated configuration.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ModelAlias(String);

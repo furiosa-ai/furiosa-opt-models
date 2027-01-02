@@ -26,7 +26,10 @@ pub(crate) fn decode_audio(
         )));
     }
     check()?;
-    let source = MediaSourceStream::new(Box::new(Cursor::new(&input.bytes)), Default::default());
+    let source = MediaSourceStream::new(
+        Box::new(Cursor::new(input.bytes.clone())),
+        Default::default(),
+    );
     let probed = symphonia::default::get_probe()
         .format(
             &Hint::new(),

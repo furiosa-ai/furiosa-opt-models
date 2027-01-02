@@ -21,12 +21,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     EngineError,
     codec::{EncodeItem, MediaInput, VideoFrame},
-    engine::{GenerationStream, ServingEngine},
+    engine::GenerationStream,
     lifecycle::check_lifecycle,
-    request::{
-        EncodeInput, EncodeResponse, GenerateInput, GenerationEvent, ServiceRequest,
-        ServiceResponse,
-    },
+    request::{EncodeInput, EncodeResponse, GenerationEvent, ServiceRequest, ServiceResponse},
     text::{GenerationSettings, Prompt},
 };
 
@@ -65,45 +62,119 @@ struct NativeVideoFrame {
     mime_type: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrorBody {
     error: ErrorDetail,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrorDetail {
     message: String,
     #[serde(rename = "type")]
     kind: &'static str,
 }
 
-impl IntoResponse for EngineError {
-    fn into_response(self) -> Response {
-        let status = crate::protocol::error::http_status(&self);
-        (
+#[derive(Debug)]
+pub struct HttpError {
+    status: StatusCode,
+    body: ErrorBody,
+}
+
+impl HttpError {
+    pub(crate) fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
             status,
-            Json(ErrorBody {
+            body: ErrorBody {
                 error: ErrorDetail {
-                    message: self.to_string(),
-                    kind: crate::protocol::error::error_type(&self),
+                    message: message.into(),
+                    kind,
                 },
-            }),
+            },
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub(crate) fn error_type(&self) -> &'static str {
+        self.body.error.kind
+    }
+
+    pub(crate) fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+    }
+
+    pub(crate) fn unsupported_operation(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_operation",
+            message,
         )
-            .into_response()
+    }
+
+    pub(crate) fn server_error(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", message)
+    }
+}
+
+impl From<EngineError> for HttpError {
+    fn from(error: EngineError) -> Self {
+        Self::new(
+            crate::protocol::error::http_status(&error),
+            crate::protocol::error::error_type(&error),
+            error.to_string(),
+        )
+    }
+}
+
+impl From<std::io::Error> for HttpError {
+    fn from(error: std::io::Error) -> Self {
+        Self::server_error(error.to_string())
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.body.error.message)
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
     }
 }
 
 pub(crate) fn parse_json<T: DeserializeOwned>(
     request: Result<Json<T>, JsonRejection>,
-) -> Result<T, EngineError> {
+) -> Result<T, HttpError> {
     request.map(|Json(value)| value).map_err(|rejection| {
         let message = rejection.body_text();
         if rejection.into_response().status() == StatusCode::PAYLOAD_TOO_LARGE {
-            EngineError::RequestTooLarge(message)
+            HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", message)
         } else {
-            EngineError::InvalidRequest(message)
+            HttpError::invalid_request(message)
         }
     })
+}
+
+async fn spawn_blocking_http<T, F>(
+    cancel: &CancellationToken,
+    operation: &'static str,
+    work: F,
+) -> Result<T, HttpError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HttpError> + Send + 'static,
+{
+    let result =
+        crate::lifecycle::wait_with_lifecycle(tokio::task::spawn_blocking(work), cancel, None)
+            .await
+            .map_err(HttpError::from)?;
+    result.map_err(|error| HttpError::server_error(format!("{operation}: {error}")))?
 }
 
 pub(super) async fn ready(State(engine): State<Arc<crate::ServeState>>) -> impl IntoResponse {
@@ -117,7 +188,7 @@ pub(super) async fn ready(State(engine): State<Arc<crate::ServeState>>) -> impl 
 pub(super) async fn native_generate(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<NativeGenerateRequest>, JsonRejection>,
-) -> Result<Response, EngineError> {
+) -> Result<Response, HttpError> {
     let wire = parse_json(request)?;
     let cancel = CancellationToken::new();
     let max_output_tokens = wire
@@ -144,76 +215,76 @@ pub(super) async fn native_generate(
 pub(super) async fn encode(
     State(engine): State<Arc<crate::ServeState>>,
     request: Result<Json<NativeEncodeRequest>, JsonRejection>,
-) -> Result<Json<ServiceResponse<EncodeResponse>>, EngineError> {
+) -> Result<Json<ServiceResponse<EncodeResponse>>, HttpError> {
     let wire = parse_json(request)?;
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let decode_cancel = cancel.clone();
-    let (model, items) =
-        crate::lifecycle::spawn_blocking(&cancel, None, "media base64 decoding task", move || {
-            let mut items = Vec::with_capacity(wire.items.len());
-            for item in wire.items {
-                check_lifecycle(&decode_cancel, None)?;
-                items.push(match item {
-                    NativeEncodeItem::Image { data, mime_type } => EncodeItem::Image {
-                        input: MediaInput {
-                            bytes: BASE64_STANDARD.decode(data).map_err(|error| {
-                                EngineError::InvalidRequest(format!(
-                                    "image data is not valid base64: {error}"
-                                ))
-                            })?,
-                            mime_type,
-                        },
+    let (model, items) = spawn_blocking_http(&cancel, "media base64 decoding task", move || {
+        let mut items = Vec::with_capacity(wire.items.len());
+        for item in wire.items {
+            check_lifecycle(&decode_cancel, None).map_err(HttpError::from)?;
+            items.push(match item {
+                NativeEncodeItem::Image { data, mime_type } => EncodeItem::Image {
+                    input: MediaInput {
+                        bytes: BASE64_STANDARD.decode(data).map_err(|error| {
+                            HttpError::invalid_request(format!(
+                                "image data is not valid base64: {error}"
+                            ))
+                        })?,
+                        mime_type,
                     },
-                    NativeEncodeItem::Audio { data, mime_type } => EncodeItem::Audio {
-                        input: MediaInput {
-                            bytes: BASE64_STANDARD.decode(data).map_err(|error| {
-                                EngineError::InvalidRequest(format!(
-                                    "audio data is not valid base64: {error}"
-                                ))
-                            })?,
-                            mime_type,
-                        },
+                },
+                NativeEncodeItem::Audio { data, mime_type } => EncodeItem::Audio {
+                    input: MediaInput {
+                        bytes: BASE64_STANDARD.decode(data).map_err(|error| {
+                            HttpError::invalid_request(format!(
+                                "audio data is not valid base64: {error}"
+                            ))
+                        })?,
+                        mime_type,
                     },
-                    NativeEncodeItem::Video { frames } => {
-                        let mut decoded = Vec::with_capacity(frames.len());
-                        for frame in frames {
-                            check_lifecycle(&decode_cancel, None)?;
-                            decoded.push(VideoFrame {
-                                timestamp: Duration::from_millis(frame.timestamp_ms),
-                                image: MediaInput {
-                                    bytes: BASE64_STANDARD.decode(frame.data).map_err(|error| {
-                                        EngineError::InvalidRequest(format!(
-                                            "video frame data is not valid base64: {error}"
-                                        ))
-                                    })?,
-                                    mime_type: frame.mime_type,
-                                },
-                            });
-                        }
-                        EncodeItem::Video { frames: decoded }
+                },
+                NativeEncodeItem::Video { frames } => {
+                    let mut decoded = Vec::with_capacity(frames.len());
+                    for frame in frames {
+                        check_lifecycle(&decode_cancel, None).map_err(HttpError::from)?;
+                        decoded.push(VideoFrame {
+                            timestamp: Duration::from_millis(frame.timestamp_ms),
+                            image: MediaInput {
+                                bytes: BASE64_STANDARD.decode(frame.data).map_err(|error| {
+                                    HttpError::invalid_request(format!(
+                                        "video frame data is not valid base64: {error}"
+                                    ))
+                                })?,
+                                mime_type: frame.mime_type,
+                            },
+                        });
                     }
-                });
-            }
-            check_lifecycle(&decode_cancel, None)?;
-            Ok::<_, EngineError>((wire.model, items))
-        })
-        .await?;
+                    EncodeItem::Video { frames: decoded }
+                }
+            });
+        }
+        check_lifecycle(&decode_cancel, None).map_err(HttpError::from)?;
+        Ok::<_, HttpError>((wire.model, items))
+    })
+    .await?;
     let request_limits = engine.engine.config().limits();
-    crate::codec::validate_batch(&items, &engine.input_limits)?;
+    crate::codec::validate_batch(&items, &engine.input_limits).map_err(HttpError::from)?;
     if items.len() > request_limits.max_batch_items {
         return Err(EngineError::Capacity(format!(
             "encode batch has {} items; configured batch-item bound is {}",
             items.len(),
             request_limits.max_batch_items
-        )));
+        ))
+        .into());
     }
     let processed = engine
         .media_processors
         .process(&model, items, &engine.input_limits, cancel.clone())
         .await?;
-    let input = EncodeInput::new(processed)?;
-    let request = ServiceRequest::new(model, input)?;
+    let input = EncodeInput::new(processed).map_err(HttpError::from)?;
+    let request = ServiceRequest::new(model, input).map_err(HttpError::from)?;
     let result = engine.encode(request, cancel).await?;
     Ok(Json(result))
 }
@@ -342,7 +413,7 @@ pub(super) async fn model_control(
     axum::extract::State(engine): axum::extract::State<Arc<crate::ServeState>>,
     axum::extract::Path(model): axum::extract::Path<String>,
     request: Result<axum::Json<crate::ModelControl>, axum::extract::rejection::JsonRejection>,
-) -> Result<axum::Json<crate::ServiceResponse<crate::ModelControlResponse>>, EngineError> {
+) -> Result<axum::Json<crate::ServiceResponse<crate::ModelControlResponse>>, HttpError> {
     let operation = parse_json(request)?;
     let response = engine
         .control(
@@ -356,7 +427,32 @@ pub(super) async fn model_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::GenerateInput;
     use futures_util::StreamExt;
+
+    async fn assert_encode_rejected(
+        state: &std::sync::Arc<crate::ServeState>,
+        alias: &str,
+        item: NativeEncodeItem,
+        status: StatusCode,
+        error_type: &str,
+    ) {
+        let error = match encode(
+            State(state.clone()),
+            Ok(Json(NativeEncodeRequest {
+                model: alias.into(),
+                items: vec![item],
+            })),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("encode request must be rejected by the configured input limit"),
+        };
+        assert_eq!(error.status(), status);
+        assert_eq!(error.error_type(), error_type);
+    }
+
     #[derive(Default)]
     struct PendingAdmission {
         started: tokio::sync::Notify,
@@ -404,7 +500,7 @@ mod tests {
                 adapter: None,
                 prompt: Prompt::Text("hello".into()),
                 max_output_tokens: None,
-                sampling: SamplingConfig::default(),
+                sampling: GenerationSettings::default(),
             })),
         ));
         probe.started.notified().await;
@@ -474,7 +570,7 @@ mod tests {
                 adapter: None,
                 prompt: Prompt::Text("hello".into()),
                 max_output_tokens: Some(1),
-                sampling: SamplingConfig::default(),
+                sampling: GenerationSettings::default(),
             })),
         )
         .await
@@ -492,6 +588,105 @@ mod tests {
         engine.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn encode_limits_apply_to_all_media_types_for_every_configured_alias() {
+        let aliases = ["image-model", "audio-video-model"];
+        let models: Vec<crate::ModelConfig> = aliases
+            .iter()
+            .map(|alias| {
+                serde_json::from_value(serde_json::json!({
+                    "alias": alias,
+                    "checkpoint": "route-fixture",
+                    "chips": [0]
+                }))
+                .unwrap()
+            })
+            .collect();
+        let engine =
+            std::sync::Arc::new(crate::engine::test_support::engine_with_generation_aliases(
+                crate::EngineConfig::new(models).unwrap(),
+                std::sync::Arc::new(PendingAdmission::default()),
+            ));
+        let mut input_limits = crate::ProcessingInputLimits::default();
+        input_limits.max_media_bytes = 1;
+        input_limits.max_video_frames = 1;
+        input_limits.max_video_seconds = 1;
+        let state = std::sync::Arc::new(crate::ServeState {
+            engine: engine.clone(),
+            text_processors: crate::TextProcessors::default(),
+            media_processors: crate::processor::MediaProcessors::default(),
+            input_limits,
+        });
+
+        for alias in aliases {
+            for item in [
+                NativeEncodeItem::Image {
+                    data: "AQI=".into(),
+                    mime_type: "image/png".into(),
+                },
+                NativeEncodeItem::Audio {
+                    data: "AQI=".into(),
+                    mime_type: "audio/wav".into(),
+                },
+                NativeEncodeItem::Video {
+                    frames: vec![NativeVideoFrame {
+                        timestamp_ms: 0,
+                        data: "AQI=".into(),
+                        mime_type: "image/png".into(),
+                    }],
+                },
+            ] {
+                assert_encode_rejected(
+                    &state,
+                    alias,
+                    item,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                )
+                .await;
+            }
+
+            assert_encode_rejected(
+                &state,
+                alias,
+                NativeEncodeItem::Video {
+                    frames: vec![
+                        NativeVideoFrame {
+                            timestamp_ms: 0,
+                            data: "AQ==".into(),
+                            mime_type: "image/png".into(),
+                        },
+                        NativeVideoFrame {
+                            timestamp_ms: 1,
+                            data: "AQ==".into(),
+                            mime_type: "image/png".into(),
+                        },
+                    ],
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            )
+            .await;
+
+            assert_encode_rejected(
+                &state,
+                alias,
+                NativeEncodeItem::Video {
+                    frames: vec![NativeVideoFrame {
+                        timestamp_ms: 1_001,
+                        data: "AQ==".into(),
+                        mime_type: "image/png".into(),
+                    }],
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            )
+            .await;
+        }
+
+        engine.shutdown().await.unwrap();
+    }
+
     #[test]
     fn native_sampling_rejects_unknown_fields_and_preserves_flat_controls() {
         let request: NativeGenerateRequest = serde_json::from_value(serde_json::json!({
@@ -502,9 +697,10 @@ mod tests {
         assert_eq!(request.max_output_tokens, None);
 
         let mut wire = serde_json::json!({"model":"fixture", "prompt":{"type":"text","value":"hello"}, "sampling":{"temperature_typo":1}});
-        assert!(serde_json::from_value::<SamplingConfig>(wire["sampling"].clone()).is_err());
+        assert!(serde_json::from_value::<GenerationSettings>(wire["sampling"].clone()).is_err());
         wire["sampling"] = serde_json::json!({"temperature":0, "top_p":1, "stop":["end"], "skip_special_tokens":false, "chat_template_kwargs":{"enable_thinking":false}});
-        let sampling: SamplingConfig = serde_json::from_value(wire["sampling"].clone()).unwrap();
+        let sampling: GenerationSettings =
+            serde_json::from_value(wire["sampling"].clone()).unwrap();
         assert_eq!(sampling.stop, ["end"]);
         assert!(!sampling.skip_special_tokens);
         assert_eq!(sampling.sampler.temperature, 0.0);

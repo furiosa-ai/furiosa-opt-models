@@ -4,7 +4,8 @@ mod config;
 mod routes;
 mod server;
 
-pub use config::HttpServerConfig;
+pub use config::HttpConfig;
+pub use routes::HttpError;
 pub use server::serve;
 
 use routes::{encode, model_control, native_generate, ready};

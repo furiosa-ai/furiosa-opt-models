@@ -1,7 +1,8 @@
 //! Shared generation controls, tool output contracts, and protocol metadata.
 
+use crate::http::HttpError;
 use crate::{
-    EngineError, RequestId,
+    RequestId,
     protocol::ChatToolParser,
     request::FinishReason,
     text::{ChatToolDefinition, GenerationSettings, ReasoningParser},
@@ -74,11 +75,11 @@ pub(super) struct OpenAiSamplingOptions {
 }
 
 impl OpenAiSamplingOptions {
-    pub(super) fn into_generation_settings(self) -> Result<GenerationSettings, EngineError> {
+    pub(super) fn into_generation_settings(self) -> Result<GenerationSettings, HttpError> {
         let mut logit_bias = HashMap::new();
         for (token, bias) in self.logit_bias.unwrap_or_default() {
             let token = token.parse::<u32>().map_err(|_| {
-                EngineError::InvalidRequest(format!("logit_bias key {token:?} is not a token ID"))
+                HttpError::invalid_request(format!("logit_bias key {token:?} is not a token ID"))
             })?;
             logit_bias.insert(token, bias);
         }
@@ -91,7 +92,7 @@ impl OpenAiSamplingOptions {
             .seed
             .map(u64::try_from)
             .transpose()
-            .map_err(|_| EngineError::InvalidRequest("seed must be non-negative".into()))?;
+            .map_err(|_| HttpError::invalid_request("seed must be non-negative".into()))?;
         let mut settings = GenerationSettings::default();
         settings.sampler.seed = seed;
         if let Some(value) = self.min_tokens {
@@ -134,10 +135,10 @@ pub(super) struct CompletionUsage {
     pub(super) total_tokens: usize,
 }
 
-pub(super) fn parse_request_id(value: Option<String>) -> Result<RequestId, EngineError> {
+pub(super) fn parse_request_id(value: Option<String>) -> Result<RequestId, HttpError> {
     match value {
         Some(value) => {
-            RequestId::parse(value).map_err(|error| EngineError::InvalidRequest(error.to_string()))
+            RequestId::parse(value).map_err(|error| HttpError::invalid_request(error.to_string()))
         }
         None => Ok(RequestId::new()),
     }

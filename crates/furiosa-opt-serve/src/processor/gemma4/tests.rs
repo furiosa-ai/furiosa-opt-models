@@ -1,4 +1,5 @@
 use super::*;
+use ::image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
 async fn gemma4_processor_snapshot() -> (tempfile::TempDir, furiosa_opt_engine::CheckpointSnapshot)
 {
@@ -44,10 +45,10 @@ async fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
     };
     let frames = [(1, 32), (2, 224)]
         .map(|(seconds, brightness)| {
-            let pixels = image::RgbImage::from_pixel(64, 64, image::Rgb([brightness; 3]));
+            let pixels = RgbImage::from_pixel(64, 64, Rgb([brightness; 3]));
             let mut bytes = std::io::Cursor::new(Vec::new());
-            image::DynamicImage::ImageRgb8(pixels)
-                .write_to(&mut bytes, image::ImageFormat::Png)
+            DynamicImage::ImageRgb8(pixels)
+                .write_to(&mut bytes, ImageFormat::Png)
                 .unwrap();
             VideoFrame {
                 timestamp: std::time::Duration::from_secs(seconds),
@@ -64,7 +65,7 @@ async fn gemma4_encoder_preserves_image_audio_and_video_frame_order() {
         EncodeItem::Video { frames },
     ];
     let output = encoder
-        .process_with_check(input, &crate::ServeInputLimits::default(), || Ok(()))
+        .process_with_check(input, &crate::ProcessingInputLimits::default(), || Ok(()))
         .unwrap();
     assert_eq!(output.len(), 4);
     assert!(matches!(&output[0], ProcessedMedia::Image { shape, .. } if shape[0] > 0));

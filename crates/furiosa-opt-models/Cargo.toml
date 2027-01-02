@@ -24,11 +24,6 @@ furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0" }
 furiosa-opt-std = { workspace = true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = { version = "1", features = ["rt", "sync"] }
-# Unused in code: the features the tests' tempfile and tracing enable, so the stub and the wheel
-# reuse the test build.
-rustix = "1"
-tracing-core = "0.1"
-
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "sync"] }
 furiosa-opt-kernels = { path = "../furiosa-opt-kernels", features = ["test-support"] }

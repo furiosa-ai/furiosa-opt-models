@@ -25,8 +25,6 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 minijinja = { version = "2.12", features = ["builtins", "loader"] }
 openh264 = "0.9.10"
-rand = "0.9"
-rand_chacha = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sentencepiece-rust = "0.1.1"

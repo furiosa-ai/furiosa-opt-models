@@ -6,14 +6,14 @@ use std::{
 };
 
 use crate::{
-    ServeInputLimits,
+    ProcessingInputLimits,
     checkpoint::CheckpointSnapshot,
     text::RerankPairTemplate,
     text::{ChatMessage, ContentPart, Prompt},
 };
 use serde::Deserialize;
 
-use crate::text::{IncrementalDetokenizer, Processor};
+use crate::text::{IncrementalDetokenizer, TextProcessor};
 
 const PROCESSOR_FIXTURES: &str = include_str!("../../tests/serving_processor_fixtures.json");
 const INVENTORY: &str = include_str!("../../../../docs/models/inventory.json");
@@ -141,19 +141,19 @@ async fn snapshot(id: String, revision: String) -> CheckpointSnapshot {
     CheckpointSnapshot::resolve(checkpoint, None).await.unwrap()
 }
 
-async fn processor(id: String, revision: String) -> Processor {
+async fn processor(id: String, revision: String) -> TextProcessor {
     let snapshot = snapshot(id, revision).await;
-    tokio::task::spawn_blocking(move || Processor::load(&snapshot).unwrap())
+    tokio::task::spawn_blocking(move || TextProcessor::load(&snapshot).unwrap())
         .await
         .unwrap()
 }
 
-fn generate(processor: &Processor, prompt: Prompt) -> Vec<u32> {
+fn generate(processor: &TextProcessor, prompt: Prompt) -> Vec<u32> {
     processor
         .prepare_prompt(
             &prompt,
             &Default::default(),
-            &ServeInputLimits::default(),
+            &ProcessingInputLimits::default(),
             furiosa_opt_engine::InputLimits::default().max_prompt_tokens,
         )
         .unwrap()
@@ -243,7 +243,7 @@ async fn pinned_checkpoint_processors_match_transformers() {
             processor
                 .prepare_text(
                     &fixtures.text_input,
-                    &ServeInputLimits::default(),
+                    &ProcessingInputLimits::default(),
                     furiosa_opt_engine::InputLimits::default().max_prompt_tokens,
                 )
                 .unwrap()
@@ -303,7 +303,7 @@ async fn qwen3_rerank_pair_matches_transformers() {
             &fixture.query,
             &fixture.document,
             RerankPairTemplate::Qwen3,
-            &ServeInputLimits::default(),
+            &ProcessingInputLimits::default(),
             furiosa_opt_engine::InputLimits::default().max_prompt_tokens,
         )
         .unwrap();

@@ -148,7 +148,7 @@ impl DecoderGroupHandle {
         namespace: CacheNamespace,
         tokens: Arc<[u32]>,
     ) -> Option<PrefixProbe> {
-        if !self.is_healthy() || !self.accepting.load(Ordering::Acquire) {
+        if !self.is_healthy() {
             return None;
         }
         let (reply, receiver) = tokio::sync::oneshot::channel();
@@ -173,12 +173,6 @@ impl DecoderGroupHandle {
         choice_index: usize,
         cancel: CancellationToken,
     ) -> Result<ReceiverStream<Result<GenerationEvent, EngineError>>, EngineError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EngineError::ModelUnavailable(format!(
-                "model DP group {} is shutting down",
-                self.id.get()
-            )));
-        }
         let deadline = context.deadline();
         let submission_cancel = cancel.clone();
         let (events, receiver) = mpsc::channel(16);
@@ -227,12 +221,6 @@ impl DecoderGroupHandle {
         cancel: CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<ScoreOutput, EngineError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EngineError::ModelUnavailable(format!(
-                "model DP group {} is shutting down",
-                self.id.get()
-            )));
-        }
         let submission_cancel = cancel.clone();
         let (reply, receiver) = tokio::sync::oneshot::channel();
         crate::lifecycle::wait_with_lifecycle(
@@ -675,16 +663,14 @@ async fn handle_message(
         WorkerMessage::Control { command, reply } => {
             let (next_state, result) = control::handle(state, command).await;
             state = next_state;
-            healthy.store(state.group.is_ready(), Ordering::Release);
+            healthy.store(state.group.is_ready() && !state.paused, Ordering::Release);
             let _ = reply.send(result);
             (state, false)
         }
         WorkerMessage::Shutdown => unreachable!("shutdown is handled by the worker loop"),
         WorkerMessage::Submit(command) => {
-            if state.paused {
-                let _ = command.accepted.send(Err(EngineError::ModelUnavailable(
-                    "model admission is paused".into(),
-                )));
+            if let Err(error) = super::control::check_group_admission(state.paused) {
+                let _ = command.accepted.send(Err(error));
                 return (state, false);
             }
             admit(&mut state, command).await;
@@ -720,10 +706,8 @@ async fn handle_message(
             deadline,
             reply,
         } => {
-            if state.paused {
-                let _ = reply.send(Err(EngineError::ModelUnavailable(
-                    "model admission is paused".into(),
-                )));
+            if let Err(error) = super::control::check_group_admission(state.paused) {
+                let _ = reply.send(Err(error));
                 return (state, false);
             }
             let result = execute_scores(
@@ -783,7 +767,6 @@ mod mailbox_tests {
             id: crate::scheduling::GroupId::new(0),
             commands,
             healthy: Arc::new(AtomicBool::new(true)),
-            accepting: Arc::new(AtomicBool::new(true)),
             stopped,
             failure,
             task: std::sync::Mutex::new(None),

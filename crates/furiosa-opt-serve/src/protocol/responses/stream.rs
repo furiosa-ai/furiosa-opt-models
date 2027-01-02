@@ -8,7 +8,7 @@ use axum::response::{
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::DropGuard;
 
 use super::super::{
     collect::{CollectedChoice, CollectedGeneration},
@@ -16,8 +16,8 @@ use super::super::{
 };
 use super::{OutputMessage, ResponseSettings};
 use crate::{
-    EngineError, request::FinishReason, text::TextGenerationEvent as GenerationEvent,
-    text::TextGenerationStream,
+    EngineError, http::HttpError, request::FinishReason,
+    text::TextGenerationEvent as GenerationEvent, text::TextGenerationStream,
 };
 
 #[derive(Default)]
@@ -33,7 +33,7 @@ impl Lifecycle {
         &mut self,
         event: GenerationEvent,
         settings: &ResponseSettings,
-    ) -> Result<[Option<Value>; 2], EngineError> {
+    ) -> Result<[Option<Value>; 2], HttpError> {
         let item_id = format!("msg_{}", settings.id.as_str());
         match event {
             GenerationEvent::Started { id } => {
@@ -42,7 +42,7 @@ impl Lifecycle {
                     || self.usage.is_some()
                     || id != settings.id
                 {
-                    return Err(EngineError::Internal(
+                    return Err(HttpError::server_error(
                         "Responses generation emitted an invalid started event".into(),
                     ));
                 }
@@ -63,7 +63,7 @@ impl Lifecycle {
             }
             GenerationEvent::Delta { choice, text, .. } => {
                 if !self.started || self.finish.is_some() || self.usage.is_some() || choice != 0 {
-                    return Err(EngineError::Internal(
+                    return Err(HttpError::server_error(
                         "Responses generation emitted an out-of-order text delta".into(),
                     ));
                 }
@@ -81,7 +81,7 @@ impl Lifecycle {
             }
             GenerationEvent::Finished { choice, reason } => {
                 if !self.started || self.finish.is_some() || self.usage.is_some() || choice != 0 {
-                    return Err(EngineError::Internal(
+                    return Err(HttpError::server_error(
                         "Responses generation emitted an invalid finish event".into(),
                     ));
                 }
@@ -94,7 +94,7 @@ impl Lifecycle {
                 completion_tokens,
             } => {
                 if !self.started || self.finish.is_none() || self.usage.is_some() {
-                    return Err(EngineError::Internal(
+                    return Err(HttpError::server_error(
                         "Responses generation emitted invalid usage".into(),
                     ));
                 }
@@ -104,15 +104,12 @@ impl Lifecycle {
         }
     }
 
-    fn complete(
-        &mut self,
-        settings: &ResponseSettings,
-    ) -> Result<CollectedGeneration, EngineError> {
+    fn complete(&mut self, settings: &ResponseSettings) -> Result<CollectedGeneration, HttpError> {
         let reason = self.finish.clone().ok_or_else(|| {
-            EngineError::Internal("Responses generation ended before finishing".into())
+            HttpError::server_error("Responses generation ended before finishing".into())
         })?;
         let (prompt_tokens, cached_tokens, completion_tokens) = self.usage.ok_or_else(|| {
-            EngineError::Internal("Responses generation ended without usage".into())
+            HttpError::server_error("Responses generation ended without usage".into())
         })?;
         Ok(CollectedGeneration {
             id: settings.id.clone(),
@@ -133,12 +130,11 @@ impl Lifecycle {
 
 pub(super) fn response(
     generation: TextGenerationStream,
-    cancel: CancellationToken,
     cancel_on_drop: DropGuard,
     settings: ResponseSettings,
     created: u64,
 ) -> Response {
-    let mut generation = crate::http::relay_generation_stream(generation, cancel, 1);
+    let mut generation = generation;
     let events = async_stream::stream! {
         // Capture an already-created guard so dropping an unpolled body also cancels work.
         let _cancel_on_drop = cancel_on_drop;
@@ -152,7 +148,7 @@ pub(super) fn response(
         while let Some(item) = generation.next().await {
             let values = match item {
                 Ok(event) => lifecycle.accept(event, &settings),
-                Err(error) => Err(error),
+                Err(error) => Err(HttpError::from(error)),
             };
             match values {
                 Ok(values) => {
@@ -200,12 +196,14 @@ pub(super) fn response(
             }
             Err(error) => {
                 let partial_text = std::mem::take(&mut lifecycle.text);
-                yield Ok(sse(json!({"type":"error","code":crate::protocol::error::error_type(&error),"message":error.to_string(),"param":null}), &mut sequence));
+                yield Ok(sse(json!({"type":"error","code":error.error_type(),"message":error.to_string(),"param":null}), &mut sequence));
                 let mut response = settings.initial(created);
                 response.status = "failed";
-                let code = match error {
-                    EngineError::Capacity(_) => "rate_limit_exceeded",
-                    EngineError::InvalidRequest(_) | EngineError::Unsupported(_) | EngineError::RequestTooLarge(_) => "invalid_prompt",
+                let code = match error.status() {
+                    axum::http::StatusCode::TOO_MANY_REQUESTS => "rate_limit_exceeded",
+                    axum::http::StatusCode::BAD_REQUEST
+                    | axum::http::StatusCode::UNPROCESSABLE_ENTITY
+                    | axum::http::StatusCode::PAYLOAD_TOO_LARGE => "invalid_prompt",
                     _ => "server_error",
                 };
                 response.error = Some(json!({"code":code,"message":error.to_string()}));

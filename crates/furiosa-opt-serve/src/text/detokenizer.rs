@@ -1,6 +1,6 @@
 //! Incremental token-to-text detokenization with complete UTF-8 chunks and a checked terminal tail.
 
-use super::Processor;
+use super::TextProcessor;
 use crate::EngineError;
 
 #[derive(Default)]
@@ -14,7 +14,7 @@ pub(crate) struct IncrementalDetokenizer {
 impl IncrementalDetokenizer {
     pub(crate) fn push(
         &mut self,
-        processor: &Processor,
+        processor: &TextProcessor,
         token: u32,
         skip_special: bool,
     ) -> Result<String, EngineError> {
@@ -22,7 +22,7 @@ impl IncrementalDetokenizer {
     }
     pub(crate) fn finish(
         &mut self,
-        processor: &Processor,
+        processor: &TextProcessor,
         tokens: &[u32],
         skip_special: bool,
     ) -> Result<String, EngineError> {
@@ -86,8 +86,7 @@ impl IncrementalDetokenizer {
 mod tests {
     use super::*;
     use tokenizers::{
-        AddedToken, Tokenizer, detokenizers::byte_fallback::ByteFallback,
-        models::wordlevel::WordLevel,
+        AddedToken, Tokenizer, decoders::byte_fallback::ByteFallback, models::wordlevel::WordLevel,
     };
     fn tokenizer() -> Tokenizer {
         let vocab = ["Hello ", "<0xC3>", "<0xA9>", "!", "<eos>", "<unk>"]
@@ -102,7 +101,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        tokenizer.with_detokenizer(Some(ByteFallback::new()));
+        tokenizer.with_decoder(Some(ByteFallback::new()));
         tokenizer.add_special_tokens(&[AddedToken::from("<eos>", true)]);
         tokenizer
     }

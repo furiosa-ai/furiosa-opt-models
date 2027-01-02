@@ -2,17 +2,15 @@
 {%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-The Rust serving path combines `furiosa-opt-engine`'s typed task execution with `furiosa-opt-serve`'s HTTP server and CLI. vLLM and SGLang use the repository's Python plugins. Each serving engine owns admission, scheduling, routing, cancellation, and request lifecycle; its HTTP server owns the listener and routes.
-This page compares the Rust serving path with vLLM and SGLang and shows the plugin serving tasks; the tabs switch together.
+`furiosa-opt-engine` is the typed Rust task core. `furiosa-opt-serve` is an optional Rust HTTP serving engine built on it; vLLM and SGLang are peer serving engines that use the repository's Python plugins.
+This page owns the cross-engine feature-support matrix and the vLLM/SGLang plugin workflows. For typed task behavior, see the [opt-engine reference](../reference/engine.md); for opt-serve routes, fields, defaults, and HTTP configuration, see the [HTTP reference](../reference/serve.md).
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
-
-For the Rust service and CLI, see the [furiosa-opt-serve API](../reference/serve.md) and [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md). It exposes capabilities provided by the repository's active vLLM and SGLang integrations: greedy generation, hidden pooling, score profiles, prefix/host caching, LoRA and lifecycle control, speculative decoding, checkpoint options, standalone media production, and MiniMax H3 FL2VA with schedule/TeaCache controls. The typed `ServingEngine` owns scheduling and request lifecycle; `serve` owns HTTP transport. Decoder TP/PP, non-greedy sampling, logprobs, grammar, and decoder media overrides remain unsupported by these integration paths.
 
 ## Feature support
 
 This table describes decoder and pooling serving engines.
 Diffusion serving uses separate serving APIs; see [Diffusion serving](diffusion.md).
-Its vLLM and SGLang columns describe the repository's plugins, rather than every feature of upstream vLLM and SGLang. A feature provided by either plugin is supported by `furiosa-opt-serve` under the same model conditions. Rows marked “Not yet” for `furiosa-opt-serve` are also unsupported by both plugins.
+Its vLLM and SGLang columns describe the repository's plugins, rather than every feature of upstream vLLM and SGLang. A feature provided by either plugin is supported by `furiosa-opt-serve` under the same model conditions. Rows marked “Not yet” for `furiosa-opt-serve` are also unsupported by both plugins. The multimodal-generation row concerns media overrides to decoder prompts; native media encoding and H3 video generation are separate task routes documented in the [HTTP reference](../reference/serve.md#task-routes).
 
 | Feature | `furiosa-opt-serve` | vLLM | SGLang | Details |
 | --- | --- | --- | --- | --- |

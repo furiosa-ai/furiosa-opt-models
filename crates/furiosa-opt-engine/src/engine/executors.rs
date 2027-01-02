@@ -158,7 +158,7 @@ fn register_task<E: ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::ServingEngine;
+    use super::super::{Engine, EngineState};
     use super::*;
     use crate::{
         config::EngineConfig,
@@ -170,7 +170,7 @@ mod tests {
         request::{SamplingOptions, ServiceRequest},
     };
     use async_trait::async_trait;
-    use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+    use std::collections::BTreeMap;
     use tokio_util::sync::CancellationToken;
 
     struct HostExecutor {
@@ -256,12 +256,13 @@ mod tests {
             )
             .unwrap();
         let config = EngineConfig::default();
-        let engine = ServingEngine {
+        let engine = Engine {
             config,
             model_info: BTreeMap::new(),
-            executors: BTreeMap::from([("m".into(), tasks)]),
-            accepting: AtomicBool::new(true),
-            shutdown_complete: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
+            state: tokio::sync::RwLock::new(EngineState {
+                lifecycle: crate::lifecycle::LifecycleState::Running,
+                executors: BTreeMap::from([("m".into(), tasks)]),
+            }),
         };
         let input = EmbeddingInput::new(vec![vec![1, 2]], None).unwrap();
         assert!(matches!(

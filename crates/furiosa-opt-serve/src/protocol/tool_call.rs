@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::{EngineError, text::ChatToolDefinition};
+use crate::{http::HttpError, text::ChatToolDefinition};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +61,7 @@ pub(crate) fn parse(
     output: &str,
     tools: &[ChatToolDefinition],
     parallel: bool,
-) -> Result<Option<Vec<ParsedToolCall>>, EngineError> {
+) -> Result<Option<Vec<ParsedToolCall>>, HttpError> {
     let envelope = match parser {
         ChatToolParser::OpenAiJson => {
             let value = match serde_json::from_str::<Value>(output) {
@@ -72,9 +72,7 @@ pub(crate) fn parse(
                 return Ok(None);
             }
             serde_json::from_value::<ToolCallEnvelope>(value).map_err(|error| {
-                EngineError::InvalidRequest(format!(
-                    "model returned invalid tool-call JSON: {error}"
-                ))
+                HttpError::server_error(format!("model returned invalid tool-call JSON: {error}"))
             })?
         }
         ChatToolParser::Qwen25 | ChatToolParser::Qwen3 => {
@@ -82,13 +80,11 @@ pub(crate) fn parse(
             let mut remaining = output;
             while let Some((_, after)) = remaining.split_once("<tool_call>") {
                 let (call, rest) = after.split_once("</tool_call>").ok_or_else(|| {
-                    EngineError::InvalidRequest("model returned unterminated tool_call".into())
+                    HttpError::server_error("model returned unterminated tool_call".into())
                 })?;
                 calls.push(
                     serde_json::from_str::<ToolCallValue>(call.trim()).map_err(|e| {
-                        EngineError::InvalidRequest(format!(
-                            "model returned invalid tool_call: {e}"
-                        ))
+                        HttpError::server_error(format!("model returned invalid tool_call: {e}"))
                     })?,
                 );
                 remaining = rest;
@@ -124,7 +120,7 @@ pub(crate) fn parse(
                         value["arguments"] = arguments;
                     }
                     serde_json::from_value::<ToolCallValue>(value).map_err(|e| {
-                        EngineError::InvalidRequest(format!(
+                        HttpError::server_error(format!(
                             "model returned invalid function object: {e}"
                         ))
                     })
@@ -134,12 +130,12 @@ pub(crate) fn parse(
         }
     };
     if envelope.tool_calls.is_empty() {
-        return Err(EngineError::InvalidRequest(
+        return Err(HttpError::server_error(
             "model returned an empty tool_calls array".into(),
         ));
     }
     if !parallel && envelope.tool_calls.len() > 1 {
-        return Err(EngineError::InvalidRequest(
+        return Err(HttpError::server_error(
             "model returned multiple calls while parallel_tool_calls=false".into(),
         ));
     }
@@ -152,7 +148,7 @@ pub(crate) fn parse(
         .into_iter()
         .map(|call| {
             if !allowed_names.contains(call.name.as_str()) || !call.arguments.is_object() {
-                return Err(EngineError::InvalidRequest(format!(
+                return Err(HttpError::server_error(format!(
                     "model returned invalid arguments or undeclared function {:?}",
                     call.name
                 )));

@@ -3,7 +3,7 @@
 {# Select the pinned Qwen3 reranker classification row for this command. #}
 {% set score_head = inventory.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [Integrating frameworks](../develop/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+[Serving](index.md) compares serving-engine support, and [Integrating vLLM and SGLang](../develop/frameworks.md#return-the-rows-the-serving-engine-needs) explains which scheduled steps take their tokens from the device.
 For SGLang Diffusion, see [Diffusion serving](diffusion.md).
 
 ## Options
@@ -17,7 +17,7 @@ The platform accepts these values:
 | `--quantization` | The checkpoint's own method in its `config.json`, checked at startup; a ModelOpt checkpoint also takes `modelopt` or SGLang's method of its algorithm, such as `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) config. Unset uses checkpoint-config detection |
 | `--dtype` | `auto`, `bfloat16` |
 | `--load-format` | `auto`, `safetensors` |
-| `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |
+| `--device` | Unset or `cpu` (serving-engine tensors stay on the host; the model runs on RNGD) |
 | `--attention-backend`, `--prefill-attention-backend`, `--decode-attention-backend` | Unset or `torch_native` (furiosa-opt-models runs attention) |
 | `startup_weight_load_mode` | `serial` |
 | `disaggregation_mode` | `null` |
@@ -57,7 +57,7 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
-[Integrating frameworks](../develop/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
+[Integrating vLLM and SGLang](../develop/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Sequence score head
 

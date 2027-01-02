@@ -41,7 +41,7 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
         fixture["revision"].as_str(),
     )
     .await;
-    let limits = furiosa_opt_serve::ServeInputLimits::default();
+    let limits = furiosa_opt_serve::ProcessingInputLimits::default();
     let max_prompt_tokens = 32_768;
     let rerank_tokens = [
         processor

@@ -1,8 +1,8 @@
 # How a model runs on RNGD
 
-A checkpoint runs as model functions that were compiled for RNGD when the plugin was built.
-Compilation fixes their shapes ahead of time, so a server accepts only what the compiled functions can run and says so when it starts.
-The framework keeps everything else: it schedules requests, assigns cache blocks and samples tokens.
+A checkpoint runs as model functions compiled for RNGD when the integration is built.
+Compilation fixes their shapes ahead of time, so each serving path accepts only what those functions can run and reports incompatible settings.
+Package ownership is in the [architecture guide](design/architecture.md); serving API details are in the [engine reference](reference/engine.md) and [HTTP reference](reference/serve.md).
 
 ## Compiled ahead of time
 
@@ -17,17 +17,15 @@ Four limits come from compilation:
 | Limit | Bounds | Where you meet it |
 | --- | --- | --- |
 | Context window | Prompt and output tokens of one request | Startup names the window when the context length exceeds it |
-| Rows per call | Tokens one device call processes, prompt chunks and decode rows together | The plugin splits a larger scheduler step into several calls |
+| Rows per call | Tokens one device call processes, prompt chunks and decode rows together | Each serving path splits scheduled work at this limit |
 | Cache block | Tokens per KV cache block | vLLM's `--block-size` must equal it, and the SGLang plugin sets the page size to it |
 | Chips | Chips the model is compiled to split over | A refused tensor-parallel degree names the accepted ones |
 
 A step split into several calls runs them one after another, so its time grows with its rows.
 
-## The framework and furiosa-opt-models
+## Serving engines and model calls
 
-The framework decides which requests run in each step; the plugin turns that step into furiosa-opt-models calls, and furiosa-opt-models runs them on the device.
-A step of greedy requests takes its tokens from the device; the plugins refuse a request that needs token scores or changes the token distribution, since a decoder's calls return no scores yet.
-[Integrating frameworks](develop/frameworks.md) gives each framework's eligibility rules, and [Architecture](design/architecture.md#overview) states what each part owns.
+Package boundaries are defined in the [architecture guide](design/architecture.md). The [serving guide](serving/index.md) owns the vLLM, SGLang, and opt-serve support matrix.
 
 ## Calls are asynchronous
 

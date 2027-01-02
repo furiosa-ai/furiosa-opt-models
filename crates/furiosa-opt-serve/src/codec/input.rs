@@ -46,7 +46,10 @@ pub enum EncodeItem {
 }
 
 impl EncodeItem {
-    pub(crate) fn validate(&self, limits: &crate::ServeInputLimits) -> Result<(), EngineError> {
+    pub(crate) fn validate(
+        &self,
+        limits: &crate::ProcessingInputLimits,
+    ) -> Result<(), EngineError> {
         match self {
             Self::Image { input } | Self::Audio { input } => validate_media(input, limits),
             Self::Video { frames } => {
@@ -83,7 +86,10 @@ impl EncodeItem {
     }
 }
 
-fn validate_media(input: &MediaInput, limits: &crate::ServeInputLimits) -> Result<(), EngineError> {
+fn validate_media(
+    input: &MediaInput,
+    limits: &crate::ProcessingInputLimits,
+) -> Result<(), EngineError> {
     input.validate()?;
     if input.bytes.len() > limits.max_media_bytes {
         return Err(EngineError::RequestTooLarge(format!(
@@ -96,7 +102,7 @@ fn validate_media(input: &MediaInput, limits: &crate::ServeInputLimits) -> Resul
 
 pub(crate) fn validate_batch(
     items: &[EncodeItem],
-    limits: &crate::ServeInputLimits,
+    limits: &crate::ProcessingInputLimits,
 ) -> Result<(), EngineError> {
     if items.is_empty() {
         return Err(EngineError::InvalidRequest(

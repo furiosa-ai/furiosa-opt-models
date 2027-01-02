@@ -41,7 +41,7 @@ pub(super) struct ParsedAssistant {
 pub(super) fn parse_assistant(
     choice: CollectedChoice,
     tool_context: Option<&ToolResponseContext>,
-) -> Result<ParsedAssistant, EngineError> {
+) -> Result<ParsedAssistant, crate::http::HttpError> {
     let (reasoning_content, text) = match tool_context.and_then(|context| context.reasoning) {
         Some(parser) => {
             let (reasoning, content) = crate::text::split_reasoning(parser, &choice.text, true);

@@ -32,8 +32,7 @@ pub(crate) struct MediaEncoderExecutor {
     alias: String,
     workers: Vec<MediaGroupHandle>,
     next_group: AtomicUsize,
-    accepting: Arc<AtomicBool>,
-    shutdown_lock: tokio::sync::Mutex<crate::lifecycle::ShutdownState>,
+    lifecycle: crate::lifecycle::Lifecycle,
 }
 
 struct MediaGroupHandle {
@@ -49,13 +48,12 @@ struct MediaWorkerState {
 impl MediaGroupHandle {
     async fn encode(
         &self,
-        accepting: &AtomicBool,
         items: Vec<ProcessedMedia>,
         cancel: CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<EncodeResponse, EngineError> {
         let mut state = wait_with_lifecycle(self.state.lock(), &cancel, deadline).await?;
-        if !accepting.load(Ordering::Acquire) || !self.healthy.load(Ordering::Acquire) {
+        if !self.healthy.load(Ordering::Acquire) {
             return Err(EngineError::ModelUnavailable(
                 "media encoder stopped before accepting work".into(),
             ));
@@ -114,7 +112,7 @@ impl MediaEncoderExecutor {
         })
         .await
         .map_err(|error| EngineError::Internal(format!("media encoder load task: {error}")))??;
-        let accepting = Arc::new(AtomicBool::new(true));
+        let lifecycle = crate::lifecycle::Lifecycle::new();
         let workers = states
             .into_iter()
             .map(|state| MediaGroupHandle {
@@ -133,20 +131,13 @@ impl MediaEncoderExecutor {
                 alias: model.alias,
                 workers,
                 next_group: AtomicUsize::new(0),
-                accepting,
-                shutdown_lock: tokio::sync::Mutex::new(crate::lifecycle::ShutdownState::Running),
+                lifecycle,
             }),
             devices,
         ))
     }
 
     fn select_worker(&self) -> Result<(usize, &MediaGroupHandle), EngineError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EngineError::ModelUnavailable(format!(
-                "media encoder for model {:?} is shutting down",
-                self.alias
-            )));
-        }
         round_robin_healthy(&self.next_group, &self.workers, |worker| {
             worker.healthy.load(Ordering::Acquire)
         })
@@ -167,14 +158,13 @@ impl MediaEncoderExecutor {
 impl Executor for MediaEncoderExecutor {
     fn is_ready(&self) -> bool {
         workers_ready(
-            &self.accepting,
+            &self.lifecycle,
             self.workers.iter().map(|worker| &worker.healthy),
         )
     }
     async fn shutdown(&self) -> Result<(), EngineError> {
         shutdown_workers(
-            &self.accepting,
-            &self.shutdown_lock,
+            &self.lifecycle,
             self.workers.iter().map(MediaGroupHandle::shutdown),
         )
         .await
@@ -190,18 +180,10 @@ impl EncodeExecutor for MediaEncoderExecutor {
         cancel: CancellationToken,
     ) -> Result<EncodeResponse, EngineError> {
         check_lifecycle(&cancel, context.deadline())?;
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(EngineError::ModelUnavailable(format!(
-                "media encoder for model {:?} is shutting down",
-                self.alias
-            )));
-        }
         let deadline = context.deadline();
         let items = request.into_items();
         let (_, worker) = self.select_worker()?;
-        worker
-            .encode(&self.accepting, items, cancel, deadline)
-            .await
+        worker.encode(items, cancel, deadline).await
     }
 }
 

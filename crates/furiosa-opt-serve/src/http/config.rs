@@ -2,11 +2,11 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize, de};
 
-use EngineError;
+use crate::EngineError;
 
 /// HTTP listener and inbound request settings used by [`crate::serve`].
 #[derive(Clone, Debug, Serialize)]
-pub struct HttpServerConfig {
+pub struct HttpConfig {
     bind: SocketAddr,
     /// Environment variable holding an HTTP Bearer key; never store key material in TOML.
     api_key_env: Option<String>,
@@ -16,13 +16,13 @@ pub struct HttpServerConfig {
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct HttpServerConfigData {
+struct HttpConfigData {
     bind: SocketAddr,
     api_key_env: Option<String>,
     max_request_bytes: usize,
 }
 
-impl Default for HttpServerConfigData {
+impl Default for HttpConfigData {
     fn default() -> Self {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 8000)),
@@ -32,25 +32,25 @@ impl Default for HttpServerConfigData {
     }
 }
 
-impl<'de> Deserialize<'de> for HttpServerConfig {
+impl<'de> Deserialize<'de> for HttpConfig {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let data = HttpServerConfigData::deserialize(deserializer)?;
+        let data = HttpConfigData::deserialize(deserializer)?;
         Self::new(data.bind, data.api_key_env, data.max_request_bytes).map_err(de::Error::custom)
     }
 }
 
-impl Default for HttpServerConfig {
+impl Default for HttpConfig {
     fn default() -> Self {
-        let data = HttpServerConfigData::default();
+        let data = HttpConfigData::default();
         Self::new(data.bind, data.api_key_env, data.max_request_bytes)
             .expect("default HTTP settings are valid")
     }
 }
 
-impl HttpServerConfig {
+impl HttpConfig {
     /// Construct validated listener settings without reading environment variables.
     pub fn new(
         bind: SocketAddr,
@@ -105,10 +105,10 @@ mod tests {
 
     #[test]
     fn http_settings_validate_without_reading_the_api_key() {
-        HttpServerConfig::new(
-            HttpServerConfig::default().bind(),
+        HttpConfig::new(
+            HttpConfig::default().bind(),
             Some("UNSET_HTTP_API_KEY".into()),
-            HttpServerConfig::default().max_request_bytes(),
+            HttpConfig::default().max_request_bytes(),
         )
         .unwrap();
     }
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn http_body_limit_must_be_positive() {
         assert!(matches!(
-            HttpServerConfig::new(HttpServerConfig::default().bind(), None, 0,),
+            HttpConfig::new(HttpConfig::default().bind(), None, 0,),
             Err(EngineError::Config(_))
         ));
     }
@@ -124,17 +124,17 @@ mod tests {
     #[test]
     fn network_bind_requires_a_valid_api_key_variable_name() {
         let network = "0.0.0.0:8000".parse().unwrap();
-        let max_request_bytes = HttpServerConfig::default().max_request_bytes();
+        let max_request_bytes = HttpConfig::default().max_request_bytes();
         assert!(matches!(
-            HttpServerConfig::new(network, None, max_request_bytes),
+            HttpConfig::new(network, None, max_request_bytes),
             Err(EngineError::Config(_))
         ));
         assert!(matches!(
-            HttpServerConfig::new(network, Some("BAD=NAME".into()), max_request_bytes),
+            HttpConfig::new(network, Some("BAD=NAME".into()), max_request_bytes),
             Err(EngineError::Config(_))
         ));
         assert!(matches!(
-            HttpServerConfig::new(network, Some("BAD\0NAME".into()), max_request_bytes),
+            HttpConfig::new(network, Some("BAD\0NAME".into()), max_request_bytes),
             Err(EngineError::Config(_))
         ));
     }
@@ -142,19 +142,19 @@ mod tests {
     #[test]
     fn deserialization_cannot_construct_invalid_listener_settings() {
         assert!(
-            serde_json::from_value::<HttpServerConfig>(serde_json::json!({
+            serde_json::from_value::<HttpConfig>(serde_json::json!({
                 "bind": "0.0.0.0:8000"
             }))
             .is_err()
         );
         assert!(
-            serde_json::from_value::<HttpServerConfig>(serde_json::json!({
+            serde_json::from_value::<HttpConfig>(serde_json::json!({
                 "max_request_bytes": 0
             }))
             .is_err()
         );
         assert!(
-            serde_json::from_value::<HttpServerConfig>(serde_json::json!({
+            serde_json::from_value::<HttpConfig>(serde_json::json!({
                 "api_key_env": "BAD=NAME"
             }))
             .is_err()

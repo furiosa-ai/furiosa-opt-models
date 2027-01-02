@@ -1,6 +1,6 @@
 //! Gemma4 Unified input processing: model-specific resizing, resampling, and patch layout.
 
-use crate::{MediaInput, ServeInputLimits};
+use crate::{MediaInput, ProcessingInputLimits};
 use furiosa_opt_engine::{
     CheckpointSnapshot, EncodeItem, EngineError, ProcessedMedia,
     lifecycle::{check_lifecycle, spawn_blocking},
@@ -34,7 +34,7 @@ pub(super) struct Gemma4MediaProfile {
 }
 
 impl Gemma4Processor {
-    /// Load the supported native media processor for this checkpoint.
+    /// Load the supported media processor selected by this checkpoint's metadata.
     pub(super) fn load(snapshot: &CheckpointSnapshot) -> Result<Self, EngineError> {
         Self::load_optional(snapshot)?.ok_or_else(|| {
             EngineError::Unsupported("checkpoint has no native media processor profile".into())
@@ -68,7 +68,7 @@ impl Gemma4Processor {
     fn process_with_check<F>(
         &self,
         items: Vec<EncodeItem>,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         mut check: F,
     ) -> Result<Vec<ProcessedMedia>, EngineError>
     where
@@ -82,7 +82,7 @@ impl Gemma4Processor {
     pub(super) async fn process(
         &self,
         items: Vec<EncodeItem>,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         cancel: CancellationToken,
     ) -> Result<Vec<ProcessedMedia>, EngineError> {
         let processor = *self;
@@ -154,7 +154,7 @@ fn load_gemma4_media_profile(config: &Value) -> Result<Option<Gemma4MediaProfile
 fn process_encode_items(
     profile: Gemma4MediaProfile,
     items: Vec<EncodeItem>,
-    limits: &ServeInputLimits,
+    limits: &ProcessingInputLimits,
     check: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<Vec<ProcessedMedia>, EngineError> {
     let mut output = Vec::new();

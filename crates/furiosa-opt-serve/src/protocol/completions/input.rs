@@ -1,6 +1,7 @@
 //! Completions wire normalization into shared generation inputs.
 
 use super::*;
+use crate::http::HttpError;
 use crate::protocol::input::{chat_text_content_part, conversation_prompt, function_tools};
 use crate::text::{
     ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatToolCall,
@@ -11,7 +12,7 @@ use serde_json::json;
 pub(super) fn completion_prompts(
     prompt: CompletionPrompt,
     echo: bool,
-) -> Result<Vec<(Prompt, Option<String>)>, EngineError> {
+) -> Result<Vec<(Prompt, Option<String>)>, HttpError> {
     match prompt {
         CompletionPrompt::Text(text) => {
             let prefix = echo.then(|| text.clone());
@@ -20,7 +21,7 @@ pub(super) fn completion_prompts(
         CompletionPrompt::TokenIds(token_ids) => Ok(vec![(Prompt::TokenIds(token_ids), None)]),
         CompletionPrompt::TextBatch(texts) => {
             if texts.is_empty() {
-                return Err(EngineError::InvalidRequest(
+                return Err(HttpError::invalid_request(
                     "prompt batch must contain at least one prompt".into(),
                 ));
             }
@@ -34,7 +35,7 @@ pub(super) fn completion_prompts(
         }
         CompletionPrompt::TokenIdBatch(token_ids) => {
             if token_ids.is_empty() {
-                return Err(EngineError::InvalidRequest(
+                return Err(HttpError::invalid_request(
                     "prompt batch must contain at least one prompt".into(),
                 ));
             }
@@ -46,19 +47,18 @@ pub(super) fn completion_prompts(
     }
 }
 
-pub(super) fn chat_output_constraint(value: Option<&Value>) -> Result<bool, EngineError> {
+pub(super) fn chat_output_constraint(value: Option<&Value>) -> Result<bool, HttpError> {
     let Some(value) = value else {
         return Ok(false);
     };
-    let format = serde_json::from_value::<ChatResponseFormat>(value.clone()).map_err(|error| {
-        EngineError::InvalidRequest(format!("invalid response_format: {error}"))
-    })?;
+    let format = serde_json::from_value::<ChatResponseFormat>(value.clone())
+        .map_err(|error| HttpError::invalid_request(format!("invalid response_format: {error}")))?;
     let schema = match format {
         ChatResponseFormat::Text => return Ok(false),
         ChatResponseFormat::JsonObject => json!({"type": "object"}),
         ChatResponseFormat::JsonSchema { json_schema } => {
             if json_schema.name.trim().is_empty() {
-                return Err(EngineError::InvalidRequest(
+                return Err(HttpError::invalid_request(
                     "response_format.json_schema.name must not be empty".into(),
                 ));
             }
@@ -67,25 +67,23 @@ pub(super) fn chat_output_constraint(value: Option<&Value>) -> Result<bool, Engi
         }
     };
     if !schema.is_object() && !schema.is_boolean() {
-        return Err(EngineError::InvalidRequest(
+        return Err(HttpError::invalid_request(
             "JSON Schema must be an object or boolean".into(),
         ));
     }
     Ok(true)
 }
 
-pub(super) fn chat_tools(
-    values: Option<Vec<Value>>,
-) -> Result<Vec<ChatToolDefinition>, EngineError> {
+pub(super) fn chat_tools(values: Option<Vec<Value>>) -> Result<Vec<ChatToolDefinition>, HttpError> {
     let functions = values
         .unwrap_or_default()
         .into_iter()
         .map(|value| {
             let tool: OpenAiFunctionTool = serde_json::from_value(value).map_err(|error| {
-                EngineError::InvalidRequest(format!("invalid tools entry: {error}"))
+                HttpError::invalid_request(format!("invalid tools entry: {error}"))
             })?;
             if tool.kind != "function" {
-                return Err(EngineError::InvalidRequest(
+                return Err(HttpError::invalid_request(
                     "tools entries must have type=function".into(),
                 ));
             }
@@ -96,14 +94,14 @@ pub(super) fn chat_tools(
                 strict: tool.function.strict,
             })
         })
-        .collect::<Result<Vec<_>, EngineError>>()?;
+        .collect::<Result<Vec<_>, HttpError>>()?;
     function_tools(functions)
 }
 
 pub(super) fn requested_tool_choice(
     value: Option<&Value>,
     tools: &[ChatToolDefinition],
-) -> Result<RequestedToolChoice, EngineError> {
+) -> Result<RequestedToolChoice, HttpError> {
     let choice = match value {
         None if tools.is_empty() => RequestedToolChoice::None,
         None => RequestedToolChoice::Auto,
@@ -112,7 +110,7 @@ pub(super) fn requested_tool_choice(
             "auto" => RequestedToolChoice::Auto,
             "required" => RequestedToolChoice::Required,
             _ => {
-                return Err(EngineError::InvalidRequest(format!(
+                return Err(HttpError::invalid_request(format!(
                     "unsupported tool_choice {mode:?}"
                 )));
             }
@@ -120,29 +118,29 @@ pub(super) fn requested_tool_choice(
         Some(value @ Value::Object(_)) => {
             let named: NamedToolChoice =
                 serde_json::from_value(value.clone()).map_err(|error| {
-                    EngineError::InvalidRequest(format!("invalid named tool_choice: {error}"))
+                    HttpError::invalid_request(format!("invalid named tool_choice: {error}"))
                 })?;
             if named.kind != "function" || named.function.name.trim().is_empty() {
-                return Err(EngineError::InvalidRequest(
+                return Err(HttpError::invalid_request(
                     "named tool_choice requires type=function and a nonempty function name".into(),
                 ));
             }
             RequestedToolChoice::Named(named.function.name)
         }
         Some(_) => {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "tool_choice must be none, auto, required, or a named function".into(),
             ));
         }
     };
     match &choice {
-        RequestedToolChoice::Required if tools.is_empty() => Err(EngineError::InvalidRequest(
+        RequestedToolChoice::Required if tools.is_empty() => Err(HttpError::invalid_request(
             "tool_choice=required needs at least one function tool".into(),
         )),
         RequestedToolChoice::Named(name)
             if !tools.iter().any(|tool| tool.function.name == *name) =>
         {
-            Err(EngineError::InvalidRequest(format!(
+            Err(HttpError::invalid_request(format!(
                 "tool_choice names unknown function {name:?}"
             )))
         }
@@ -153,9 +151,9 @@ pub(super) fn requested_tool_choice(
 pub(super) fn prompt(
     messages: Vec<ChatCompletionMessage>,
     tools: Option<Vec<ChatToolDefinition>>,
-) -> Result<Prompt, EngineError> {
+) -> Result<Prompt, HttpError> {
     if messages.is_empty() {
-        return Err(EngineError::InvalidRequest(
+        return Err(HttpError::invalid_request(
             "messages must contain at least one item".into(),
         ));
     }
@@ -163,7 +161,7 @@ pub(super) fn prompt(
     for message in messages {
         let has_tool_calls = !message.tool_calls.is_empty();
         if message.content.is_none() && !(message.role == "assistant" && has_tool_calls) {
-            return Err(EngineError::InvalidRequest(
+            return Err(HttpError::invalid_request(
                 "message content may be null only when assistant supplies tool_calls".into(),
             ));
         }
@@ -183,15 +181,15 @@ pub(super) fn prompt(
             .into_iter()
             .map(|call| {
                 if call.id.trim().is_empty() || call.kind != "function" || call.function.name.trim().is_empty() {
-                    return Err(EngineError::InvalidRequest(
+                    return Err(HttpError::invalid_request(
                         "assistant tool calls require a nonempty ID, type=function, and function name".into(),
                     ));
                 }
                 let arguments = serde_json::from_str::<Value>(&call.function.arguments).map_err(|error| {
-                    EngineError::InvalidRequest(format!("tool call arguments must be valid JSON: {error}"))
+                    HttpError::invalid_request(format!("tool call arguments must be valid JSON: {error}"))
                 })?;
                 if !arguments.is_object() {
-                    return Err(EngineError::InvalidRequest(
+                    return Err(HttpError::invalid_request(
                         "tool call arguments must decode to a JSON object".into(),
                     ));
                 }
@@ -203,7 +201,7 @@ pub(super) fn prompt(
                     },
                 })
             })
-            .collect::<Result<Vec<_>, EngineError>>()?;
+            .collect::<Result<Vec<_>, HttpError>>()?;
         normalized.push(ChatConversationMessage {
             role: message.role,
             content,
@@ -218,7 +216,7 @@ pub(super) fn prompt(
 pub(super) fn chat_echo_prefix(
     messages: &[ChatCompletionMessage],
     echo: bool,
-) -> Result<Option<String>, EngineError> {
+) -> Result<Option<String>, HttpError> {
     if !echo {
         return Ok(None);
     }
@@ -236,7 +234,7 @@ pub(super) fn chat_echo_prefix(
         MessageContent::Parts(parts) => {
             parts
                 .iter()
-                .try_fold(String::new(), |mut text, part| -> Result<_, EngineError> {
+                .try_fold(String::new(), |mut text, part| -> Result<_, HttpError> {
                     text.push_str(chat_text_content_part(part)?);
                     Ok(text)
                 })?
@@ -248,9 +246,9 @@ pub(super) fn chat_echo_prefix(
 pub(super) fn validate_stream_options(
     options: Option<&StreamOptions>,
     streaming: bool,
-) -> Result<(), EngineError> {
+) -> Result<(), HttpError> {
     if !streaming && options.is_some_and(|options| options.include_usage.is_some()) {
-        return Err(EngineError::InvalidRequest(
+        return Err(HttpError::invalid_request(
             "stream_options requires stream=true".into(),
         ));
     }

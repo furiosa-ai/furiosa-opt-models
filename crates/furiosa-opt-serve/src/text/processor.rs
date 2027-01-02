@@ -14,9 +14,9 @@ use tokenizers::Tokenizer;
 
 use super::{
     ContentPart, Prompt, ReasoningParser,
-    input::{ChatConversationMessage, ChatFunctionDefinition, ChatMessage, ChatToolDefinition},
+    input::{ChatConversationMessage, ChatMessage, ChatToolDefinition, validate_chat_conversation},
 };
-use crate::{ServeInputLimits, protocol::ChatToolParser};
+use crate::{ProcessingInputLimits, protocol::ChatToolParser};
 use furiosa_opt_engine::{
     EngineError,
     checkpoint::CheckpointSnapshot,
@@ -30,8 +30,8 @@ pub enum RerankPairTemplate {
     Qwen3,
 }
 
-/// Tokenizer and checkpoint-selected text preparation for one configured model.
-pub struct Processor {
+/// Per-checkpoint text codec for chat rendering, tokenization, and generated-ID decoding.
+pub struct TextProcessor {
     tokenizer: TokenizerBackend,
     chat_environment: Environment<'static>,
     has_chat_template: bool,
@@ -42,30 +42,32 @@ pub struct Processor {
     eos_token_ids: Vec<u32>,
 }
 
+/// Applies one model's processing policy around its checkpoint text codec.
 #[derive(Clone)]
 pub struct TextModelProcessor {
-    pub(super) processor: Arc<Processor>,
-    pub(super) input_limits: ServeInputLimits,
+    pub(super) processor: Arc<TextProcessor>,
+    pub(super) input_limits: ProcessingInputLimits,
     pub(super) max_prompt_tokens: usize,
     pub(super) rerank_template: Option<RerankPairTemplate>,
     pub(super) tool_parser: Option<ChatToolParser>,
     pub(super) reasoning_parser: Option<ReasoningParser>,
 }
 
+/// Token-ID engine request plus the optional text codec needed to decode its response.
 pub struct PreparedGeneration {
     pub input: GenerateInput,
-    pub processor: Option<Arc<Processor>>,
+    pub processor: Option<Arc<TextProcessor>>,
     pub skip_special_tokens: bool,
 }
 
 impl TextModelProcessor {
-    pub fn processor(&self) -> &Processor {
+    pub fn processor(&self) -> &TextProcessor {
         &self.processor
     }
-    pub fn processor_handle(&self) -> Arc<Processor> {
+    pub fn processor_handle(&self) -> Arc<TextProcessor> {
         Arc::clone(&self.processor)
     }
-    pub fn input_limits(&self) -> &ServeInputLimits {
+    pub fn input_limits(&self) -> &ProcessingInputLimits {
         &self.input_limits
     }
     pub fn max_prompt_tokens(&self) -> usize {
@@ -307,7 +309,7 @@ impl TokenizerBackend {
     }
 }
 
-impl Processor {
+impl TextProcessor {
     pub(crate) fn same_vocabulary(&self, other: &Self) -> bool {
         fn mapping(backend: &TokenizerBackend) -> std::collections::BTreeMap<String, u32> {
             match backend {
@@ -592,7 +594,7 @@ impl Processor {
         &self,
         prompt: &Prompt,
         chat_template_kwargs: &std::collections::BTreeMap<String, Value>,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         max_prompt_tokens: usize,
     ) -> Result<Vec<u32>, EngineError> {
         preflight_prompt(prompt, chat_template_kwargs, limits, max_prompt_tokens)?;
@@ -606,7 +608,7 @@ impl Processor {
     pub fn prepare_text_without_special_tokens(
         &self,
         text: &str,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         max_prompt_tokens: usize,
     ) -> Result<Vec<u32>, EngineError> {
         preflight_texts([text], limits)?;
@@ -625,7 +627,7 @@ impl Processor {
         query: &str,
         document: &str,
         template: RerankPairTemplate,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         max_prompt_tokens: usize,
     ) -> Result<Vec<u32>, EngineError> {
         if query.trim().is_empty() || document.trim().is_empty() {
@@ -673,7 +675,7 @@ impl Processor {
     pub fn prepare_text(
         &self,
         text: &str,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
         max_prompt_tokens: usize,
     ) -> Result<Vec<u32>, EngineError> {
         if text.trim().is_empty() {
@@ -1029,7 +1031,7 @@ fn check_prompt_length(
 
 fn preflight_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
-    limits: &ServeInputLimits,
+    limits: &ProcessingInputLimits,
 ) -> Result<(), EngineError> {
     limits.validate()?;
     let mut usage = PromptUsage::default();
@@ -1047,7 +1049,7 @@ struct PromptUsage {
 }
 
 impl PromptUsage {
-    fn add_text(&mut self, text: &str, limits: &ServeInputLimits) -> Result<(), EngineError> {
+    fn add_text(&mut self, text: &str, limits: &ProcessingInputLimits) -> Result<(), EngineError> {
         if text.is_empty() {
             return Err(EngineError::InvalidRequest(
                 "text input must not be empty".into(),
@@ -1069,7 +1071,7 @@ impl PromptUsage {
     fn add_media(
         &mut self,
         media: &crate::MediaInput,
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
     ) -> Result<(), EngineError> {
         if media.bytes.is_empty() || media.mime_type.trim().is_empty() {
             return Err(EngineError::InvalidRequest(
@@ -1092,7 +1094,7 @@ impl PromptUsage {
     fn add_parts(
         &mut self,
         parts: &[ContentPart],
-        limits: &ServeInputLimits,
+        limits: &ProcessingInputLimits,
     ) -> Result<(), EngineError> {
         for part in parts {
             match part {
@@ -1144,7 +1146,7 @@ impl PromptUsage {
 fn preflight_prompt(
     prompt: &Prompt,
     kwargs: &BTreeMap<String, Value>,
-    limits: &ServeInputLimits,
+    limits: &ProcessingInputLimits,
     max_prompt_tokens: usize,
 ) -> Result<(), EngineError> {
     limits.validate()?;

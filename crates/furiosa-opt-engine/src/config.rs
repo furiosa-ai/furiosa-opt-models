@@ -567,7 +567,7 @@ impl ModelConfig {
     }
 }
 
-/// Token bounds enforced by ServingEngine admission.
+/// Token bounds enforced by Engine admission.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputLimits {
@@ -594,7 +594,7 @@ impl InputLimits {
     }
 }
 
-/// ServingEngine request limits, including one typed task-input limit set.
+/// Engine request limits, including one typed task-input limit set.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestLimits {

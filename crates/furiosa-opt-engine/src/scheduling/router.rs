@@ -9,13 +9,13 @@ use std::{
 };
 
 use crate::scheduling::GroupId;
-use crate::{config::DpRoutingProfile, error::EngineError};
+use crate::{config::DpRoutingProfile, error::EngineError, lifecycle::Lifecycle};
 
 pub(crate) fn workers_ready<'a>(
-    accepting: &AtomicBool,
+    lifecycle: &Lifecycle,
     mut workers: impl Iterator<Item = &'a AtomicBool>,
 ) -> bool {
-    accepting.load(Ordering::Acquire) && workers.any(|healthy| healthy.load(Ordering::Acquire))
+    !lifecycle.is_shut_down() && workers.any(|healthy| healthy.load(Ordering::Acquire))
 }
 
 pub(crate) fn round_robin_healthy<'a, T>(

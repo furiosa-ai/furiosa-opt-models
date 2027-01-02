@@ -1,7 +1,7 @@
 //! Media codecs for decoding compressed inputs and encoding generated outputs.
 
-mod audio;
-mod image;
+pub(crate) mod audio;
+pub(crate) mod image;
 mod input;
 mod minimax_h3;
 mod video;

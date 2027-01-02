@@ -1,21 +1,22 @@
 //! Finish accepted management even if its HTTP caller cancels.
-use super::ServingEngine;
+use super::Engine;
 use crate::{
     EngineError,
     lifecycle::{check_lifecycle, wait_with_lifecycle},
     request::{ModelControl, ModelControlResponse, ServiceRequest, ServiceResponse},
 };
 use tokio_util::sync::CancellationToken;
-impl ServingEngine {
+impl Engine {
     pub async fn control(
         &self,
         request: ServiceRequest<ModelControl>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<ModelControlResponse>, EngineError> {
+        let state = self.admit().await?;
         let (alias, metadata, operation) = request.into_parts();
         let context = metadata.into_context();
         check_lifecycle(&cancel, context.deadline())?;
-        let controller = self
+        let controller = state
             .executors
             .get(alias.as_str())
             .and_then(|executors| executors.controller())

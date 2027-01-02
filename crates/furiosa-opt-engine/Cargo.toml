@@ -3,7 +3,7 @@ name = "furiosa-opt-engine"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Protocol-independent typed serving engine for Furiosa NPUs"
+description = "Transport- and codec-independent typed model execution engine for Furiosa NPUs"
 repository = "https://github.com/furiosa-ai/furiosa-opt-models"
 
 [features]
@@ -20,7 +20,6 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 rand = "0.9"
 rand_chacha = "0.9"
-safetensors = "=0.4.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 thiserror = "2"

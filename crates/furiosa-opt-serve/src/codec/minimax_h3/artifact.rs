@@ -6,7 +6,7 @@ use crate::{
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub(super) fn encode(
+pub(crate) fn encode(
     video: Vec<f32>,
     audio: Vec<f32>,
     cancel: &CancellationToken,

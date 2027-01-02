@@ -1,7 +1,8 @@
 //! Protocol-independent typed task API and execution policies for Furiosa models.
 //!
-//! [`ServingEngine`] owns typed task dispatch, request admission, scheduling, logical KV management,
-//! cancellation, and model execution through `furiosa-opt-models`.
+//! [`Engine`] provides typed task dispatch, request admission, scheduling, logical KV management,
+//! cancellation, and model execution through `furiosa-opt-models`. It does not depend on an HTTP
+//! protocol or media codec.
 #![recursion_limit = "256"]
 
 pub mod checkpoint;
@@ -25,9 +26,7 @@ pub use config::{
     DecodeProfile, DpRoutingProfile, EngineConfig, InputLimits, ModelConfig, ModelExecution,
     RequestLimits,
 };
-pub use engine::{
-    GenerationStream, InspectionModel, InspectionReport, ServingEngine, TopologyInfo,
-};
+pub use engine::{Engine, GenerationStream, InspectionModel, InspectionReport, TopologyInfo};
 pub use error::{EngineError, Result};
 pub use execution::ModelInfo;
 pub use ports::{

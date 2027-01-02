@@ -167,6 +167,7 @@ nav:
       - design/testing.md
       - design/ci.md
   - Reference:
+      - reference/engine.md
       - reference/models.md
       - reference/serve.md
       - reference/kernels.md

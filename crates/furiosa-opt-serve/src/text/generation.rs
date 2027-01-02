@@ -1,4 +1,4 @@
-//! Convert token-only ServingEngine events into the serving layer's text stream.
+//! Convert token-only Engine events into the serving layer's text stream.
 
 use std::{collections::HashMap, pin::Pin, sync::Arc};
 
@@ -6,7 +6,7 @@ use futures_util::{Stream, StreamExt};
 
 use furiosa_opt_engine::{EngineError, GenerationEvent};
 
-use super::{IncrementalDetokenizer, Processor};
+use super::{IncrementalDetokenizer, TextProcessor};
 
 pub type TextGenerationStream =
     Pin<Box<dyn Stream<Item = Result<TextGenerationEvent, EngineError>> + Send + 'static>>;
@@ -33,7 +33,7 @@ pub enum TextGenerationEvent {
 
 pub fn detokenize_generation(
     stream: furiosa_opt_engine::GenerationStream,
-    processor: Arc<Processor>,
+    processor: Arc<TextProcessor>,
     skip_special_tokens: bool,
 ) -> TextGenerationStream {
     Box::pin(async_stream::stream! {

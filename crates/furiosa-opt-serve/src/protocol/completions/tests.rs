@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::RequestId;
-use crate::text::TextGenerationEvent as GenerationEvent;
+use crate::text::{TextGenerationEvent as GenerationEvent, TextGenerationStream};
 use crate::{
     engine::GenerationStream,
     request::{
@@ -13,17 +13,15 @@ use crate::{
 use axum::http::header;
 use serde_json::{Value, json};
 
-const CHAT_REQUEST: &str = include_str!("../../../../fixtures/http/chat-completions.request.json");
-const CHAT_RESPONSE: &str =
-    include_str!("../../../../fixtures/http/chat-completions.response.json");
-const CHAT_STREAM: &str = include_str!("../../../../fixtures/http/chat-completions.sse.json");
-const COMPLETION_REQUEST: &str = include_str!("../../../../fixtures/http/completions.request.json");
-const COMPLETION_RESPONSE: &str =
-    include_str!("../../../../fixtures/http/completions.response.json");
-const COMPLETION_STREAM: &str = include_str!("../../../../fixtures/http/completions.sse.json");
+const CHAT_REQUEST: &str = include_str!("../../../fixtures/http/chat-completions.request.json");
+const CHAT_RESPONSE: &str = include_str!("../../../fixtures/http/chat-completions.response.json");
+const CHAT_STREAM: &str = include_str!("../../../fixtures/http/chat-completions.sse.json");
+const COMPLETION_REQUEST: &str = include_str!("../../../fixtures/http/completions.request.json");
+const COMPLETION_RESPONSE: &str = include_str!("../../../fixtures/http/completions.response.json");
+const COMPLETION_STREAM: &str = include_str!("../../../fixtures/http/completions.sse.json");
 
 fn state(
-    engine: &std::sync::Arc<crate::ServingEngine>,
+    engine: &std::sync::Arc<crate::Engine>,
 ) -> axum::extract::State<std::sync::Arc<crate::ServeState>> {
     axum::extract::State(crate::ServeState::with_test_text(
         std::sync::Arc::clone(engine),
@@ -325,7 +323,7 @@ fn decoder_media_is_rejected_before_payload_decoding_or_network_io() {
     ] {
         assert!(matches!(
             super::super::input::chat_text_content_part(&part),
-            Err(EngineError::Unsupported(_))
+            Err(error) if error.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
         ));
     }
     assert_eq!(
@@ -383,8 +381,11 @@ async fn pinned_chat_request_fixture_maps_wire_fields_to_shared_generation_input
         allowed_token_ids: request.allowed_token_ids,
         prompt_logprobs: request.prompt_logprobs,
     }
-    .into_engine_config();
-    assert!(matches!(result, Err(EngineError::Unsupported(_))));
+    .into_generation_settings();
+    assert!(matches!(
+        result,
+        Err(error) if error.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    ));
 }
 
 #[test]
@@ -414,7 +415,7 @@ fn supported_sampling_controls_map_to_the_shared_greedy_config() {
         allowed_token_ids: None,
         prompt_logprobs: None,
     }
-    .into_engine_config()
+    .into_generation_settings()
     .unwrap();
 
     assert_eq!(sampling.sampler.seed, Some(17));
@@ -443,9 +444,12 @@ fn negative_seed_is_rejected_instead_of_wrapping() {
         allowed_token_ids: None,
         prompt_logprobs: None,
     }
-    .into_engine_config();
+    .into_generation_settings();
 
-    assert!(matches!(result, Err(EngineError::InvalidRequest(_))));
+    assert!(matches!(
+        result,
+        Err(error) if error.status() == axum::http::StatusCode::BAD_REQUEST
+    ));
 }
 
 #[test]
@@ -483,8 +487,11 @@ fn pinned_completion_request_fixture_maps_fields_to_shared_generation_input() {
         allowed_token_ids: request.allowed_token_ids,
         prompt_logprobs: request.prompt_logprobs,
     }
-    .into_engine_config();
-    assert!(matches!(result, Err(EngineError::Unsupported(_))));
+    .into_generation_settings();
+    assert!(matches!(
+        result,
+        Err(error) if error.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
+    ));
 }
 
 #[test]
@@ -515,7 +522,7 @@ async fn pinned_chat_response_fixture_matches_non_streaming_response() {
             completion_tokens: 1,
         }),
     ];
-    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let stream: TextGenerationStream = Box::pin(futures_util::stream::iter(events));
     let response = collect_response(stream, "fixture-model".into(), 1, 1, None)
         .await
         .unwrap();
@@ -546,7 +553,7 @@ async fn pinned_chat_sse_fixture_matches_chunks_usage_and_terminal_frame() {
             completion_tokens: 1,
         }),
     ];
-    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let stream: TextGenerationStream = Box::pin(futures_util::stream::iter(events));
     let response = stream_response(
         stream,
         CancellationToken::new(),
@@ -607,7 +614,7 @@ async fn chat_sse_without_usage_finishes_with_done_and_no_usage_chunk() {
             completion_tokens: 1,
         }),
     ];
-    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let stream: TextGenerationStream = Box::pin(futures_util::stream::iter(events));
     let response = stream_response(
         stream,
         CancellationToken::new(),
@@ -644,7 +651,7 @@ async fn text_sse_without_usage_finishes_with_done_and_no_usage_chunk() {
             completion_tokens: 1,
         }),
     ];
-    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let stream: TextGenerationStream = Box::pin(futures_util::stream::iter(events));
     let response = stream_response(
         stream,
         CancellationToken::new(),
@@ -690,7 +697,7 @@ async fn pinned_completion_response_fixture_matches_non_streaming_choices() {
             completion_tokens: 2,
         }),
     ];
-    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let stream: TextGenerationStream = Box::pin(futures_util::stream::iter(events));
     let response = collect_text_completion(stream, "fixture-model".into(), 1, 2)
         .await
         .unwrap();
@@ -729,7 +736,7 @@ async fn pinned_completion_sse_fixture_matches_choice_order_and_usage() {
             completion_tokens: 2,
         }),
     ];
-    let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
+    let stream: TextGenerationStream = Box::pin(futures_util::stream::iter(events));
     let response = stream_response(
         stream,
         CancellationToken::new(),
@@ -775,6 +782,6 @@ fn strict_chat_tools_are_explicitly_rejected() {
     let strict_chat_tool = json!({"type":"function","function":{"name":"weather","strict":true}});
     assert!(matches!(
         input::chat_tools(Some(vec![strict_chat_tool])),
-        Err(EngineError::Unsupported(_))
+        Err(error) if error.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
     ));
 }

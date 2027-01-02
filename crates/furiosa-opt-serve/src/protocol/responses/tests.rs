@@ -55,7 +55,7 @@ impl GenerationExecutor for Probe {
     }
 }
 
-fn engine(probe: Arc<Probe>) -> ServingEngine {
+fn engine(probe: Arc<Probe>) -> Engine {
     crate::engine::test_support::engine(EngineConfig::default(), probe)
 }
 
@@ -89,18 +89,18 @@ fn completed(reason: FinishReason) -> Arc<Probe> {
     })
 }
 
-async fn call(engine: ServingEngine, body: Value) -> Result<Response, EngineError> {
-    call_with_model_config(engine, body, crate::ServeModelConfig::default()).await
+async fn call(engine: Engine, body: Value) -> Result<Response, crate::http::HttpError> {
+    call_with_model_config(engine, body, crate::ModelProcessingConfig::default()).await
 }
 
 async fn call_with_model_config(
-    engine: ServingEngine,
+    engine: Engine,
     body: Value,
-    model_config: crate::ServeModelConfig,
-) -> Result<Response, EngineError> {
+    model_config: crate::ModelProcessingConfig,
+) -> Result<Response, crate::http::HttpError> {
     let engine = Arc::new(engine);
     responses(
-        State(crate::ServeState::with_test_serve_model(
+        State(crate::ServeState::with_test_processing_model(
             engine,
             "transport-fixture",
             model_config,
@@ -143,7 +143,7 @@ async fn text_response_preserves_generation_identity_text_usage_and_request_meta
     assert_eq!(
         response["output"],
         json!([{"id":"msg_responses-fixture", "type":"message", "role":"assistant", "status":"completed",
-        "content":[{"type":"output_text", "text":"Hello 세계", "annotations":[]}]}])
+        "content":[{"type":"output_text", "text":"Hello hello", "annotations":[]}]}])
     );
     assert_eq!(
         response["usage"],
@@ -158,14 +158,7 @@ async fn text_response_preserves_generation_identity_text_usage_and_request_meta
     let calls = probe.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     let (input, context, cancel) = &calls[0];
-    let Prompt::Chat(messages) = input.prompt() else {
-        panic!("Responses must use the shared chat prompt path")
-    };
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].role, "system");
-    assert!(matches!(&messages[0].content[..], [ContentPart::Text(text)] if text == "Be concise."));
-    assert_eq!(messages[1].role, "user");
-    assert!(matches!(&messages[1].content[..], [ContentPart::Text(text)] if text == "Hello"));
+    assert_eq!(input.prompt_tokens(), [6, 0, 0, 4, 1, 5]);
     assert_eq!(input.max_output_tokens(), 8);
     assert_eq!(context.id().as_str(), "responses-fixture");
     assert_eq!(context.tenant(), Some("tenant-a"));
@@ -182,17 +175,14 @@ async fn message_history_maps_text_parts_in_order_and_uses_the_shared_default_li
         {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reply"}]},
         {"role":"user","content":"Continue"},
     ]);
-    let wire: ResponsesRequest = serde_json::from_value(wire).unwrap();
     let default_output = crate::RequestLimits::default().input.max_output_tokens;
-    let text_processors = crate::text::TextProcessors::with_test_model("transport-fixture");
-    let cancel = CancellationToken::new();
-    let (request, _, _, _) = wire
-        .into_generation(None, default_output, &text_processors, &cancel)
-        .await
-        .unwrap();
-    let (_, _, input) = request.into_parts();
+    let probe = completed(FinishReason::Stop);
+    let response = call(engine(probe.clone()), wire).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = probe.calls.lock().unwrap();
+    let input = &calls[0].0;
     assert_eq!(input.max_output_tokens(), default_output);
-    assert!(!input.prompt_tokens().is_empty());
+    assert_eq!(input.prompt_tokens(), [4, 9, 10, 5, 0, 4, 12, 5]);
 }
 
 #[tokio::test]
@@ -209,7 +199,7 @@ async fn output_limit_returns_an_incomplete_response_with_the_generated_text() {
         json!({"reason":"max_output_tokens"})
     );
     assert_eq!(response["output"][0]["status"], "incomplete");
-    assert_eq!(response["output"][0]["content"][0]["text"], "Hello 세계");
+    assert_eq!(response["output"][0]["content"][0]["text"], "Hello hello");
     assert_eq!(response["usage"]["output_tokens"], 2);
 }
 
@@ -247,8 +237,9 @@ async fn unsupported_protocol_features_are_rejected_before_executor_admission() 
         let mut wire = request();
         wire[field] = value;
         let error = call(engine(probe.clone()), wire).await.unwrap_err();
-        assert!(
-            matches!(error, EngineError::Unsupported(_)),
+        assert_eq!(
+            error.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
             "{field}: {error}"
         );
         let response = error.into_response();
@@ -265,9 +256,11 @@ async fn unsupported_protocol_features_are_rejected_before_executor_admission() 
     }
     let mut wire = request();
     wire.as_object_mut().unwrap().remove("store");
-    assert!(
-        matches!(call(engine(Arc::new(Probe::default())), wire).await, Err(EngineError::Unsupported(message)) if message.contains("store"))
-    );
+    let error = call(engine(Arc::new(Probe::default())), wire)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.to_string().contains("store"));
 }
 
 #[tokio::test]
@@ -299,14 +292,7 @@ async fn malformed_text_requests_are_rejected_and_inert_defaults_are_accepted() 
         let error = call(engine(Arc::new(Probe::default())), wire)
             .await
             .unwrap_err();
-        assert!(
-            matches!(error, EngineError::InvalidRequest(_)),
-            "{field}: {error}"
-        );
-        assert_eq!(
-            crate::protocol::error::http_status(&error),
-            StatusCode::BAD_REQUEST
-        );
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{field}: {error}");
     }
     let mut wire = request();
     for (field, value) in [
@@ -343,10 +329,7 @@ async fn generation_errors_and_unfinished_streams_never_become_success_responses
             ..Probe::default()
         });
         let error = call(engine(probe.clone()), request()).await.unwrap_err();
-        assert_eq!(
-            crate::protocol::error::http_status(&error),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(probe.calls.lock().unwrap()[0].2.is_cancelled());
     }
 }
@@ -439,9 +422,9 @@ async fn streaming_response_preserves_full_lifecycle_and_matches_nonstream_outpu
         assert_eq!(events[2]["item"]["id"], "msg_responses-fixture");
         assert_eq!(events[2]["item"]["status"], "in_progress");
         assert_eq!(events[3]["item_id"], "msg_responses-fixture");
-        assert_eq!(events[4]["delta"], "Hello ");
-        assert_eq!(events[5]["delta"], "세계");
-        assert_eq!(events[6]["text"], "Hello 세계");
+        assert_eq!(events[4]["delta"], "Hello");
+        assert_eq!(events[5]["delta"], " hello");
+        assert_eq!(events[6]["text"], "Hello hello");
         assert_eq!(events[7]["part"], nonstream["output"][0]["content"][0]);
         assert_eq!(events[8]["item"], nonstream["output"][0]);
         let mut terminal = events.last().unwrap()["response"].clone();
@@ -474,7 +457,7 @@ async fn streaming_errors_preserve_partial_text_and_end_with_failed_response() {
     assert_eq!(failed["response"]["error"]["code"], "server_error");
     assert_eq!(
         failed["response"]["output"][0]["content"][0]["text"],
-        "Hello "
+        "Hello"
     );
     assert!(failed["response"]["usage"].is_null());
     assert!(probe.calls.lock().unwrap()[0].2.is_cancelled());
@@ -507,14 +490,12 @@ async fn malformed_streams_fail_instead_of_emitting_completed_response() {
         vec![GenerationEvent::Delta {
             choice: 0,
             token_ids: vec![1],
-            text: "out of order".into(),
         }],
         vec![
             started,
             GenerationEvent::Delta {
                 choice: 1,
                 token_ids: vec![1],
-                text: "wrong choice".into(),
             },
         ],
     ] {
@@ -546,7 +527,7 @@ async fn dropping_an_unpolled_stream_body_cancels_generation() {
     assert!(cancel.is_cancelled());
 }
 
-fn tool_engine(probe: Arc<Probe>) -> ServingEngine {
+fn tool_engine(probe: Arc<Probe>) -> Engine {
     let config = EngineConfig::default()
         .with_model(
             serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"tool_parser":"openai_json"})).unwrap(),
@@ -563,15 +544,12 @@ fn function_tool() -> Value {
 async fn automatic_function_tools_use_the_shared_parser_and_stream_argument_lifecycle() {
     for streaming in [false, true] {
         let probe = completed(FinishReason::Stop);
-        let output =
-            json!({"tool_calls":[{"name":"weather","arguments":{"city":"Seoul"}}]}).to_string();
         {
             let events = &mut *probe.events.lock().unwrap();
             let events = events.as_mut().unwrap();
             events[1] = Ok(GenerationEvent::Delta {
                 choice: 0,
-                token_ids: vec![1],
-                text: output,
+                token_ids: vec![32],
             });
             let _ = events.remove(2);
         }
@@ -615,8 +593,7 @@ async fn automatic_function_tools_use_the_shared_parser_and_stream_argument_life
         assert_eq!(response["parallel_tool_calls"], false);
         assert_eq!(response["tools"], json!([function_tool()]));
         let calls = probe.calls.lock().unwrap();
-        assert!(matches!(calls[0].0.prompt(),Prompt::ChatWithTools {tools,..} if tools.len()==1));
-        assert!(!calls[0].0.sampling().skip_special_tokens);
+        assert_eq!(calls[0].0.prompt_tokens(), [4, 0, 5]);
     }
 }
 
@@ -639,20 +616,10 @@ async fn function_history_and_stop_controls_map_to_existing_generation_contracts
     let probe = completed(FinishReason::Stop);
     call(tool_engine(probe.clone()), wire).await.unwrap();
     let calls = probe.calls.lock().unwrap();
-    let Prompt::ChatWithTools { messages, .. } = calls[0].0.prompt() else {
-        panic!("expected tool history")
-    };
-    assert_eq!(messages.len(), 4);
-    assert_eq!(messages[1].tool_calls.len(), 1);
-    assert_eq!(messages[1].tool_calls[0].id, "call_previous");
-    assert_eq!(messages[2].role, "tool");
-    assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_previous"));
-    let sampling = calls[0].0.sampling();
-    assert_eq!(sampling.stop, ["END"]);
-    assert_eq!(sampling.sampler.stop_token_ids, [3]);
-    assert!(sampling.ignore_eos);
-    assert!(sampling.include_stop_str_in_output);
-    assert!(!sampling.skip_special_tokens);
+    assert_eq!(calls[0].0.prompt_tokens(), [4, 0, 5, 0, 0, 0, 4, 0, 5]);
+    assert_eq!(calls[0].0.stop_sequences()[0].token_ids, [8]);
+    assert!(calls[0].0.stop_sequences()[0].include_in_output);
+    assert_eq!(calls[0].0.sampling().stop_token_ids, [3]);
 }
 
 #[tokio::test]
@@ -672,7 +639,7 @@ async fn forced_strict_and_unknown_tools_are_explicitly_rejected() {
         wire[field] = value;
         assert!(matches!(
             call(tool_engine(probe.clone()), wire).await,
-            Err(EngineError::Unsupported(_))
+            Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY
         ));
         assert!(probe.calls.lock().unwrap().is_empty());
     }
@@ -692,9 +659,8 @@ async fn configured_reasoning_is_rejected_when_accurate_usage_is_unavailable() {
     )
     .await
     .unwrap_err();
-    assert!(
-        matches!(error,EngineError::Unsupported(message) if message.contains("reasoning-token usage"))
-    );
+    assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.to_string().contains("reasoning-token usage"));
     assert!(probe.calls.lock().unwrap().is_empty());
 }
 
@@ -727,9 +693,8 @@ async fn shared_greedy_sampling_and_template_controls_are_preserved() {
     );
     let calls = probe.calls.lock().unwrap();
     let sampling = calls[0].0.sampling();
-    assert_eq!(sampling.sampler.top_k, Some(1));
-    assert_eq!(sampling.sampler.seed, Some(42));
-    assert_eq!(sampling.chat_template_kwargs["enable_thinking"], false);
+    assert_eq!(sampling.top_k, Some(1));
+    assert_eq!(sampling.seed, Some(42));
 }
 
 #[tokio::test]

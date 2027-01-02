@@ -1,6 +1,6 @@
 use std::{
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Mutex, PoisonError},
     time::Instant,
 };
 
@@ -8,23 +8,62 @@ use tokio_util::sync::CancellationToken;
 
 use crate::EngineError;
 
-#[derive(Debug, Default)]
-pub(crate) enum ShutdownState {
+#[derive(Clone, Debug, Default)]
+pub(crate) enum LifecycleState {
     #[default]
     Running,
+    ShuttingDown,
     Complete,
     Failed(String),
 }
 
-impl ShutdownState {
-    pub(crate) fn is_stopped(&self) -> bool {
-        !matches!(self, Self::Running)
+/// Per-executor shutdown outcome and the lock serializing controls and shutdown.
+pub(crate) struct Lifecycle {
+    state: Mutex<LifecycleState>,
+    operation: tokio::sync::Mutex<()>,
+}
+
+impl Lifecycle {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(LifecycleState::Running),
+            operation: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LifecycleState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn state(&self) -> LifecycleState {
+        self.lock_state().clone()
+    }
+
+    pub(crate) fn is_shut_down(&self) -> bool {
+        matches!(
+            &*self.lock_state(),
+            LifecycleState::ShuttingDown | LifecycleState::Complete | LifecycleState::Failed(_)
+        )
+    }
+
+    pub(crate) async fn lock_operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.operation.lock().await
+    }
+
+    fn begin_shutdown(&self) {
+        *self.lock_state() = LifecycleState::ShuttingDown;
+    }
+
+    fn finish_shutdown(&self, result: &Result<(), EngineError>) {
+        *self.lock_state() = match result {
+            Ok(()) => LifecycleState::Complete,
+            Err(error) => LifecycleState::Failed(error.to_string()),
+        };
     }
 }
 
 pub(crate) async fn shutdown_workers<I, F>(
-    accepting: &AtomicBool,
-    shutdown_state: &tokio::sync::Mutex<ShutdownState>,
+    lifecycle: &Lifecycle,
     shutdowns: I,
 ) -> Result<(), EngineError>
 where
@@ -32,28 +71,20 @@ where
     I::IntoIter: Send,
     F: Future<Output = Result<(), EngineError>> + Send,
 {
-    let mut state = shutdown_state.lock().await;
-    match &*state {
-        ShutdownState::Running => {}
-        ShutdownState::Complete => return Ok(()),
-        ShutdownState::Failed(message) => {
+    let _operation = lifecycle.lock_operation().await;
+    match lifecycle.state() {
+        LifecycleState::Running | LifecycleState::ShuttingDown => {}
+        LifecycleState::Complete => return Ok(()),
+        LifecycleState::Failed(message) => {
             return Err(EngineError::Internal(format!(
                 "previous shutdown failed: {message}"
             )));
         }
     }
-    accepting.store(false, Ordering::Release);
+    lifecycle.begin_shutdown();
     let result = collect_shutdown_results(futures_util::future::join_all(shutdowns).await);
-    match result {
-        Ok(()) => {
-            *state = ShutdownState::Complete;
-            Ok(())
-        }
-        Err(error) => {
-            *state = ShutdownState::Failed(error.to_string());
-            Err(error)
-        }
-    }
+    lifecycle.finish_shutdown(&result);
+    result
 }
 
 pub(crate) fn collect_shutdown_results(
@@ -80,7 +111,10 @@ pub(crate) fn collect_shutdown_results(
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
-    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[test]
     fn shutdown_result_keeps_single_error_and_reports_every_multiple_error() {
@@ -100,16 +134,15 @@ mod shutdown_tests {
 
     #[tokio::test]
     async fn shutdown_closes_admission_drains_workers_concurrently_and_repeats_without_polling() {
-        let accepting = Arc::new(AtomicBool::new(true));
+        let lifecycle = Arc::new(Lifecycle::new());
         let completed = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let drained = tokio::sync::Mutex::new(ShutdownState::Running);
         let workers = (0..2).map(|_| {
-            let accepting = accepting.clone();
+            let lifecycle = lifecycle.clone();
             let completed = completed.clone();
             let barrier = barrier.clone();
             async move {
-                assert!(!accepting.load(Ordering::Acquire));
+                assert!(lifecycle.is_shut_down());
                 barrier.wait().await;
                 completed.fetch_add(1, Ordering::AcqRel);
                 Ok(())
@@ -117,44 +150,41 @@ mod shutdown_tests {
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            shutdown_workers(&accepting, &drained, workers),
+            shutdown_workers(&lifecycle, workers),
         )
         .await
         .unwrap()
         .unwrap();
         assert_eq!(completed.load(Ordering::Acquire), 2);
-        let replayed = AtomicBool::new(false);
+        let replayed = AtomicUsize::new(0);
         shutdown_workers(
-            &accepting,
-            &drained,
+            &lifecycle,
             [async {
-                replayed.store(true, Ordering::Release);
+                replayed.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }],
         )
         .await
         .unwrap();
-        assert!(!replayed.load(Ordering::Acquire));
+        assert_eq!(replayed.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
     async fn failed_shutdown_remains_failed_on_repeated_calls() {
-        let accepting = AtomicBool::new(true);
-        let state = tokio::sync::Mutex::new(ShutdownState::Running);
+        let lifecycle = Lifecycle::new();
         let first = shutdown_workers(
-            &accepting,
-            &state,
+            &lifecycle,
             [async { Err(EngineError::Device("worker drain failed".into())) }],
         )
         .await;
         assert!(matches!(first, Err(EngineError::Device(_))));
 
-        let repeated = shutdown_workers(&accepting, &state, [async { Ok(()) }]).await;
+        let repeated = shutdown_workers(&lifecycle, [async { Ok(()) }]).await;
         assert!(matches!(
             repeated,
             Err(EngineError::Internal(message)) if message.contains("worker drain failed")
         ));
-        assert!(!accepting.load(Ordering::Acquire));
+        assert!(lifecycle.is_shut_down());
     }
 }
 
