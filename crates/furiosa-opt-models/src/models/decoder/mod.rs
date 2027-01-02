@@ -29,6 +29,7 @@
 mod adapters;
 pub mod cache;
 pub(crate) mod deepseek_v4;
+pub(crate) mod engram;
 mod metadata;
 mod model;
 

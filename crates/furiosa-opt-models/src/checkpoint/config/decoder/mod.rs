@@ -3,6 +3,7 @@
 //! - A decoder whose layers all attend alike checks a [`dense::Config`] of its own.
 //! - Those of a sliding and a full attention group share the fields and the rotations here.
 
+pub(crate) mod deepseek_v41;
 mod dense;
 pub(crate) mod gemma4;
 pub(crate) mod llama;

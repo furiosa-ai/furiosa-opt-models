@@ -153,6 +153,7 @@ nav:
               - models/mistral-7b.md
           - DeepSeek:
               - models/deepseek-v4-flash.md
+              - models/deepseek-v4.1-flash.md
       - Embedding:
           - Qwen3:
               - models/qwen3-embedding.md

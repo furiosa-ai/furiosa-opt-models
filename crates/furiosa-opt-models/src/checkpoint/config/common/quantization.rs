@@ -32,6 +32,8 @@ struct Declared {
     quantization_status: Option<String>,
     activation_scheme: Option<String>,
     weight_block_size: Option<[usize; 2]>,
+    scale_fmt: Option<String>,
+    expert_dtype: Option<String>,
     #[serde(default)]
     dequantize: bool,
     config_groups: Option<BTreeMap<String, Group>>,
@@ -117,8 +119,12 @@ impl QuantConfig {
         Ok(match declared.map(|declared| declared.quantization) {
             None => Dtype::Bf16,
             Some(Quantization::Nvfp4 { .. }) => Dtype::U8,
+            Some(Quantization::Mxfp4 { .. }) => Dtype::I8,
             Some(
-                Quantization::Fp8Tensor | Quantization::Fp8Channel | Quantization::Fp8Block { .. },
+                Quantization::Fp8Tensor
+                | Quantization::Fp8Channel
+                | Quantization::Fp8Block { .. }
+                | Quantization::Mxfp8 { .. },
             ) => Dtype::F8E4M3,
         })
     }
@@ -126,12 +132,19 @@ impl QuantConfig {
 
 impl Declared {
     fn fp8(&mut self) -> Result<QuantConfig, Refusal> {
-        let (quantization, block) = match self.activation_scheme.as_deref() {
-            Some("dynamic") => (Quantization::FP8_BLOCK, Some([BLOCK; 2])),
-            Some("static") => (Quantization::Fp8Tensor, None),
+        let (quantization, block) = match (
+            self.activation_scheme.as_deref(),
+            self.scale_fmt.as_deref(),
+            self.expert_dtype.as_deref(),
+        ) {
+            (Some("dynamic"), Some("ue8m0"), None | Some("fp4")) => {
+                (Quantization::MXFP8, Some([32, 32]))
+            }
+            (Some("dynamic"), None, None) => (Quantization::FP8_BLOCK, Some([BLOCK; 2])),
+            (Some("static"), None, None) => (Quantization::Fp8Tensor, None),
             other => {
                 return Err(Refusal::Unsupported(format!(
-                    "activation_scheme: found {other:?}, expected dynamic or static"
+                    "fp8 scheme: found {other:?}, expected dynamic (128x128 or 32x32 ue8m0) or static"
                 )));
             }
         };

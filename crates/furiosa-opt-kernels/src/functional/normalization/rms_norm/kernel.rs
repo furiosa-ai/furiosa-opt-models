@@ -4,9 +4,10 @@ use crate::functional::normalization::RmsNorm;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::order::{Lanes as _, Packets};
 use crate::primitives::reduce::{Along, SliceReduce};
-use crate::primitives::{Map, Reduce, Transport, Unit, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, Unit, ZipWith, contramap, map, reduce, zip_with};
+use crate::tensor::layout::{BroadcastClusters as Cluster, Flat};
 use crate::tensor::scalar::{F32, Readable};
-use crate::tensor::{Parameter, dm, layout::Flat, prelude::*, view};
+use crate::tensor::{Parameter, dm, hbm, prelude::*, view};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -41,6 +42,303 @@ type Eights<R, E, const FETCHED: usize> = Packets<
 >;
 /// Each row's mean square.
 type RowSquares<P, C, S, R> = DmTensor<f32, P, C, S, m![{ R }, 1 # 8]>;
+
+axes![RmsChunk = 512];
+
+/// Unit-gain FP32 RMS normalization over arbitrary `512`-aligned widths (used by Hyper-Connections
+/// over `[R, 20480]` and Engram over `[R, 5120]`). Supports `R <= 256` or `R % 256 == 0`.
+impl<const EPSILON: usize, Width: AxisName, R: AxisName, C: M> RmsNorm
+    for (&HbmTensor<f32, C, m![R, Width]>, (), F32<EPSILON>)
+{
+    type Output = HbmTensor<f32, C, m![R, Width]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        #[derive(Clone, Debug)]
+        struct RmsBatch<R>(core::marker::PhantomData<R>);
+        impl<R: AxisName> AxisName for RmsBatch<R> {
+            const NAME: Ident = Ident::new("RmsBatch");
+            const SIZE: usize = if R::SIZE <= 256 { R::SIZE } else { 256 };
+        }
+        const {
+            assert!(R::SIZE <= 256 || R::SIZE.is_multiple_of(256));
+            assert!(Width::SIZE > 0 && Width::SIZE.is_multiple_of(RmsChunk::SIZE));
+        };
+        type B<R> = Symbol<RmsBatch<R>>;
+        type Tile<R, Width, C> =
+            DmTensor<f32, C, Cluster, m![R % ({ B<R> }) # 256], m![Width % 512]>;
+        type RowScalar<R, C> = DmTensor<f32, C, Cluster, m![R % ({ B<R> }) # 256], m![1 # 8]>;
+        type Order<Width> = Packets<m![Width % 512 / 8], m![Width % 8]>;
+
+        let (input, (), _) = self;
+        let inv_width = const { 1.0f32 / Width::SIZE as f32 };
+        let eps = const { f32::from_bits(EPSILON as u32) };
+        let panels = view::relabel::<
+            HbmTensorView<'_, f32, C, m![R / ({ B<R> }), R % ({ B<R> }), Width / 512, Width % 512]>,
+            _,
+        >(input.view());
+        let mut out: HbmTensor<
+            f32,
+            C,
+            m![R / ({ B<R> }), R % ({ B<R> }), Width / 512, Width % 512],
+        > = hbm();
+        for panel in 0..const { R::SIZE / RmsBatch::<R>::SIZE } {
+            let chunks = view::tile::<
+                m![R / ({ B<R> })],
+                1,
+                m![R / ({ B<R> }) = 1 # (R / ({ B<R> })), R % ({ B<R> }), Width / 512, Width % 512],
+                _,
+            >(panels.clone(), panel);
+            let first = contramap::<Tile<R, Width, C>, { Transport::Tdma }, (), _>(
+                &mut *device,
+                view::tile::<
+                    m![Width / 512],
+                    1,
+                    m![
+                        R / ({ B<R> }) = 1 # (R / ({ B<R> })),
+                        R % ({ B<R> }),
+                        Width / 512 = 1 # (Width / 512),
+                        Width % 512
+                    ],
+                    _,
+                >(chunks.clone(), 0),
+            );
+            let mut sum_sq: RowScalar<R, C> = reduce(
+                &mut *device,
+                Reduce::<
+                    { ReduceOp::Sum },
+                    RowScalar<R, C>,
+                    Along<Width, Order<Width>, m![1], m![1 # 8]>,
+                >::on(|x| x.fours().square(), |s| s.pad()),
+                first.view(),
+            );
+            for chunk in 1..Width::SIZE / 512 {
+                let tile = contramap::<Tile<R, Width, C>, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    view::tile::<
+                        m![Width / 512],
+                        1,
+                        m![
+                            R / ({ B<R> }) = 1 # (R / ({ B<R> })),
+                            R % ({ B<R> }),
+                            Width / 512 = 1 # (Width / 512),
+                            Width % 512
+                        ],
+                        _,
+                    >(chunks.clone(), chunk),
+                );
+                let partial: RowScalar<R, C> = reduce(
+                    &mut *device,
+                    Reduce::<
+                        { ReduceOp::Sum },
+                        RowScalar<R, C>,
+                        Along<Width, Order<Width>, m![1], m![1 # 8]>,
+                    >::on(|x| x.fours().square(), |s| s.pad()),
+                    tile.view(),
+                );
+                let prev_vrf = contramap::<
+                    VrfTensor<f32, C, Cluster, m![R % ({ B<R> }) # 256], m![1 # 8]>,
+                    { Transport::Direct(Tu::Sub) },
+                    (),
+                    _,
+                >(&mut *device, sum_sq.view());
+                zip_with(
+                    &mut *device,
+                    ZipWith::<RowScalar<R, C>>::on(|p, prev| p.add(prev)),
+                    (partial.view(), &prev_vrf, sum_sq.view_mut()),
+                );
+            }
+            let inv_rms: VrfTensor<f32, C, Cluster, m![R % ({ B<R> }) # 256], m![1 # 8]> = map(
+                &mut *device,
+                Map::<
+                    VrfTensor<f32, C, Cluster, m![R % ({ B<R> }) # 256], m![1 # 8]>,
+                    Packets<m![1], m![1 # 8]>,
+                    { Tu::Sub },
+                >::on(|s| s.first().mul(inv_width).add(eps).rsqrt().pad()),
+                sum_sq.view(),
+            );
+            for chunk in 0..Width::SIZE / 512 {
+                let tile = contramap::<Tile<R, Width, C>, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    view::tile::<
+                        m![Width / 512],
+                        1,
+                        m![
+                            R / ({ B<R> }) = 1 # (R / ({ B<R> })),
+                            R % ({ B<R> }),
+                            Width / 512 = 1 # (Width / 512),
+                            Width % 512
+                        ],
+                        _,
+                    >(chunks.clone(), chunk),
+                );
+                let norm: Tile<R, Width, C> = map(
+                    &mut *device,
+                    Map::<Tile<R, Width, C>, Order<Width>>::on(|x| x.fp(|x| x.mul(&inv_rms))),
+                    tile.view(),
+                );
+                let out_panel = view::tile::<
+                    m![R / ({ B<R> })],
+                    1,
+                    m![
+                        R / ({ B<R> }) = 1 #{!} (R / ({ B<R> })),
+                        R % ({ B<R> }),
+                        Width / 512,
+                        Width % 512
+                    ],
+                    _,
+                >(out.view_mut(), panel);
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    (
+                        norm.view(),
+                        view::tile::<
+                            m![Width / 512],
+                            1,
+                            m![
+                                R / ({ B<R> }) = 1 #{!} (R / ({ B<R> })),
+                                R % ({ B<R> }),
+                                Width / 512 = 1 #{!} (Width / 512),
+                                Width % 512
+                            ],
+                            _,
+                        >(out_panel, chunk),
+                    ),
+                );
+            }
+        }
+        view::relabel(out)
+    }
+}
+
+/// Single-row (`B = 1` decode) weighted RMSNorm over any `128`-aligned width (`128, 512, 1280, 5120`).
+impl<const EPSILON: usize, Width: AxisName, C: M> RmsNorm
+    for (
+        &HbmTensor<bf16, C, m![Width]>,
+        &HbmTensor<bf16, C, m![Width]>,
+        F32<EPSILON>,
+    )
+{
+    type Output = HbmTensor<bf16, C, m![Width]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        const {
+            assert!(Width::SIZE > 0 && Width::SIZE.is_multiple_of(128));
+        };
+        type Tile<D, Width, C> = DmTensor<D, C, Cluster, m![1 # 256], m![Width % 128]>;
+        type Scalar<C> = DmTensor<f32, C, Cluster, m![1 # 256], m![1 # 8]>;
+        type Order<Width> = Packets<m![Width % 128 / 8], m![Width % 8]>;
+
+        let (input, gain, _) = self;
+        let x_chunks = view::relabel::<HbmTensorView<'_, bf16, C, m![Width / 128, Width % 128]>, _>(
+            input.view(),
+        );
+        let g_chunks = view::relabel::<HbmTensorView<'_, bf16, C, m![Width / 128, Width % 128]>, _>(
+            gain.view(),
+        );
+        let first = contramap::<Tile<bf16, Width, C>, { Transport::Tdma }, (), _>(
+            &mut *device,
+            view::tile::<m![Width / 128], 1, m![Width / 128 = 1 # (Width / 128), Width % 128], _>(
+                x_chunks.clone(),
+                0,
+            ),
+        );
+        let mut sum_sq: Scalar<C> = reduce(
+            &mut *device,
+            Reduce::<
+                { ReduceOp::Sum },
+                Scalar<C>,
+                Along<Width, Order<Width>, m![1], m![1 # 8]>,
+            >::on(|x| x.fours().square(), |s| s.pad()),
+            first.view(),
+        );
+        for chunk in 1..Width::SIZE / 128 {
+            let tile = contramap::<Tile<bf16, Width, C>, { Transport::Tdma }, (), _>(
+                &mut *device,
+                view::tile::<m![Width / 128], 1, m![Width / 128 = 1 # (Width / 128), Width % 128], _>(
+                    x_chunks.clone(),
+                    chunk,
+                ),
+            );
+            let partial: Scalar<C> =
+                reduce(
+                    &mut *device,
+                    Reduce::<
+                        { ReduceOp::Sum },
+                        Scalar<C>,
+                        Along<Width, Order<Width>, m![1], m![1 # 8]>,
+                    >::on(|x| x.fours().square(), |s| s.pad()),
+                    tile.view(),
+                );
+            let prev_vrf = contramap::<
+                VrfTensor<f32, C, Cluster, m![1 # 256], m![1 # 8]>,
+                { Transport::Direct(Tu::Sub) },
+                (),
+                _,
+            >(&mut *device, sum_sq.view());
+            zip_with(
+                &mut *device,
+                ZipWith::<Scalar<C>>::on(|p, prev| p.add(prev)),
+                (partial.view(), &prev_vrf, sum_sq.view_mut()),
+            );
+        }
+        let inv_width = const { 1.0f32 / Width::SIZE as f32 };
+        let eps = const { f32::from_bits(EPSILON as u32) };
+        let inv_rms: VrfTensor<f32, C, Cluster, m![1 # 256], m![1 # 8]> = map(
+            &mut *device,
+            Map::<
+                VrfTensor<f32, C, Cluster, m![1 # 256], m![1 # 8]>,
+                Packets<m![1], m![1 # 8]>,
+                { Tu::Sub },
+            >::on(|s| s.first().mul(inv_width).add(eps).rsqrt().pad()),
+            sum_sq.view(),
+        );
+        let mut out: HbmTensor<bf16, C, m![Width / 128, Width % 128]> = hbm();
+        for chunk in 0..Width::SIZE / 128 {
+            let x_tile = contramap::<Tile<bf16, Width, C>, { Transport::Tdma }, (), _>(
+                &mut *device,
+                view::tile::<m![Width / 128], 1, m![Width / 128 = 1 # (Width / 128), Width % 128], _>(
+                    x_chunks.clone(),
+                    chunk,
+                ),
+            );
+            let g_tile = contramap::<Tile<bf16, Width, C>, { Transport::Tdma }, (), _>(
+                &mut *device,
+                view::tile::<m![Width / 128], 1, m![Width / 128 = 1 # (Width / 128), Width % 128], _>(
+                    g_chunks.clone(),
+                    chunk,
+                ),
+            );
+            let g_vrf = contramap::<
+                VrfTensor<f32, C, Cluster, m![1 # 256], m![Width % 128]>,
+                { Transport::Direct(Tu::Sub) },
+                Order<Width>,
+                _,
+            >(&mut *device, g_tile.view());
+            let norm: Tile<bf16, Width, C> = map(
+                &mut *device,
+                Map::<Tile<bf16, Width, C>, Order<Width>>::on(|x| {
+                    x.fp(|x| x.mul(&inv_rms).mul1(&g_vrf))
+                }),
+                x_tile.view(),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                &mut *device,
+                (
+                    norm.view(),
+                    view::tile::<
+                        m![Width / 128],
+                        1,
+                        m![Width / 128 = 1 #{!} (Width / 128), Width % 128],
+                        _,
+                    >(out.view_mut(), chunk),
+                ),
+            );
+        }
+        view::relabel(out)
+    }
+}
 
 /// Each row over its root mean square, times `gain`, every row whole in a slice beside the whole gain.
 impl<const T: Tu, const EPSILON: usize, Width, P, C, S, R> RmsNorm

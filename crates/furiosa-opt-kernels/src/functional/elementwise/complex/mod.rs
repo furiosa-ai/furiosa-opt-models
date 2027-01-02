@@ -6,9 +6,10 @@
 
 use super::Mul;
 use crate::functional::embedding::Embedding;
-use crate::primitives::order::{Interleaved, Packets, Turned};
+use crate::primitives::order::{Interleaved, Lanes as _, Packets, Turned};
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Transport, Unit, ZipWith, contramap, zip_with};
+use crate::primitives::{Map, Transport, Unit, ZipWith, contramap, map, zip_with};
+use crate::tensor::layout::BroadcastClusters;
 use crate::tensor::{Chip, dm, layout::Flat, live, prelude::*, view};
 use core::marker::PhantomData;
 
@@ -249,6 +250,189 @@ impl<Head: AxisName, P: M, C: M, CCoeff: M, S: Cells, SCoeff: Cells, RowElem: Ce
     #[inline(always)]
     fn forward(self, device: &mut Device) -> Self::Output {
         (Unit::<{ Tu::Main }>, self).forward(device)
+    }
+}
+
+/// Interleaved complex rotation over `[R, Rotated]` BF16 rows with `[R, Rotated / 2]` FP32
+/// `(cos, sin)` tables (`(re*cos - im*sin, re*sin + im*cos)`; pass `-sin` for inverse RoPE).
+impl<R: AxisName, Rotated: AxisName, C: M> Mul
+    for (
+        &HbmTensor<bf16, C, m![R, Rotated]>,
+        &HbmTensor<f32, C, m![R, Rotated / 2]>,
+        &HbmTensor<f32, C, m![R, Rotated / 2]>,
+    )
+{
+    type Output = HbmTensor<bf16, C, m![R, Rotated]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        const {
+            assert!(R::SIZE <= 256);
+            assert!(Rotated::SIZE >= 16 && Rotated::SIZE.is_multiple_of(16));
+        };
+        type Half<R, Rotated, C> =
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated / 2]>;
+        type HalfVrf<R, Rotated, C> =
+            VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated / 2]>;
+        type HalfOrder<Rotated> = Packets<m![Rotated / 2 / 8], m![Rotated / 2 % 8]>;
+        type PairHalf<R, Rotated, C> =
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated % 2, Rotated / 2]>;
+
+        let (input, cos, sin) = self;
+        let x_bf16 = contramap::<
+            DmTensor<bf16, C, BroadcastClusters, m![R # 256], m![Rotated]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(&mut *device, input);
+        let x_f32: DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated]> = map(
+            &mut *device,
+            Map::<
+                DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated]>,
+                Packets<m![Rotated / 8], m![Rotated % 8]>,
+            >::on(|v| v),
+            x_bf16.view(),
+        );
+        let x_pairs = view::relabel::<
+            DmTensorView<'_, f32, C, BroadcastClusters, m![R # 256], m![Rotated / 2, Rotated % 2]>,
+            _,
+        >(x_f32.view());
+        let split: PairHalf<R, Rotated, C> = contramap::<
+            PairHalf<R, Rotated, C>,
+            { Transport::Te(Tu::Main) },
+            Packets<
+                m![Rotated / 2],
+                m![Rotated % 2 # 8],
+                Turned<m![Rotated / 2 / 2, Rotated % 2], m![Rotated / 2 % 2]>,
+                m![Rotated / 2],
+                m![Rotated % 2],
+            >,
+            _,
+        >(&mut *device, x_pairs);
+
+        let cos_dm =
+            contramap::<Half<R, Rotated, C>, { Transport::Tdma }, (), _>(&mut *device, cos);
+        let sin_dm =
+            contramap::<Half<R, Rotated, C>, { Transport::Tdma }, (), _>(&mut *device, sin);
+        let cos_vrf = contramap::<
+            HalfVrf<R, Rotated, C>,
+            { Transport::Direct(Tu::Sub) },
+            HalfOrder<Rotated>,
+            _,
+        >(&mut *device, cos_dm.view());
+        let sin_vrf = contramap::<
+            HalfVrf<R, Rotated, C>,
+            { Transport::Direct(Tu::Sub) },
+            HalfOrder<Rotated>,
+            _,
+        >(&mut *device, sin_dm.view());
+
+        let re = view::tile::<m![Rotated % 2], 1, m![Rotated % 2 = 1 # 2, Rotated / 2], _>(
+            split.view(),
+            0,
+        )
+        .unpad::<m![Rotated / 2]>();
+        let im = view::tile::<m![Rotated % 2], 1, m![Rotated % 2 = 1 # 2, Rotated / 2], _>(
+            split.view(),
+            1,
+        )
+        .unpad::<m![Rotated / 2]>();
+
+        let re_cos: Half<R, Rotated, C> = map(
+            &mut *device,
+            Map::<Half<R, Rotated, C>, HalfOrder<Rotated>>::on(|r| r.fp(|r| r.mul(&cos_vrf))),
+            re.clone(),
+        );
+        let im_sin: Half<R, Rotated, C> = map(
+            &mut *device,
+            Map::<Half<R, Rotated, C>, HalfOrder<Rotated>>::on(|i| i.fp(|i| i.mul(&sin_vrf))),
+            im.clone(),
+        );
+        let im_sin_vrf = contramap::<
+            HalfVrf<R, Rotated, C>,
+            { Transport::Direct(Tu::Sub) },
+            HalfOrder<Rotated>,
+            _,
+        >(&mut *device, im_sin.view());
+        let re_sin: Half<R, Rotated, C> = map(
+            &mut *device,
+            Map::<Half<R, Rotated, C>, HalfOrder<Rotated>>::on(|r| r.fp(|r| r.mul(&sin_vrf))),
+            re,
+        );
+        let im_cos: Half<R, Rotated, C> = map(
+            &mut *device,
+            Map::<Half<R, Rotated, C>, HalfOrder<Rotated>>::on(|i| i.fp(|i| i.mul(&cos_vrf))),
+            im,
+        );
+        let re_sin_vrf = contramap::<
+            HalfVrf<R, Rotated, C>,
+            { Transport::Direct(Tu::Sub) },
+            HalfOrder<Rotated>,
+            _,
+        >(&mut *device, re_sin.view());
+
+        let mut rotated_split: PairHalf<R, Rotated, C> = dm();
+        let re_out = zip_with(
+            &mut *device,
+            ZipWith::<Half<R, Rotated, C>>::on(|rc, is| rc.sub(is)),
+            (re_cos.view(), &im_sin_vrf),
+        );
+        let im_out = zip_with(
+            &mut *device,
+            ZipWith::<Half<R, Rotated, C>>::on(|ic, rs| ic.add(rs)),
+            (im_cos.view(), &re_sin_vrf),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            &mut *device,
+            (
+                re_out.view(),
+                view::tile::<m![Rotated % 2], 1, m![Rotated % 2 = 1 #{!} 2, Rotated / 2], _>(
+                    rotated_split.view_mut(),
+                    0,
+                ),
+            ),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(
+            &mut *device,
+            (
+                im_out.view(),
+                view::tile::<m![Rotated % 2], 1, m![Rotated % 2 = 1 #{!} 2, Rotated / 2], _>(
+                    rotated_split.view_mut(),
+                    1,
+                ),
+            ),
+        );
+        let interleaved_f32: DmTensor<
+            f32,
+            C,
+            BroadcastClusters,
+            m![R # 256],
+            m![Rotated / 2, Rotated % 2],
+        > = contramap::<
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated / 2, Rotated % 2]>,
+            { Transport::Te(Tu::Main) },
+            Packets<
+                m![Rotated / 2 / 2, Rotated % 2],
+                m![Rotated / 2 % 2 # 8],
+                Turned<m![Rotated / 2 / 2, Rotated / 2 % 2], m![Rotated % 2]>,
+                m![Rotated / 2 / 2, Rotated % 2],
+                m![Rotated / 2 % 2],
+            >,
+            _,
+        >(&mut *device, rotated_split.view());
+        let interleaved_flat: DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Rotated]> =
+            view::relabel(interleaved_f32);
+        let out_bf16: DmTensor<bf16, C, BroadcastClusters, m![R # 256], m![Rotated]> = map(
+            &mut *device,
+            Map::<
+                DmTensor<bf16, C, BroadcastClusters, m![R # 256], m![Rotated]>,
+                Packets<m![Rotated / 8], m![Rotated % 8]>,
+            >::on(|v| v),
+            interleaved_flat.view(),
+        );
+        contramap::<HbmTensor<bf16, C, m![R, Rotated]>, { Transport::Tdma }, (), _>(
+            device, &out_bf16,
+        )
     }
 }
 

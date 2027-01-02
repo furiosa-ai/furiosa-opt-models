@@ -8,7 +8,7 @@ use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::layout::{self, BroadcastClusters, BroadcastSlices};
-use crate::tensor::scalar::{Float, Packet, Repeated};
+use crate::tensor::scalar::{F32, Float, Packet, Repeated};
 use crate::tensor::{hbm, live::Live, prelude::*, view};
 
 /// Elementwise product of two tensors of one shape.
@@ -64,6 +64,42 @@ impl<F: M, P: M + 'static, D: Float, S: Cells> Mul
             );
         });
         view::relabel(result)
+    }
+}
+
+/// Elementwise `x * VAL` over an FP32 `[R, W]` tensor.
+impl<R: AxisName, W: AxisName, C: M, const VAL: usize> Mul
+    for (&HbmTensor<f32, C, m![R, W]>, F32<VAL>)
+{
+    type Output = HbmTensor<f32, C, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        #[derive(Clone, Debug)]
+        struct Pad8<W>(core::marker::PhantomData<W>);
+        impl<W: AxisName> AxisName for Pad8<W> {
+            const NAME: Ident = Ident::new("Pad8");
+            const SIZE: usize = W::SIZE.next_multiple_of(8);
+        }
+        const { assert!(R::SIZE <= 256) };
+        type P8<W> = Symbol<Pad8<W>>;
+        type RowTile<R, W, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![W]>;
+        type PaddedTile<R, W, C> =
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![W # ({ P8<W> })]>;
+        let (x, val) = self;
+        let factor = f32::from(val);
+        let x_dm = contramap::<RowTile<R, W, C>, { Transport::Tdma }, (), _>(&mut *device, x);
+        let out = map(
+            &mut *device,
+            Map::<PaddedTile<R, W, C>>::on(|v| v.mul(factor)),
+            view::pad::<m![W # ({ P8<W> })], _>(x_dm.view()),
+        );
+        let mut res: HbmTensor<f32, C, m![R, W]> = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (out.view().unpad::<m![W]>(), res.view_mut()),
+        );
+        res
     }
 }
 

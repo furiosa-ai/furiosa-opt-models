@@ -9,6 +9,7 @@ pub mod argmax;
 mod dense;
 pub(crate) mod experts;
 pub mod fp8;
+pub mod mxfp;
 pub mod nvfp4;
 
 /// Features, the weight that projects them, its bias or `()`, and the output when the caller holds

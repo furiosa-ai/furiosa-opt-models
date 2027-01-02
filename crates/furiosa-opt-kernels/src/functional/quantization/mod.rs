@@ -8,6 +8,7 @@ use crate::tensor::layout::{AxisFactor, FetchWidth, same_mapping};
 use crate::tensor::quantization::{Quantization, Scaled};
 use crate::tensor::{prelude::*, scalar::Finite, view};
 
+pub(crate) mod mxfp;
 pub(crate) mod nvfp4;
 
 /// Values, and the scales that a caller holds for them, by how they lie: [`quantize`].

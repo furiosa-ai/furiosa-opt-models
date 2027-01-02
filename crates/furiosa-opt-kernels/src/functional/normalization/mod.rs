@@ -1,8 +1,13 @@
 //! Per-row normalization with learned feature scales and FP32 statistics: the rows' operand
 //! types, beside one file per norm.
 
+use crate::primitives::contramap::Fill;
 use crate::primitives::hardware::engine::VRF;
-use crate::tensor::{Ones, prelude::*, scalar::F32};
+use crate::primitives::order::{Lanes as _, Packets};
+use crate::primitives::reduce::{Along, Down};
+use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
+use crate::tensor::layout::BroadcastClusters;
+use crate::tensor::{Ones, hbm, prelude::*, scalar::F32, view};
 pub use adaptive::Shift;
 use core::marker::PhantomData;
 pub use gain::Epsilon;
@@ -149,6 +154,241 @@ pub fn rms_norm<A: RmsNorm>(device: &mut Device, args: A) -> A::Output {
 #[inline(always)]
 pub fn layer_norm<A: LayerNorm>(device: &mut Device, args: A) -> A::Output {
     args.forward(device)
+}
+
+/// Doubly-stochastic Sinkhorn projection over each row's `[HcRow, HcCol]` matrix: row-wise
+/// `softmax + eps`, column normalization, then `iters - 1` alternating row/column steps.
+#[inline(always)]
+pub fn sinkhorn<R: AxisName, HcRow: AxisName, HcCol: AxisName, C: M, const EPS: usize>(
+    device: &mut Device,
+    logits: &HbmTensor<f32, C, m![R, HcRow, HcCol]>,
+    eps: F32<EPS>,
+    iters: usize,
+) -> HbmTensor<f32, C, m![R, HcRow, HcCol]> {
+    axes![Pad8 = 8];
+    const NEG_INF: u32 = f32::NEG_INFINITY.to_bits();
+    const {
+        assert!(
+            R::SIZE <= 256 && HcRow::SIZE > 0 && HcRow::SIZE == HcCol::SIZE && HcCol::SIZE <= 8
+        );
+    };
+    type Tile<R, HcRow, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![HcRow, Pad8]>;
+    type PerRow<R, HcRow, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![HcRow, 1 # 8]>;
+    type PerCol<R, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![1, Pad8]>;
+    type RowReg<R, HcRow, C> = VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![HcRow, 1 # 8]>;
+    type ColReg<R, C> = VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![1, Pad8]>;
+    type Order<HcRow> = Packets<m![HcRow], m![Pad8]>;
+
+    let e = f32::from(eps);
+    // Start with `-inf` in every lane, then overwrite lanes `0..HcCol` (the first 4-float half of
+    // each 8-float `Pad8` packet) so lanes `4..8` stay `-inf` for row-max and become `0.0` after `exp`.
+    let mut padded: DmTensor<
+        f32,
+        C,
+        BroadcastClusters,
+        m![R # 256],
+        m![HcRow, Pad8 / 4, Pad8 % 4],
+    > = contramap::<_, { Transport::Direct(Tu::Sub) }, (), _>(&mut *device, Fill::<NEG_INF>);
+    #[unroll]
+    for row in 0..HcRow::SIZE {
+        let row_dm = contramap::<
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![HcCol]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(
+            &mut *device,
+            view::tile::<m![HcRow], 1, m![R, HcRow = 1 # HcRow, HcCol], _>(logits.view(), row),
+        );
+        let row_mut = view::tile::<m![HcRow], 1, m![HcRow = 1 #{!} HcRow, Pad8 / 4, Pad8 % 4], _>(
+            padded.view_mut(),
+            row,
+        );
+        let half0 = view::tile::<
+            m![Pad8 / 4],
+            1,
+            m![HcRow = 1 #{!} HcRow, Pad8 / 4 = 1 #{!} 2, Pad8 % 4],
+            _,
+        >(row_mut, 0);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            &mut *device,
+            (
+                view::relabel::<
+                    DmTensorView<'_, f32, C, BroadcastClusters, m![R # 256], m![Pad8 % 4]>,
+                    _,
+                >(row_dm.view()),
+                half0,
+            ),
+        );
+    }
+    let mut matrix: Tile<R, HcRow, C> = view::relabel(padded);
+
+    let row_max = reduce(
+        &mut *device,
+        Reduce::<{ ReduceOp::Max }, PerRow<R, HcRow, C>, Along<Pad8, Order<HcRow>, m![HcRow]>>::on(
+            |x| x.fours(),
+            |m| m.pad(),
+        ),
+        matrix.view(),
+    );
+    let row_max = contramap::<RowReg<R, HcRow, C>, { Transport::Direct(Tu::Sub) }, (), _>(
+        &mut *device,
+        row_max.view(),
+    );
+    matrix = zip_with(
+        &mut *device,
+        ZipWith::<Tile<R, HcRow, C>>::on(|x, m| x.sub(m).exp()),
+        (matrix.view(), &row_max),
+    );
+    let row_sum = reduce(
+        &mut *device,
+        Reduce::<{ ReduceOp::Sum }, PerRow<R, HcRow, C>, Along<Pad8, Order<HcRow>, m![HcRow]>>::on(
+            |x| x.fours(),
+            |s| s.pad(),
+        ),
+        matrix.view(),
+    );
+    let row_sum = contramap::<RowReg<R, HcRow, C>, { Transport::Direct(Tu::Sub) }, (), _>(
+        &mut *device,
+        row_sum.view(),
+    );
+    matrix = zip_with(
+        &mut *device,
+        ZipWith::<Tile<R, HcRow, C>>::on(|x, s| x.div(s)),
+        (matrix.view(), &row_sum),
+    );
+    // Add `eps` only to real lanes `0..4`, keeping lanes `4..8` at exact `0.0`.
+    let added: Tile<R, HcRow, C> = map(
+        &mut *device,
+        Map::<Tile<R, HcRow, C>, Order<HcRow>>::on(|x| x.fp(|x| x.add(e))),
+        matrix.view(),
+    );
+    let added_halves: DmTensor<
+        f32,
+        C,
+        BroadcastClusters,
+        m![R # 256],
+        m![HcRow, Pad8 / 4, Pad8 % 4],
+    > = view::relabel(added);
+    let mut zeroed: DmTensor<
+        f32,
+        C,
+        BroadcastClusters,
+        m![R # 256],
+        m![HcRow, Pad8 / 4, Pad8 % 4],
+    > = contramap::<_, { Transport::Direct(Tu::Sub) }, (), _>(&mut *device, Fill::<0>);
+    #[unroll]
+    for row in 0..HcRow::SIZE {
+        let src_row = view::tile::<m![HcRow], 1, m![HcRow = 1 # HcRow, Pad8 / 4, Pad8 % 4], _>(
+            added_halves.view(),
+            row,
+        );
+        let src_half0 =
+            view::tile::<m![Pad8 / 4], 1, m![HcRow = 1 # HcRow, Pad8 / 4 = 1 # 2, Pad8 % 4], _>(
+                src_row, 0,
+            );
+        let dst_row = view::tile::<m![HcRow], 1, m![HcRow = 1 #{!} HcRow, Pad8 / 4, Pad8 % 4], _>(
+            zeroed.view_mut(),
+            row,
+        );
+        let dst_half0 = view::tile::<
+            m![Pad8 / 4],
+            1,
+            m![HcRow = 1 #{!} HcRow, Pad8 / 4 = 1 #{!} 2, Pad8 % 4],
+            _,
+        >(dst_row, 0);
+        contramap::<_, { Transport::Tdma }, (), _>(&mut *device, (src_half0, dst_half0));
+    }
+    matrix = view::relabel(zeroed);
+
+    let col_norm = |device: &mut Device, m: &mut Tile<R, HcRow, C>| {
+        let sum = reduce(
+            &mut *device,
+            Reduce::<{ ReduceOp::Sum }, PerCol<R, C>, Down<HcRow, Order<HcRow>, m![1], m![Pad8]>>::on(
+                |x| x.fours(),
+                |s| s.eights(),
+            ),
+            m.view(),
+        );
+        let sum = map(
+            &mut *device,
+            Map::<PerCol<R, C>, Packets<m![1], m![Pad8]>>::on(|s| s.fp(|s| s.add(e))),
+            sum.view(),
+        );
+        let sum = contramap::<ColReg<R, C>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            sum.view(),
+        );
+        let next = zip_with(
+            &mut *device,
+            ZipWith::<Tile<R, HcRow, C>>::on(|x, s| x.div(s)),
+            (m.view(), &sum),
+        );
+        map(
+            device,
+            Map::<Tile<R, HcRow, C>, Order<HcRow>>::on(|x| x),
+            (next.view(), m.view_mut()),
+        );
+    };
+
+    let row_norm = |device: &mut Device, m: &mut Tile<R, HcRow, C>| {
+        let sum =
+            reduce(
+                &mut *device,
+                Reduce::<
+                    { ReduceOp::Sum },
+                    PerRow<R, HcRow, C>,
+                    Along<Pad8, Order<HcRow>, m![HcRow]>,
+                >::on(|x| x.fours(), |s| s.pad()),
+                m.view(),
+            );
+        let sum = map(
+            &mut *device,
+            Map::<PerRow<R, HcRow, C>, Packets<m![HcRow], m![1 # 8]>>::on(|s| s.fp(|s| s.add(e))),
+            sum.view(),
+        );
+        let sum = contramap::<RowReg<R, HcRow, C>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            sum.view(),
+        );
+        let next = zip_with(
+            &mut *device,
+            ZipWith::<Tile<R, HcRow, C>>::on(|x, s| x.div(s)),
+            (m.view(), &sum),
+        );
+        map(
+            device,
+            Map::<Tile<R, HcRow, C>, Order<HcRow>>::on(|x| x),
+            (next.view(), m.view_mut()),
+        );
+    };
+
+    col_norm(&mut *device, &mut matrix);
+    for _ in 1..iters {
+        row_norm(&mut *device, &mut matrix);
+        col_norm(&mut *device, &mut matrix);
+    }
+    let out_pad: DmTensor<f32, C, BroadcastClusters, m![R # 256], m![HcRow, HcCol # 8]> =
+        view::relabel(matrix);
+    let mut res: HbmTensor<f32, C, m![R, HcRow, HcCol]> = hbm();
+    #[unroll]
+    for row in 0..HcRow::SIZE {
+        let row_view =
+            view::tile::<m![HcRow], 1, m![HcRow = 1 # HcRow, HcCol # 8], _>(out_pad.view(), row)
+                .unpad::<m![HcCol # 8]>()
+                .unpad::<m![HcCol]>();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            &mut *device,
+            (
+                row_view,
+                view::tile::<m![HcRow], 1, m![R, HcRow = 1 #{!} HcRow, HcCol], _>(
+                    res.view_mut(),
+                    row,
+                ),
+            ),
+        );
+    }
+    res
 }
 
 #[cfg(test)]

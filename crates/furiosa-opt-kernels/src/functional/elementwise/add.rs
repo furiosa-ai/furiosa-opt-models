@@ -74,6 +74,257 @@ impl<Hidden: AxisName, R: AxisName, P: M + 'static> Add
 
 // --8<-- [end:add]
 
+/// `base[w] + x[r, w] * scalar` over `[R, W]` rows.
+impl<R: AxisName, W: AxisName, C: M> AddCmul
+    for (
+        &HbmTensor<f32, C, m![W]>,
+        &HbmTensor<f32, C, m![R, W]>,
+        &HbmTensor<f32, C, m![1]>,
+    )
+{
+    type Output = HbmTensor<f32, C, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        #[derive(Clone, Debug)]
+        struct Pad8<W>(core::marker::PhantomData<W>);
+        impl<W: AxisName> AxisName for Pad8<W> {
+            const NAME: Ident = Ident::new("Pad8");
+            const SIZE: usize = W::SIZE.next_multiple_of(8);
+        }
+        const { assert!(R::SIZE <= 256) };
+        type P8<W> = Symbol<Pad8<W>>;
+        type RowTile<R, W, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![W]>;
+        type PaddedTile<R, W, C> =
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![W # ({ P8<W> })]>;
+        let (base, x, scale) = self;
+        let x_dm = contramap::<RowTile<R, W, C>, { Transport::Tdma }, (), _>(&mut *device, x);
+        let b_dm = contramap::<
+            DmTensor<f32, C, BroadcastClusters, m![256], m![W]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(&mut *device, base);
+        let b_vrf_all = contramap::<
+            VrfTensor<f32, C, BroadcastClusters, m![256], m![W # ({ P8<W> })]>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(
+            &mut *device,
+            view::pad::<m![W # ({ P8<W> })], _>(b_dm.view()),
+        );
+        let b_vrf: VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![W # ({ P8<W> })]> =
+            view::relabel(b_vrf_all);
+        let s_dm = contramap::<
+            DmTensor<f32, C, BroadcastClusters, m![256], m![1 # 8]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(&mut *device, view::pad::<m![1 # 8], _>(scale.view()));
+        let s_vrf = contramap::<
+            VrfTensor<f32, C, BroadcastClusters, m![256], m![1 # 8]>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(&mut *device, s_dm.view());
+        let s_vrf: VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![1 # 8]> =
+            view::relabel(s_vrf);
+        let scaled = zip_with(
+            &mut *device,
+            ZipWith::<PaddedTile<R, W, C>>::on(|v, s| v.mul(s)),
+            (view::pad::<m![W # ({ P8<W> })], _>(x_dm.view()), &s_vrf),
+        );
+        let sum = zip_with(
+            &mut *device,
+            ZipWith::<PaddedTile<R, W, C>>::on(|a, b| a.add(b)),
+            (scaled.view(), &b_vrf),
+        );
+        let mut res: HbmTensor<f32, C, m![R, W]> = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (sum.view().unpad::<m![W]>(), res.view_mut()),
+        );
+        res
+    }
+}
+
+/// Elementwise `x + VAL` over an FP32 `[R, W]` tensor.
+impl<R: AxisName, W: AxisName, C: M, const VAL: usize> Add
+    for (&HbmTensor<f32, C, m![R, W]>, F32<VAL>)
+{
+    type Output = HbmTensor<f32, C, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        #[derive(Clone, Debug)]
+        struct Pad8<W>(core::marker::PhantomData<W>);
+        impl<W: AxisName> AxisName for Pad8<W> {
+            const NAME: Ident = Ident::new("Pad8");
+            const SIZE: usize = W::SIZE.next_multiple_of(8);
+        }
+        const { assert!(R::SIZE <= 256) };
+        type P8<W> = Symbol<Pad8<W>>;
+        type RowTile<R, W, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![W]>;
+        type PaddedTile<R, W, C> =
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![W # ({ P8<W> })]>;
+        let (x, val) = self;
+        let offset = f32::from(val);
+        let x_dm = contramap::<RowTile<R, W, C>, { Transport::Tdma }, (), _>(&mut *device, x);
+        let out = map(
+            &mut *device,
+            Map::<PaddedTile<R, W, C>>::on(|v| v.add(offset)),
+            view::pad::<m![W # ({ P8<W> })], _>(x_dm.view()),
+        );
+        let mut res: HbmTensor<f32, C, m![R, W]> = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (out.view().unpad::<m![W]>(), res.view_mut()),
+        );
+        res
+    }
+}
+
+/// `(h[r, s, d].float() + gate[r, s] * value[r, d].float()).to(bf16)` over `Streams` copies.
+impl<R: AxisName, Streams: AxisName, Hidden: AxisName, C: M> AddCmul
+    for (
+        &HbmTensor<bf16, C, m![R, Streams, Hidden]>,
+        &HbmTensor<f32, C, m![R, Streams]>,
+        &HbmTensor<bf16, C, m![R, Hidden]>,
+    )
+{
+    type Output = HbmTensor<bf16, C, m![R, Streams, Hidden]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        const {
+            assert!(R::SIZE <= 256);
+            assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(512));
+        };
+        type Tile<D, R, Hidden, C> =
+            DmTensor<D, C, BroadcastClusters, m![R # 256], m![Hidden % 512]>;
+        type ScalarDm<R, C> = DmTensor<f32, C, BroadcastClusters, m![R # 256], m![1 # 8]>;
+        type Order<Hidden> = Packets<m![Hidden % 512 / 8], m![Hidden % 8]>;
+
+        let (h, gate, value) = self;
+        let h_c = view::relabel::<
+            HbmTensorView<'_, bf16, C, m![R, Streams, Hidden / 512, Hidden % 512]>,
+            _,
+        >(h.view());
+        let v_c = view::relabel::<HbmTensorView<'_, bf16, C, m![R, Hidden / 512, Hidden % 512]>, _>(
+            value.view(),
+        );
+        let gate_dm = contramap::<
+            DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Streams]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(&mut *device, gate);
+        let gate_pad_dm: DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Streams # 8]> = map(
+            &mut *device,
+            Map::<DmTensor<f32, C, BroadcastClusters, m![R # 256], m![Streams # 8]>>::on(|v| v),
+            view::pad::<m![Streams # 8], _>(gate_dm.view()),
+        );
+        let gate_pad = contramap::<HbmTensor<f32, C, m![R, Streams # 8]>, { Transport::Tdma }, (), _>(
+            &mut *device,
+            &gate_pad_dm,
+        );
+        let mut out: HbmTensor<bf16, C, m![R, Streams, Hidden / 512, Hidden % 512]> = hbm();
+
+        for chunk in 0..Hidden::SIZE / 512 {
+            let v_tile = contramap::<Tile<bf16, R, Hidden, C>, { Transport::Tdma }, (), _>(
+                &mut *device,
+                view::tile::<
+                    m![Hidden / 512],
+                    1,
+                    m![R, Hidden / 512 = 1 # (Hidden / 512), Hidden % 512],
+                    _,
+                >(v_c.clone(), chunk),
+            );
+            for s in 0..Streams::SIZE {
+                let g_dm = contramap::<ScalarDm<R, C>, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    view::tile::<m![Streams # 8], 1, m![R, Streams # 8 = 1 # 8], _>(
+                        gate_pad.view(),
+                        s,
+                    ),
+                );
+                let g_vrf = contramap::<
+                    VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![1 # 8]>,
+                    { Transport::Direct(Tu::Sub) },
+                    (),
+                    _,
+                >(&mut *device, g_dm.view());
+                let hs = view::tile::<
+                    m![Streams],
+                    1,
+                    m![R, Streams = 1 # Streams, Hidden / 512, Hidden % 512],
+                    _,
+                >(h_c.clone(), s);
+                let h_tile = contramap::<Tile<bf16, R, Hidden, C>, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    view::tile::<
+                        m![Hidden / 512],
+                        1,
+                        m![
+                            R,
+                            Streams = 1 # Streams,
+                            Hidden / 512 = 1 # (Hidden / 512),
+                            Hidden % 512
+                        ],
+                        _,
+                    >(hs, chunk),
+                );
+                let scaled_v: Tile<f32, R, Hidden, C> = map(
+                    &mut *device,
+                    Map::<Tile<f32, R, Hidden, C>, Order<Hidden>>::on(|v| v.fp(|v| v.mul(&g_vrf))),
+                    v_tile.view(),
+                );
+                let scaled_vrf = contramap::<
+                    VrfTensor<f32, C, BroadcastClusters, m![R # 256], m![Hidden % 512]>,
+                    { Transport::Direct(Tu::Sub) },
+                    Order<Hidden>,
+                    _,
+                >(&mut *device, scaled_v.view());
+                let sum = zip_with(
+                    &mut *device,
+                    ZipWith::<Tile<f32, R, Hidden, C>>::on(|a, b| a.add(b)),
+                    (h_tile.view(), &scaled_vrf),
+                );
+                let rounded: Tile<bf16, R, Hidden, C> = map(
+                    &mut *device,
+                    Map::<Tile<bf16, R, Hidden, C>, Order<Hidden>>::on(|v| v),
+                    sum.view(),
+                );
+                let out_s = view::tile::<
+                    m![Streams],
+                    1,
+                    m![R, Streams = 1 #{!} Streams, Hidden / 512, Hidden % 512],
+                    _,
+                >(out.view_mut(), s);
+                contramap::<_, { Transport::Tdma }, (), _>(
+                    &mut *device,
+                    (
+                        rounded.view(),
+                        view::tile::<
+                            m![Hidden / 512],
+                            1,
+                            m![
+                                R,
+                                Streams = 1 #{!} Streams,
+                                Hidden / 512 = 1 #{!} (Hidden / 512),
+                                Hidden % 512
+                            ],
+                            _,
+                        >(out_s, chunk),
+                    ),
+                );
+            }
+        }
+        view::relabel(out)
+    }
+}
+
 /// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out, a tile
 /// at a time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 impl<W: AxisName, R: AxisName, P: M> AddCmul

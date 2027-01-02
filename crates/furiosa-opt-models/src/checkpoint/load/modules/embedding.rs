@@ -2,8 +2,8 @@
 
 use crate::Error;
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Load, Loader, Reader, TensorView};
-use furiosa_opt_kernels::modules::language::Embedding;
+use crate::checkpoint::{Children, Load, Loader, Reader, TensorView};
+use furiosa_opt_kernels::modules::language::{Embedding, Engram};
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
@@ -26,6 +26,25 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, E: M, H: M, C: M + 'stati
         loader.strict(|l| {
             l.field("weight", |l| l.leaf(embedding_table::<Vocabulary, Hidden>))
                 .map(|table| Self::new(Parameter::new(table)))
+        })
+    }
+}
+
+impl<P: Load, G: Load> Load for Engram<P, G> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            // Host DRAM maps `embed.weight` and `embed.scale` separately via `engram::Table::open`.
+            l.ignore("embed");
+            let mut children = Children::default();
+            let wkv = children.ask(l.field("wkv", P::load))?;
+            let q_weight = children.ask(l.field("q_weight", G::load))?;
+            let k_weight = children.ask(l.field("k_weight", G::load))?;
+            let ((wkv, q_weight), k_weight) = children.node(wkv.zip(q_weight).zip(k_weight))?;
+            Ok(Self {
+                wkv,
+                q_weight,
+                k_weight,
+            })
         })
     }
 }

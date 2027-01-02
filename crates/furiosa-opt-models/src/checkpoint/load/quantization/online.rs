@@ -38,7 +38,10 @@ impl Online {
         match quantization {
             Quantization::Fp8Tensor => Ok(Some(Self::Tensor)),
             Quantization::Fp8Channel => Ok(Some(Self::Channel)),
-            Quantization::Fp8Block { .. } | Quantization::Nvfp4 { .. } => Err(Error::Unsupported {
+            Quantization::Fp8Block { .. }
+            | Quantization::Mxfp8 { .. }
+            | Quantization::Mxfp4 { .. }
+            | Quantization::Nvfp4 { .. } => Err(Error::Unsupported {
                 name: "quantization".into(),
                 reason: format!("a load quantizes to FP8 by tensor or channel, not {quantization}"),
             }),
