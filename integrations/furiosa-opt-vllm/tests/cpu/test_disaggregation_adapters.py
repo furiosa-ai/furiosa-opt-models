@@ -122,6 +122,45 @@ def test_vllm_staging_refuses_multichip_cache_layout() -> None:
         CacheStaging(runner, (object(),), SimpleNamespace(), 64)
 
 
+def test_vllm_nixl_worker_uses_transfer_layout_and_cpu_staging() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+        NixlPullConnectorWorker,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+        NixlPushConnectorWorker,
+    )
+
+    from furiosa_opt_vllm.disaggregation.nixl_worker import (
+        FURIOSA_NIXL_TRANSFER_LAYOUT,
+        FuriosaNixlPullConnectorWorker,
+        FuriosaNixlPushConnectorWorker,
+    )
+
+    worker = object.__new__(FuriosaNixlPullConnectorWorker)
+    worker.transfer_layout_name = FURIOSA_NIXL_TRANSFER_LAYOUT
+    worker.num_blocks = 7
+
+    assert worker.backend_name == FURIOSA_NIXL_TRANSFER_LAYOUT
+    worker._sync_block_size_with_kernel()
+    assert worker._logical_num_blocks == 7
+    assert (
+        FuriosaNixlPullConnectorWorker._read_blocks_for_req
+        is NixlPullConnectorWorker._read_blocks_for_req
+    )
+    assert (
+        FuriosaNixlPushConnectorWorker._do_start_push_kv
+        is NixlPushConnectorWorker._do_start_push_kv
+    )
+    assert FuriosaNixlPushConnectorWorker._supports_pp_hma is False
+
+    worker.device_type = "furiosa"
+    worker.kv_buffer_device = "cpu"
+    worker._validate_nixl_buffer_device()
+    worker.kv_buffer_device = "cuda"
+    with pytest.raises(RuntimeError, match="furiosa with cuda kv_buffer is not supported"):
+        worker._validate_nixl_buffer_device()
+
+
 def test_nixl_page_conversion_matches_coordinate_encoded_layout() -> None:
     import torch
 

@@ -25,14 +25,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
     NixlPullConnectorScheduler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
-    NixlPullConnectorWorker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
-    NixlPushConnectorWorker,
 )
 
 from furiosa_opt_models.cache_transfer import PageTransfer
@@ -42,6 +36,10 @@ from furiosa_opt_models.serving.staging import (
     PageLeasePool,
 )
 from furiosa_opt_vllm.decoder.cache import layer_spec
+from furiosa_opt_vllm.disaggregation.nixl_worker import (
+    FuriosaNixlPullConnectorWorker,
+    FuriosaNixlPushConnectorWorker,
+)
 from furiosa_opt_vllm.disaggregation.staging import CacheStaging, nixl_staging_budget_bytes
 
 _NIXL_TRANSFORM_SCRATCH_BYTES = 4 * 1024 * 1024
@@ -585,7 +583,7 @@ class _BoundedNixlWorker:
             views.cache_staging.restore_caches(caches)
 
 
-class BoundedNixlPullWorker(_BoundedNixlWorker, NixlPullConnectorWorker):
+class BoundedNixlPullWorker(_BoundedNixlWorker, FuriosaNixlPullConnectorWorker):
     def _read_blocks_for_req(self, request_id: str, meta: Any) -> None:
         pages_by_group = self._staging_pages_by_request.get(request_id)
         if pages_by_group is None:
@@ -601,7 +599,7 @@ class BoundedNixlPullWorker(_BoundedNixlWorker, NixlPullConnectorWorker):
             meta.local_physical_block_ids = original_physical
 
 
-class BoundedNixlPushWorker(_BoundedNixlWorker, NixlPushConnectorWorker):
+class BoundedNixlPushWorker(_BoundedNixlWorker, FuriosaNixlPushConnectorWorker):
     pass
 
 

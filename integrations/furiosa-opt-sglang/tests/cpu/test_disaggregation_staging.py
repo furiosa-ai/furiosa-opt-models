@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import struct
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -429,6 +430,54 @@ def test_nixl_attaches_pointerless_k_then_v_geometry(monkeypatch: pytest.MonkeyP
     manager.engine_cache = None
     with pytest.raises(ValueError, match="must not expose device KV pointers"):
         manager.attach_cache(cache)
+
+
+def test_nixl_staging_registration_keeps_geometry_without_device_pointers() -> None:
+    import furiosa_opt_sglang.disaggregation.nixl as nixl
+
+    message = [
+        b"None",
+        b"127.0.0.1",
+        b"1234",
+        b"peer",
+        b"agent-metadata",
+        b"",
+        b"",
+        b"",
+        b"0",
+        b"1",
+        b"0",
+        b"4",
+        b"",
+        b"",
+        struct.pack("Q", 0x1000),
+        b"4096",
+        b"0",
+        b"",
+        struct.pack("QQ", 4, 8),
+        b"",
+        b"",
+        b"1",
+        b"0",
+    ]
+
+    info = nixl._parse_staged_kv_args_register_info(nixl._KVArgsRegisterInfo, message)
+
+    assert info.dst_kv_ptrs == []
+    assert info.dst_kv_item_lens == [4, 8]
+    assert info.staging_base_ptr == 0x1000
+    assert info.staging_total_size == 4096
+
+    message[14] = b""
+    message[15] = b""
+    with pytest.raises(ValueError, match="dst_kv_item_lens length mismatch"):
+        nixl._parse_staged_kv_args_register_info(nixl._KVArgsRegisterInfo, message)
+
+    message[14] = struct.pack("Q", 0x1000)
+    message[15] = b"4096"
+    message[5] = struct.pack("Q", 0x2000)
+    with pytest.raises(ValueError, match="dst_kv_item_lens length mismatch"):
+        nixl._parse_staged_kv_args_register_info(nixl._KVArgsRegisterInfo, message)
 
 
 def test_engine_cache_exposes_item_geometry_without_device_pointers() -> None:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import struct
 import threading
 from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.nixl import conn as sglang_nixl
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVReceiver
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
@@ -37,10 +39,50 @@ class _StagingHandle:
     reservation: PageLease
 
 
+_KVArgsRegisterInfo = sglang_nixl.KVArgsRegisterInfo
+_parse_kv_args_register_info = _KVArgsRegisterInfo.from_zmq.__func__
+
+
+def _parse_staged_kv_args_register_info(cls: type, message: list[bytes]) -> Any:
+    """Keep pointerless cache geometry only for SGLang's real staging channel.
+
+    SGLang 0.5.22 serializes `dst_kv_item_lens` alongside the KV pointer array,
+    then requires their lengths to match when parsing. Furiosa's cache has no
+    exported device pointers: its separately registered host staging ring is
+    represented by `staging_base_ptr` and `staging_total_size`. Preserve the
+    item geometry only when that staging ring is present, while keeping the KV
+    pointer and memory-kind arrays empty.
+    """
+    item_lengths = message[18] if len(message) > 18 else b""
+    staging_base = (
+        struct.unpack("Q", message[14])[0] if len(message) > 14 and len(message[14]) == 8 else 0
+    )
+    staging_size = int(message[15].decode("ascii")) if len(message) > 15 and message[15] else 0
+    if message[5] and item_lengths:
+        return _parse_kv_args_register_info(cls, message)
+    if not item_lengths or staging_base == 0 or staging_size == 0:
+        return _parse_kv_args_register_info(cls, message)
+    if len(item_lengths) % 8:
+        return _parse_kv_args_register_info(cls, message)
+
+    pointerless_message = list(message)
+    pointerless_message[18] = b""
+    info = _parse_kv_args_register_info(cls, pointerless_message)
+    info.dst_kv_item_lens = list(struct.unpack(f"{len(item_lengths) // 8}Q", item_lengths))
+    return info
+
+
+def _install_staged_kv_args_parser() -> None:
+    if _KVArgsRegisterInfo.from_zmq.__func__ is _parse_staged_kv_args_register_info:
+        return
+    _KVArgsRegisterInfo.from_zmq = classmethod(_parse_staged_kv_args_register_info)
+
+
 class FuriosaNixlKVManager(NixlKVManager):
     """Keep SGLang's NIXL control protocol and route KV through bounded host staging."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        _install_staged_kv_args_parser()
         self.engine_cache: Cache | None = None
         self._staging_handles: dict[int, _StagingHandle] = {}
         self._uncertain_staging_handles: dict[int, Any] = {}
