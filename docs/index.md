@@ -8,7 +8,7 @@ hide: [navigation, toc]
 
 # Serve models on FuriosaAI RNGD
 
-One model stack on RNGD supports vLLM, SGLang, and the optional Rust HTTP serving engine. See [Architecture](design/architecture.md) for package boundaries.
+One model stack on RNGD supports vLLM, SGLang, and a Rust HTTP serving engine. See [Architecture](design/architecture.md) for package boundaries.
 
 [Get started](getting-started/installation.md){ .md-button .md-button--primary }
 [Supported models](models/index.md){ .md-button }

@@ -5,7 +5,7 @@ Each concept has one owner. For API details, see the [models reference](../refer
 
 ## Overview
 
-The model stack has a typed Rust task engine and an optional Rust HTTP serving engine. `furiosa-opt-engine` provides the reusable typed task API; `furiosa-opt-serve` maps HTTP requests onto it. vLLM and SGLang are peer serving engines that call the model API through the Python binding.
+The model stack has a typed Rust task engine and an HTTP serving engine. `furiosa-opt-engine` provides transport- and codec-independent typed tasks; `furiosa-opt-serve` provides HTTP transport, protocol mapping, text processing, and media codecs around that API. vLLM and SGLang are peer serving engines whose plugins call the model API through the Python binding.
 
 ```mermaid
 flowchart LR
@@ -23,8 +23,8 @@ An arrow points from a package to the one that depends on it.
 | --- | --- | --- |
 | `furiosa-opt-kernels` | Device computation: operations, modules, sized model trees, execution order | `Module<Args>`, model types |
 | `furiosa-opt-models` | Checkpoint loading, config validation, the registry, memory transitions, KV cache storage, launches | `Checkpoint`, model roots, `Tensor`, `Metadata`, `Cache`, `Adapter` |
-| `furiosa-opt-engine` | Protocol-independent typed tasks, request admission, scheduling, model execution, and lifecycle | `Engine`, typed task requests and outputs, executor traits |
-| `furiosa-opt-serve` | Optional HTTP transport, OpenAI-compatible mapping, text processing, media codecs, CLI | `serve`, `HttpConfig`, `ProcessingConfig` |
+| `furiosa-opt-engine` | Transport- and codec-independent typed tasks, request admission, scheduling, model execution, and lifecycle | `Engine`, typed task requests and outputs, executor traits |
+| `furiosa-opt-serve` | HTTP transport, OpenAI-compatible mapping, text processing, media codecs, CLI | `serve`, `HttpConfig`, `ProcessingConfig` |
 | `furiosa-opt-python` | The Python binding of `furiosa-opt-models`, one to one, as the `furiosa_opt_models` wheel | The same names in Python |
 | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | vLLM and SGLang plugin interfaces |
 
@@ -199,7 +199,7 @@ Two things exist only on the Python side:
 Each plugin registers the RNGD platform with its serving engine and adapts that engine's model runner to `furiosa_opt_models`.
 
 - **Model choice:** the plugin picks the root by what it needs of each row (token IDs, hidden values or scores) and passes the checkpoint and its options; the registry chooses the model.
-- **Call path:** the plugin turns a scheduler step into sequences, packs and places their metadata, and calls `forward` ([Integrating vLLM and SGLang](../develop/frameworks.md)).
+- **Call path:** the plugin turns a scheduler step into sequences, packs and places their metadata, and calls `forward` ([Integrating serving engines](../develop/serving-engines.md)).
 
 Invariants:
 

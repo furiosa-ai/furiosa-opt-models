@@ -1,4 +1,4 @@
-# Integrating vLLM and SGLang
+# Integrating serving engines
 
 The vLLM and SGLang plugins turn each upstream scheduler step into `furiosa_opt_models` requests and return the rows those serving engines need.
 This page covers those integrations. The [architecture guide](../design/architecture.md) describes package responsibilities; [Using furiosa-opt-models from Python](../serving/python.md) introduces model calls and the cache.

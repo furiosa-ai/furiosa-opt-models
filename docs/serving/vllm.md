@@ -4,7 +4,7 @@
 {% set score_head = inventory.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
 For vLLM-Omni diffusion support, see [Diffusion serving](diffusion.md).
-[Serving](index.md) compares serving-engine support, and [Integrating vLLM and SGLang](../develop/frameworks.md#return-the-rows-the-serving-engine-needs) explains which scheduled steps take their tokens from the device.
+[Serving](index.md) compares serving-engine support, and [Integrating serving engines](../develop/serving-engines.md#return-the-rows-the-serving-engine-needs) explains which scheduled steps take their tokens from the device.
 
 ## Gemma 4 encoder-only producer
 

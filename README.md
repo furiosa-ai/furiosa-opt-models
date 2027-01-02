@@ -42,7 +42,7 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 ## What you get
 
-- **Serving-engine agnostic.** The typed `furiosa-opt-engine` core supports vLLM, SGLang, and the optional HTTP adapter `furiosa-opt-serve`. Its API boundary is documented in the [engine reference](docs/reference/engine.md).
+- **Serving-engine integrations.** vLLM and SGLang use repository plugins to call `furiosa-opt-models` through Python. `furiosa-opt-serve` provides HTTP transport and media codecs around the separate typed `furiosa-opt-engine` API; see the [HTTP reference](docs/reference/serve.md).
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
 - **One stack underneath.** The same compiled functions are callable directly from Python.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.

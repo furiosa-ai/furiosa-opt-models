@@ -1,6 +1,6 @@
 # furiosa-opt-engine
 
-`furiosa-opt-engine` is the typed Rust task core. It has no dependency on HTTP, OpenAI request/response schemas, text tokenizers, or media codecs. Its generation API accepts prompt token IDs and returns generated token IDs. Text rendering, string stop conversion, tokenization, detokenization, HTTP parsing, and compressed media conversion belong to an adapter such as `furiosa-opt-serve` or the upstream vLLM/SGLang paths.
+`furiosa-opt-engine` is the transport- and codec-independent typed Rust task API. Its generation API accepts prompt token IDs and returns generated token IDs; it has no dependency on HTTP, OpenAI request/response schemas, text tokenizers, or media codecs. `furiosa-opt-serve` provides HTTP transport and media codecs around this API. The vLLM and SGLang plugins call `furiosa-opt-models` through Python and do not use `furiosa-opt-engine`.
 
 ## Construction and lifecycle
 
@@ -24,4 +24,4 @@ Task calls hold shared access to the engine state and configured executor throug
 
 The media `EncodeInput` contains already decoded and model-processed typed features; the engine does not parse image/audio/video bitstreams. `VideoGenerationInput` and `VideoLatents` are typed model inputs and outputs; container encoding stays in an adapter.
 
-This lets callers choose their own API and codec policy while using the same model scheduling, execution, and lifecycle implementation. The HTTP adapter is documented in [opt-serve](serve.md); the underlying model-call and tensor contracts are in the [models reference](models.md).
+This lets Rust callers choose their own API and codec policy while using the same model scheduling, execution, and lifecycle implementation. The HTTP layer is documented in [opt-serve](serve.md); the vLLM and SGLang plugins use their own serving loops and the Python model API. The underlying model-call and tensor contracts are in the [models reference](models.md).

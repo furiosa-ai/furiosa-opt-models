@@ -162,7 +162,7 @@ nav:
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
-      - develop/frameworks.md
+      - develop/serving-engines.md
       - develop/testing.md
       - design/testing.md
       - design/ci.md

@@ -1,7 +1,7 @@
 # Diffusion serving
 
 vLLM-Omni and SGLang Diffusion use their native plugin APIs; `furiosa-opt-serve` exposes the MiniMax H3 profile through its Rust HTTP API.
-This page owns the supported H3 profile and plugin workflows. The HTTP request and response contract is in the [opt-serve reference](../reference/serve.md#media-encoding-and-h3-video).
+This page owns the supported H3 profile and plugin workflows. The HTTP request and response contract is in the [opt-serve reference](../reference/serve.md#media-encoding-and-video-generation).
 To run a pipeline's components without a serving engine, see [Diffusion pipelines](../reference/models.md#diffusion-pipelines).
 
 ## Serving-engine integrations
@@ -34,7 +34,7 @@ See [Testing and benchmarking](../develop/testing.md) for the general test workf
 | Audio | Stereo, 32 kHz |
 | Text | Runtime prompt length up to 2048 tokens |
 
-The HTTP route's request fields and fixed video geometry are defined in the [opt-serve reference](../reference/serve.md#media-encoding-and-h3-video).
+The HTTP route's request fields and fixed video geometry are defined in the [opt-serve reference](../reference/serve.md#media-encoding-and-video-generation).
 
 The denoiser and video/audio decoders remain resident.
 The text encoder keeps a memory-sized prefix of its first 50 layers resident and streams the rest across the same four chips.
@@ -112,7 +112,7 @@ Each plugin uses one control worker to drive four selected chips; replace the ex
 
 ### Rust HTTP path
 
-The optional `furiosa-opt-serve` HTTP serving engine exposes H3 through `POST /v1/videos/sync`. Its request fields, fixed input geometry, and MP4 response are documented in the [HTTP reference](../reference/serve.md#media-encoding-and-h3-video).
+The `furiosa-opt-serve` HTTP serving engine exposes video generation through `POST /v1/videos/sync`. Its request fields, fixed input geometry, and MP4 response are documented in the [HTTP reference](../reference/serve.md#media-encoding-and-video-generation).
 
 `furiosa-opt-engine` coordinates the H3 pipeline across the four selected RNGD chips and runs the model components supplied by `furiosa-opt-models`.
 vLLM-Omni requires eager execution and `--trust-remote-code` to construct component skeletons from this checkpoint.

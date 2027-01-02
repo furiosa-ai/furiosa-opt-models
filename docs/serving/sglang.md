@@ -3,7 +3,7 @@
 {# Select the pinned Qwen3 reranker classification row for this command. #}
 {% set score_head = inventory.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) compares serving-engine support, and [Integrating vLLM and SGLang](../develop/frameworks.md#return-the-rows-the-serving-engine-needs) explains which scheduled steps take their tokens from the device.
+[Serving](index.md) compares serving-engine support, and [Integrating serving engines](../develop/serving-engines.md#return-the-rows-the-serving-engine-needs) explains which scheduled steps take their tokens from the device.
 For SGLang Diffusion, see [Diffusion serving](diffusion.md).
 
 ## Options
@@ -57,7 +57,7 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
-[Integrating vLLM and SGLang](../develop/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
+[Integrating serving engines](../develop/serving-engines.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Sequence score head
 

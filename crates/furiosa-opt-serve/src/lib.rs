@@ -1,4 +1,4 @@
-//! HTTP and protocol adapters for the typed, protocol-independent `furiosa-opt-engine` API.
+//! HTTP and protocol adapters for the typed, transport- and codec-independent `furiosa-opt-engine` API.
 
 pub(crate) use furiosa_opt_engine::{
     Engine, EngineConfig, EngineError, FinishReason, GenerationStream, InspectionModel,

@@ -52,10 +52,10 @@ impl Drop for HttpResponseTiming {
 /// [`Engine::shutdown`] after this function returns.
 pub async fn serve(
     engine: Arc<Engine>,
-    config: HttpConfig,
+    http_config: HttpConfig,
     processing_config: ProcessingConfig,
 ) -> Result<(), HttpError> {
-    let (listener, app, metrics) = bind(engine, config, processing_config).await?;
+    let (listener, app, metrics) = bind(engine, http_config, processing_config).await?;
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .into_future();
@@ -73,11 +73,11 @@ pub async fn serve(
 
 async fn bind(
     engine: Arc<Engine>,
-    config: HttpConfig,
+    http_config: HttpConfig,
     processing_config: ProcessingConfig,
 ) -> Result<(TcpListener, Router, PrometheusHandle), HttpError> {
-    let auth = auth_state(&config)?;
-    let listener = TcpListener::bind(config.bind()).await?;
+    let auth = auth_state(&http_config)?;
+    let listener = TcpListener::bind(http_config.bind()).await?;
     let metrics = prometheus_handle()?;
     let state = Arc::new(ServeState::new(engine, &processing_config).await?);
     let app = Router::new()
@@ -98,7 +98,7 @@ async fn bind(
         .route("/classify", post(classify))
         .route("/v1/videos/sync", post(videos_sync))
         .route("/v1/encode", post(encode))
-        .layer(DefaultBodyLimit::max(config.max_request_bytes()))
+        .layer(DefaultBodyLimit::max(http_config.max_request_bytes()))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn_with_state(auth, authenticate))
         .layer(middleware::from_fn(record_http_metrics))
@@ -130,8 +130,8 @@ async fn shutdown_signal() {
     ctrl_c.await;
 }
 
-pub(super) fn auth_state(config: &HttpConfig) -> Result<AuthState, HttpError> {
-    let api_key_hash = if let Some(name) = config.api_key_env() {
+pub(super) fn auth_state(http_config: &HttpConfig) -> Result<AuthState, HttpError> {
+    let api_key_hash = if let Some(name) = http_config.api_key_env() {
         let key = std::env::var(name).map_err(|_| {
             HttpError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,

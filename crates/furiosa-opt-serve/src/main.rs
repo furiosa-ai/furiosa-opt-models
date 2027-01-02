@@ -41,9 +41,9 @@ async fn main() {
 enum CliError {
     Engine(EngineError),
     Http(HttpError),
-    ServerAndShutdown {
-        server: HttpError,
-        shutdown: EngineError,
+    HttpAndEngine {
+        http: HttpError,
+        engine: EngineError,
     },
 }
 
@@ -58,9 +58,9 @@ impl std::fmt::Display for CliError {
         match self {
             Self::Engine(error) => error.fmt(f),
             Self::Http(error) => error.fmt(f),
-            Self::ServerAndShutdown { server, shutdown } => write!(
+            Self::HttpAndEngine { http, engine } => write!(
                 f,
-                "HTTP server failed: {server}; engine shutdown failed: {shutdown}"
+                "HTTP server failed: {http}; engine shutdown failed: {engine}"
             ),
         }
     }
@@ -98,7 +98,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 (Err(server), Ok(())) => Err(CliError::Http(server)),
                 (Ok(()), Err(error)) => Err(CliError::Engine(error)),
                 (Err(server), Err(shutdown)) => {
-                    Err(CliError::ServerAndShutdown { server, shutdown })
+                    Err(CliError::HttpAndEngine {
+                        http: server,
+                        engine: shutdown,
+                    })
                 }
             }
         }

@@ -1,6 +1,6 @@
 # furiosa-opt-serve HTTP reference
 
-`furiosa-opt-serve` is the Rust HTTP serving engine. It uses the protocol-independent, typed `furiosa-opt-engine` core; vLLM and SGLang are peer serving engines that use their repository plugins and native APIs. The engine accepts generation token IDs and returns token IDs. HTTP schemas, chat templates, tokenizers, string-stop conversion, detokenization, compressed-media codecs, and model-specific media processing stay in opt-serve.
+`furiosa-opt-serve` is the Rust HTTP serving engine. It uses `furiosa-opt-engine` for transport- and codec-independent typed task execution, then provides HTTP transport, protocol mapping, text processing, media codecs, and model-specific media processing around it. The engine accepts generation token IDs and returns token IDs. vLLM and SGLang are peer serving engines; their plugins call `furiosa-opt-models` through Python and do not use `furiosa-opt-engine`.
 
 The [opt-engine reference](engine.md) owns typed task inputs, outputs, limits, and lifecycle. This page is the canonical contract for opt-serve routes, wire fields, defaults, HTTP configuration, and HTTP error mapping. The [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) covers installation, CLI use, and application setup.
 
@@ -65,7 +65,7 @@ All input bounds must be positive. The CLI extracts the text/media byte, pixel, 
 | `POST /v1/rerank` | Text query/document scoring. |
 | `POST /classify` | Text classification for a configured score profile. |
 | `POST /v1/encode` | Base64 image, audio, and video inputs for native media encoders. |
-| `POST /v1/videos/sync` | MiniMax H3 FL2VA text-to-video-and-audio generation; returns `video/mp4`. |
+| `POST /v1/videos/sync` | Text-to-video-and-audio generation; returns `video/mp4`. |
 
 All request bodies are bounded by `HttpConfig.max_request_bytes`. Task routes also enforce the engine token/batch limits and the shared `ProcessingConfig.input_limits`.
 
@@ -118,11 +118,11 @@ With `stream: true`, named SSE events carry a monotonically increasing `sequence
 
 `POST /classify` accepts one or more texts. The configured model must expose a classification score profile. `use_activation` defaults to `true`; set it to `false` for raw score-head outputs.
 
-### Media encoding and H3 video
+### Media encoding and video generation
 
 `POST /v1/encode` accepts `items` tagged as `image`, `audio`, or `video`, with base64 `data` and a `mime_type`; video items contain timestamped base64 frames. Opt-serve decodes compressed media and applies model-specific processing before the engine's typed encode task. The response contains model-ready features, not an encoded media artifact.
 
-`POST /v1/videos/sync` accepts `model`, a text `prompt`, and optional `seed`, `num_inference_steps`, and `[video, audio]` `sigma_shift_scales`. The H3 FL2VA profile fixes size at `1344x768`, duration at `5` seconds, frame rate at `24`, and frame count at `124`; explicitly supplied values must match. It returns an MP4 body with `x-request-id`, `x-model`, and `x-inference-time-s` headers. The [diffusion serving guide](../serving/diffusion.md#example-minimax-h3-fl2va) owns the profile and runtime workflow.
+`POST /v1/videos/sync` accepts `model`, a text `prompt`, and optional `seed`, `num_inference_steps`, and `[video, audio]` `sigma_shift_scales`. The supported text-to-video-and-audio profile fixes size at `1344x768`, duration at `5` seconds, frame rate at `24`, and frame count at `124`; explicitly supplied values must match. It returns an MP4 body with `x-request-id`, `x-model`, and `x-inference-time-s` headers. The [diffusion serving guide](../serving/diffusion.md) owns the profile and runtime workflow.
 
 ## Model control
 
@@ -132,16 +132,16 @@ With `stream: true`, named SSE events carry a monotonically increasing `sequence
 
 JSON error responses use `{"error":{"message":"...","type":"..."}}`. HTTP body parsing and size failures are reported by `HttpError`. At the route boundary, engine failures map to these HTTP statuses without copying engine error variants into an HTTP-specific enum:
 
-| Engine result | HTTP status |
+| HTTP status | Engine result |
 | --- | --- |
-| Invalid request | `400` |
-| Unsupported operation | `422` |
-| Capacity | `429` |
-| Request too large | `413` |
-| Timeout | `504` |
-| Cancelled | `408` |
-| Model not found | `404` |
-| Model unavailable | `503` |
-| Device, internal, or server failure | `500` |
+| `400` | Invalid request |
+| `422` | Unsupported operation |
+| `429` | Capacity |
+| `413` | Request too large |
+| `504` | Timeout |
+| `408` | Cancelled |
+| `404` | Model not found |
+| `503` | Model unavailable |
+| `500` | Device, internal, or server failure |
 
 Authentication failures return `401`. A missing or invalid API-key environment value prevents server startup.
