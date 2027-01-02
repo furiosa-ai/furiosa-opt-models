@@ -263,6 +263,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
         role: KVConnectorRole,
         kv_cache_config: KVCacheConfig,
     ) -> None:
+        self.vllm_config = vllm_config
         self._staging: _CacheStaging | None = None
         self._send_staging: dict[str, _StagedPages] = {}
         self._active_chunk_sends: dict[int, _StagedPages] = {}

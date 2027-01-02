@@ -24,6 +24,7 @@ from furiosa_opt_sglang.decoder.cache import Cache
 
 from .staging import (
     STAGING_BRANCH_TP_SENTINEL,
+    PointerlessStagingKVDataPointers,
     StagingBuffer,
     attach_manager_staging,
     init_decode_staging_allocator,
@@ -103,7 +104,7 @@ class FuriosaNixlKVManager(NixlKVManager):
     def register_buffer_to_engine(self) -> None:
         """Register NIXL auxiliary buffers while requiring pointerless engine KV metadata."""
         args = self.kv_args
-        if args.kv_data_ptrs or args.kv_data_lens:
+        if len(args.kv_data_ptrs) or len(args.kv_data_lens):
             raise RuntimeError("engine-owned NIXL KV pages must not expose device pointers")
         super().register_buffer_to_engine()
 
@@ -173,7 +174,7 @@ class FuriosaNixlKVManager(NixlKVManager):
             raise NotImplementedError("engine NIXL staging requires ordinary attention KV")
         if self.kv_args.state_types:
             raise NotImplementedError("engine NIXL staging transfers attention KV only")
-        if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
+        if len(self.kv_args.kv_data_ptrs) or len(self.kv_args.kv_data_lens):
             raise RuntimeError("engine NIXL staging requires pointerless KV metadata")
         if peer_info.dst_kv_ptrs:
             raise RuntimeError("engine NIXL staging requires pointerless peer KV metadata")
@@ -214,7 +215,7 @@ class FuriosaNixlKVManager(NixlKVManager):
         data_lengths = self.kv_args.kv_data_lens
         if getattr(self.kv_args, "num_draft_entries", 0):
             raise NotImplementedError("SGLang NIXL does not transfer a separate draft KV pool")
-        if self.kv_args.kv_data_ptrs or data_lengths:
+        if len(self.kv_args.kv_data_ptrs) or len(data_lengths):
             raise ValueError("SGLang NIXL engine cache must not expose device KV pointers")
         if item_lengths != expected_items:
             raise ValueError("SGLang NIXL item geometry differs from engine KV storage")
@@ -236,6 +237,7 @@ class FuriosaNixlKVManager(NixlKVManager):
             "v_buffers": [None] * layers,
             "page_size": cache.page_size,
         }
+        self.kv_args.kv_data_ptrs = PointerlessStagingKVDataPointers()
 
     def release_cache(self, cache: Cache) -> None:
         """Drop local DMA bindings before SGLang releases this cache generation."""
@@ -244,6 +246,7 @@ class FuriosaNixlKVManager(NixlKVManager):
         from furiosa_opt_sglang.disaggregation.staging import release_manager_staging
 
         release_manager_staging(self)
+        self.kv_args.kv_data_ptrs = []
 
     def set_kv_buffer_tensors(
         self,

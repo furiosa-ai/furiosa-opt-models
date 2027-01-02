@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -115,6 +115,13 @@ class EngineCacheViews(dict[str, torch.Tensor]):
 def cache_views(runner: Runner, caches: tuple[Any, ...], config: KVCacheConfig) -> EngineCacheViews:
     """Build NIXL registration metadata and bounded host staging for this engine cache."""
     return EngineCacheViews(runner, caches, config, nixl_staging_budget_bytes(runner.vllm_config))
+
+
+def _worker_cache_config(config: VllmConfig, cache_config: KVCacheConfig) -> KVCacheConfig:
+    """Describe the bounded pages registered with NIXL, not the full engine cache."""
+    budget_bytes = nixl_staging_budget_bytes(config)
+    _, capacity_pages = CacheStaging.configured_capacity(cache_config, budget_bytes)
+    return replace(cache_config, num_blocks=capacity_pages)
 
 
 @dataclass(slots=True)
@@ -655,7 +662,9 @@ class NixlPullConnector(_NixlPullConnector):
                 config, self.engine_id, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = BoundedNixlPullWorker(config, self.engine_id, kv_cache_config)
+            self.connector_worker = BoundedNixlPullWorker(
+                config, self.engine_id, _worker_cache_config(config, kv_cache_config)
+            )
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
@@ -692,7 +701,9 @@ class NixlPushConnector(_NixlPushConnector):
                 config, self.engine_id, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = BoundedNixlPushWorker(config, self.engine_id, kv_cache_config)
+            self.connector_worker = BoundedNixlPushWorker(
+                config, self.engine_id, _worker_cache_config(config, kv_cache_config)
+            )
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 

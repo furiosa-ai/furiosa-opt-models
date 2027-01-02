@@ -29,6 +29,16 @@ CLEARED_CHUNK_STAGING_INFO = (-1, -1, 0, -1, 0)
 STAGING_BRANCH_TP_SENTINEL = -1
 
 
+class PointerlessStagingKVDataPointers(list[int]):
+    """Keep KV addresses empty while enabling SGLang's pointer-truthiness guard."""
+
+    def __bool__(self) -> bool:
+        # SGLang's NIXL and Mooncake transfer workers use truthiness to test whether
+        # KV storage exists before checking staging metadata. Furiosa owns those
+        # pages, so the pointer list must remain empty for every address consumer.
+        return True
+
+
 class StagingBuffer:
     """One registered contiguous staging ring backed by a native pinned page pool."""
 

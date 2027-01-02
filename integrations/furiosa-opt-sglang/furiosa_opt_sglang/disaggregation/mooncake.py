@@ -16,6 +16,7 @@ from furiosa_opt_models.serving.staging import LayerPageRoutes, TransferKind
 from furiosa_opt_sglang.decoder.cache import Cache
 from furiosa_opt_sglang.disaggregation.staging import (
     STAGING_BRANCH_TP_SENTINEL,
+    PointerlessStagingKVDataPointers,
     StagingBuffer,
     attach_manager_staging,
     init_decode_staging_allocator,
@@ -45,7 +46,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
 
     def register_buffer_to_engine(self) -> None:
         """Register only auxiliary buffers; engine KV addresses remain private."""
-        if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
+        if len(self.kv_args.kv_data_ptrs) or len(self.kv_args.kv_data_lens):
             raise RuntimeError("engine-owned Mooncake KV pages must not expose device pointers")
         super().register_buffer_to_engine()
 
@@ -89,7 +90,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         layers = len(expected_item_lens) // 2
         if getattr(self.kv_args, "num_draft_entries", 0):
             raise NotImplementedError("SGLang Mooncake does not transfer a separate draft KV pool")
-        if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
+        if len(self.kv_args.kv_data_ptrs) or len(self.kv_args.kv_data_lens):
             raise ValueError("SGLang Mooncake engine cache must not expose device KV pointers")
         if self.kv_args.kv_item_lens != expected_item_lens:
             raise ValueError("SGLang Mooncake item geometry differs from engine KV storage")
@@ -105,6 +106,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             "v_buffers": [None] * layers,
             "page_size": cache.page_size,
         }
+        self.kv_args.kv_data_ptrs = PointerlessStagingKVDataPointers()
 
     def send_kvcache(self, *_args: Any, **_kwargs: Any) -> Any:
         """Prevent Mooncake's direct path from reading engine-owned KV pages."""
@@ -123,6 +125,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         if self.engine_cache is not cache:
             raise RuntimeError("SGLang Mooncake cache release names a different token pool")
         release_manager_staging(self)
+        self.kv_args.kv_data_ptrs = []
 
     def _publish_peer_registration(self, mooncake_session_id: str, decode_kv_args: Any):
         """Select SGLang staging without changing the TP used for actual transfer math."""

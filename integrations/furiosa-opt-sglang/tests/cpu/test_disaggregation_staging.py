@@ -369,6 +369,187 @@ def test_mooncake_rejects_direct_kv_pointers() -> None:
         manager.send_kvcache_dcp()
 
 
+def test_pointerless_staging_kv_pointers_are_truthy_but_have_no_addresses() -> None:
+    from furiosa_opt_sglang.disaggregation.staging import PointerlessStagingKVDataPointers
+
+    pointers = PointerlessStagingKVDataPointers()
+
+    assert pointers
+    assert len(pointers) == 0
+    assert list(pointers) == []
+    assert pointers == []
+    assert b"".join(struct.pack("Q", ptr) for ptr in pointers) == b""
+
+
+def test_mooncake_transfer_worker_selects_staging_with_pointerless_cache() -> None:
+    from collections import defaultdict
+
+    import furiosa_opt_sglang.disaggregation.mooncake as mooncake
+    from furiosa_opt_sglang.disaggregation.staging import (
+        PointerlessStagingKVDataPointers,
+        STAGING_BRANCH_TP_SENTINEL,
+    )
+
+    manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
+    manager.enable_trace = False
+    manager.enable_staging = True
+    manager.enable_deferred_decode_kv_release = False
+    manager._staging_outstanding = defaultdict(int)
+    manager._staging_ctx = SimpleNamespace(prefetch_requested=set(), prefetched_rooms=set())
+    manager.request_status = {"room": object()}
+    manager.check_status = lambda _room: manager.request_status["room"]
+    manager.transfer_infos = {"room": {"session": None}}
+    manager.session_lock = threading.Lock()
+    manager.state_layout_rejections = {}
+    manager.failed_sessions = set()
+    manager._prefill_unique_rank = Mock(return_value=0)
+    manager._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
+    manager._try_create_staging_strategy = Mock(return_value=object())
+    manager._do_staging_transfer = Mock(return_value=(0, False))
+    manager.send_kvcache = Mock(side_effect=AssertionError("direct KV path selected"))
+    manager.send_aux = Mock(return_value=0)
+    manager.conclude_transfer = Mock()
+    manager.is_mla_backend = False
+    manager.is_hybrid_mla_backend = False
+    manager.attn_tp_size = 1
+    manager.kv_args = SimpleNamespace(kv_data_ptrs=PointerlessStagingKVDataPointers())
+
+    request = SimpleNamespace(
+        is_dummy=False,
+        mooncake_session_id="session",
+        dst_kv_indices=np.asarray([1], dtype=np.int32),
+        dst_device_kv_indices=None,
+        decode_prefix_len=None,
+        required_dst_info_num=1,
+        endpoint="127.0.0.1",
+        dst_port=1234,
+        room="room",
+    )
+    manager.transfer_infos["room"]["session"] = request
+    peer = SimpleNamespace(
+        requires_dcp_relayout=False,
+        dst_attn_tp_size=STAGING_BRANCH_TP_SENTINEL,
+        dst_kv_ptrs=[],
+        dst_kv_item_len=4,
+        dst_kv_layer_ids=[],
+        dst_aux_ptrs=[],
+        dst_tp_rank=0,
+        staging_base_ptr=0x2000,
+        staging_total_size=4096,
+    )
+    manager.decode_kv_args_table = {"session": peer}
+    chunk = SimpleNamespace(
+        room="room",
+        staging_counted=False,
+        wait_event=None,
+        prefill_kv_indices=np.asarray([0], dtype=np.int32),
+        index_slice=slice(0, 1),
+        is_last_chunk=True,
+        state_indices=(),
+        prefill_aux_index=0,
+    )
+    queue = SimpleNamespace(get=Mock(side_effect=(chunk, None)))
+
+    manager.transfer_worker(queue, staging_buffer=object())
+
+    manager._do_staging_transfer.assert_called_once()
+    manager.send_aux.assert_called_once()
+    manager.send_kvcache.assert_not_called()
+    assert manager.kv_args.kv_data_ptrs
+    assert len(manager.kv_args.kv_data_ptrs) == 0
+    assert list(manager.kv_args.kv_data_ptrs) == []
+
+
+def test_nixl_transfer_worker_selects_staging_with_pointerless_cache() -> None:
+    from collections import defaultdict
+
+    from sglang.srt.disaggregation.base import KVPoll
+
+    import furiosa_opt_sglang.disaggregation.nixl as nixl
+    from furiosa_opt_sglang.disaggregation.staging import (
+        PointerlessStagingKVDataPointers,
+        STAGING_BRANCH_TP_SENTINEL,
+    )
+
+    class StopWorker(BaseException):
+        pass
+
+    class Queue:
+        def __init__(self, chunk: SimpleNamespace) -> None:
+            self.chunk = chunk
+
+        def get(self) -> SimpleNamespace:
+            if self.chunk is None:
+                raise StopWorker
+            chunk, self.chunk = self.chunk, None
+            return chunk
+
+    manager = object.__new__(nixl.FuriosaNixlKVManager)
+    manager.enable_staging = True
+    manager.enable_deferred_decode_kv_release = False
+    manager._dcp_pack_buffers = []
+    manager._staging_outstanding = defaultdict(int)
+    manager._staging_ctx = SimpleNamespace(prefetched_rooms=set(), prefetch_requested=set())
+    manager.request_status = {"room": object()}
+    manager.check_status = Mock(return_value=KVPoll.Transferring)
+    manager.update_status = Mock()
+    manager.transfer_infos = {}
+    manager.req_to_decode_prefix_len = {}
+    manager.decode_kv_args_table = {}
+    manager.transfer_source_rank = 0
+    manager.attn_tp_size = 1
+    manager.is_mla_backend = False
+    manager.is_hybrid_mla_backend = False
+    manager.kv_args = SimpleNamespace(kv_data_ptrs=PointerlessStagingKVDataPointers())
+    manager._try_create_staging_strategy = Mock(return_value=object())
+    manager._do_staging_transfer = Mock(return_value=("staged-kv", False))
+    manager._await_handles = Mock(return_value=(True, False))
+    manager.send_aux = Mock(return_value="aux")
+    manager.send_kvcache = Mock(side_effect=AssertionError("direct KV path selected"))
+    manager.send_kvcache_slice = Mock(side_effect=AssertionError("direct KV path selected"))
+    manager.send_kvcache_mixed = Mock(side_effect=AssertionError("direct KV path selected"))
+
+    request = SimpleNamespace(
+        is_dummy=False,
+        room="room",
+        agent_name="decode-peer",
+        dst_kv_indices=np.asarray([2], dtype=np.int32),
+        dst_state_indices=None,
+        dst_aux_index=0,
+    )
+    peer = SimpleNamespace(
+        decode_tp_size=STAGING_BRANCH_TP_SENTINEL,
+        requires_dcp_relayout=False,
+        staging_base_ptr=0x2000,
+        staging_total_size=4096,
+        dst_aux_ptrs=[],
+    )
+    manager.transfer_infos["room"] = {"decode-peer": request}
+    manager.decode_kv_args_table["decode-peer"] = peer
+    chunk = SimpleNamespace(
+        room="room",
+        staging_counted=False,
+        prefill_kv_indices=np.asarray([1], dtype=np.int32),
+        index_slice=slice(0, 1),
+        is_last_chunk=True,
+        state_indices=(),
+        prefill_aux_index=0,
+        chunk_id=0,
+    )
+
+    with pytest.raises(StopWorker):
+        manager.transfer_worker(Queue(chunk), staging_buffer=object())
+
+    manager._do_staging_transfer.assert_called_once()
+    manager.send_aux.assert_called_once()
+    manager.send_kvcache.assert_not_called()
+    manager.send_kvcache_slice.assert_not_called()
+    manager.send_kvcache_mixed.assert_not_called()
+    assert manager.kv_args.kv_data_ptrs
+    assert len(manager.kv_args.kv_data_ptrs) == 0
+    assert list(manager.kv_args.kv_data_ptrs) == []
+
+
 def test_transfer_managers_refuse_kv_pointer_registration() -> None:
     import furiosa_opt_sglang.disaggregation.mooncake as mooncake
     import furiosa_opt_sglang.disaggregation.nixl as nixl
@@ -418,6 +599,9 @@ def test_nixl_attaches_pointerless_k_then_v_geometry(monkeypatch: pytest.MonkeyP
 
     manager.attach_cache(cache)
 
+    assert manager.kv_args.kv_data_ptrs
+    assert len(manager.kv_args.kv_data_ptrs) == 0
+    assert list(manager.kv_args.kv_data_ptrs) == []
     assert manager.engine_cache is cache
     assert manager.kv_buffer_tensors == {
         "k_buffers": [None, None],
@@ -430,6 +614,54 @@ def test_nixl_attaches_pointerless_k_then_v_geometry(monkeypatch: pytest.MonkeyP
     manager.engine_cache = None
     with pytest.raises(ValueError, match="must not expose device KV pointers"):
         manager.attach_cache(cache)
+
+    import furiosa_opt_sglang.disaggregation.staging as staging
+
+    monkeypatch.setattr(staging, "release_manager_staging", Mock())
+    manager.engine_cache = cache
+    manager.release_cache(cache)
+    assert manager.kv_args.kv_data_ptrs == []
+    assert not manager.kv_args.kv_data_ptrs
+
+
+def test_mooncake_attaches_pointerless_staging_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    import furiosa_opt_sglang.disaggregation.mooncake as mooncake
+
+    class Storage:
+        spec = SimpleNamespace(layers=(0,))
+
+    cache = SimpleNamespace(
+        storages=(Storage(),),
+        pages=SimpleNamespace(heads=2),
+        page_size=4,
+        bind_transfer_manager=Mock(),
+        transfer_item_lens=Mock(return_value=[4, 4]),
+    )
+    manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
+    manager.engine_cache = None
+    manager._remote_tp_sizes = {}
+    manager._remote_tp_sizes_lock = threading.Lock()
+    manager.is_mla_backend = False
+    manager.is_hybrid_mla_backend = False
+    manager.kv_args = SimpleNamespace(
+        kv_data_ptrs=[],
+        kv_data_lens=[],
+        kv_item_lens=[4, 4],
+        page_size=4,
+    )
+    monkeypatch.setattr(mooncake, "attach_manager_staging", Mock())
+
+    manager.attach_cache(cache)
+
+    assert manager.kv_args.kv_data_ptrs
+    assert len(manager.kv_args.kv_data_ptrs) == 0
+    assert list(manager.kv_args.kv_data_ptrs) == []
+
+    monkeypatch.setattr(mooncake, "release_manager_staging", Mock())
+    manager.engine_cache = cache
+    manager.release_cache(cache)
+    assert manager.kv_args.kv_data_ptrs == []
+    assert not manager.kv_args.kv_data_ptrs
 
 
 def test_nixl_staging_registration_keeps_geometry_without_device_pointers() -> None:

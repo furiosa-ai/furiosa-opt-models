@@ -122,6 +122,31 @@ def test_vllm_staging_refuses_multichip_cache_layout() -> None:
         CacheStaging(runner, (object(),), SimpleNamespace(), 64)
 
 
+def test_nixl_worker_config_uses_bounded_staging_page_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import dataclass
+
+    import furiosa_opt_vllm.disaggregation.nixl as nixl
+
+    @dataclass
+    class CacheConfig:
+        num_blocks: int
+
+    cache_config = CacheConfig(num_blocks=24_879)
+    monkeypatch.setattr(nixl, "nixl_staging_budget_bytes", lambda _config: 128)
+    monkeypatch.setattr(
+        nixl.CacheStaging,
+        "configured_capacity",
+        lambda _config, _budget_bytes: (64, 36),
+    )
+
+    worker_config = nixl._worker_cache_config(object(), cache_config)
+
+    assert cache_config.num_blocks == 24_879
+    assert worker_config.num_blocks == 36
+
+
 def test_vllm_nixl_worker_uses_transfer_layout_and_cpu_staging() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
         NixlPullConnectorWorker,
@@ -331,8 +356,10 @@ def test_mooncake_connector_initializes_receive_capacity_from_cache_layout(
         kv_cache_groups=[SimpleNamespace(layer_names=("layers.0", "layers.1"))],
     )
 
-    connector = mooncake.FuriosaMooncakeConnector(object(), object(), cache_config)
+    vllm_config = object()
+    connector = mooncake.FuriosaMooncakeConnector(vllm_config, object(), cache_config)
 
+    assert connector.vllm_config is vllm_config
     assert connector._receive_pages is not None
     assert connector._receive_pages.capacity_pages == 1
 
