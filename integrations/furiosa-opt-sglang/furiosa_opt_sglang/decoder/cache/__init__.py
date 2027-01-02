@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, ClassVar, Final, Self, final
 
 import torch
@@ -31,6 +33,7 @@ import furiosa_opt_models as engine
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
 
+    from furiosa_opt_sglang.decoder.cache.offload.transfer import _TransferOperation
     from furiosa_opt_sglang.decoder.inputs import Token
     from furiosa_opt_sglang.decoder.runner import Decoder
 
@@ -38,6 +41,52 @@ RELEASED: Final = (
     "the device memory this call reads is released: resume it, or reload the weights after a "
     "failed reload"
 )
+
+
+def paged_specs(
+    specs: Sequence[engine.decoder.cache.Spec],
+) -> tuple[engine.decoder.cache.Spec.Paged, ...]:
+    """Parse the cache variants supported by the model's paged call path."""
+    if not specs:
+        raise NotImplementedError("the model's paged calls take only attention caches")
+    selected: list[engine.decoder.cache.Spec.Paged] = []
+    for spec in specs:
+        if not isinstance(spec, engine.decoder.cache.Spec.Paged):
+            raise NotImplementedError("the model's paged calls take only attention caches")
+        selected.append(spec)
+    return tuple(selected)
+
+
+def paged_spec(specs: Sequence[engine.decoder.cache.Spec]) -> engine.decoder.cache.Spec.Paged:
+    """SGLang's common token-slot view of the model's paged cache groups.
+
+    Keep each native spec and window for model calls; this view only sizes the shared token pool.
+    SGLang's snapshot interface supplies one page size and one K/V head layout for that pool.
+    """
+    selected = paged_specs(specs)
+    first = selected[0]
+    if any(
+        (spec.block_size, spec.entry_bytes) != (first.block_size, first.entry_bytes)
+        for spec in selected
+    ):
+        raise NotImplementedError(
+            "SGLang's token pool needs one page size and K/V head layout across cache groups"
+        )
+    layers = sorted(layer for spec in selected for layer in spec.layers)
+    if not layers:
+        raise ValueError("model cache groups list no layer")
+    if len(set(layers)) != len(layers):
+        raise ValueError("model cache groups repeat a layer")
+    for spec in selected:
+        if (
+            isinstance(
+                spec.window,
+                (engine.decoder.cache.Window.Sliding, engine.decoder.cache.Window.Chunked),
+            )
+            and spec.window.width <= 0
+        ):
+            raise ValueError("a cache window must be positive")
+    return engine.decoder.cache.Spec.Paged(layers, first.block_size, first.entry_bytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,16 +100,18 @@ class Pages:
     dtype: torch.dtype
     heads: int
     width: int
+    specs: tuple[engine.decoder.cache.Spec.Paged, ...] = ()
 
     @classmethod
     def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
         """Refuse a row format whose blocks the engine sizes otherwise."""
         dtype: torch.dtype = getattr(torch, decoder.model.spec.kv_cache)
-        spec = decoder.cache
+        specs = paged_specs(decoder.model.spec.cache)
+        spec = paged_spec(specs)
         size = spec.block_size * 2 * heads * width * dtype.itemsize
         if size != spec.block_bytes:
             raise ValueError(f"the engine pages {spec.block_bytes} bytes a block, SGLang {size}")
-        return cls(spec, decoder.model.spec.chips, dtype, heads, width)
+        return cls(spec, decoder.model.spec.chips, dtype, heads, width, specs)
 
 
 @final
@@ -81,17 +132,66 @@ class Cache(KVCache):
             end_layer=layers[-1],
         )
         self.pages = pages
+        self._hicache_load_lock = Lock()
+        self._latest_hicache_load_operation: _TransferOperation | None = None
         # SGLang's own `device` names the CPU its bookkeeping lies on.
         self.accelerator = device
         # None while released.
-        self.storage: engine.decoder.Cache | None = None
+        self._storages: list[engine.decoder.Cache] = []
+        self._layer_indices = {layer: index for index, layer in enumerate(pages.spec.layers)}
+        self._layers: tuple[engine.Tensor[engine.device.Dram], ...] = ()
         self.allocate()
 
     def allocate(self) -> None:
         """Hold the token pool's pages, rounded up, and its dummy page on the device."""
         block = self.page_size
         blocks = (self.size + 2 * block - 1) // block
-        self.storage = engine.decoder.Cache(self.pages.spec, self.accelerator, blocks)
+        specs = self.pages.specs or (self.pages.spec,)
+        self._storages = [engine.decoder.Cache(spec, self.accelerator, blocks) for spec in specs]
+        self._index_layers()
+
+    @property
+    def storage(self) -> engine.decoder.Cache | None:
+        """The first cache, for single-cache callers; model calls use all `storages`."""
+        return self._storages[0] if self._storages else None
+
+    @storage.setter
+    def storage(self, value: engine.decoder.Cache | None) -> None:
+        if value is None:
+            self._storages = []
+        elif getattr(self, "_storages", []):
+            primary = self._storages[0]
+            if value.spec != primary.spec or value.count != primary.count:
+                raise ValueError("replacement primary cache must preserve its spec and entry count")
+            self._storages[0] = value
+        else:
+            specs = self.pages.specs or (self.pages.spec,)
+            if len(specs) != 1:
+                raise ValueError("restore all model caches with allocate(), not a primary cache")
+            blocks = (self.size + 2 * self.page_size - 1) // self.page_size
+            if value.spec != specs[0] or value.count != blocks:
+                raise ValueError("replacement primary cache must preserve its spec and entry count")
+            self._storages = [value]
+        self._index_layers()
+
+    @property
+    def storages(self) -> tuple[engine.decoder.Cache, ...]:
+        """Native caches in model spec order, sharing the token pool's block assignments."""
+        return tuple(self._storages)
+
+    def _index_layers(self) -> None:
+        self._layers = tuple(
+            storage
+            for _, storage in sorted(
+                (layer, storage)
+                for cache in self._storages
+                for layer, storage in zip(cache.spec.layers, cache.layers, strict=True)
+            )
+        )
+
+    @property
+    def layer_storage(self) -> tuple[engine.Tensor[engine.device.Dram], ...]:
+        return self._layers
 
     @override
     def get_kv_buffer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -110,13 +210,13 @@ class Cache(KVCache):
         self, layer: RadixAttention, loc: torch.Tensor, cache_k: torch.Tensor, cache_v: torch.Tensor
     ) -> None:
         _ = copy(
-            self, layer.layer_id - self.start_layer, loc, torch.stack((cache_k, cache_v), dim=1)
+            self, self._layer_indices[layer.layer_id], loc, torch.stack((cache_k, cache_v), dim=1)
         )
 
     def get_kv_size_bytes(self) -> tuple[int, int]:
         if self.storage is None:
             raise RuntimeError(RELEASED)
-        half = self.storage.bytes // 2
+        half = sum(cache.bytes for cache in self.storages) // 2
         return half, half
 
     @override
@@ -148,6 +248,25 @@ class Cache(KVCache):
         if torch.equal(tgt_loc, src_loc):
             return
         self.load_cpu_copy(self.get_cpu_copy(src_loc), tgt_loc)
+
+    def register_hicache_load_operation(self, operation: _TransferOperation) -> None:
+        """The newest FIFO load fences earlier copies when the decoder reads its cache."""
+        with self._hicache_load_lock:
+            self._latest_hicache_load_operation = operation
+
+    def wait_for_hicache_load(self, consumer_index: int) -> None:
+        """Wait for queued DMA and the native finish event before the decoder reads pages."""
+        with self._hicache_load_lock:
+            operation = self._latest_hicache_load_operation
+        if operation is None:
+            if consumer_index >= 0:
+                raise RuntimeError(
+                    "SGLang scheduled a HiCache load without a registered Furiosa transfer "
+                    "operation"
+                )
+            return
+        operation.synchronize()
+        operation.finish_event.synchronize()
 
 
 @final
@@ -225,7 +344,7 @@ def copy(
     blocks, inverse = torch.unique(indices // page, return_inverse=True)
     if cache.storage is None:
         raise RuntimeError(RELEASED)
-    storage = cache.storage.layers[layer]
+    storage = cache.layer_storage[layer]
     windows = [storage[block : block + 1] for block in blocks.tolist()]
 
     # The batched copies refuse a cache on several chips, whose first chip alone is no snapshot.

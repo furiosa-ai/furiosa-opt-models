@@ -559,16 +559,13 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         ),
         (
             Ignored(
-                kv_offloading_size=1, kv_transfer_config=extra(spec_name="TieringOffloadingSpec")
+                kv_offloading_size=1, kv_transfer_config=extra(spec_name="ExternalOffloadingSpec")
             ),
             "kv_connector_extra_config",
-            "keeps offloaded blocks in host memory by vLLM's CPUOffloadingSpec, so it takes no "
-            + "other spec_name or spec_module_path",
-        ),
-        (
-            Ignored(kv_offloading_size=1, kv_transfer_config=extra(canonical_layout=True)),
-            "kv_connector_extra_config",
-            "keeps offloaded blocks in the device's order, so it takes no canonical_layout",
+            (
+                "uses CPUOffloadingSpec for host memory or TieringOffloadingSpec for "
+                "adapted secondary tiers"
+            ),
         ),
         (
             Ignored(
@@ -599,7 +596,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "vllm-connector",
         "module",
         "tiering",
-        "canonical",
         "recompute",
         "tp",
         "dp",

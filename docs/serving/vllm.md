@@ -45,7 +45,7 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - `additional_config.furiosa.draft_placement` whose chips overlap the target without matching its full chip and PE placement.
 - Expert parallelism.
 - KV connectors other than `RNGDOffloadingConnector` (`--kv-transfer-config`), among them vLLM's own `OffloadingConnector`, an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`), and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
-- KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `canonical_layout` in `kv_connector_extra_config`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
+- KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `TieringOffloadingSpec`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
 - Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
@@ -68,3 +68,7 @@ vllm serve {{ score_head.id }} \
 ```
 
 vLLM uses its native `/classify`, `/score` and `/v1/rerank` APIs. One-label classification and pair scores apply sigmoid by default; pass `PoolingParams(use_activation=False)` to `LLM.encode`, `LLM.classify` or `LLM.score` for the raw checkpoint score.
+
+## KV cache storage
+
+The plugin adapts native storage backends over the model's KV pages. See [KV cache storage](cache-storage.md) for backend choices, launch commands, transfer ownership and supported scope.

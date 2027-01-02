@@ -325,6 +325,7 @@ class Step:
     adapters: Mapping[str, engine.Adapter[engine.device.Dram]]
     state: State
     scheduler: SchedulerOutput
+    cache_groups: tuple[int, ...] = ()
 
     def calls(self) -> Iterator[Rows]:
         """The rows of each call in order, each request's from the first position it has not
@@ -359,7 +360,9 @@ class Step:
         for req_id, run in groupby(rows.ids):
             count = sum(1 for _ in run)
             keep = engine.decoder.Keep.Range(count - sum(kept[start : start + count]), count)
-            tables = map(engine.decoder.cache.Table.Paged, requests[req_id].block_ids)
+            block_ids = requests[req_id].block_ids
+            groups = self.cache_groups or tuple(range(len(self.caches)))
+            tables = [engine.decoder.cache.Table.Paged(block_ids[group]) for group in groups]
             sequences.append(
                 engine.decoder.Sequence(
                     count,

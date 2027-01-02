@@ -175,10 +175,6 @@ SERVED: Final = (
 # moves. SGLang resolves the memory fraction to none for an explicit size; its auto-sizing reads
 # only the device pools it builds itself.
 HOST_TIER: Final = (
-    Contract.off(
-        "hicache_storage_backend",
-        "keeps the hierarchical cache in host memory; omit --hicache-storage-backend",
-    ),
     Contract(
         "hicache_host_memory_mode",
         one_of("cache"),
@@ -199,8 +195,85 @@ HOST_TIER: Final = (
         "sizes the hierarchical cache by --hicache-ratio or --hicache-size",
     ),
 )
+
+
+def storage_backend_adapter(storage_backend: str | None) -> tuple[str, str] | None:
+    """Validate the backend and return its adapter without needing allocated page geometry."""
+    if storage_backend in (None, "sim", "dynamic"):
+        return None
+    if storage_backend == "shm":
+        raise ValueError(
+            "SGLang storage backend 'shm' requires a shared-memory HostKVCache; the"
+            " engine host tensor pages are process-local and cannot satisfy that"
+            " contract"
+        )
+    adapters = {
+        "file": ("furiosa_opt_sglang.decoder.cache.offload.storage", "FuriosaHiCacheFile"),
+        "mooncake": ("furiosa_opt_sglang.decoder.cache.offload.mooncake", "FuriosaHiCacheMooncake"),
+        "mori": ("furiosa_opt_sglang.decoder.cache.offload.umbp", "FuriosaHiCacheUMBPStore"),
+        "seaweedfs": (
+            "furiosa_opt_sglang.decoder.cache.offload.seaweedfs",
+            "FuriosaHiCacheSeaweedFSStore",
+        ),
+        "hf3fs": ("furiosa_opt_sglang.decoder.cache.offload.hf3fs", "FuriosaHiCacheHF3FS"),
+        "nixl": ("furiosa_opt_sglang.decoder.cache.offload.nixl", "FuriosaHiCacheNixl"),
+    }
+    adapter = adapters.get(storage_backend)
+    if adapter is None:
+        reasons = {
+            "aibrix": (
+                "AIBrix stores NCLD tensors; the engine exposes opaque pages with "
+                "interleaved K/V rows and has no tested strided NCLD page bridge"
+            ),
+            "eic": (
+                "EIC's native MHA path stores separate contiguous _k/_v values, while "
+                "engine pages expose one interleaved K/V region"
+            ),
+            "npu_memcache": (
+                "NPU MemCache's native MHA path registers tensor roots and maps "
+                "separate _k/_v pointers; engine pages are independent interleaved "
+                "regions"
+            ),
+            "simm": (
+                "SiMM's native MHA path registers one kv_buffer memory region and "
+                "builds contiguous per-component BlockViews; engine pages are separate "
+                "interleaved regions"
+            ),
+            "tensorcast": (
+                "TensorCast's native MHA path requires separate contiguous K/V spans "
+                "and its allocator mode requires TensorcastHostTensorAllocator; scratch"
+                " mode needs a separate configured capacity and staging adapter"
+            ),
+        }
+        reason = reasons.get(storage_backend)
+        if reason is not None:
+            raise ValueError(f"SGLang storage backend {storage_backend!r} is unsupported: {reason}")
+        raise ValueError(
+            f"SGLang storage backend {storage_backend!r} has no engine-page adapter; "
+            "Furiosa page adapters support 'file', 'hf3fs', 'mooncake', 'mori', 'nixl', and "
+            "'seaweedfs'; 'sim' is a keys-only benchmark simulator"
+        )
+    return adapter
+
+
+def storage_backend(value: str | None) -> bool:
+    try:
+        storage_backend_adapter(value)
+    except ValueError:
+        return False
+    return True
+
+
 HIERARCHICAL: Final = (
     *HOST_TIER,
+    Contract(
+        "hicache_storage_backend",
+        storage_backend,
+        (
+            "uses file, hf3fs, mooncake, mori, nixl, seaweedfs, sim or a compatible"
+            " dynamic page backend"
+        ),
+    ),
     # The memory saver resumes into new storage, while the host tier copies the storage it was
     # built over.
     Contract.off(

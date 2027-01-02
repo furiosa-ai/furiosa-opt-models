@@ -159,8 +159,9 @@ def forward(
     values, sequence scores or a causal decoder's greedy token. A request in `feed` takes its one
     row's token on the device."""
     decoder, pool = runner.model.decoder, runner.req_to_token_pool
-    storage, loaded = runner.model.pool.storage, decoder.active
-    if storage is None:
+    runner.model.pool.wait_for_hicache_load(getattr(batch, "hicache_consumer_index", -1))
+    storages, loaded = runner.model.pool.storages, decoder.active
+    if not storages:
         raise RuntimeError(RELEASED)
     inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
@@ -181,8 +182,8 @@ def forward(
                 kept.append((i, offsets[-1]))
             else:
                 keep = engine.decoder.Keep.Nothing()
-            table = engine.decoder.cache.Table.Paged(blocks.tolist())
-            sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
+            tables = [engine.decoder.cache.Table.Paged(blocks.tolist()) for _ in storages]
+            sequences.append(engine.decoder.Sequence(len(offsets), past, tables, keep=keep))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):
             tokens = gather([token for _, token in fed], device)
@@ -192,8 +193,8 @@ def forward(
             tokens = upload(ids, decoder.vocabulary, device)
             if fed:
                 _ = device.copy([(token.operand(), tokens[row : row + 1]) for row, token in fed])
-        metadata = loaded.metadata(sequences, [storage]).to_device(device)
+        metadata = loaded.metadata(sequences, storages).to_device(device)
         yield (
             kept,
-            loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage]),
+            loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, storages),
         )

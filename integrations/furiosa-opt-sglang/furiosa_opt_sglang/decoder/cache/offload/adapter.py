@@ -1,0 +1,704 @@
+"""SGLang's host-pool adapter over the engine cache.
+
+Each pinned buffer holds one whole page across all layers. The adapter submits one layer at a time,
+batching that layer's pages through the engine copier so SGLang can start compute as each layer
+arrives. SGLang keeps page selection and lifecycle; the adapter records native events after DMA.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from threading import Event, Lock, local
+from typing import TYPE_CHECKING, Final, final
+
+import torch
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import HybridCacheController
+from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    StackBuildResult,
+    StackStrategy,
+    build_pool_entry,
+)
+from sglang.srt.mem_cache.pool_host import HostKVCache, HostPoolGroup
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.runtime_context import get_memory
+from typing_extensions import override
+
+from furiosa_opt_models.cache_transfer import (
+    PageCopies,
+    PageLayout,
+    PagePool,
+    PageTransfer,
+    PendingTransfer,
+)
+from furiosa_opt_models.cache_transfer import settle as settle_copies
+from furiosa_opt_sglang.decoder.cache import Cache
+from furiosa_opt_sglang.decoder.cache.offload.transfer import AsyncL2TransferEngine
+from furiosa_opt_sglang.decoder.config import HOST_TIER, refuse, storage_backend_adapter
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _LoadRoute:
+    """One SGLang page batch, reused by its per-layer callbacks."""
+
+    device_indices: torch.Tensor
+    host_indices: torch.Tensor
+    device_pages: tuple[int, ...]
+    host_pages: tuple[int, ...]
+    transfers: list[tuple[int, list[tuple[int, int]]]]
+    submitted_layers: set[int] = field(default_factory=set)
+
+
+class _HostPageReservation:
+    """Reserve host-page access when SGLang queues a transfer, before a worker submits DMA."""
+
+    def __init__(
+        self,
+        page_ids: tuple[int, ...],
+        writes_host: bool,
+        dependencies: list[PendingTransfer],
+    ) -> None:
+        self.page_ids = frozenset(page_ids)
+        self.writes_host = writes_host
+        self.dependencies = dependencies
+        self._finished = Event()
+        self._failure: BaseException | None = None
+        self._dependencies_waited = False
+
+    def covers(self, page_ids: tuple[int, ...], writes_host: bool) -> bool:
+        return writes_host == self.writes_host and set(page_ids) <= self.page_ids
+
+    def wait_dependencies(self) -> None:
+        if not self._dependencies_waited:
+            self._failure = settle_copies(self.dependencies)
+            self.dependencies.clear()
+            self._dependencies_waited = True
+        if self._failure is not None:
+            raise self._failure
+
+    def finish(self, failure: BaseException | None) -> None:
+        if self._failure is None:
+            self._failure = failure
+        self._finished.set()
+
+    def done(self) -> bool:
+        return self._finished.is_set()
+
+    def wait(self) -> None:
+        self._finished.wait()
+        if self._failure is not None:
+            raise self._failure
+
+
+@dataclass
+class _CopyBatch:
+    """Per-thread async copy state between SGLang's begin and finish callbacks."""
+
+    reservation: _HostPageReservation | None = None
+    copies: list[PendingTransfer] = field(default_factory=list)
+    layer_copies: dict[int, list[PendingTransfer]] = field(default_factory=dict)
+    load_routes: dict[tuple[int, int], _LoadRoute] = field(default_factory=dict)
+
+
+class _CopyBatchState(local):
+    """Each transfer thread's currently open copy batch, if any."""
+
+    active: _CopyBatch | None
+
+    def __init__(self) -> None:
+        self.active = None
+
+
+def _storage_backend_options(
+    options: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """Consume the legacy coalescing flag; native layer copies are always batched."""
+    if options is None:
+        return None
+    storage_options = dict(options)
+    coalescing = storage_options.pop("coalescing", False)
+    if type(coalescing) is not bool:
+        raise ValueError("coalescing must be a boolean")
+    return storage_options
+
+
+def _storage_backend_selection(
+    storage_backend: str | None,
+    storage_options: dict[str, object] | None,
+    *,
+    page_bytes: int | None = None,
+) -> tuple[str | None, dict[str, object] | None]:
+    """Select only backends compatible with opaque engine pages."""
+    adapter = storage_backend_adapter(storage_backend)
+    if adapter is None:
+        return storage_backend, storage_options
+    module_path, class_name = adapter
+    options = {
+        **(storage_options or {}),
+        "backend_name": f"furiosa_{storage_backend}",
+        "module_path": module_path,
+        "class_name": class_name,
+        "interface_v1": 1,
+    }
+    if storage_backend == "hf3fs":
+        if page_bytes is None or page_bytes <= 0:
+            raise ValueError("Furiosa HF3FS requires a positive engine page size")
+        options["furiosa_page_bytes"] = page_bytes
+    return ("dynamic", options)
+
+
+if TYPE_CHECKING:
+    from threading import Event
+
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.server_args import ServerArgs
+
+
+@final
+class Strategy(StackStrategy):
+    """The host-pool stack of the engine's token pool: one host pool of its pages, anchoring the
+    radix tree's one component."""
+
+    @override
+    def matches(self, kvcache: object, components: set[ComponentType]) -> bool:
+        return isinstance(kvcache, Cache) and components == {ComponentType.FULL}
+
+    @override
+    def build(
+        self,
+        *,
+        cache: UnifiedRadixCache,
+        kvcache: object,
+        params: CacheInitParams,
+        server_args: ServerArgs,
+        load_cache_event: Event,
+        storage_backend: str | None = None,
+        storage_backend_extra_config: dict[str, object] | None = None,
+        prefetch_threshold: int = 256,
+        model_name: str | None = None,
+        enable_storage_metrics: bool = False,
+    ) -> StackBuildResult:
+        assert isinstance(kvcache, Cache)
+        if params.mtp_draft_device_pools:
+            raise ValueError(
+                "Furiosa HiCache cannot offload SGLang MTP draft pools: its host pool "
+                "covers only the engine-owned target-model KV layers"
+            )
+        assert params.tp_cache_group is not None
+        storage_options = _storage_backend_options(storage_backend_extra_config)
+        storage = kvcache.storage
+        if storage is None:
+            raise RuntimeError("the SGLang token pool must retain engine cache storage")
+        storage_backend_adapter(storage_backend)
+        layout = PageLayout.of(kvcache.storages, kvcache.pages.chips)
+        storage_backend, storage_options = _storage_backend_selection(
+            storage_backend, storage_options, page_bytes=layout.buffer_bytes
+        )
+        storage_backend_extra_config = storage_options
+        options = get_memory()
+        refuse(HOST_TIER, options)
+        host = Host(
+            kvcache,
+            options.hicache_ratio,
+            options.hicache_size,
+            params.page_size,
+        )
+        layer_ids = kvcache.pages.spec.layers
+        # SGLang's layer ID maximum is exclusive; sparse IDs still need max(layer_ids) + 1.
+        transfer_layer_id_max = max(layer_ids) + 1
+        group = HostPoolGroup(
+            [
+                build_pool_entry(
+                    name=PoolName.KV,
+                    host_pool=host,
+                    device_pool=kvcache,
+                    layer_mapping={layer: index for index, layer in enumerate(layer_ids)},
+                    transfer_layer_id_max=transfer_layer_id_max,
+                    is_anchor=True,
+                )
+            ]
+        )
+        controller = HybridCacheController(
+            params.token_to_kv_pool_allocator,
+            group,
+            params.page_size,
+            params.tp_cache_group,
+            load_cache_event=load_cache_event,
+            attn_cp_group=params.attn_cp_cache_group,
+            attn_tp_group=params.attn_tp_cache_group,
+            pp_group=params.pp_cache_group,
+            write_policy=options.hicache_write_policy,
+            io_backend=options.hicache_io_backend,
+            storage_backend=storage_backend,
+            prefetch_threshold=prefetch_threshold,
+            model_name=model_name,
+            storage_backend_extra_config=storage_backend_extra_config,
+            transfer_layer_id_max=transfer_layer_id_max,
+            enable_storage_metrics=enable_storage_metrics,
+            host_memory_mode=options.hicache_host_memory_mode,
+        )
+        transfer_engine = AsyncL2TransferEngine(controller.l2_transfer_engine)
+        controller.l2_transfer_engine = transfer_engine
+        host.transfer_engine = transfer_engine
+        return StackBuildResult(
+            host_pool_group=group,
+            cache_controller=controller,
+            component_host_pools={ComponentType.FULL: host},
+            pools_desc="KV",
+        )
+
+
+@final
+class Host(HostKVCache):
+    """A host tier of `cache`'s pages, `ratio` times its tokens or `size` GB when that is set."""
+
+    _copy_batch: _CopyBatchState | None = None
+
+    def __init__(self, cache: Cache, ratio: float, size: int, page_size: int) -> None:
+        assert cache.storage is not None, "a token pool holds its storage until it is released"
+        self.storage_layout = PageLayout.of(cache.storages, cache.pages.chips)
+        self.engine_group_indices = tuple(range(len(self.storage_layout.layer_ranges)))
+        self.copier = PageCopies(cache.storages, cache.accelerator, layout=self.storage_layout)
+        item_bytes = cache.dtype.itemsize
+        page_bytes = self.storage_layout.buffer_bytes
+        if page_size <= 0 or page_bytes % (page_size * item_bytes):
+            raise ValueError("the host cache page must align to its token count and storage dtype")
+        self.device_pool = cache
+        self.layer_num = self.target_layer_num = cache.layer_num
+        self.layer_ids = tuple(cache.pages.spec.layers)
+        self.transfer_engine = None
+        self._copy_batch: _CopyBatchState | None = None
+        size_per_token = page_bytes // page_size
+        if size > 0:
+            self._host_budget_bytes = int(size * 1000000000)
+        else:
+            self._host_budget_bytes = int(cache.size * ratio) * size_per_token
+        super().__init__(
+            dtype=cache.dtype,
+            device_capacity_tokens=cache.size,
+            size_per_token=size_per_token,
+            start_layer=cache.start_layer,
+            end_layer=cache.end_layer,
+            host_to_device_ratio=ratio,
+            host_size=size,
+            page_size=page_size,
+            layout="page_first",
+            pin_memory=False,
+            device="cpu",
+        )
+
+    @override
+    def _allocate_host_buffer(self) -> None:
+        self.page_num = PagePool.buffer_count_for_budget(
+            self.storage_layout.buffer_bytes, self._host_budget_bytes
+        )
+        if self.page_num == 0:
+            raise ValueError("SGLang HiCache host budget cannot fit one cache page")
+        self.size = self.page_num * self.page_size
+        logger.info(
+            (
+                "SGLang HiCache host capacity: requested %.2f GiB; %d pages (%.2f GiB "
+                "usable and pinned)"
+            ),
+            self._host_budget_bytes / (1 << 30),
+            self.page_num,
+            self.page_num * self.storage_layout.buffer_bytes / (1 << 30),
+        )
+        self._host_page_locks = [Lock() for _ in range(self.page_num)]
+        self._copier_submit_lock = Lock()
+        self._host_page_copies: list[list[tuple[bool, PendingTransfer]]] = [
+            [] for _ in range(self.page_num)
+        ]
+        super()._allocate_host_buffer()
+
+    @override
+    def alloc(self, need_size: int) -> torch.Tensor | None:
+        indices = super().alloc(need_size)
+        if indices is None:
+            return None
+        try:
+            self._wait_host_pages(pages(indices, self.page_size))
+        except BaseException:
+            super().free(indices)
+            raise
+        return indices
+
+    def _submit_host_page_copy(
+        self,
+        page_ids: list[int] | tuple[int, ...],
+        *,
+        writes_host: bool,
+        submit: Callable[[], PageTransfer],
+    ) -> PageTransfer:
+        """Order DMA that reuses host-page bytes, while leaving unrelated pages independent."""
+        selected = tuple(sorted(set(page_ids)))
+        if any(page < 0 or page >= self.page_num for page in selected):
+            raise ValueError("cache transfer names a page outside the engine host pool")
+        batch = self._active_copy_batch()
+        reservation = None if batch is None else batch.reservation
+        if reservation is not None:
+            if not reservation.covers(selected, writes_host):
+                raise RuntimeError("asynchronous copy exceeds its reserved host pages")
+            reservation.wait_dependencies()
+            with self._copier_submit_lock:
+                copy = submit()
+                return copy
+        with ExitStack() as locks:
+            for page in selected:
+                locks.enter_context(self._host_page_locks[page])
+            dependencies: list[PendingTransfer] = []
+            dependency_ids: set[int] = set()
+            completed: list[PendingTransfer] = []
+            completed_ids: set[int] = set()
+            for page in selected:
+                retained: list[tuple[bool, PendingTransfer]] = []
+                for previous_writes_host, previous in self._host_page_copies[page]:
+                    done = getattr(previous, "done", None)
+                    if done is not None and done():
+                        previous_id = id(previous)
+                        if previous_id not in completed_ids:
+                            completed_ids.add(previous_id)
+                            completed.append(previous)
+                        continue
+                    if writes_host or previous_writes_host:
+                        previous_id = id(previous)
+                        if previous_id not in dependency_ids:
+                            dependency_ids.add(previous_id)
+                            dependencies.append(previous)
+                    else:
+                        retained.append((previous_writes_host, previous))
+                self._host_page_copies[page] = retained
+            to_settle = [*completed, *dependencies]
+            failure = settle_copies(to_settle)
+            self._remove_host_page_copies(selected, to_settle)
+            if failure is not None:
+                raise failure
+            with self._copier_submit_lock:
+                copy = submit()
+            for page in selected:
+                self._host_page_copies[page].append((writes_host, copy))
+            return copy
+
+    def reserve_async_copy_batch(
+        self,
+        host_indices: list[torch.Tensor],
+        *,
+        writes_host: bool,
+    ) -> _HostPageReservation:
+        """Track queued page access before the transfer worker can submit its DMA."""
+        selected = tuple(
+            sorted({page for indices in host_indices for page in pages(indices, self.page_size)})
+        )
+        if any(page < 0 or page >= self.page_num for page in selected):
+            raise ValueError("cache transfer names a page outside the engine host pool")
+        dependencies: list[PendingTransfer] = []
+        dependency_ids: set[int] = set()
+        with ExitStack() as locks:
+            for page in selected:
+                locks.enter_context(self._host_page_locks[page])
+            for page in selected:
+                retained = []
+                for previous_writes_host, previous in self._host_page_copies[page]:
+                    if previous.done():
+                        dependency = previous
+                    elif writes_host or previous_writes_host:
+                        dependency = previous
+                    else:
+                        retained.append((previous_writes_host, previous))
+                        continue
+                    if id(dependency) not in dependency_ids:
+                        dependency_ids.add(id(dependency))
+                        dependencies.append(dependency)
+                self._host_page_copies[page] = retained
+            reservation = _HostPageReservation(selected, writes_host, dependencies)
+            for page in selected:
+                self._host_page_copies[page].append((writes_host, reservation))
+        return reservation
+
+    def _wait_host_pages(self, page_ids: list[int] | tuple[int, ...]) -> None:
+        selected = tuple(sorted(set(page_ids)))
+        if any(page < 0 or page >= self.page_num for page in selected):
+            raise ValueError("cache transfer names a page outside the engine host pool")
+        with ExitStack() as locks:
+            for page in selected:
+                locks.enter_context(self._host_page_locks[page])
+            self._wait_host_pages_locked(selected)
+
+    def _wait_host_pages_locked(self, page_ids: tuple[int, ...]) -> None:
+        """Wait for copies of `page_ids`; callers hold their page locks in ascending order."""
+        copies: list[PendingTransfer] = []
+        copy_ids: set[int] = set()
+        for page in page_ids:
+            for _, copy in self._host_page_copies[page]:
+                copy_id = id(copy)
+                if copy_id not in copy_ids:
+                    copy_ids.add(copy_id)
+                    copies.append(copy)
+        failure = settle_copies(copies)
+        self._remove_host_page_copies(page_ids, copies)
+        if failure is not None:
+            raise failure
+
+    def _remove_host_page_copies(
+        self, page_ids: tuple[int, ...], copies: list[PendingTransfer]
+    ) -> None:
+        copy_ids = {id(copy) for copy in copies}
+        for page in page_ids:
+            self._host_page_copies[page] = [
+                (writes_host, copy)
+                for writes_host, copy in self._host_page_copies[page]
+                if id(copy) not in copy_ids
+            ]
+
+    @override
+    def get_size_per_token(self) -> int:
+        return self.size_per_token
+
+    @override
+    def init_kv_buffer(self) -> list[PagePool]:
+        self.host_cache = PagePool(self.storage_layout.buffer_bytes, self.page_num)
+        self._copy_batch = _CopyBatchState()
+        return [self.host_cache]
+
+    def _active_copy_batch(self) -> _CopyBatch | None:
+        state = self._copy_batch
+        return None if state is None else state.active
+
+    @override
+    def get_hybrid_pool_buffer(self) -> list[PagePool]:
+        return [self.host_cache]
+
+    @override
+    def destroy(self) -> None:
+        transfer_engine = self.transfer_engine
+        failure: BaseException | None = None
+        try:
+            if transfer_engine is not None:
+                transfer_engine.shutdown()
+        except BaseException as error:
+            failure = error
+        copier = getattr(self, "copier", None)
+        try:
+            if copier is not None:
+                copier.shutdown()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                failure = BaseExceptionGroup("multiple cache shutdown failures", [failure, error])
+        self.transfer_engine = None
+        self.host_cache = None
+        self.copier = None
+        try:
+            super().destroy()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                failure = BaseExceptionGroup("multiple cache shutdown failures", [failure, error])
+        if failure is not None:
+            raise failure
+
+    @override
+    def backup_from_device_all_layer(
+        self,
+        device_pool: Cache,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        io_backend: str,
+    ) -> None:
+        device = pages(device_indices, self.page_size)
+        host = pages(host_indices, self.page_size)
+        if len(device) != len(host):
+            raise ValueError("hierarchical cache backup source and destination pages differ")
+        transfers = [
+            (target, [(group, source) for group in self.engine_group_indices])
+            for source, target in zip(device, host, strict=True)
+        ]
+        copy = self._submit_host_page_copy(
+            host, writes_host=True, submit=lambda: self.copier.copy_out(transfers, self.host_cache)
+        )
+        self._submit_copy(copy)
+
+    @override
+    def load_to_device_per_layer(
+        self,
+        device_pool: Cache,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        layer_id: int,
+        io_backend: str,
+        *,
+        is_draft: bool = False,
+    ) -> None:
+        if not 0 <= layer_id < self.layer_num:
+            raise ValueError("hierarchical cache load names an unknown layer")
+        copy_batch = self._active_copy_batch()
+        load_routes = None if copy_batch is None else copy_batch.load_routes
+        route_id = (id(device_indices), id(host_indices))
+        route = None if load_routes is None else load_routes.get(route_id)
+        if (
+            route is None
+            or route.device_indices is not device_indices
+            or route.host_indices is not host_indices
+        ):
+            device = tuple(pages(device_indices, self.page_size))
+            host = tuple(pages(host_indices, self.page_size))
+            if len(device) != len(host):
+                raise ValueError("hierarchical cache load source and destination pages differ")
+            transfers = [
+                (target, [(group, source) for group in self.engine_group_indices])
+                for source, target in zip(device, host, strict=True)
+            ]
+            route = _LoadRoute(device_indices, host_indices, device, host, transfers)
+            if load_routes is not None:
+                load_routes[route_id] = route
+        if not route.device_pages:
+            return
+        if copy_batch is not None and layer_id in route.submitted_layers:
+            return
+        copy = self._submit_host_page_copy(
+            route.host_pages,
+            writes_host=False,
+            submit=lambda: self.copier.copy_in(
+                route.transfers,
+                self.host_cache,
+                layer_id=self.layer_ids[layer_id],
+            ),
+        )
+        if copy_batch is not None:
+            route.submitted_layers.add(layer_id)
+            copy_batch.layer_copies.setdefault(layer_id, []).append(copy)
+        else:
+            copy.wait()
+
+    def begin_async_copy_batch(self, reservation: _HostPageReservation | None = None) -> None:
+        state = self._copy_batch
+        if state is None:
+            raise RuntimeError("SGLang host page pool is not initialized")
+        if state.active is not None:
+            raise RuntimeError("nested SGLang cache copy batch")
+        state.active = _CopyBatch(reservation)
+
+    def finish_async_copy_batch(self) -> list[PendingTransfer]:
+        state = self._copy_batch
+        if state is None:
+            return []
+        batch = state.active
+        if batch is None:
+            return []
+        batch.copies.extend(copy for copies in batch.layer_copies.values() for copy in copies)
+        state.active = None
+        return batch.copies
+
+    def finish_layer_copy_batch(self, layer_id: int) -> list[PendingTransfer]:
+        batch = self._active_copy_batch()
+        if batch is None:
+            return []
+        return batch.layer_copies.pop(layer_id, [])
+
+    def _submit_copy(self, copy: PageTransfer) -> None:
+        batch = self._active_copy_batch()
+        if batch is not None:
+            batch.copies.append(copy)
+            return
+        copy.wait()
+
+    @override
+    def get_data_page(self, index: int, flat: bool = True) -> torch.Tensor:
+        if not flat:
+            raise ValueError("the engine cache exposes opaque flat pages to storage")
+        page = self._page_index(index)
+        return torch.from_dlpack(self.host_cache.buffer(page).tensor).view(self.dtype)
+
+    def get_page_buffer_meta(self, indices: torch.Tensor) -> tuple[list[int], list[int]]:
+        """Return one address and byte extent for each opaque engine cache page."""
+        page_indices = pages(indices, self.page_size)
+        if len(self.host_cache) != self.page_num:
+            raise RuntimeError(
+                "engine host pool region count differs from its configured page count"
+            )
+        regions = [self.host_cache.region(page) for page in page_indices]
+        return (
+            [address for address, _ in regions],
+            [size for _, size in regions],
+        )
+
+    @override
+    def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
+        if page_size_bytes <= 0:
+            return False
+        regions = self.host_cache.regions()
+        return len(regions) == self.page_num and all(
+            (
+                address % page_size_bytes == 0 and size % page_size_bytes == 0
+                for address, size in regions
+            )
+        )
+
+    @override
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        item_bytes = self.dtype.itemsize
+        return torch.empty(self._page_bytes // item_bytes, dtype=self.dtype, device="cpu")
+
+    @override
+    def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
+        if data_page.device.type != "cpu":
+            raise ValueError("the file storage backend returns host pages on CPU")
+        page = self._page_index(index)
+        source = memoryview(data_page.contiguous().view(torch.uint8).reshape(-1).numpy()).cast("B")
+        if len(source) != self._page_bytes:
+            raise ValueError("stored page size differs from the engine cache page")
+        with self.host_cache.buffer(page).access() as destination:
+            destination[:] = source
+
+    @property
+    def _page_bytes(self) -> int:
+        return self.host_cache.buffer_bytes
+
+    def _page_index(self, index: int) -> int:
+        if index < 0 or index % self.page_size:
+            raise ValueError("storage pages must start at an aligned token slot")
+        page = index // self.page_size
+        if page >= self.page_num:
+            raise ValueError("storage page is outside the engine host pool")
+        return page
+
+
+SLOTS: Final = frozenset({torch.int32, torch.int64})
+
+
+def pages(indices: torch.Tensor, size: int) -> list[int]:
+    """The pages of `size` token slots whose slots `indices` lists, each page whole and in order."""
+    if size <= 0:
+        raise ValueError("hierarchical cache page size must be positive")
+    if indices.dim() != 1 or indices.dtype not in SLOTS:
+        raise ValueError("hierarchical cache transfers name token slots by a 1-D integer tensor")
+    if len(indices) % size:
+        raise ValueError("hierarchical cache transfers move whole pages")
+    rows = indices.reshape(-1, size)
+    first = rows[:, :1]
+    offsets = torch.arange(size, dtype=rows.dtype, device=rows.device).expand_as(rows)
+    valid = (first >= 0) & (first % size == 0) & (rows - first == offsets)
+    if not valid.all().item():
+        raise ValueError("a hierarchical cache page is a page's consecutive token slots")
+    return (first.flatten() // size).tolist()
+
+
+def storage_pages(host_pool: Host, indices: torch.Tensor, count: int) -> list[tuple[PagePool, int]]:
+    """Validate a framework batch before leasing its complete engine pages."""
+    cache = getattr(host_pool, "host_cache", None)
+    if cache is None:
+        raise TypeError("storage requires an engine-backed host pool")
+    if indices is None:
+        raise ValueError("storage host indices are required")
+    selected = pages(indices, host_pool.page_size)
+    if len(selected) != count:
+        raise ValueError("storage key count differs from the number of engine pages")
+    return [(cache, page) for page in selected]

@@ -161,6 +161,8 @@ Both servers reuse the cache rows of a prompt prefix they computed before, as lo
 
 ## Offload the KV cache to host memory
 
+Both plugins also adapt native filesystem, Mooncake and other storage backends. See [KV cache storage](cache-storage.md) for backend configuration and the cache structures the bridge handles.
+
 Both servers copy the cache blocks of computed prompts to host memory, and copy them back into the device cache when a later prompt shares a prefix whose blocks the device has evicted, instead of computing it again:
 
 === "vLLM"

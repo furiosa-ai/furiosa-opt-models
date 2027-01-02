@@ -35,6 +35,7 @@ mod element;
 mod host;
 mod list;
 pub(crate) mod memory;
+pub(crate) mod pages;
 mod transfer;
 
 pub(super) use device::{Context, Device, Placement};
