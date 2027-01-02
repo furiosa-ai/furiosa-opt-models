@@ -721,14 +721,14 @@ mod embedding_input_tests {
         let first = EmbeddingInput::new(vec![vec![1, 2]], Some(3)).unwrap();
         assert_eq!(first.count(), 1);
         assert_eq!(first.token_ids(), [vec![1, 2]]);
-        let tokens = EmbeddingInput::from_token_ids(vec![vec![1, 2], vec![3]], Some(3)).unwrap();
+        let tokens = EmbeddingInput::new(vec![vec![1, 2], vec![3]], Some(3)).unwrap();
         assert_eq!(tokens.count(), 2);
         assert_eq!(tokens.token_ids(), [vec![1, 2], vec![3]]);
         assert_eq!(first.dimensions(), tokens.dimensions());
         assert_eq!(first.pooling(), tokens.pooling());
         assert_eq!(first.normalize(), tokens.normalize());
         assert!(EmbeddingInput::new(vec![vec![]], None).is_err());
-        assert!(EmbeddingInput::from_token_ids(vec![vec![1]], Some(0)).is_err());
+        assert!(EmbeddingInput::new(vec![vec![1]], Some(0)).is_err());
     }
 }
 
