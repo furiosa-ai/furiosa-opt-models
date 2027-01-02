@@ -386,8 +386,8 @@ def test_mooncake_transfer_worker_selects_staging_with_pointerless_cache() -> No
 
     import furiosa_opt_sglang.disaggregation.mooncake as mooncake
     from furiosa_opt_sglang.disaggregation.staging import (
-        PointerlessStagingKVDataPointers,
         STAGING_BRANCH_TP_SENTINEL,
+        PointerlessStagingKVDataPointers,
     )
 
     manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
@@ -467,8 +467,8 @@ def test_nixl_transfer_worker_selects_staging_with_pointerless_cache() -> None:
 
     import furiosa_opt_sglang.disaggregation.nixl as nixl
     from furiosa_opt_sglang.disaggregation.staging import (
-        PointerlessStagingKVDataPointers,
         STAGING_BRANCH_TP_SENTINEL,
+        PointerlessStagingKVDataPointers,
     )
 
     class StopWorker(BaseException):

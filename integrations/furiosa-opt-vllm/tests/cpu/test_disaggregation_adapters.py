@@ -364,6 +364,20 @@ def test_mooncake_connector_initializes_receive_capacity_from_cache_layout(
     assert connector._receive_pages.capacity_pages == 1
 
 
+def test_mooncake_preserves_pending_token_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    import furiosa_opt_vllm.disaggregation.mooncake as mooncake
+
+    monkeypatch.setattr(
+        mooncake._MooncakeConnector,
+        "get_num_new_matched_tokens",
+        lambda *_args: (None, False),
+    )
+    connector = object.__new__(mooncake.FuriosaMooncakeConnector)
+    connector._receive_pages = None
+
+    assert connector.get_num_new_matched_tokens(object(), 0) == (None, False)
+
+
 def test_mooncake_uses_furiosa_logical_device_id_only_during_upstream_init(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

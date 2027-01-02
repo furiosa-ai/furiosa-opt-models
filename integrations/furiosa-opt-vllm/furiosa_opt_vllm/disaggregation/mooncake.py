@@ -370,7 +370,7 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
     ) -> tuple[int | None, bool]:
         count, asynchronous = super().get_num_new_matched_tokens(request, num_computed_tokens)
         pages = self._receive_pages
-        if count <= 0 or not asynchronous or pages is None:
+        if count is None or count <= 0 or not asynchronous or pages is None:
             return count, asynchronous
 
         request_id = request.request_id
