@@ -431,18 +431,13 @@ def test_nixl_attaches_pointerless_k_then_v_geometry(monkeypatch: pytest.MonkeyP
         manager.attach_cache(cache)
 
 
-def test_transfer_metadata_hook_only_specializes_engine_cache() -> None:
+def test_engine_cache_exposes_item_geometry_without_device_pointers() -> None:
     from furiosa_opt_sglang.decoder.cache import Cache
-    from furiosa_opt_sglang.hooks import transfer_buf_infos
 
     cache = object.__new__(Cache)
     cache.transfer_item_lens = Mock(return_value=[4, 4])
-    original = Mock(return_value=([1], [2], [3]))
 
-    assert transfer_buf_infos(original, cache) == ([], [], [4, 4])
-    original.assert_not_called()
-    assert transfer_buf_infos(original, object()) == ([1], [2], [3])
-    original.assert_called_once()
+    assert cache.get_contiguous_buf_infos() == ([], [], [4, 4])
 
 
 def test_shared_staging_routes_page_copies_through_the_native_bridge(

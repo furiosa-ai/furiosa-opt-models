@@ -245,6 +245,14 @@ class Cache(KVCache):
         half_sizes = [size // 2 for size in sizes]
         return half_sizes + half_sizes
 
+    def get_contiguous_buf_infos(self) -> tuple[list[int], list[int], list[int]]:
+        """Describe cache geometry without exposing engine-owned device pages to SGLang.
+
+        SGLang uses item sizes to shape transfer buffers; the adapter transfers the engine pages
+        only through bounded host staging.
+        """
+        return [], [], self.transfer_item_lens()
+
     @override
     def get_kv_buffer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("NPU storage requires get_cpu_copy for a host snapshot")
