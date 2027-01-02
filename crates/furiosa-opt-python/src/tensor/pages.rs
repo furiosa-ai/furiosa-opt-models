@@ -228,14 +228,9 @@ impl PagePool {
         })?;
         Ok((address, range.len()))
     }
-    fn regions(&self) -> Vec<(usize, usize)> {
+    fn regions(&self) -> Result<Vec<(usize, usize)>, Error> {
         (0..self.geometry.count())
-            .map(|page| {
-                (
-                    self.address + page * self.geometry.bytes(),
-                    self.geometry.bytes(),
-                )
-            })
+            .map(|page| self.region(page))
             .collect()
     }
 }
