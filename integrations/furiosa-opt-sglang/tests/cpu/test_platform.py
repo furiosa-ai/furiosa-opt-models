@@ -92,14 +92,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--prefill-attention-backend", "flashinfer"], "prefill_attention_backend"),
         (["--decode-attention-backend", "flashinfer"], "decode_attention_backend"),
         (["--startup-weight-load-mode", "overlap"], "startup_weight_load_mode"),
-        pytest.param(
-            ["--disaggregation-mode", "prefill"],
-            "disaggregation_mode",
-            marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
-                when="unsupported",
-            ),
-        ),
         (["--load-format", "dummy"], "load_format"),
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),
         (["--ple-offload-embedding"], "ple_offload_embedding"),
@@ -133,6 +125,47 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == option
+
+
+def test_nixl_disaggregation_refuses_role_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SGLang NIXL has no teardown hook for safe prefill/decode role switching."""
+    from types import SimpleNamespace
+
+    import furiosa_opt_sglang.platform as platform
+
+    monkeypatch.setattr(platform.decoder, "refuse_unserved", lambda _args: None)
+    monkeypatch.setattr(platform.decoder, "refuse", lambda *_args: None)
+    arguments = SimpleNamespace(
+        disaggregation_mode="prefill",
+        disaggregation_transfer_backend="nixl",
+        enable_pd_role_switch=True,
+    )
+
+    with pytest.raises(Refused) as error:
+        Platform.apply_server_args_defaults(Platform.__new__(Platform), arguments)
+
+    assert error.value.option == "enable_pd_role_switch"
+
+
+def test_disaggregation_refuses_tensor_parallel_page_layout() -> None:
+    """P/D transfer only admits a page layout shared by one tensor-parallel rank."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--tp-size",
+            "2",
+            "--disaggregation-mode",
+            "prefill",
+            "--disaggregation-transfer-backend",
+            "nixl",
+        ]
+    )
+
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+
+    assert error.value.option == "tp_size"
 
 
 def sidecar(directory: Path) -> None:

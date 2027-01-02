@@ -181,6 +181,16 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self._worker is not None:
             self._worker.shutdown()
 
+    def _release_furiosa_engine_caches(self, caches: tuple[engine.decoder.Cache, ...]) -> None:
+        """Drain host transfers before vLLM releases the cache pages."""
+        if self._worker is not None:
+            self._worker.release_caches(caches)
+
+    def _restore_furiosa_engine_caches(self, caches: tuple[engine.decoder.Cache, ...]) -> None:
+        """Rebind host transfers after vLLM allocates replacement cache pages."""
+        if self._worker is not None:
+            self._worker.restore_caches(caches)
+
     # The scheduler side, as vLLM's own offloading connector delegates it.
 
     @property

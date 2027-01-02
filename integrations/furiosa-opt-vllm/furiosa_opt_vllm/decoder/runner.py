@@ -20,13 +20,24 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, assert_never, cast, final
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    NoReturn,
+    TypeAlias,
+    assert_never,
+    cast,
+    final,
+)
 
 import numpy as np
 import torch
 from typing_extensions import override
 from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.platforms import current_platform
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
@@ -46,6 +57,13 @@ from furiosa_opt_vllm.decoder.lora import Adapters
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Draft, Method, Speculation, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
+from furiosa_opt_vllm.disaggregation.transfer import (
+    MOONCAKE_CONNECTORS,
+    NIXL_CONNECTORS,
+)
+from furiosa_opt_vllm.disaggregation.transfer import (
+    has_connector as configured_connector,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -70,6 +88,72 @@ if TYPE_CHECKING:
 Tag: TypeAlias = Literal["weights", "kv_cache"]
 
 TASKS: Final[tuple[PoolingTask, ...]] = ("embed", "classify", "token_embed", "token_classify")
+
+
+def _connector_leaves(connector: Any) -> tuple[Any, ...]:
+    """Flatten vLLM's optional MultiConnector to the worker connectors it drives."""
+    if isinstance(connector, MultiConnector):
+        return tuple(
+            leaf for child in connector.sub_connectors for leaf in _connector_leaves(child)
+        )
+    return (connector,)
+
+
+def _cache_transfer_hooks() -> tuple[tuple[Any, Any], ...]:
+    if not has_kv_transfer_group():
+        return ()
+    hooks = []
+    for connector in _connector_leaves(get_kv_transfer_group()):
+        release = getattr(connector, "_release_furiosa_engine_caches", None)
+        restore = getattr(connector, "_restore_furiosa_engine_caches", None)
+        if release is None and restore is None:
+            continue
+        if not callable(release) or not callable(restore):
+            raise TypeError(
+                "KV-transfer adapters must implement cache release and restore together"
+            )
+        hooks.append((release, restore))
+    return tuple(hooks)
+
+
+def _release_cache_transfer_views(caches: tuple[engine.decoder.Cache, ...]) -> None:
+    released = []
+    try:
+        for release, restore in _cache_transfer_hooks():
+            release(caches)
+            released.append(restore)
+    except BaseException as release_error:
+        restore_errors = []
+        for restore in reversed(released):
+            try:
+                restore(caches)
+            except BaseException as error:
+                restore_errors.append(error)
+        if restore_errors:
+            raise BaseExceptionGroup(
+                "KV-transfer cache release and rollback failed", [release_error, *restore_errors]
+            ) from None
+        raise
+
+
+def _restore_cache_transfer_views(caches: tuple[engine.decoder.Cache, ...]) -> None:
+    released = []
+    try:
+        for release, restore in _cache_transfer_hooks():
+            restore(caches)
+            released.append(release)
+    except BaseException as restore_error:
+        release_errors = []
+        for release in reversed(released):
+            try:
+                release(caches)
+            except BaseException as error:
+                release_errors.append(error)
+        if release_errors:
+            raise BaseExceptionGroup(
+                "KV-transfer cache restore and rollback failed", [restore_error, *release_errors]
+            ) from None
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,11 +371,27 @@ class Runner(ABC):
         driver: KVConnector = NO_OP_KV_CONNECTOR
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
-            # The platform admits the plugin's offloading connector over the model's caches.
-            assert isinstance(connector, RNGDOffloadingConnector)
-            connector.register(caches, loaded.decoder.device)
-            # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
-            driver = get_kv_connector(self.vllm_config, {})
+            leaves = _connector_leaves(connector)
+            for leaf in leaves:
+                if isinstance(leaf, RNGDOffloadingConnector):
+                    leaf.register(caches, loaded.decoder.device)
+            if configured_connector(self.vllm_config.kv_transfer_config, MOONCAKE_CONNECTORS):
+                from furiosa_opt_vllm.disaggregation.mooncake import FuriosaMooncakeConnector
+
+                for leaf in leaves:
+                    if isinstance(leaf, FuriosaMooncakeConnector):
+                        leaf.register_engine_cache(self, tuple(caches), config)
+            if configured_connector(self.vllm_config.kv_transfer_config, NIXL_CONNECTORS):
+                from furiosa_opt_vllm.disaggregation.nixl import cache_views
+
+                # NIXL registers a host page pool because the engine's HBM cache has no torch
+                # tensor view for vLLM to register.
+                kv_caches = cache_views(self, tuple(caches), config)
+            else:
+                # Mooncake registers its host pool above; native offloading registers the engine
+                # cache above. Neither exposes framework attention tensors.
+                kv_caches = {}
+            driver = get_kv_connector(self.vllm_config, kv_caches)
         indices = cache.group_indices(loaded.decoder.model.spec.cache, config.kv_cache_groups)
         self.stage = Ready(
             loaded,
@@ -357,6 +457,8 @@ class Runner(ABC):
                 continue
             match tag:
                 case "kv_cache":
+                    caches = tuple(self.ready.caches)
+                    _release_cache_transfer_views(caches)
                     self.ready.caches = []
                 case "weights":
                     loaded.decoder = loaded.decoder.sleep(keep=keep)
@@ -385,6 +487,7 @@ class Runner(ABC):
                     caches = [engine.decoder.Cache(spec, device, ready.blocks) for spec in specs]
                     if loaded.drafter is not None:
                         loaded.drafter.allocate(ready.blocks, ready.state.requests)
+                    _restore_cache_transfer_views(tuple(caches))
                     ready.caches = caches
                 case _:
                     assert_never(tag)

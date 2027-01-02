@@ -39,7 +39,7 @@ Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusio
 | Data parallelism | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | LoRA | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
-| Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Disaggregated prefill (NIXL, Mooncake TCP) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Disaggregated KV transfer](disaggregated-kv-transfer.md) |
 | Disaggregated encoder and encoder caches | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
 | Per-request metrics | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
 | Batch invariance | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
@@ -176,7 +176,7 @@ Both servers copy the cache blocks of computed prompts to host memory, and copy 
     Options of vLLM's CPU offloading, such as `blocks_per_chunk` and `eviction_policy`, go in `--kv-transfer-config '{"kv_connector_extra_config": {...}}'` beside the size.
     vLLM completes a transfer once the worker of each rank reports it, and one worker drives every chip, so offloading serves one chip a replica.
     It also serves one replica: with data parallelism vLLM ranks each replica's worker among all of them.
-    Sleep mode frees the cache storage the host cache copies, so startup refuses `--enable-sleep-mode` beside offloading.
+    Level-1 sleep drains in-flight host copies before releasing device cache pages; wake rebuilds the copy bridge against the replacement pages while preserving the host tier.
     The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count the bytes moved each way.
 
 === "SGLang"
@@ -425,4 +425,4 @@ Why each feature is not served yet:
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and SGLang's `fp8` quantizes the activations or keeps channel scales, neither of which furiosa-opt-models' per-tensor weight-only load computes.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
-- **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.
+- **Other KV-transfer connectors**: the plugins adapt NIXL and Mooncake TCP; MoRIIO, LMCache and other framework connectors are not adapted. Of encoder disaggregation only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

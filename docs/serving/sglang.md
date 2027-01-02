@@ -20,7 +20,8 @@ The platform accepts these values:
 | `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |
 | `--attention-backend`, `--prefill-attention-backend`, `--decode-attention-backend` | Unset or `torch_native` (furiosa-opt-models runs attention) |
 | `startup_weight_load_mode` | `serial` |
-| `disaggregation_mode` | `null` |
+| `disaggregation_mode` | `null`, `prefill` or `decode` with NIXL or Mooncake TCP; see [Disaggregated KV transfer](disaggregated-kv-transfer.md) |
+| `disaggregation_transfer_backend` | `nixl` or `mooncake` when `disaggregation_mode` is `prefill` or `decode` |
 | Attention data, expert, context parallelism (`attn_dp_size`, `ep_size`, `dcp_size`, `attn_cp_size`) and `nnodes` | 1 |
 | `--tp-size` | A chip count the model is compiled for; one scheduler drives every chip, so `/server_info` reports `tp_size` 1 |
 | `--dp-size` | Any, or 1 with speculative decoding; replica `i` runs on the `--tp-size` chips from position `i` × `--tp-size` of `FURIOSA_VISIBLE_CHIPS`, or of every installed chip when it is unset |

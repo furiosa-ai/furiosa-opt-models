@@ -784,6 +784,17 @@ def test_host_pool_allocates_all_requested_pages(monkeypatch) -> None:
     assert host.host_cache.args == (64, 9)
 
 
+def test_cache_exposes_sglang_disaggregation_head_count() -> None:
+    from types import SimpleNamespace
+
+    from furiosa_opt_sglang.decoder.cache import Cache
+
+    cache = Cache.__new__(Cache)
+    cache.pages = SimpleNamespace(heads=16)
+
+    assert cache.head_num == 16
+
+
 def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> None:
     from types import SimpleNamespace
 

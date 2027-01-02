@@ -37,12 +37,18 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.cache import offload
-from furiosa_opt_vllm.decoder.config import Placement, Section, quantization
+from furiosa_opt_vllm.decoder.config import TRANSFER, Placement, Section, quantization
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
 UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
+
+
+def test_nixl_uses_engine_owned_host_staging() -> None:
+    """NIXL only registers the bounded host staging pages for the Furiosa platform."""
+    assert FuriosaPlatform.get_nixl_supported_devices() == {"furiosa": ("cpu",)}
+    assert FuriosaPlatform.get_nixl_memory_type() == "DRAM"
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -506,18 +512,57 @@ def connector(name: str, module: str | None = None) -> KVTransferConfig:
     )
 
 
+@pytest.mark.parametrize(
+    ("extra_config", "supported"),
+    [
+        ({}, True),
+        ({"spec_name": "CPUOffloadingSpec"}, True),
+        ({"spec_name": "TieringOffloadingSpec", "secondary_tiers": [{"type": "fs"}]}, True),
+        (
+            {
+                "spec_name": "FuriosaOffloadingSpec",
+                "spec_module_path": "furiosa_opt_vllm.decoder.cache.offload.spec",
+            },
+            True,
+        ),
+        ({"spec_name": "ExternalOffloadingSpec"}, False),
+    ],
+)
+def test_admits_offloading_specs_in_multiconnector(
+    extra_config: dict[str, object], supported: bool
+) -> None:
+    """The contract reads nested MultiConnector leaves in vLLM's extra-config dictionaries."""
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "RNGDOffloadingConnector",
+                    "kv_connector_module_path": "furiosa_opt_vllm.decoder.cache.offload",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": extra_config,
+                }
+            ]
+        },
+        kv_role="kv_both",
+    )
+
+    assert TRANSFER[0].accepts(transfer) is supported
+
+
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize(
     ("ignored", "options"),
     [
         (Ignored(kv_offloading_size=1), {}),
+        (Ignored(kv_offloading_size=1, enable_sleep_mode=True), {}),
         (
             Ignored(kv_offloading_size=1, kv_transfer_config=extra(blocks_per_chunk=2)),
             {"blocks_per_chunk": 2},
         ),
         (Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", offload.__name__)), {}),
     ],
-    ids=["size", "size-and-options", "connector"],
+    ids=["size", "sleep", "size-and-options", "connector"],
 )
 @pytest.mark.feature("KV cache offloading")
 def test_offloads_through_the_rngd_connector(
@@ -548,14 +593,12 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         (
             Ignored(kv_transfer_config=connector("OffloadingConnector")),
             "kv_transfer_config",
-            "offloads through RNGDOffloadingConnector, which --kv-offloading-size selects: "
-            + "vLLM's OffloadingConnector copies through CUDA streams",
+            "serves staged NIXL or Mooncake transfer, optionally beside RNGD host offloading",
         ),
         (
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
-            "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
-            + "selects",
+            "serves staged NIXL or Mooncake transfer, optionally beside RNGD host offloading",
         ),
         (
             Ignored(
@@ -585,11 +628,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
             "data_parallel_size",
             "offloads at data_parallel_size=1: vLLM ranks each replica's worker among all replicas",
         ),
-        (
-            Ignored(kv_offloading_size=1, enable_sleep_mode=True),
-            "enable_sleep_mode",
-            "offloads the KV cache without sleep mode, which frees the cache its host tier copies",
-        ),
     ],
     ids=[
         "lmcache",
@@ -599,7 +637,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "recompute",
         "tp",
         "dp",
-        "sleep",
     ],
 )
 @pytest.mark.feature("KV cache offloading")
@@ -632,8 +669,8 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "kv_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
-                when="unsupported",
+                "Disaggregated prefill (NIXL, Mooncake TCP)",
+                when="always",
             ),
         ),
         pytest.param(

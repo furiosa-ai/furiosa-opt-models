@@ -79,6 +79,18 @@ CACHE_DTYPE = "--kv-cache-dtype"
 TOP = 5
 
 
+def log_tail(path: Path) -> str:
+    """Read the bounded tail of a server log for startup and request failures."""
+    with path.open("rb") as server_log:
+        server_log.seek(0, os.SEEK_END)
+        log_size = server_log.tell()
+        server_log.seek(max(0, log_size - SERVER_LOG_TAIL_BYTES))
+        tail = server_log.read().decode("utf-8", errors="replace")
+    if log_size > SERVER_LOG_TAIL_BYTES:
+        tail = "[earlier server log omitted]\n" + tail
+    return tail
+
+
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Accuracy tests serve one checkpoint per signature, or every one under `--all-models`."""
     rows = {
@@ -235,27 +247,23 @@ class Chips:
                 exit_code = process.poll()
                 timed_out = time.monotonic() >= deadline
                 if exit_code is not None or timed_out:
-                    with log.open("rb") as server_log:
-                        server_log.seek(0, os.SEEK_END)
-                        log_size = server_log.tell()
-                        server_log.seek(max(0, log_size - SERVER_LOG_TAIL_BYTES))
-                        log_tail = server_log.read().decode("utf-8", errors="replace")
                     reason = (
                         f"SGLang exited with code {exit_code}"
                         if exit_code is not None
                         else f"SGLang did not become healthy within {timeout}s"
                     )
-                    omitted = (
-                        "[earlier server log omitted]\n" if log_size > SERVER_LOG_TAIL_BYTES else ""
-                    )
-                    pytest.fail(f"{reason}; server log {log}:\n{omitted}{log_tail}")
+                    pytest.fail(f"{reason}; server log {log}:\n{log_tail(log)}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
                             break
                 except OSError:
                     time.sleep(0.1)
-            yield send
+            try:
+                yield send
+            except Exception as error:
+                error.add_note(f"SGLang server log {log}:\n{log_tail(log)}")
+                raise
         finally:
             if self.holds(send):
                 self.stop()

@@ -135,6 +135,19 @@ class Worker:
         report, self.completed = self.completed, OffloadingWorkerMetadata()
         return report
 
+    def release_caches(self, caches: Iterable[engine.decoder.Cache]) -> None:
+        """Drain deferred and submitted copies before releasing the current HBM binding."""
+        self.submit()
+        self.host.wait(set(self.host.jobs.running))
+        _ = self.finished()
+        if self.deferred or self.loads or self.host.jobs.running:
+            raise RuntimeError("offloader still owns cache work while releasing the cache")
+        self.host.release_caches(caches)
+
+    def restore_caches(self, caches: Iterable[engine.decoder.Cache]) -> None:
+        """Rebind the offloader to vLLM's newly allocated cache generation."""
+        self.host.restore_caches(caches)
+
     def shutdown(self) -> None:
         """Drop the stores not yet submitted, then end the submitted jobs."""
         self.deferred.clear()
@@ -230,6 +243,10 @@ class Host(OffloadingWorker):
         if not caches or chips <= 0 or any(cache.count <= 0 for cache in caches):
             raise ValueError("cache transfer requires positive chip and entry counts")
         self.device_blocks = caches[0].count
+        self._cache_generation: tuple[int, ...] | None = tuple(map(id, caches))
+        self._cache_count = len(caches)
+        self._device = device
+        self._chips = chips
         self.blocks = spec.blocks_per_chunk
         self.chunks = spec.num_chunks
         self.row_stride = spec.kv_bytes_per_chunk
@@ -272,6 +289,7 @@ class Host(OffloadingWorker):
             for logical_group, native_group in engine_group_indices.items()
             if native_group == group_id
         ]
+        self._selected_logical_groups = tuple(selected_logical_groups)
         self.group_indices = {
             group_id: tuple(
                 index
@@ -301,8 +319,16 @@ class Host(OffloadingWorker):
                 if spec.config.canonical_layout:
                     _require_identity_mapping(mappings.get(name), name, page_bytes)
 
-        self.layout = PageLayout.of([caches[index] for index in selected_logical_groups], chips)
-        self.copier = PageCopies(caches, device, layout=self.layout)
+        selected_caches = [caches[index] for index in self._selected_logical_groups]
+        allocated_layout = PageLayout.of(selected_caches, chips)
+        self.layout = PageLayout.from_specs(
+            [cache.spec for cache in selected_caches],
+            [cache.count for cache in selected_caches],
+            chips,
+        )
+        if self.layout.fingerprint != allocated_layout.fingerprint:
+            raise ValueError("offloading layout differs from its allocated cache pages")
+        self.copier: PageCopies | None = PageCopies(caches, device, layout=self.layout)
         try:
             page_capacity = PagePool.buffer_count_for_budget(
                 self.layout.buffer_bytes,
@@ -329,7 +355,7 @@ class Host(OffloadingWorker):
             }
             by_layer = {
                 layer: (offset, size)
-                for cache, ranges in zip(self.layout.caches, layer_ranges, strict=True)
+                for cache, ranges in zip(selected_caches, layer_ranges, strict=True)
                 for layer, (offset, size) in zip(cache.spec.layers, ranges, strict=True)
             }
             file_layout = tuple(
@@ -347,7 +373,8 @@ class Host(OffloadingWorker):
                 self.engine_id, self.host_cache, file_layout, self.layout.fingerprint
             )
         except BaseException:
-            self.copier.shutdown()
+            if self.copier is not None:
+                self.copier.shutdown()
             raise
 
     @override
@@ -383,7 +410,7 @@ class Host(OffloadingWorker):
             (job_id, self._groups(dst_spec, src_spec)) for job_id, src_spec, dst_spec in jobs
         ]
         pages = [page for _, groups in grouped for page in self.routed_pages(groups)]
-        transfer = self.copier.copy_in(pages, self.host_cache)
+        transfer = self._copies().copy_in(pages, self.host_cache)
         self.jobs.submit_batch(
             (
                 (
@@ -408,7 +435,7 @@ class Host(OffloadingWorker):
         failure: BaseException | None = None
         for cleanup in (
             self.jobs.shutdown,
-            self.copier.shutdown,
+            lambda: self.copier.shutdown() if self.copier is not None else None,
             lambda: host_pool.unregister(self.engine_id, self.host_cache),
         ):
             try:
@@ -423,13 +450,45 @@ class Host(OffloadingWorker):
         if failure is not None:
             raise failure
 
+    def release_caches(self, caches: Iterable[engine.decoder.Cache]) -> None:
+        """End copies into this cache generation while keeping the host tier registered."""
+        caches = tuple(caches)
+        if self._cache_generation != tuple(map(id, caches)):
+            raise ValueError("offloader release names a different cache generation")
+        if self.copier is None:
+            raise RuntimeError("offloader cache is already released")
+        self.copier.shutdown()
+        self.copier = None
+        self._cache_generation = None
+
+    def restore_caches(self, caches: Iterable[engine.decoder.Cache]) -> None:
+        """Bind the retained host tier to a replacement cache generation with identical layout."""
+        caches = tuple(caches)
+        if self.copier is not None:
+            raise RuntimeError("offloader cache is already attached")
+        if len(caches) != self._cache_count:
+            raise ValueError("replacement offloader cache has a different group count")
+        layout = PageLayout.of(
+            [caches[index] for index in self._selected_logical_groups], self._chips
+        )
+        if layout.fingerprint != self.layout.fingerprint:
+            raise ValueError("replacement offloader cache differs from the registered layout")
+        copier = PageCopies(caches, self._device, layout=self.layout)
+        self.copier = copier
+        self._cache_generation = tuple(map(id, caches))
+
+    def _copies(self) -> PageCopies:
+        if self.copier is None:
+            raise RuntimeError("offloader cache copies are released")
+        return self.copier
+
     def transfers(self, groups: list[GroupWork], *, store: bool) -> Iterable[PendingTransfer]:
         """Route host tensor pages across their selected cache groups in one native batch."""
         routed_pages = self.routed_pages(groups)
         transfer = (
-            self.copier.copy_out(routed_pages, self.host_cache)
+            self._copies().copy_out(routed_pages, self.host_cache)
             if store
-            else self.copier.copy_in(routed_pages, self.host_cache)
+            else self._copies().copy_in(routed_pages, self.host_cache)
         )
         yield transfer
 
