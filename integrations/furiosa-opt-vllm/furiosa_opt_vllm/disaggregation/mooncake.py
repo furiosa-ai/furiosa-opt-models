@@ -45,7 +45,7 @@ from furiosa_opt_vllm.disaggregation.staging import (
 
 logger = logging.getLogger(__name__)
 _RETAINED_STAGING: list[object] = []
-_MOONCAKE_DEVICE_ID_LOCK = threading.Lock()
+_MOONCAKE_INIT_LOCK = threading.Lock()
 
 
 def retain_until_exit(resources: object) -> None:
@@ -279,15 +279,21 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
         self._receive_reservations: dict[str, PageLease] = {}
         self._active_receives: set[str] = set()
         self._shutdown_started = False
-        # vLLM 0.31 asks Torch for a CUDA/XPU device ordinal before initializing Mooncake. Furiosa
-        # tensors stay on CPU and are copied by the engine; the registered vLLM platform maps
-        # ordinal zero to the visible RNGD and its set_device is intentionally a no-op.
-        # Scope this compatibility value to the upstream constructor and restore Torch globally.
-        with _MOONCAKE_DEVICE_ID_LOCK:
+        # vLLM 0.31's Mooncake worker asks Torch for a CUDA/XPU ordinal and asks vLLM for attention
+        # backends to choose a GPU kernel block size. Furiosa owns both the device cache and its
+        # block geometry, so scope the device ordinal and an empty backend list to this upstream
+        # constructor, then restore both globals. With no vLLM kernel backend, Mooncake preserves
+        # the configured block size and records no framework-owned attention backend.
+        with _MOONCAKE_INIT_LOCK:
             current_device_index = torch.accelerator.current_device_index
             torch.accelerator.current_device_index = lambda: 0
             try:
-                super().__init__(vllm_config, role, kv_cache_config)
+                current_backends = mooncake.get_current_attn_backends
+                mooncake.get_current_attn_backends = lambda _config: []
+                try:
+                    super().__init__(vllm_config, role, kv_cache_config)
+                finally:
+                    mooncake.get_current_attn_backends = current_backends
             finally:
                 torch.accelerator.current_device_index = current_device_index
         worker = self.connector_worker

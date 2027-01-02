@@ -153,6 +153,11 @@ class Cache(KVCache):
         self._transfer_manager: _CacheTransferLifecycle | None = None
         self.allocate()
 
+    @property
+    def head_num(self) -> int:
+        """Return the local KV-head count expected by SGLang's disaggregation API."""
+        return self.pages.heads
+
     def allocate(self) -> None:
         """Hold the token pool's pages, rounded up, and its dummy page on the device."""
         block = self.page_size

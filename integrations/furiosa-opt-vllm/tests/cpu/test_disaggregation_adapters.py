@@ -310,9 +310,16 @@ def test_mooncake_uses_furiosa_logical_device_id_only_during_upstream_init(
 
     monkeypatch.setattr(torch.accelerator, "current_device_index", original)
     observed: list[int] = []
+    observed_backends: list[list[object]] = []
+
+    def original_backends(config: object) -> list[object]:
+        return [config]
+
+    monkeypatch.setattr(mooncake.mooncake, "get_current_attn_backends", original_backends)
 
     def initialize_parent(self, _config, _role, _cache_config) -> None:
         observed.append(torch.accelerator.current_device_index())
+        observed_backends.append(mooncake.mooncake.get_current_attn_backends(_config))
         self.connector_worker = None
         self.connector_scheduler = None
 
@@ -321,5 +328,7 @@ def test_mooncake_uses_furiosa_logical_device_id_only_during_upstream_init(
     mooncake.FuriosaMooncakeConnector(object(), object(), object())
 
     assert observed == [0]
+    assert observed_backends == [[]]
+    assert mooncake.mooncake.get_current_attn_backends is original_backends
     assert torch.accelerator.current_device_index is original
     assert torch.accelerator.current_device_index() == 7
