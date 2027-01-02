@@ -100,12 +100,27 @@ def test_snapshots_replace_only_their_token_rows(monkeypatch: pytest.MonkeyPatch
 
         to_device = to_host
 
-    def storage(_spec: object, _device: object, blocks: int) -> Any:
-        return SimpleNamespace(
-            layers=[engine.Tensor.empty([blocks, entry], "uint8") for _ in range(layers)]
-        )
+    import furiosa_opt_sglang.decoder.cache as cache_module
 
-    monkeypatch.setattr(engine.decoder, "Cache", storage)
+    class PageableTensor:
+        @staticmethod
+        def empty(shape: list[int], dtype: str, *, device: Any = None, pinned: bool = False) -> Any:
+            return engine.Tensor.empty(shape, dtype, device=device, pinned=pinned)
+
+        from_dlpack = staticmethod(engine.Tensor.from_dlpack)
+
+    monkeypatch.setattr(
+        cache_module,
+        "engine",
+        SimpleNamespace(
+            Tensor=PageableTensor,
+            decoder=SimpleNamespace(
+                Cache=lambda _spec, _device, blocks: SimpleNamespace(
+                    layers=[PageableTensor.empty([blocks, entry], "uint8") for _ in range(layers)]
+                )
+            ),
+        ),
+    )
     spec: Any = SimpleNamespace(block_size=block, layers=range(layers))
     device: Any = Accelerator()
     cache = Cache(device, Pages(spec, 1, torch.bfloat16, heads, width), 4 * block)
