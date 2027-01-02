@@ -74,10 +74,23 @@ def select_transfer_manager(
     return result
 
 
+def transfer_buf_infos(original: Callable[..., object], pool: object) -> object:
+    """Describe engine cache pages without exposing their device addresses to SGLang."""
+    from furiosa_opt_sglang.decoder.cache import Cache
+
+    if isinstance(pool, Cache):
+        return [], [], pool.transfer_item_lens()
+    return original(pool)
+
+
 def attach_transfer_manager(
     original: Callable[..., object], owner: object, *args: object, **kwargs: object
 ) -> object:
     """Bind the manager to the engine cache after SGLang constructs its native manager."""
+    if getattr(owner, "draft_token_to_kv_pool", None) is not None:
+        raise NotImplementedError(
+            "SGLang disaggregation does not transfer a separate draft KV pool"
+        )
     manager = original(owner, *args, **kwargs)
     from furiosa_opt_sglang.decoder.cache import Cache
     from furiosa_opt_sglang.disaggregation.mooncake import FuriosaMooncakeKVManager
@@ -189,6 +202,16 @@ def register() -> None:
             "sglang.srt.disaggregation.prefill.get_kv_class",
             HookType.AROUND,
             select_transfer_manager,
+        ),
+        (
+            "sglang.srt.disaggregation.decode.get_kv_transfer_buf_infos",
+            HookType.AROUND,
+            transfer_buf_infos,
+        ),
+        (
+            "sglang.srt.disaggregation.prefill.get_kv_transfer_buf_infos",
+            HookType.AROUND,
+            transfer_buf_infos,
         ),
         (
             "sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager",

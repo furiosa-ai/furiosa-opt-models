@@ -186,6 +186,7 @@ def test_seaweedfs_v2_serializes_export_with_other_page_submission(operation, mo
 
     cache = PagePool.__new__(PagePool)
     cache._guard = RLock()
+    cache._storage = object()
     exported, entered, release, attempted, submitted = (Event() for _ in range(5))
     errors = []
 

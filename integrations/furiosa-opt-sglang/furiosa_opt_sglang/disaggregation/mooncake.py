@@ -12,7 +12,6 @@ from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeK
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule
 
-from furiosa_opt_models.cache_transfer import PageLayout
 from furiosa_opt_models.serving.staging import LayerPageRoutes, TransferKind
 from furiosa_opt_sglang.decoder.cache import Cache
 from furiosa_opt_sglang.disaggregation.staging import (
@@ -35,7 +34,6 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         self.engine_cache: Cache | None = None
         self._remote_tp_sizes: dict[str, int] = {}
         self._remote_tp_sizes_lock = threading.Lock()
-        self._packed_kv_item_lens: tuple[int, ...] | None = None
         super().__init__(*args, **kwargs)
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
@@ -44,6 +42,12 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
             raise RuntimeError(
                 f"Mooncake could not register bounded staging memory at 0x{ptr:x} ({size} bytes)"
             )
+
+    def register_buffer_to_engine(self) -> None:
+        """Register only auxiliary buffers; engine KV addresses remain private."""
+        if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
+            raise RuntimeError("engine-owned Mooncake KV pages must not expose device pointers")
+        super().register_buffer_to_engine()
 
     def teardown(self) -> None:
         """Release local staging only after Mooncake stops using its registrations."""
@@ -81,56 +85,46 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         caches = tuple(cache.storages)
         if not caches:
             raise RuntimeError("SGLang Mooncake needs resident engine KV storage")
-        if self._packed_kv_item_lens is None:
-            self._packed_kv_item_lens = tuple(self.kv_args.kv_item_lens)
-        else:
-            self.kv_args.kv_item_lens = list(self._packed_kv_item_lens)
-        layout = PageLayout.of(caches, cache.pages.chips)
-        layer_sizes = {
-            layer: size
-            for storage, ranges in zip(caches, layout.layer_ranges, strict=True)
-            for layer, (_, size) in zip(storage.spec.layers, ranges, strict=True)
-        }
-        layers = sorted(layer_sizes)
-        if not layers or layers != list(range(len(layers))):
-            raise ValueError("SGLang Mooncake cache layers must be unique and contiguous")
-        if not (
-            len(self.kv_args.kv_data_ptrs)
-            == len(self.kv_args.kv_data_lens)
-            == len(self.kv_args.kv_item_lens)
-            == len(layers)
-        ):
-            raise ValueError("SGLang Mooncake registration differs from engine KV layers")
-        if self.kv_args.kv_item_lens != [layer_sizes[layer] for layer in layers]:
-            raise ValueError("SGLang Mooncake page geometry differs from engine KV storage")
-        if self.kv_args.kv_data_lens != [layer_sizes[layer] for layer in layers]:
-            raise ValueError("SGLang Mooncake registered more than one bounded page per layer")
+        expected_item_lens = cache.transfer_item_lens()
+        layers = len(expected_item_lens) // 2
+        if getattr(self.kv_args, "num_draft_entries", 0):
+            raise NotImplementedError(
+                "SGLang Mooncake does not transfer a separate draft KV pool"
+            )
+        if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
+            raise ValueError("SGLang Mooncake engine cache must not expose device KV pointers")
+        if self.kv_args.kv_item_lens != expected_item_lens:
+            raise ValueError("SGLang Mooncake item geometry differs from engine KV storage")
         if self.kv_args.page_size != cache.page_size:
             raise ValueError("SGLang and engine Mooncake page sizes differ")
-        if any(size % 2 for size in layer_sizes.values()):
-            raise ValueError("engine KV pages cannot split into logical K and V items")
-        # SGLang's native STAGING_REQ allocator computes one receive region from paired K/V item
-        # lengths. Mooncake registers our packed K/V page as one region per layer, so keep the
-        # pointer table intact and expose only the equivalent logical lengths to that allocator.
-        self.kv_args.kv_item_lens = [layer_sizes[layer] // 2 for layer in layers for _ in range(2)]
         cache.bind_transfer_manager(self)
         self.engine_cache = cache
         attach_manager_staging(self, cache)
         self.kv_args.kv_head_num = cache.pages.heads
         self.kv_args.total_kv_head_num = cache.pages.heads
         self.kv_buffer_tensors = {
-            "k_buffers": [None] * len(layers),
-            "v_buffers": [None] * len(layers),
+            "k_buffers": [None] * layers,
+            "v_buffers": [None] * layers,
             "page_size": cache.page_size,
         }
+
+    def send_kvcache(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Prevent Mooncake's direct path from reading engine-owned KV pages."""
+        raise RuntimeError("engine-owned Mooncake KV pages require bounded host staging")
+
+    def send_kvcache_dcp(self, *_args: Any, **_kwargs: Any) -> Any:
+        """DCP packing reads device KV pointers, which the engine cache does not expose."""
+        raise RuntimeError("engine-owned Mooncake KV pages do not support direct DCP transfer")
+
+    def send_kvcache_slice(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Prevent Mooncake's sliced direct path from reading engine-owned KV pages."""
+        raise RuntimeError("engine-owned Mooncake KV pages require bounded host staging")
 
     def release_cache(self, cache: Cache) -> None:
         """Drop local DMA bindings before SGLang releases this cache generation."""
         if self.engine_cache is not cache:
             raise RuntimeError("SGLang Mooncake cache release names a different token pool")
         release_manager_staging(self)
-        if self._packed_kv_item_lens is not None:
-            self.kv_args.kv_item_lens = list(self._packed_kv_item_lens)
 
     def _publish_peer_registration(self, mooncake_session_id: str, decode_kv_args: Any):
         """Select SGLang staging without changing the TP used for actual transfer math."""

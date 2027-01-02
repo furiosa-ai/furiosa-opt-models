@@ -46,6 +46,7 @@ def test_allocation_keeps_model_group_order(monkeypatch) -> None:
     pool.accelerator = object()
     pool.size = 4
     pool.page_size = 2
+    pool._transfer_manager = None
     pool.allocate()
     assert [spec for spec, _, _ in allocated] == list(native)
     assert all(count == 3 for _, _, count in allocated)

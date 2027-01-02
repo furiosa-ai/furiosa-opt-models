@@ -45,6 +45,7 @@ from furiosa_opt_vllm.disaggregation.staging import (
 
 logger = logging.getLogger(__name__)
 _RETAINED_STAGING: list[object] = []
+_MOONCAKE_DEVICE_ID_LOCK = threading.Lock()
 
 
 def retain_until_exit(resources: object) -> None:
@@ -278,7 +279,17 @@ class FuriosaMooncakeConnector(_MooncakeConnector):
         self._receive_reservations: dict[str, PageLease] = {}
         self._active_receives: set[str] = set()
         self._shutdown_started = False
-        super().__init__(vllm_config, role, kv_cache_config)
+        # vLLM 0.31 asks Torch for a CUDA/XPU device ordinal before initializing Mooncake. Furiosa
+        # tensors stay on CPU and are copied by the engine; the registered vLLM platform maps
+        # ordinal zero to the visible RNGD and its set_device is intentionally a no-op.
+        # Scope this compatibility value to the upstream constructor and restore Torch globally.
+        with _MOONCAKE_DEVICE_ID_LOCK:
+            current_device_index = torch.accelerator.current_device_index
+            torch.accelerator.current_device_index = lambda: 0
+            try:
+                super().__init__(vllm_config, role, kv_cache_config)
+            finally:
+                torch.accelerator.current_device_index = current_device_index
         worker = self.connector_worker
         if worker is not None:
             native_handle_failed_recv = worker._handle_failed_recv

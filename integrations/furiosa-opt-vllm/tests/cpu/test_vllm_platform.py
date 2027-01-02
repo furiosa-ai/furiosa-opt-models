@@ -533,10 +533,12 @@ def test_admits_offloading_specs_in_multiconnector(
                 {
                     "kv_connector": "RNGDOffloadingConnector",
                     "kv_connector_module_path": "furiosa_opt_vllm.decoder.cache.offload",
+                    "kv_role": "kv_both",
                     "kv_connector_extra_config": extra_config,
                 }
             ]
         },
+        kv_role="kv_both",
     )
 
     assert TRANSFER[0].accepts(transfer) is supported
@@ -585,14 +587,12 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         (
             Ignored(kv_transfer_config=connector("OffloadingConnector")),
             "kv_transfer_config",
-            "offloads through RNGDOffloadingConnector, which --kv-offloading-size selects: "
-            + "vLLM's OffloadingConnector copies through CUDA streams",
+            "serves staged NIXL or Mooncake transfer, optionally beside RNGD host offloading",
         ),
         (
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
-            "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
-            + "selects",
+            "serves staged NIXL or Mooncake transfer, optionally beside RNGD host offloading",
         ),
         (
             Ignored(

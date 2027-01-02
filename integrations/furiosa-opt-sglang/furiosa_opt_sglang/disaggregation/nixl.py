@@ -13,7 +13,6 @@ from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule
 
-from furiosa_opt_models.cache_transfer import PageLayout
 from furiosa_opt_models.serving.staging import (
     LayerPageRoutes,
     PageLease,
@@ -60,18 +59,11 @@ class FuriosaNixlKVManager(NixlKVManager):
         super()._add_remote_peer(decode_kv_args)
 
     def register_buffer_to_engine(self) -> None:
-        """Register NIXL auxiliary buffers without treating placeholder KV pointers as device KV."""
+        """Register NIXL auxiliary buffers while requiring pointerless engine KV metadata."""
         args = self.kv_args
-        pointers, lengths, kinds = args.kv_data_ptrs, args.kv_data_lens, args.kv_data_mem_kinds
-        args.kv_data_ptrs, args.kv_data_lens, args.kv_data_mem_kinds = [], [], []
-        try:
-            super().register_buffer_to_engine()
-        finally:
-            args.kv_data_ptrs, args.kv_data_lens, args.kv_data_mem_kinds = (
-                pointers,
-                lengths,
-                kinds,
-            )
+        if args.kv_data_ptrs or args.kv_data_lens:
+            raise RuntimeError("engine-owned NIXL KV pages must not expose device pointers")
+        super().register_buffer_to_engine()
 
     def _register_staging_memory(self, address: int, size: int) -> None:
         descs = self.agent.register_memory([(address, size, 0, "")], "DRAM")
@@ -139,6 +131,10 @@ class FuriosaNixlKVManager(NixlKVManager):
             raise NotImplementedError("engine NIXL staging requires ordinary attention KV")
         if self.kv_args.state_types:
             raise NotImplementedError("engine NIXL staging transfers attention KV only")
+        if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
+            raise RuntimeError("engine NIXL staging requires pointerless KV metadata")
+        if peer_info.dst_kv_ptrs:
+            raise RuntimeError("engine NIXL staging requires pointerless peer KV metadata")
         if peer_info.requires_dcp_relayout:
             raise NotImplementedError("engine NIXL staging does not support DCP relayout")
         if peer_info.decode_tp_size not in (self.attn_tp_size, STAGING_BRANCH_TP_SENTINEL):
@@ -151,50 +147,51 @@ class FuriosaNixlKVManager(NixlKVManager):
             raise ValueError("decode peer did not register its bounded NIXL staging ring")
         peer_info.dst_homogeneous_mem_kind = "DRAM"
 
+    def send_kvcache(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Prevent NIXL's direct path from reading engine-owned KV pages."""
+        raise RuntimeError("engine-owned NIXL KV pages require bounded host staging")
+
     def send_kvcache_slice(self, *_args: Any, **_kwargs: Any) -> Any:
-        """Prevent NIXL's direct path from reading placeholder KV pointers."""
+        """Prevent NIXL's sliced direct path from reading engine-owned KV pages."""
+        raise RuntimeError("engine-owned NIXL KV pages require bounded host staging")
+
+    def send_kvcache_dcp(self, *_args: Any, **_kwargs: Any) -> Any:
+        """DCP packing reads device KV pointers, which the engine cache does not expose."""
+        raise RuntimeError("engine-owned NIXL KV pages do not support direct DCP transfer")
+
+    def send_kvcache_mixed(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Pre-registered direct transfers cannot address engine-owned KV pages."""
         raise RuntimeError("engine-owned NIXL KV pages require bounded host staging")
 
     def attach_cache(self, cache: Cache) -> None:
         caches = tuple(cache.storages)
         if not caches:
             raise RuntimeError("SGLang NIXL needs allocated engine KV storage")
-        cache.bind_transfer_manager(self)
-        layout = PageLayout.of(caches, cache.pages.chips)
-        layers = sorted(layer for storage in caches for layer in storage.spec.layers)
-        if not layers or layers != list(range(len(layers))):
-            raise ValueError("SGLang NIXL cache layers must be unique and contiguous")
-        if layout.buffer_bytes % 2:
-            raise ValueError("engine KV pages cannot be split into K and V items")
-        expected_items = {
-            layer: size // 2
-            for storage, ranges in zip(caches, layout.layer_ranges, strict=True)
-            for layer, (_, size) in zip(storage.spec.layers, ranges, strict=True)
-        }
+        expected_items = cache.transfer_item_lens()
         item_lengths = self.kv_args.kv_item_lens
         data_lengths = self.kv_args.kv_data_lens
-        pointers = self.kv_args.kv_data_ptrs
-        if not (len(item_lengths) == len(data_lengths) == len(pointers) == 2 * len(layers)):
-            raise ValueError("SGLang NIXL metadata count differs from engine KV layers")
-        for index, layer in enumerate(layers):
-            item_bytes = expected_items[layer]
-            if item_lengths[2 * index : 2 * index + 2] != [item_bytes, item_bytes]:
-                raise ValueError("SGLang NIXL metadata differs from engine KV page geometry")
-            expected_length = item_bytes * caches[0].count
-            if data_lengths[2 * index : 2 * index + 2] != [expected_length, expected_length]:
-                raise ValueError("SGLang NIXL capacity differs from engine KV storage")
+        if getattr(self.kv_args, "num_draft_entries", 0):
+            raise NotImplementedError("SGLang NIXL does not transfer a separate draft KV pool")
+        if self.kv_args.kv_data_ptrs or data_lengths:
+            raise ValueError("SGLang NIXL engine cache must not expose device KV pointers")
+        if item_lengths != expected_items:
+            raise ValueError("SGLang NIXL item geometry differs from engine KV storage")
         if self.kv_args.page_size != cache.page_size:
             raise ValueError("SGLang and engine NIXL page sizes differ")
         if any(storage.count != caches[0].count for storage in caches):
             raise ValueError("SGLang NIXL cache groups must have the same page count")
+        if self.kv_args.kv_data_mem_kinds:
+            raise ValueError("SGLang NIXL engine cache must not advertise KV memory kinds")
 
+        cache.bind_transfer_manager(self)
         self.engine_cache = cache
         attach_manager_staging(self, cache)
         self.kv_args.kv_head_num = cache.pages.heads
         self.kv_args.total_kv_head_num = cache.pages.heads
+        layers = len(expected_items) // 2
         self.kv_buffer_tensors = {
-            "k_buffers": [None] * len(layers),
-            "v_buffers": [None] * len(layers),
+            "k_buffers": [None] * layers,
+            "v_buffers": [None] * layers,
             "page_size": cache.page_size,
         }
 

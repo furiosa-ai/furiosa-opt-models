@@ -29,6 +29,7 @@ from transformers import MambaConfig as TransformersMambaConfig
 from typing_extensions import override
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.cache_transfer import PageLayout
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -219,6 +220,30 @@ class Cache(KVCache):
     @property
     def layer_storage(self) -> tuple[engine.Tensor[engine.device.Dram], ...]:
         return self._layers
+
+    def transfer_item_lens(self) -> list[int]:
+        """Return SGLang's K-then-V item sizes for the engine's packed cache pages.
+
+        Engine pages stay opaque on the device and are transferred through host staging, so this
+        reports geometry without exposing cache addresses.
+        """
+        if not self._storages:
+            raise RuntimeError("SGLang transfer geometry requires allocated engine cache storage")
+        layout = PageLayout.of(self._storages, self.pages.chips)
+        layer_sizes: dict[int, int] = {}
+        for storage, ranges in zip(self._storages, layout.layer_ranges, strict=True):
+            for layer, (_, size) in zip(storage.spec.layers, ranges, strict=True):
+                if layer in layer_sizes:
+                    raise ValueError("SGLang transfer cache layers must be unique and contiguous")
+                layer_sizes[layer] = size
+        layers = sorted(layer_sizes)
+        if not layers or layers != list(range(len(layers))):
+            raise ValueError("SGLang transfer cache layers must be unique and contiguous")
+        sizes = [layer_sizes[layer] for layer in layers]
+        if any(size % 2 for size in sizes):
+            raise ValueError("engine KV pages cannot be split into logical K and V items")
+        half_sizes = [size // 2 for size in sizes]
+        return half_sizes + half_sizes
 
     @override
     def get_kv_buffer(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:

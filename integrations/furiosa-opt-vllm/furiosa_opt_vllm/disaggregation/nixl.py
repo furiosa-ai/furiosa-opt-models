@@ -648,12 +648,18 @@ def _nixl_pages_to_engine(source: torch.Tensor, target: torch.Tensor) -> None:
 
 
 class NixlPullConnector(_NixlPullConnector):
-    def __init__(self, config: VllmConfig, role: KVConnectorRole, cache: KVCacheConfig) -> None:
-        _NixlBaseConnector.__init__(self, config, role, cache)
+    def __init__(
+        self, config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
+    ) -> None:
+        _NixlBaseConnector.__init__(self, config, role, kv_cache_config)
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = BoundedNixlPullScheduler(config, self.engine_id, cache)
+            self.connector_scheduler = BoundedNixlPullScheduler(
+                config, self.engine_id, kv_cache_config
+            )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = BoundedNixlPullWorker(config, self.engine_id, cache)
+            self.connector_worker = BoundedNixlPullWorker(
+                config, self.engine_id, kv_cache_config
+            )
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
@@ -679,14 +685,20 @@ class NixlPullConnector(_NixlPullConnector):
 
 
 class NixlPushConnector(_NixlPushConnector):
-    def __init__(self, config: VllmConfig, role: KVConnectorRole, cache: KVCacheConfig) -> None:
-        _NixlBaseConnector.__init__(self, config, role, cache)
+    def __init__(
+        self, config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
+    ) -> None:
+        _NixlBaseConnector.__init__(self, config, role, kv_cache_config)
         if config.parallel_config.decode_context_parallel_size > 1:
             raise ValueError("NixlPushConnector does not support decode_context_parallel_size > 1")
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = BoundedNixlPushScheduler(config, self.engine_id, cache)
+            self.connector_scheduler = BoundedNixlPushScheduler(
+                config, self.engine_id, kv_cache_config
+            )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = BoundedNixlPushWorker(config, self.engine_id, cache)
+            self.connector_worker = BoundedNixlPushWorker(
+                config, self.engine_id, kv_cache_config
+            )
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 

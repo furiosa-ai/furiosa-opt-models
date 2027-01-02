@@ -189,7 +189,11 @@ def test_canonical_layout_requires_an_identity_page_mapping(monkeypatch) -> None
 
     monkeypatch.setattr(worker, "PageCopies", FakeCopier)
     monkeypatch.setattr(worker, "PagePool", FakeHostBufferPool)
-    monkeypatch.setattr(worker, "PageLayout", SimpleNamespace(of=_metadata_page_layout))
+    monkeypatch.setattr(
+        worker,
+        "PageLayout",
+        SimpleNamespace(of=_metadata_page_layout, from_specs=PageLayout.from_specs),
+    )
     monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
     monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
 
@@ -283,7 +287,11 @@ def test_vllm_host_requires_budget_for_every_offload_page(
 
     monkeypatch.setattr(worker, "PageCopies", Copier, raising=False)
     monkeypatch.setattr(worker, "PagePool", HostBufferPool, raising=False)
-    monkeypatch.setattr(worker, "PageLayout", SimpleNamespace(of=_metadata_page_layout))
+    monkeypatch.setattr(
+        worker,
+        "PageLayout",
+        SimpleNamespace(of=_metadata_page_layout, from_specs=PageLayout.from_specs),
+    )
     monkeypatch.setattr(worker.host_pool, "register", lambda *_args: None)
     monkeypatch.setattr(worker.host_pool, "unregister", lambda *_args: None)
 

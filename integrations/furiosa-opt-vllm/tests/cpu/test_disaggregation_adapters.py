@@ -33,7 +33,7 @@ def test_staged_request_tracks_framework_blocks_in_bounded_pages() -> None:
     )
 
     leases.begin(reservation, TransferKind.TRANSPORT)
-    with pytest.raises(RuntimeError, match="active transfer"):
+    with pytest.raises(RuntimeError, match="transfer is active"):
         leases.release(reservation)
     leases.finish(reservation, TransferKind.TRANSPORT)
     leases.release(reservation)
@@ -104,7 +104,7 @@ def test_mooncake_page_lease_spans_copy_and_transport() -> None:
         setitem(cast(Any, staged.staging_pages_by_group[0]), 0, 10)
     staging.finish_copy(staged)
     staging.begin_send(staged)
-    with pytest.raises(RuntimeError, match="active transfer"):
+    with pytest.raises(RuntimeError, match="transfer is active"):
         leases.release(staged.reservation)
     staging.finish_send(staged)
     assert leases.idle()
@@ -228,13 +228,15 @@ def test_native_offloader_composes_with_one_remote_connector() -> None:
 
 
 def test_prepare_preserves_offloading_first_multi_connector_order() -> None:
+    from vllm.config import KVTransferConfig
+
     from furiosa_opt_vllm.decoder.offloading import CONNECTOR, CONNECTOR_MODULE
     from furiosa_opt_vllm.disaggregation.transfer import NIXL_MODULE, prepare, supports_transfer
 
-    config = {
-        "kv_connector": "MultiConnector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
             "connectors": [
                 {
                     "kv_connector": CONNECTOR,
@@ -249,7 +251,7 @@ def test_prepare_preserves_offloading_first_multi_connector_order() -> None:
                 },
             ]
         },
-    }
+    )
     transfer = SimpleNamespace(
         kv_transfer_config=config,
         cache_config=SimpleNamespace(kv_offloading_size=1, kv_offloading_backend="native"),
@@ -257,7 +259,7 @@ def test_prepare_preserves_offloading_first_multi_connector_order() -> None:
 
     prepare(transfer)
 
-    connectors = config["kv_connector_extra_config"]["connectors"]
+    connectors = config.kv_connector_extra_config["connectors"]
     assert [connector["kv_connector"] for connector in connectors] == [
         CONNECTOR,
         "NixlConnector",
@@ -294,3 +296,30 @@ def test_mooncake_connector_initializes_receive_capacity_from_cache_layout(
 
     assert connector._receive_pages is not None
     assert connector._receive_pages.capacity_pages == 1
+
+
+def test_mooncake_uses_furiosa_logical_device_id_only_during_upstream_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    import furiosa_opt_vllm.disaggregation.mooncake as mooncake
+
+    def original() -> int:
+        return 7
+
+    monkeypatch.setattr(torch.accelerator, "current_device_index", original)
+    observed: list[int] = []
+
+    def initialize_parent(self, _config, _role, _cache_config) -> None:
+        observed.append(torch.accelerator.current_device_index())
+        self.connector_worker = None
+        self.connector_scheduler = None
+
+    monkeypatch.setattr(mooncake._MooncakeConnector, "__init__", initialize_parent)
+
+    mooncake.FuriosaMooncakeConnector(object(), object(), object())
+
+    assert observed == [0]
+    assert torch.accelerator.current_device_index is original
+    assert torch.accelerator.current_device_index() == 7

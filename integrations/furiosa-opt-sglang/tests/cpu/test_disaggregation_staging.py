@@ -277,7 +277,7 @@ def test_cache_refuses_to_drop_storage_when_transfer_release_fails(
     assert cache.storages == (old_storage,)
 
 
-def test_mooncake_cache_item_lengths_restore_across_storage_reallocation(
+def test_mooncake_uses_pointerless_k_then_v_cache_geometry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import furiosa_opt_sglang.disaggregation.mooncake as mooncake
@@ -287,40 +287,162 @@ def test_mooncake_cache_item_lengths_restore_across_storage_reallocation(
 
     cache = SimpleNamespace(
         storages=(Storage(),),
-        pages=SimpleNamespace(chips=1, heads=2),
+        pages=SimpleNamespace(heads=2),
         page_size=4,
         bind_transfer_manager=Mock(),
+        transfer_item_lens=Mock(return_value=[4, 4]),
     )
     manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
     manager.engine_cache = None
     manager._remote_tp_sizes = {}
     manager._remote_tp_sizes_lock = threading.Lock()
-    manager._packed_kv_item_lens = None
     manager.is_mla_backend = False
     manager.is_hybrid_mla_backend = False
     manager.kv_args = SimpleNamespace(
-        kv_data_ptrs=[0x1000],
-        kv_data_lens=[8],
-        kv_item_lens=[8],
+        kv_data_ptrs=[],
+        kv_data_lens=[],
+        kv_item_lens=[4, 4],
         page_size=4,
     )
-    layout = SimpleNamespace(buffer_bytes=8, layer_ranges=(((0, 8),),))
-    monkeypatch.setattr(mooncake, "PageLayout", SimpleNamespace(of=Mock(return_value=layout)))
     attach = Mock()
-    release = Mock()
     monkeypatch.setattr(mooncake, "attach_manager_staging", attach)
-    monkeypatch.setattr(mooncake, "release_manager_staging", release)
+    monkeypatch.setattr(mooncake, "release_manager_staging", Mock())
 
     manager.attach_cache(cache)
+    assert manager.kv_args.kv_data_ptrs == []
+    assert manager.kv_args.kv_data_lens == []
     assert manager.kv_args.kv_item_lens == [4, 4]
     manager.release_cache(cache)
-    assert manager.kv_args.kv_item_lens == [8]
-
-    cache.storages = (Storage(),)
-    manager.attach_cache(cache)
     assert manager.kv_args.kv_item_lens == [4, 4]
-    assert attach.call_count == 2
-    assert release.call_count == 1
+    assert attach.call_count == 1
+
+
+def test_sglang_transfer_metadata_exposes_only_k_then_v_geometry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_sglang.decoder.cache as cache_module
+
+    cache = object.__new__(cache_module.Cache)
+    cache.pages = SimpleNamespace(chips=1)
+    cache._storages = [
+        SimpleNamespace(spec=SimpleNamespace(layers=(1,))),
+        SimpleNamespace(spec=SimpleNamespace(layers=(0,))),
+    ]
+    layout = SimpleNamespace(layer_ranges=(((0, 12),), ((0, 8),)))
+    monkeypatch.setattr(cache_module.PageLayout, "of", Mock(return_value=layout))
+
+    assert cache.transfer_item_lens() == [4, 6, 4, 6]
+
+    cache._storages = [
+        SimpleNamespace(spec=SimpleNamespace(layers=(0,))),
+        SimpleNamespace(spec=SimpleNamespace(layers=(0,))),
+    ]
+    layout.layer_ranges = (((0, 8),), ((0, 8),))
+    with pytest.raises(ValueError, match="layers must be unique and contiguous"):
+        cache.transfer_item_lens()
+
+
+def test_nixl_rejects_direct_kv_pointers() -> None:
+    import furiosa_opt_sglang.disaggregation.nixl as nixl
+
+    manager = object.__new__(nixl.FuriosaNixlKVManager)
+    with pytest.raises(RuntimeError, match="bounded host staging"):
+        manager.send_kvcache("peer", np.asarray([0]), [], np.asarray([0]), 0, "done")
+    with pytest.raises(RuntimeError, match="bounded host staging"):
+        manager.send_kvcache_slice("peer", np.asarray([0]), np.asarray([0]), "done")
+    with pytest.raises(RuntimeError, match="direct DCP transfer"):
+        manager.send_kvcache_dcp()
+    with pytest.raises(RuntimeError, match="bounded host staging"):
+        manager.send_kvcache_mixed()
+
+
+def test_mooncake_rejects_direct_kv_pointers() -> None:
+    import furiosa_opt_sglang.disaggregation.mooncake as mooncake
+
+    manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
+    with pytest.raises(RuntimeError, match="bounded host staging"):
+        manager.send_kvcache("session", np.asarray([0]), [], np.asarray([0]), None)
+    with pytest.raises(RuntimeError, match="bounded host staging"):
+        manager.send_kvcache_slice("session", np.asarray([0]), [], np.asarray([0]), 0, 1, 4, None)
+    with pytest.raises(RuntimeError, match="direct DCP transfer"):
+        manager.send_kvcache_dcp()
+
+
+def test_transfer_managers_refuse_kv_pointer_registration() -> None:
+    import furiosa_opt_sglang.disaggregation.mooncake as mooncake
+    import furiosa_opt_sglang.disaggregation.nixl as nixl
+
+    nixl_manager = object.__new__(nixl.FuriosaNixlKVManager)
+    nixl_manager.kv_args = SimpleNamespace(
+        kv_data_ptrs=[0x1000], kv_data_lens=[4], kv_data_mem_kinds=["VRAM"]
+    )
+    with pytest.raises(RuntimeError, match="must not expose device pointers"):
+        nixl_manager.register_buffer_to_engine()
+
+    mooncake_manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
+    mooncake_manager.kv_args = SimpleNamespace(kv_data_ptrs=[0x1000], kv_data_lens=[4])
+    with pytest.raises(RuntimeError, match="must not expose device pointers"):
+        mooncake_manager.register_buffer_to_engine()
+
+
+def test_transfer_manager_refuses_separate_sglang_draft_pool() -> None:
+    from furiosa_opt_sglang.hooks import attach_transfer_manager
+
+    owner = SimpleNamespace(draft_token_to_kv_pool=object())
+    with pytest.raises(NotImplementedError, match="separate draft KV pool"):
+        attach_transfer_manager(Mock(), owner)
+
+
+def test_nixl_attaches_pointerless_k_then_v_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import furiosa_opt_sglang.disaggregation.nixl as nixl
+
+    storage = SimpleNamespace(count=3)
+    cache = SimpleNamespace(
+        storages=(storage,),
+        pages=SimpleNamespace(heads=2),
+        page_size=4,
+        bind_transfer_manager=Mock(),
+        transfer_item_lens=Mock(return_value=[4, 6, 4, 6]),
+    )
+    manager = object.__new__(nixl.FuriosaNixlKVManager)
+    manager.engine_cache = None
+    manager.kv_args = SimpleNamespace(
+        kv_data_ptrs=[],
+        kv_data_lens=[],
+        kv_data_mem_kinds=[],
+        kv_item_lens=[4, 6, 4, 6],
+        page_size=4,
+    )
+    monkeypatch.setattr(nixl, "attach_manager_staging", Mock())
+
+    manager.attach_cache(cache)
+
+    assert manager.engine_cache is cache
+    assert manager.kv_buffer_tensors == {
+        "k_buffers": [None, None],
+        "v_buffers": [None, None],
+        "page_size": 4,
+    }
+    cache.bind_transfer_manager.assert_called_once_with(manager)
+
+    manager.kv_args.kv_data_ptrs = [0x1000]
+    manager.engine_cache = None
+    with pytest.raises(ValueError, match="must not expose device KV pointers"):
+        manager.attach_cache(cache)
+
+
+def test_transfer_metadata_hook_only_specializes_engine_cache() -> None:
+    from furiosa_opt_sglang.decoder.cache import Cache
+    from furiosa_opt_sglang.hooks import transfer_buf_infos
+
+    cache = object.__new__(Cache)
+    cache.transfer_item_lens = Mock(return_value=[4, 4])
+    original = Mock(return_value=([1], [2], [3]))
+
+    assert transfer_buf_infos(original, cache) == ([], [], [4, 4])
+    original.assert_not_called()
+    assert transfer_buf_infos(original, object()) == ([1], [2], [3])
+    original.assert_called_once()
 
 
 def test_shared_staging_routes_page_copies_through_the_native_bridge(
@@ -354,8 +476,14 @@ def test_shared_staging_routes_page_copies_through_the_native_bridge(
     monkeypatch.setattr(staging_module, "PageCopies", Copies)
     cache = SimpleNamespace(spec=SimpleNamespace(layers=[0, 1]), count=4)
     layout = SimpleNamespace(
+        fingerprint=object(),
         buffer_bytes=16,
         layer_ranges=[[(0, 8), (8, 8)]],
+    )
+    monkeypatch.setattr(
+        staging_module,
+        "PageLayout",
+        SimpleNamespace(from_specs=lambda *_args: layout),
     )
     device = SimpleNamespace(placement=SimpleNamespace(chips=(0,)))
     staging = PageStaging([cache], device, 2, layout=layout)
@@ -390,7 +518,7 @@ def test_staging_addresses_use_one_contiguous_region(
 def test_staging_addresses_reject_pages_outside_the_registered_region() -> None:
     from furiosa_opt_sglang.disaggregation.staging import staging_page_addresses
 
-    with pytest.raises(ValueError, match="exceed the registered region"):
+    with pytest.raises(ValueError, match="exceeds the registered region"):
         staging_page_addresses(0x1000, 16, 3, 8)
     with pytest.raises(ValueError, match="page IDs exceed"):
         staging_page_addresses(0x1000, 16, 1, 8, (2,))
@@ -515,7 +643,7 @@ def test_decode_scatter_keeps_the_host_page_until_dma_completes() -> None:
     assert all(route.device_pages == (7,) for route in mapped.values())
     assert all(route.host_pages == (1,) for route in mapped.values())
     assert not batch.query()
-    with pytest.raises(RuntimeError, match="active transfer"):
+    with pytest.raises(RuntimeError, match="transfer is active"):
         leases.release(batch._reservation)
     copy.finished = True
     assert batch.query()
@@ -557,6 +685,7 @@ def test_nixl_pages_remain_leased_until_remote_transfer_settles(
     manager.engine_cache = cache
     manager._staging_group = object()
     manager._staging_handles = {}
+    manager._uncertain_staging_handles = {}
     manager._staging_handle_lock = threading.Lock()
     manager.decode_kv_args_table = {"peer": object()}
     manager.agent = agent
