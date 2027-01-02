@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, final
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.decoder_calls import prepare_paged
 from furiosa_opt_sglang.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
@@ -48,6 +49,13 @@ def paged_blocks(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[
     if not sizes or len(sizes) != len(specs):
         raise ValueError(f"{role} decoder requires paged attention caches")
     return sizes
+
+
+def _pages_through(
+    tables: Sequence[Sequence[int]], sizes: Sequence[int], end: int
+) -> list[Sequence[int]]:
+    """Each block table through the last position a call appends."""
+    return [table[: -(-end // size)] for table, size in zip(tables, sizes, strict=True)]
 
 
 def validate_draft_decoder(
@@ -122,13 +130,6 @@ class _Run:
             for cache, (table, size) in enumerate(zip(self.plan.request.blocks, sizes, strict=True))
             for position in range(self.start, self.stop)
         }
-
-    def sequence(self, kept: int) -> engine.decoder.Sequence:
-        """This run in a call that returns its last `kept` rows."""
-        length = self.stop - self.start
-        tables = [engine.decoder.cache.Table.Paged(table) for table in self.plan.request.blocks]
-        keep = engine.decoder.Keep.Range(length - kept, length)
-        return engine.decoder.Sequence(length, self.start, tables, keep=keep)
 
 
 def _calls(
@@ -288,8 +289,13 @@ class DraftSession:
         drafted: Mapping[int, list[Token]],
     ) -> None:
         """Submit one call of the runs in `kept`, whose last rows are their plans' next drafts."""
-        sequences = [run.sequence(rows) for run, rows in kept]
-        metadata = model.metadata(sequences, self._caches).to_device(self._device)
+        sequences = []
+        for run, kept_rows in kept:
+            length = run.stop - run.start
+            keep = engine.decoder.Keep.Range(length - kept_rows, length)
+            pages = _pages_through(run.plan.request.blocks, self._sizes, run.stop)
+            sequences.append((length, run.start, pages, keep, None))
+        metadata = prepare_paged(model, self._device, sequences, self._caches)
         output = model.forward(
             self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
         )

@@ -24,6 +24,7 @@ pub mod cache;
 mod launch;
 mod metadata;
 mod model;
+mod partition;
 
 pub use adapters::Adapter;
 pub use cache::Cache;
@@ -125,6 +126,23 @@ pub enum Input {
     Embeddings(Tensor),
 }
 
+/// Refuse IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
+pub fn validate_token_ids(ids: &[i64], vocabulary: usize) -> Result<(), Error> {
+    for &id in ids {
+        if id < 0 || usize::try_from(id).map_or(true, |token| token >= vocabulary) {
+            return Err(Error::InvalidInput(format!(
+                "token ID {id} must lie in the vocabulary of {vocabulary} tokens"
+            )));
+        }
+        if i32::try_from(id).is_err() {
+            return Err(Error::InvalidInput(format!(
+                "token ID {id} does not fit the decoder's I32 operand"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The positions of a sequence's appended rows: those after its `past` ones, or explicit I32
 /// `[len]` or `[sections, len]`.
 #[non_exhaustive]
@@ -151,7 +169,7 @@ pub enum Mask {
 pub struct Sequence {
     /// Tokens the call appends.
     pub len: NonZeroUsize,
-    /// Positions the sequence already holds in the caches.
+    /// Positions already committed to the caches before this call.
     pub past: usize,
     /// The entries it reads and writes of each cache of the call, in order.
     pub cache: Vec<cache::Table>,
@@ -279,6 +297,26 @@ impl AsRef<models::Options> for Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_ids_before_the_i32_cast() {
+        assert!(validate_token_ids(&[], 0).is_ok());
+        assert!(validate_token_ids(&[0, 7], 8).is_ok());
+        for (id, vocabulary, reason) in [
+            (-1, 8, "token ID -1 must lie in the vocabulary"),
+            (8, 8, "token ID 8 must lie in the vocabulary"),
+            (
+                i64::from(i32::MAX) + 1,
+                usize::MAX,
+                "does not fit the decoder's I32 operand",
+            ),
+        ] {
+            assert!(matches!(
+                validate_token_ids(&[id], vocabulary),
+                Err(Error::InvalidInput(message)) if message.contains(reason)
+            ));
+        }
+    }
 
     /// Options match a decoder that meets each of them and none that misses one.
     #[test]

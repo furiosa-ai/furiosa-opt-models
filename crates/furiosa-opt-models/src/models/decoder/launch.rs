@@ -9,6 +9,7 @@ use super::cache::{self, Cache};
 use super::metadata::{Metadata, Packed};
 use super::{AdapterLimits, Kind, Limits, Sequence};
 use crate::Error;
+use crate::checkpoint::transfer::block_on;
 use crate::checkpoint::{Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer};
 use crate::models::{Parameters, forward, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
@@ -24,10 +25,7 @@ use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
 use std::io;
 use std::marker::PhantomData;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::thread;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]
@@ -138,10 +136,15 @@ impl Calls {
         T: Scalar,
         Row: M + 'static,
         Selected: M + 'static,
-        decoder::Adapter<C, N, Dram>:
-            Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-        <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-        <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+        decoder::Terms<C, Dram>: Transfer<
+                In<Dram> = decoder::Terms<C, Dram>,
+                In<Storage> = decoder::Terms<C, Storage>,
+                In<Host> = decoder::Terms<C, Host>,
+            > + Send
+            + Sync
+            + 'static,
+        decoder::Terms<C, Storage>: Load,
+        decoder::Terms<C, Host>: Send + Sync + 'static,
         [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
         for<'t> [decoder::Layer<Held<'t, C>>; N]:
             TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
@@ -205,7 +208,7 @@ where
     let blocks = blocks(&mut caches)?;
     let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
     let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
-    kept::<T, Row, Selected>(place, call.metadata)
+    kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
 }
 
 /// Launches a call whose rows may run with adapters, each layer's projections passed their terms
@@ -258,15 +261,75 @@ where
             submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
         }
     };
-    kept::<T, Row, Selected>(place, call.metadata)
+    kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
 }
 
-/// The outputs of the rows a call of `metadata` returns, which lead `place`.
+/// The outputs of the `count` rows a call returns, which lead `place`.
+/// A call keeping no row finishes and retires its output backing before the next call.
 fn kept<T: Scalar, Row: M, Selected: M>(
+    device: &mut Device,
     place: Place<T, Selected>,
-    metadata: &Metadata,
+    count: usize,
 ) -> Result<Tensor, Error> {
-    Rows::<T, Row>::new(&place.into_buffer(), 0..metadata.layout().kept)?.into_tensor::<m![1]>()
+    let buffer = place.into_buffer();
+    if count == 0 {
+        // Wait on the launch's full output before releasing it: an empty view may name no work.
+        {
+            let ready = buffer.ready();
+            block_on(ready)?;
+        }
+        drop(buffer);
+        let empty = HbmBuffer::alloc(device, 0)?;
+        return Rows::<T, Row>::new(&empty, 0..0)?.into_tensor::<m![1]>();
+    }
+    Rows::<T, Row>::new(&buffer, 0..count)?.into_tensor::<m![1]>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    /// Keeping no row releases the launch envelope even while its empty result remains alive;
+    /// useful rows continue to share the envelope until their result is dropped.
+    #[test]
+    fn empty_outputs_retire_the_launch_backing() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        type Output = m![65536];
+        let bytes = 65536 * size_of::<i32>();
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?.try_into()?;
+        let useful = kept::<i32, m![1], Output>(&mut device, place, 1)?;
+        assert_eq!(useful.shape(), [1]);
+        assert!(available - device.memory().usage().available >= bytes);
+        drop(useful);
+
+        let available = device.memory().usage().available;
+        const LARGE_BYTES: usize = 8 * 1024 * 1024;
+        const LARGE_ROWS: usize = LARGE_BYTES / size_of::<i32>();
+        type LargeOutput = Broadcast<{ LARGE_ROWS }>;
+        let bytes = LARGE_BYTES;
+        let mut backing = HbmBuffer::alloc(&device, bytes)?;
+        let place = HbmTensor::<i32, m![1], LargeOutput>::try_from(backing.alias(..)?)?;
+        let source_bytes = vec![0x5a; bytes];
+        let source = HostBuffer::copy(&source_bytes)?;
+        let copy = source
+            .to_hbm(&mut device.pdma)
+            .output(backing.slice_mut(.., ..)?)
+            .submit();
+        let empty = kept::<i32, m![1], LargeOutput>(&mut device, place, 0)?;
+        assert_eq!(empty.shape(), [0]);
+        let mut copy = pin!(copy);
+        assert!(matches!(
+            copy.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+        drop(backing);
+        assert!(available - device.memory().usage().available < bytes);
+        assert_eq!(empty.shape(), [0]);
+        Ok(())
+    }
 }
 
 /// The attention masks of a launch over dimensions `C`.
@@ -274,15 +337,7 @@ type MasksOf<const C: Config> = Masks<decoder::Windows<C>>;
 
 /// Places the attention masks of launches over dimensions `C`, waiting on this thread for the copy.
 fn masks<const C: Config>(device: &mut Device) -> Result<Constants, Error> {
-    // A runtime's budget would leave a copy this thread waits for pending for good.
-    let mut placed = pin!(tokio::task::unconstrained(MasksOf::<C>::new(device)));
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        match placed.as_mut().poll(&mut context) {
-            Poll::Ready(masks) => return Ok(Arc::new(masks?)),
-            Poll::Pending => thread::yield_now(),
-        }
-    }
+    Ok(Arc::new(block_on(MasksOf::<C>::new(device))?))
 }
 
 /// The launch operands that the first of `views` hold, in the order `Packed::finish` packs them.

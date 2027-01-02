@@ -23,6 +23,7 @@ __all__ = [
     "Sequence",
     "Spec",
     "cache",
+    "validate_token_ids",
 ]
 
 @typing.final
@@ -215,7 +216,7 @@ class Sequence:
     @property
     def past(self) -> builtins.int:
         r"""
-        Positions the sequence already holds in the caches.
+        Positions already committed to the caches before this call.
         """
     @property
     def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Table]:
@@ -254,9 +255,9 @@ class Sequence:
         adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
     ) -> Sequence:
         r"""
-        Append `len` tokens after `past` cached ones, on the entries `cache` names, a `Table` for
-        each cache of the call. `position` follows the cached ones, `mask` is causal and `keep` the
-        last row unless given.
+        Append `len` tokens after the `past` positions committed before this call, on the entries
+        `cache` names, a `Table` for each cache of the call. `position` follows the cached ones,
+        `mask` is causal and `keep` the last row unless given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.
@@ -324,4 +325,26 @@ class Spec:
         Labels a `Classifier` scores each kept row on, or `None` for another root.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def partition(self, sequences: collections.abc.Sequence[Sequence]) -> list[range]:
+        r"""
+        Partition the sequences in this step into flat row ranges within this model's row and
+        prompt-slot limits, using its cache geometry.
+        A call separates sequences whose physical cache blocks have a read/write or write/write
+        conflict, including partial blocks. Shared committed prefixes remain in one call.
+        The ranges preserve framework order; this method separates physical accesses but does not
+        reorder requests to infer dependencies. In these step-level inputs, `past` counts positions
+        committed to the cache before the current step.
+
+        Raises:
+            ValueError: A row limit or cache table is invalid.
+        """
     def __repr__(self) -> builtins.str: ...
+
+def validate_token_ids(ids: collections.abc.Sequence[int], vocabulary: builtins.int) -> None:
+    r"""
+    Refuse host IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
+
+    Raises:
+        ValueError: An ID is outside the vocabulary or the I32 operand.
+        OverflowError: An ID does not fit signed I64.
+    """

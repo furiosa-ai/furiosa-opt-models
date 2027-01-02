@@ -25,6 +25,7 @@ mod causal;
 mod classifier;
 mod input;
 mod metadata;
+mod partition;
 mod sequence;
 mod spec;
 
@@ -33,14 +34,18 @@ pub(crate) use cache::Cache;
 pub(crate) use causal::CausalLM;
 pub(crate) use classifier::Classifier;
 use input::Input;
-use metadata::Metadata;
-use sequence::{Keep, Mask, Position, Sequence};
-use spec::{AdapterLimits, Spec};
+pub(crate) use metadata::Metadata;
+pub(crate) use partition::ranges;
+pub(crate) use sequence::{Keep, Sequence};
+use sequence::{Mask, Position};
+use spec::AdapterLimits;
+pub(crate) use spec::Spec;
 
 pyo3_stub_gen::reexport_module_members!("furiosa_opt_models.decoder" from "furiosa_opt_models.decoder.cache"; "Cache");
 
 /// Adds the classes of a call, the spec classes and `Cache` to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    input::register(module)?;
     module.add_class::<Metadata>()?;
     module.add_class::<Sequence>()?;
     module.add_class::<Input>()?;
@@ -51,6 +56,29 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<AdapterLimits>()?;
     module.add_class::<Cache>()?;
     Ok(())
+}
+
+/// Compose the existing host packing and asynchronous placement of a decoder call.
+pub(crate) fn prepare_paged(
+    py: Python<'_>,
+    model: &Bound<'_, PyAny>,
+    device: &Device,
+    sequences: &[decoder::Sequence],
+    caches: &[PyRef<'_, Cache>],
+) -> Result<Metadata, Error> {
+    let packed = if let Ok(model) = model.extract::<PyRef<'_, CausalLM>>() {
+        Metadata::pack_sequences(py, model.0.placed()?, sequences, caches)?
+    } else if let Ok(model) = model.extract::<PyRef<'_, Classifier>>() {
+        Metadata::pack_sequences(py, model.0.placed()?, sequences, caches)?
+    } else if let Ok(model) = model.extract::<PyRef<'_, Decoder>>() {
+        Metadata::pack_sequences(py, model.0.placed()?, sequences, caches)?
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "expected a Decoder, CausalLM or Classifier in device.Dram",
+        )
+        .into());
+    };
+    packed.to_device(py, device)
 }
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3

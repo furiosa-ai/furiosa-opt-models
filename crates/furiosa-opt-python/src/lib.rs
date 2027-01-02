@@ -30,6 +30,7 @@ use pyo3_stub_gen::{StubGenConfig, StubInfo};
 use std::io::{self, ErrorKind};
 
 mod checkpoint;
+mod decoder_calls;
 mod models;
 mod tensor;
 
@@ -60,6 +61,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(module, package, "host", tensor::memory::host::register)?;
     add_submodule(module, package, "device", tensor::memory::device::register)?;
     add_submodule(module, package, "checkpoint", checkpoint::register)?;
+    add_submodule(module, package, "decoder_calls", decoder_calls::register)?;
     let decoder = add_submodule(module, package, "decoder", models::decoder::register)?;
     let parent = format!("{package}.decoder");
     add_submodule(&decoder, &parent, "cache", models::decoder::cache::register)?;
@@ -172,6 +174,40 @@ impl From<Error> for PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The composition bridge uses the same import and export rules as the mirrored modules.
+    #[test]
+    fn exports_composition_beside_the_mirrored_modules() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "composition_exports").unwrap();
+            py.import("sys")
+                .unwrap()
+                .getattr("modules")
+                .unwrap()
+                .set_item("composition_exports", &module)
+                .unwrap();
+            let calls = add_submodule(
+                &module,
+                "composition_exports",
+                "decoder_calls",
+                decoder_calls::register,
+            )
+            .unwrap();
+            add_submodule(&module, "composition_exports", "decoder", |_| Ok(())).unwrap();
+            assert_eq!(
+                module.index().unwrap().extract::<Vec<String>>().unwrap(),
+                ["decoder_calls", "decoder"]
+            );
+            assert!(module.getattr("decoder_calls").unwrap().is(&calls));
+            assert!(
+                py.import("composition_exports.decoder_calls")
+                    .unwrap()
+                    .is(&calls)
+            );
+            assert!(calls.getattr("partition_paged").unwrap().is_callable());
+        });
+    }
 
     /// Each refusal raises the Python exception of its cause, with its message.
     #[test]

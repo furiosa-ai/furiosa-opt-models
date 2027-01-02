@@ -13,7 +13,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Classifier(
-    ModelMemory<
+    pub(super)  ModelMemory<
         models::Classifier<models::host::Storage>,
         models::Classifier<models::host::Dram>,
         models::Classifier<models::device::Dram>,

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, final
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.decoder_calls import prepare_paged
 from furiosa_opt_vllm.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
@@ -32,6 +33,13 @@ def paged_blocks(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[
     if not sizes or len(sizes) != len(specs):
         raise ValueError(f"{role} decoder requires paged attention caches")
     return sizes
+
+
+def _pages_through(
+    tables: Sequence[Sequence[int]], sizes: Sequence[int], end: int
+) -> list[Sequence[int]]:
+    """Each block table through the last position a call appends."""
+    return [table[: -(-end // size)] for table, size in zip(tables, sizes, strict=True)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,13 +240,13 @@ class DraftSession:
         drafted: Mapping[int, list[Token]],
     ) -> None:
         """Submit `call`, whose output rows are the next drafts of its plans."""
-        sequences: list[engine.decoder.Sequence] = []
+        sequences = []
         for run in call:
             length = run.stop - run.start
-            tables = map(engine.decoder.cache.Table.Paged, plans[run.index].request.blocks)
             keep = engine.decoder.Keep.Range(length - run.kept, length)
-            sequences.append(engine.decoder.Sequence(length, run.start, list(tables), keep=keep))
-        metadata = model.metadata(sequences, self._caches).to_device(self._device)
+            pages = _pages_through(plans[run.index].request.blocks, self._sizes, run.stop)
+            sequences.append((length, run.start, pages, keep, None))
+        metadata = prepare_paged(model, self._device, sequences, self._caches)
         output = model.forward(
             self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
         )

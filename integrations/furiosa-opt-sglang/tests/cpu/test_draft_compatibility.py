@@ -10,6 +10,7 @@ from transformers import AutoConfig
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.speculative import pinned
 from furiosa_opt_sglang.decoder.speculative.draft import (
+    _pages_through,
     draft_placement,
     paged_blocks,
     validate_draft_decoder,
@@ -48,6 +49,11 @@ def test_requires_the_target_vocabulary() -> None:
 
 
 TWO = engine.Placement([0, 1], range(8))
+
+
+def test_limits_draft_page_tables_to_each_call_end() -> None:
+    tables = ((10, 11, 12), (20, 21, 22, 23, 24))
+    assert _pages_through(tables, (4, 2), 5) == [(10, 11), (20, 21, 22)]
 
 
 @pytest.mark.parametrize("chips", [None, [0, 1], [2, 3]], ids=["default", "target", "disjoint"])
