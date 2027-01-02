@@ -5,7 +5,7 @@ use crate::Module;
 use furiosa_opt_std::prelude::*;
 
 /// FP32 values of a sample, a prediction or a schedule coefficient.
-pub type Values<S> = HbmTensor<f32, m![1], S>;
+pub type Values<S, Chips = m![1]> = HbmTensor<f32, Chips, S>;
 
 /// Applies prediction and solver updates along a trajectory, with one shared condition.
 #[derive(Clone, DeviceSend)]

@@ -8,7 +8,7 @@ import pytest
 import torch
 from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout, VideoTokenSpan
 
-from furiosa_opt_vllm.diffusion.inputs import Step
+from furiosa_opt_vllm.diffusion.minimax_h3 import Step
 
 GRID: Final = (37, 24, 42)
 

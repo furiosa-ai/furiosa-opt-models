@@ -16,6 +16,7 @@ __all__ = [
     "Latent",
     "Layer",
     "Metadata",
+    "MiniMaxH3Session",
     "Output",
     "Spec",
     "Step",
@@ -70,6 +71,48 @@ class Denoiser(typing.Generic[_M]):
                 lies on another device.
             NotImplementedError: The pipeline does not serve `step.latent`.
             RuntimeError: The device fails, or this thread already runs a call on it.
+        """
+    def teacache_statistics(
+        self,
+        device: furiosa_opt_models.Device,
+        current: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        previous: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> tuple[float, float]:
+        r"""
+        Compute H3 TeaCache L1 statistics without reading activation tensors to the host.
+
+        The returned floats are the two cache-control means; the hidden tensors remain on HBM.
+        """
+    def teacache_residual(
+        self,
+        device: furiosa_opt_models.Device,
+        current: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        previous: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
+        r"""
+        Compute the full-path H3 TeaCache residual on HBM.
+        """
+    def teacache_reuse(
+        self,
+        device: furiosa_opt_models.Device,
+        probe: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        residual: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
+        r"""
+        Add a cached H3 TeaCache residual to a probe on HBM.
+        """
+    def minimax_h3_session(
+        self,
+        device: furiosa_opt_models.Device,
+        video: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
+        audio: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
+        metadata: Metadata[furiosa_opt_models.device.Dram],
+    ) -> MiniMaxH3Session:
+        r"""
+        Start a request-scoped MiniMax H3 session from host video and audio latents.
+
+        The session shards these once and retains them on device; use `step()` for each
+        scheduler step and `decode()` to run both VAEs without a latent host round trip.
         """
     def __call__(
         self: Denoiser[furiosa_opt_models.device.Dram],
@@ -271,6 +314,48 @@ class Metadata(typing.Generic[_M]):
         Raises:
             TypeError: This metadata is already in `device.Dram`.
             RuntimeError: The device fails, or this thread already runs a call on it.
+        """
+
+@typing.final
+class MiniMaxH3Session:
+    r"""
+    Request-owned H3 latents that remain chip-sharded between denoising steps.
+    """
+    def step(
+        self,
+        device: furiosa_opt_models.Device,
+        *,
+        time_video: builtins.float,
+        sigma_current_video: builtins.float,
+        sigma_next_video: builtins.float,
+        time_audio: builtins.float,
+        sigma_current_audio: builtins.float,
+        sigma_next_audio: builtins.float,
+    ) -> None:
+        r"""
+        Run one H3 denoising and exact FP32 Euler step on the device-side latent.
+        """
+    def to_host(
+        self, device: furiosa_opt_models.Device
+    ) -> tuple[
+        furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
+        furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
+    ]:
+        r"""
+        Copy the final video and audio latents to host memory.
+        """
+    def decode(
+        self, device: furiosa_opt_models.Device
+    ) -> tuple[
+        furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ]:
+        r"""
+        Decode the final video and audio latents, returning both media tensors on HBM.
+        """
+    def close(self) -> None:
+        r"""
+        Release the request's device tensors and prompt buffers.
         """
 
 @typing.final

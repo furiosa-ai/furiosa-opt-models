@@ -1,13 +1,13 @@
 //! What the denoising steps of one prompt share: a [`Prompt`] packs it on the host alone, and a
 //! [`Request`] holds it on the chips.
 
-use super::{AudioRows, JointRows, KeySpans, TextRows, VideoRows, condition, occupied};
+use super::{AudioRows, JointRows, KeySpans, TextRows, VideoRows, condition, layout, occupied};
 use crate::{Error, Tensor};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     Rotation, RowInputs, RowPlan,
     denoiser::Denoiser,
-    embeddings::{Chips, Width},
-    packing::{Capacity, PARTS, Packing},
+    embeddings::{Chips, Latent as AudioLatent, Patch, Width},
+    packing::{Capacity, Modality, PARTS, Packing},
     request::{self, BlockSpans, Envelope, KEY_RUNS, RotarySource, VisibleSource},
 };
 use furiosa_opt_kernels::ops::{attention::flash, collective::Pieces};
@@ -15,6 +15,9 @@ use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::OnceCell;
+
+type VideoOffsets = HbmTensor<i32, Chips, m![VideoRows]>;
+type AudioOffsets = HbmTensor<i32, Chips, m![AudioRows]>;
 
 /// One prompt packed on the host: the values its placement copies, and its encoded rows.
 pub(crate) struct Prompt {
@@ -54,6 +57,20 @@ impl Prompt {
         Ok(Request {
             packing: self.packing,
             inputs: self.upload(device).await?,
+            video_offsets: upload_offsets::<VideoRows>(
+                device,
+                self.packing,
+                Modality::Video,
+                Patch::SIZE,
+            )
+            .await?,
+            audio_offsets: upload_offsets::<AudioRows>(
+                device,
+                self.packing,
+                Modality::Audio,
+                AudioLatent::SIZE,
+            )
+            .await?,
             condition: Mutex::new(Some(self.condition.clone())),
             text: OnceCell::new(),
         })
@@ -74,6 +91,8 @@ impl Prompt {
 pub(crate) struct Request {
     packing: Packing,
     inputs: Inputs,
+    video_offsets: VideoOffsets,
+    audio_offsets: AudioOffsets,
     /// The encoded rows, released once they are refined: a step's memory does not count them.
     condition: Mutex<Option<Tensor>>,
     text: OnceCell<Text>,
@@ -86,6 +105,14 @@ impl Request {
 
     pub(super) fn inputs(&self) -> &Inputs {
         &self.inputs
+    }
+
+    pub(super) fn video_offsets(&self) -> &VideoOffsets {
+        &self.video_offsets
+    }
+
+    pub(super) fn audio_offsets(&self) -> &AudioOffsets {
+        &self.audio_offsets
     }
 
     /// The prompt's rows, which `weights` refine on the first call.
@@ -120,6 +147,8 @@ impl Request {
             Coefficients::size(),
             Coefficients::size(),
             flash::Visible::<KeySpans, Chips>::size(),
+            VideoOffsets::size(),
+            AudioOffsets::size(),
         ];
         let counts = [Value::<Chips>::size(); COUNTS];
         occupied(device, tables.into_iter().chain(counts))
@@ -137,6 +166,28 @@ type Coefficients =
 /// Counts a request uploads one by one: 4 of spans, 1 of blocks, 4 of keys with 3 for each run,
 /// and 10 of rows.
 const COUNTS: usize = 19 + 3 * KEY_RUNS;
+
+/// Upload source-row byte offsets that pack a canonical modality tensor into the chip layout.
+async fn upload_offsets<R: AxisName>(
+    device: &mut Device,
+    packing: Packing,
+    modality: Modality,
+    width: usize,
+) -> Result<HbmTensor<i32, Chips, m![R]>, Error> {
+    let (count, span_start) = layout::media_geometry::<R>(packing, modality)?;
+    let row_bytes = width * size_of::<f32>();
+    let sentinel = i32::try_from(count * row_bytes)
+        .map_err(|_| Error::InvalidInput("H3 media offsets exceed I32".into()))?;
+    let mut offsets = vec![sentinel; PARTS * R::SIZE];
+    for source in 0..count {
+        let destination = layout::part_row::<R>(packing, modality, source, span_start);
+        offsets[destination] = i32::try_from(source * row_bytes)
+            .map_err(|_| Error::InvalidInput("H3 media offsets exceed I32".into()))?;
+    }
+    Ok(HostTensor::<i32, m![{ Chips }, R]>::from_vec(offsets)
+        .to_hbm(&mut device.pdma)
+        .await?)
+}
 
 #[cfg(test)]
 mod tests {

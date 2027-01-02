@@ -134,7 +134,8 @@ axes![
     Latent = 32
 ];
 
-/// Four live chips, with a replicated copy of each projection's coefficients on every chip.
+/// The four physical chips on which MiniMax H3 components are placed, with replicated
+/// projection coefficients on each chip.
 pub type Chips = <Placement as Parallelism>::Chip;
 
 /// FP32 bits of the final RMS norm's stabilizer, fixed by the H3 family configuration.

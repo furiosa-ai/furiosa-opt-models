@@ -20,7 +20,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-pub(crate) mod minimax_h3;
+pub mod minimax_h3;
 
 pub use super::Options;
 
@@ -185,8 +185,10 @@ impl Metadata<host::Dram> {
 }
 
 impl Metadata<device::Dram> {
-    /// The placed request, refused unless `pipeline` packed it.
-    fn request(&self, pipeline: &Shared<device::Dram>) -> Result<&minimax_h3::Request, Error> {
+    fn checked_request(
+        &self,
+        pipeline: &Shared<device::Dram>,
+    ) -> Result<&Arc<minimax_h3::Request>, Error> {
         if !Arc::ptr_eq(&self.pipeline.parameters, &pipeline.parameters) {
             return Err(Error::InvalidInput(
                 "the metadata was packed by another pipeline".into(),
@@ -196,6 +198,18 @@ impl Metadata<device::Dram> {
             unreachable!("device memory holds a placed request")
         };
         Ok(request)
+    }
+
+    /// The placed request, refused unless `pipeline` packed it.
+    fn request(&self, pipeline: &Shared<device::Dram>) -> Result<&minimax_h3::Request, Error> {
+        Ok(self.checked_request(pipeline)?.as_ref())
+    }
+
+    fn request_arc(
+        &self,
+        pipeline: &Shared<device::Dram>,
+    ) -> Result<Arc<minimax_h3::Request>, Error> {
+        Ok(Arc::clone(self.checked_request(pipeline)?))
     }
 }
 
@@ -257,6 +271,67 @@ impl Denoiser<device::Dram> {
     ) -> Result<Output, Error> {
         let request = metadata.request(&self.shared)?;
         self.shared.model()?.denoise(device, step, request).await
+    }
+
+    /// Start one request-scoped MiniMax H3 session from host video and audio latents.
+    pub async fn minimax_h3_session(
+        &self,
+        device: &mut Device,
+        video: &Tensor<host::Dram>,
+        audio: &Tensor<host::Dram>,
+        metadata: &Metadata,
+    ) -> Result<minimax_h3::Session, Error> {
+        let request = metadata.request_arc(&self.shared)?;
+        let inner = minimax_h3::model::Session::start(
+            Arc::clone(&self.shared.parameters),
+            request,
+            device,
+            video,
+            audio,
+        )
+        .await?;
+        Ok(minimax_h3::Session::from_inner(inner))
+    }
+
+    /// Compute H3 TeaCache statistics while both BF16 activations remain on the device.
+    ///
+    /// Only the two per-chip FP32 partial sums cross to the host as cache-control scalars.
+    pub async fn teacache_statistics(
+        &self,
+        device: &mut Device,
+        current: &Tensor<device::Dram>,
+        previous: &Tensor<device::Dram>,
+    ) -> Result<(f32, f32), Error> {
+        self.shared
+            .model()?
+            .teacache_statistics(device, current, previous)
+            .await
+    }
+
+    /// Compute the full-path H3 TeaCache residual on the device.
+    pub async fn teacache_residual(
+        &self,
+        device: &mut Device,
+        current: &Tensor<device::Dram>,
+        previous: &Tensor<device::Dram>,
+    ) -> Result<Tensor<device::Dram>, Error> {
+        self.shared
+            .model()?
+            .teacache_residual(device, current, previous)
+            .await
+    }
+
+    /// Add an H3 TeaCache residual to its BF16 probe on the device.
+    pub async fn teacache_reuse(
+        &self,
+        device: &mut Device,
+        probe: &Tensor<device::Dram>,
+        residual: &Tensor<device::Dram>,
+    ) -> Result<Tensor<device::Dram>, Error> {
+        self.shared
+            .model()?
+            .teacache_reuse(device, probe, residual)
+            .await
     }
 }
 

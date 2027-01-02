@@ -1,11 +1,12 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
-use super::{TextRows, occupied, request::Text};
+use super::{TextRows, denoiser, occupied, request::Text};
 use crate::checkpoint::transfer::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},
@@ -14,7 +15,10 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 };
 use furiosa_opt_kernels::ops::{
     attention::flash,
-    index::{gather::RowStorage, packed::Span},
+    index::{
+        gather::{Gather, RowStorage},
+        packed::Span,
+    },
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::{live::Rows, scalar::Value};
@@ -32,6 +36,8 @@ type EncodedRow = HbmTensor<bf16, Chips, m![Encoded]>;
 type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
 type Visible = flash::Visible<RefinerKeys, Chips>;
 type KeyCount = flash::KeyCount<RefinerKeys, Chips>;
+
+axes![RefinedRows = 2049];
 
 /// Primes the projection, refiner-layer and final-norm entries on `device`.
 pub(super) fn prime(device: &Device) -> Result<(), Error> {
@@ -62,47 +68,87 @@ pub(super) async fn refine(
     packing: Packing,
     condition: &Tensor,
 ) -> Result<Text, Error> {
+    match refine_inner(weights, device, packing, condition).await {
+        Ok(text) => Ok(text),
+        Err(primary) => Err(super::settle_device_after(device, primary).await),
+    }
+}
+
+async fn refine_inner(
+    weights: &Denoiser<Dram>,
+    device: &mut Device,
+    packing: Packing,
+    condition: &Tensor,
+) -> Result<Text, Error> {
     condition.ready().await?;
     let inputs = TextInputs::upload(device, packing.text_tokens(), condition).await?;
     let mut hidden = Hidden::alloc(device)?;
     let model = borrow::<Projection>(&weights.embeddings.text);
-    let mut works = vec![
-        launch(
-            forward,
-            (&mut *device, &model, (&inputs.rows, &inputs.offsets)),
-        )
-        .output(&mut hidden)
-        .submit()
-        .accepted()?,
-    ];
+    let mut works = Vec::with_capacity(weights.refiner.blocks.len() + 2);
+    let result = launch(
+        forward,
+        (&mut *device, &model, (&inputs.rows, &inputs.offsets)),
+    )
+    .output(&mut hidden)
+    .submit()
+    .accepted();
+    match result {
+        Ok(work) => works.push(work),
+        Err(error) => {
+            return Err(denoiser::settle_after(works, Error::from(error)).await);
+        }
+    }
     for layer in &weights.refiner.blocks {
         let model = borrow::<Layer>(layer);
-        let mut output = Hidden::alloc(device)?;
+        let mut output = match Hidden::alloc(device) {
+            Ok(output) => output,
+            Err(error) => return Err(denoiser::settle_after(works, Error::from(error)).await),
+        };
         let args = (hidden, &inputs.visible, &inputs.bound);
-        works.push(
-            launch(forward, (&mut *device, &model, args))
-                .output(&mut output)
-                .submit()
-                .accepted()?,
-        );
+        let result = launch(forward, (&mut *device, &model, args))
+            .output(&mut output)
+            .submit()
+            .accepted();
+        match result {
+            Ok(work) => works.push(work),
+            Err(error) => {
+                return Err(denoiser::settle_after(works, Error::from(error)).await);
+            }
+        }
         hidden = output;
     }
     let model = borrow::<Norm>(&weights.refiner.final_norm);
-    let mut refined = Hidden::alloc(device)?;
-    works.push(
-        launch(forward, (&mut *device, &model, &hidden))
-            .output(&mut refined)
-            .submit()
-            .accepted()?,
-    );
-    for work in works {
-        work.await?;
+    let mut refined = match Hidden::alloc(device) {
+        Ok(refined) => refined,
+        Err(error) => return Err(denoiser::settle_after(works, Error::from(error)).await),
+    };
+    let result = launch(forward, (&mut *device, &model, &hidden))
+        .output(&mut refined)
+        .submit()
+        .accepted();
+    match result {
+        Ok(work) => works.push(work),
+        Err(error) => {
+            return Err(denoiser::settle_after(works, Error::from(error)).await);
+        }
     }
-    // Every chip refines the same prompt, so the first replica holds each part's rows.
-    let refined = refined.into_buffer();
-    let host = refined.slice(0usize, ..)?.to_host(&mut device.pdma).await?;
-    let refined = HostTensor::<bf16, m![{ PromptRows }, Width]>::try_from(host)?.into_vec();
-    let mut parts = vec![bf16::from_bits(0); PARTS * TextRows::SIZE * Width::SIZE];
+    denoiser::settle(works).await?;
+    // Each chip's part is a metadata-selected view of the replicated refinement output.
+    let mut source: HbmTensor<bf16, Chips, m![RefinedRows, Width]> =
+        super::zeros::<bf16, m![RefinedRows, Width]>(device).await?;
+    refined.view().to_hbm_view(
+        &mut device.tdma,
+        source
+            .view_mut()
+            .tile::<m![RefinedRows], DEFAULT_MAX_TEXT, m![
+                RefinedRows = { DEFAULT_MAX_TEXT } # RefinedRows,
+                Width
+            ]>(0),
+    );
+    const ROW_BYTES: usize = Width::SIZE * size_of::<bf16>();
+    let zero_row = i32::try_from(DEFAULT_MAX_TEXT * ROW_BYTES)
+        .expect("the checked H3 text envelope fits I32 offsets");
+    let mut offsets = vec![zero_row; PARTS * TextRows::SIZE];
     for chip in 0..PARTS {
         let span = packing
             .part(chip)
@@ -112,14 +158,16 @@ pub(super) async fn refine(
             let token = packing
                 .token(chip, row)
                 .expect("valid text rows have semantic tokens");
-            let source = token.modality_row() * Width::SIZE;
-            let destination = (chip * TextRows::SIZE + row - span.rows().start) * Width::SIZE;
-            parts[destination..destination + Width::SIZE]
-                .copy_from_slice(&refined[source..source + Width::SIZE]);
+            let source = i32::try_from(token.modality_row() * ROW_BYTES)
+                .expect("the checked H3 text envelope fits I32 offsets");
+            let destination = chip * TextRows::SIZE + row - span.rows().start;
+            offsets[destination] = source;
         }
     }
-    let parts = HostTensor::<bf16, m![{ Chips }, TextRows, Width]>::from_vec(parts);
-    Ok(parts.to_hbm(&mut device.pdma).await?)
+    let offsets = HostTensor::<i32, m![{ Chips }, TextRows]>::from_vec(offsets)
+        .to_hbm(&mut device.pdma)
+        .await?;
+    Ok(Gather.forward(device, (&source, &offsets)))
 }
 
 /// Encoder rows of one prompt and the metadata its refinement reads.

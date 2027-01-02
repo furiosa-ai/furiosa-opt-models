@@ -24,6 +24,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Output>()?;
     module.add_class::<Metadata>()?;
     module.add_class::<Denoiser>()?;
+    module.add_class::<MiniMaxH3Session>()?;
     module.add_class::<Embedder>()?;
     module.add_class::<Layer>()?;
     module.add_class::<Head>()?;
@@ -546,6 +547,96 @@ impl Denoiser {
             .map(Output)
     }
 
+    /// Compute H3 TeaCache L1 statistics without reading activation tensors to the host.
+    ///
+    /// The returned floats are the two cache-control means; the hidden tensors remain on HBM.
+    #[gen_stub(override_return_type(type_repr = "tuple[float, float]", imports = ("builtins",)))]
+    fn teacache_statistics(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        current: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        previous: &Tensor,
+    ) -> Result<(f32, f32), Error> {
+        let denoiser = self.0.placed("denoiser")?;
+        let current = current.as_device()?.clone();
+        let previous = previous.as_device()?.clone();
+        device.run(py, |Context { device, runtime }| {
+            runtime.block_on(denoiser.teacache_statistics(device, &current, &previous))
+        })
+    }
+
+    /// Compute the full-path H3 TeaCache residual on HBM.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn teacache_residual(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        current: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        previous: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let denoiser = self.0.placed("denoiser")?;
+        let current = current.as_device()?.clone();
+        let previous = previous.as_device()?.clone();
+        device
+            .run(py, |Context { device, runtime }| {
+                runtime.block_on(denoiser.teacache_residual(device, &current, &previous))
+            })
+            .map(Tensor::from_device)
+    }
+
+    /// Add a cached H3 TeaCache residual to a probe on HBM.
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+    fn teacache_reuse(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        probe: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        residual: &Tensor,
+    ) -> Result<Tensor, Error> {
+        let denoiser = self.0.placed("denoiser")?;
+        let probe = probe.as_device()?.clone();
+        let residual = residual.as_device()?.clone();
+        device
+            .run(py, |Context { device, runtime }| {
+                runtime.block_on(denoiser.teacache_reuse(device, &probe, &residual))
+            })
+            .map(Tensor::from_device)
+    }
+
+    /// Start a request-scoped MiniMax H3 session from host video and audio latents.
+    ///
+    /// The session shards these once and retains them on device; use `step()` for each
+    /// scheduler step and `decode()` to run both VAEs without a latent host round trip.
+    #[gen_stub(override_return_type(type_repr = "MiniMaxH3Session"))]
+    fn minimax_h3_session(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
+        video: &Tensor,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
+        audio: &Tensor,
+        #[gen_stub(override_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        metadata: &Metadata,
+    ) -> Result<MiniMaxH3Session, Error> {
+        let denoiser = self.0.placed("denoiser")?;
+        let metadata = metadata.0.placed("metadata")?;
+        let video = video.host_copy(py)?;
+        let audio = audio.host_copy(py)?;
+        let session = device.run(py, |Context { device, runtime }| {
+            runtime.block_on(denoiser.minimax_h3_session(device, &video, &audio, metadata))
+        })?;
+        Ok(MiniMaxH3Session(session))
+    }
+
     /// Alias for `forward(device, step, metadata)`.
     fn __call__(
         &self,
@@ -556,6 +647,81 @@ impl Denoiser {
         metadata: &Metadata,
     ) -> Result<Output, Error> {
         self.forward(py, device, step, metadata)
+    }
+}
+
+/// Request-owned H3 latents that remain chip-sharded between denoising steps.
+#[gen_stub_pyclass]
+#[pyclass(module = "furiosa_opt_models.diffusion")]
+pub(super) struct MiniMaxH3Session(diffusion::minimax_h3::Session);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl MiniMaxH3Session {
+    /// Run one H3 denoising and exact FP32 Euler step on the device-side latent.
+    #[pyo3(signature = (device, *, time_video, sigma_current_video, sigma_next_video, time_audio, sigma_current_audio, sigma_next_audio))]
+    fn step(
+        &mut self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+        device: &Device,
+        time_video: f32,
+        sigma_current_video: f32,
+        sigma_next_video: f32,
+        time_audio: f32,
+        sigma_current_audio: f32,
+        sigma_next_audio: f32,
+    ) -> Result<(), Error> {
+        device.run(py, |Context { device, runtime }| {
+            runtime.block_on(self.0.step(
+                device,
+                diffusion::minimax_h3::EulerStep {
+                    video: diffusion::minimax_h3::ModalityUpdate::new(
+                        time_video,
+                        sigma_current_video,
+                        sigma_next_video,
+                    )?,
+                    audio: diffusion::minimax_h3::ModalityUpdate::new(
+                        time_audio,
+                        sigma_current_audio,
+                        sigma_next_audio,
+                    )?,
+                },
+            ))
+        })
+    }
+
+    /// Copy the final video and audio latents to host memory.
+    #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram], furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]]", imports = ("builtins", "furiosa_opt_models")))]
+    fn to_host(
+        &mut self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+        device: &Device,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let (video, audio) = device.run(py, |Context { device, runtime }| {
+            runtime.block_on(self.0.to_host(device))
+        })?;
+        Ok((Tensor::from_host(video), Tensor::from_host(audio)))
+    }
+
+    /// Decode the final video and audio latents, returning both media tensors on HBM.
+    #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("builtins", "furiosa_opt_models")))]
+    fn decode(
+        &mut self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
+        device: &Device,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let (video, audio) = device.run(py, |Context { device, runtime }| {
+            runtime.block_on(self.0.decode(device))
+        })?;
+        Ok((Tensor::from_device(video), Tensor::from_device(audio)))
+    }
+
+    /// Release the request's device tensors and prompt buffers.
+    fn close(&mut self) {
+        self.0.close();
     }
 }
 

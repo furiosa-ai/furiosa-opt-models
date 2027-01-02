@@ -48,12 +48,41 @@ impl ChunkRows {
     }
 }
 
-/// The replicated vocabulary IDs and checked panel count shared by the prompt launches. The
-/// count's chips broadcast, so every chip runs the same panels and their exchanges pair.
+/// The replicated vocabulary IDs and checked, chip-uniform panel count shared by the prompt
+/// launches, so every chip runs the same panels and their exchanges pair.
 #[derive(Debug, DeviceSend)]
 pub struct Tokens {
     pub(crate) ids: Ids<ChunkRows, Chips>,
-    pub(crate) blocks: Value<m![4]>,
+    pub(crate) blocks: Value<Chips>,
+}
+
+impl Tokens {
+    /// Pair padded IDs with the panel count for their validated live row count.
+    ///
+    /// The caller must derive IDs and `rows` from the same validated prompt. Since ID zero is
+    /// valid and padding also uses ID zero, this low-level HBM constructor cannot verify that
+    /// relationship from tensor contents. Prefer [`Prepared::bind`] when starting from host IDs.
+    pub async fn from_ids(
+        device: &mut Device,
+        ids: Ids<ChunkRows, Chips>,
+        rows: usize,
+    ) -> Result<Self, Error> {
+        if !(1..=ChunkRows::SIZE).contains(&rows) {
+            return Err(Error::invalid("H3 token rows must fit the prompt capacity"));
+        }
+        let blocks = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![
+            Self::block_count(rows);
+            Chips::SIZE
+        ])
+        .to_hbm(&mut device.pdma)
+        .await?;
+        Ok(Self { ids, blocks })
+    }
+
+    /// The live key-panel count used by a prompt with `rows` token IDs.
+    pub const fn block_count(rows: usize) -> i32 {
+        rows.div_ceil(KeyPanel::SIZE) as i32
+    }
 }
 
 pub type HiddenChunk = Features<text::Hidden>;
@@ -125,7 +154,7 @@ impl fmt::Debug for Prepared {
 }
 
 impl Prepared {
-    /// The fixed allocation for prompt metadata, including padding for a full panel.
+    /// The fixed allocation for prompt IDs, including a leading packet for aligned access.
     pub const IMAGE_BYTES: usize = BYTES;
 
     pub fn new(tokens: &[i32], capacity: usize) -> Result<Self, Error> {
@@ -141,8 +170,6 @@ impl Prepared {
             ));
         }
         let mut image = vec![0; Self::IMAGE_BYTES];
-        let blocks = rows.div_ceil(KeyPanel::SIZE) as i32;
-        image[..WORD].copy_from_slice(&blocks.to_le_bytes());
         for (row, &id) in tokens.iter().enumerate() {
             image[IDS + row * WORD..IDS + (row + 1) * WORD].copy_from_slice(&id.to_le_bytes());
         }
@@ -154,13 +181,19 @@ impl Prepared {
         &self.image
     }
 
-    /// Bind the launch operands after uploading this prompt's image.
-    pub fn bind(self, storage: &HbmBuffer) -> Result<(usize, Tokens), Error> {
-        let tokens = Tokens {
-            blocks: HbmTensor::try_from(storage.alias(0..WORD)?)?,
-            ids: HbmTensor::try_from(storage.alias(IDS..Self::IMAGE_BYTES)?)?,
-        };
-        Ok((self.rows, tokens))
+    /// Bind uploaded IDs from this prepared image and derive their panel count together.
+    ///
+    /// `storage` must contain `self.image()` replicated over the four chips. The live row count
+    /// is not inferred from token values because token zero is also the valid padding ID.
+    pub async fn bind(
+        self,
+        device: &mut Device,
+        storage: &HbmBuffer,
+    ) -> Result<(usize, Tokens), Error> {
+        let rows = self.rows;
+        let ids = HbmTensor::try_from(storage.alias(IDS..Self::IMAGE_BYTES)?)?;
+        let tokens = Tokens::from_ids(device, ids, rows).await?;
+        Ok((rows, tokens))
     }
 }
 
@@ -196,6 +229,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn embeds_a_prompt_across_panels_and_uses_token_zero_for_padding() {
+        let _lease = crate::tests::DEVICE.lock().await;
         const TABLE_ROWS: usize = 7;
         const ROW_BYTES: usize = Width::SIZE * size_of::<bf16>();
         let mut device = crate::tests::open(embed_prompt.topology());
@@ -240,7 +274,7 @@ mod tests {
                 )])
                 .await
                 .unwrap();
-            let (_, prompt) = prepared.bind(&request).unwrap();
+            let (_, prompt) = prepared.bind(&mut device, &request).await.unwrap();
 
             let result = launch(embed_prompt, (&mut device, &embedding, &prompt))
                 .await
@@ -269,17 +303,17 @@ mod tests {
         }
     }
 
-    /// The image holds the panel count, then the tokens in order, then zeros.
+    /// A leading packet aligns the IDs, which follow in order; unused IDs are zero padded.
     #[test]
-    fn encodes_panel_count_and_preserves_token_order() {
-        for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
+    fn encodes_aligned_token_order_and_zero_padding() {
+        for rows in [1, 128, 129, DEFAULT_MAX_TEXT] {
             let tokens: Vec<i32> = (1..=rows as i32).collect();
             let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
             let word = |offset| {
                 i32::from_le_bytes(prompt.image()[offset..offset + WORD].try_into().unwrap())
             };
 
-            assert_eq!(word(0), panels);
+            assert_eq!(word(0), 0);
             for (row, expected) in tokens
                 .iter()
                 .copied()

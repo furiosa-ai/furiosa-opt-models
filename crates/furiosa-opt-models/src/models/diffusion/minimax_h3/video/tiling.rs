@@ -1,63 +1,11 @@
 //! Fixed-profile tile geometry and latent packing for H3's video decoder.
 
-use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
-use crate::Error;
-use crate::tensor::{Dtype, Tensor, host};
+use super::Chips as ModelChips;
+use super::{PixelChannels as PixelPatch, video};
+use crate::Error as ModelError;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Patch as LatentPatch;
 use furiosa_opt_std::prelude::*;
-use video::{Parts, TOKENS};
-
-/// The fixed request's owned latent values in channel, time, row, column order.
-pub(crate) struct Latents {
-    values: Vec<f32>,
-}
-
-impl Latents {
-    /// Parses contiguous FP32 `[1,24,37,48,84]` latents.
-    pub(crate) fn new(latents: &Tensor<host::Dram>) -> Result<Self, Error> {
-        if latents.dtype() != Dtype::F32 || latents.shape() != LATENT_SHAPE {
-            return Err(Error::InvalidInput(
-                "video decoding requires float32 [1,24,37,48,84] latents".into(),
-            ));
-        }
-        Ok(Self {
-            values: bytemuck::pod_collect_to_vec(latents.bytes()?),
-        })
-    }
-
-    /// Pack four spatial tiles of a clip, retaining the decoder's chip and row strides.
-    /// Each live row is `[z_hi | z_lo | z_hi | 0]`; unused lanes and all rows after
-    /// token 1,791 are finite positive zero, including register and class-token input rows.
-    /// Values are packed directly, without latent mean or standard-deviation transforms.
-    pub(super) fn pack(&self, group: GroupIndex) -> Packed {
-        let mut values = vec![bf16::from_f32(0.0); Chips::SIZE * Rows::SIZE * Parts::SIZE];
-        for chip in 0..Chips::SIZE {
-            let tile = group.spatial() * Chips::SIZE + chip;
-            let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];
-            let left = LATENT_LEFTS[tile % LATENT_LEFTS.len()];
-            for token in 0..TOKENS {
-                for channel in 0..CHANNELS {
-                    let index =
-                        ((channel * LATENT_TIME + group.clip() * CLIP_STRIDE + token / 256)
-                            * LATENT_HEIGHT
-                            + top
-                            + token / 16 % 16)
-                            * LATENT_WIDTH
-                            + left
-                            + token % 16;
-                    let value = self.values[index];
-                    let high = bf16::from_f32(value);
-                    let low = bf16::from_f32(value - high.to_f32());
-                    for (part, value) in [high, low, high].into_iter().enumerate() {
-                        let at =
-                            (chip * Rows::SIZE + token) * Parts::SIZE + part * CHANNELS + channel;
-                        values[at] = value;
-                    }
-                }
-            }
-        }
-        HostTensor::from_vec(values)
-    }
-}
+use video::{Parts, Rows, TOKENS};
 
 /// One of 49 calls: seven spatial groups for each of seven clips, in that order.
 /// Construction checks `0..GROUPS`; the private representation cannot name another profile.
@@ -82,20 +30,17 @@ impl GroupIndex {
 }
 
 impl TryFrom<usize> for GroupIndex {
-    type Error = Error;
+    type Error = ModelError;
 
-    fn try_from(index: usize) -> Result<Self, Error> {
+    fn try_from(index: usize) -> Result<Self, ModelError> {
         if index >= GROUPS {
-            return Err(Error::InvalidInput(format!(
+            return Err(ModelError::InvalidInput(format!(
                 "video group index must be in 0..{GROUPS}, got {index}"
             )));
         }
         Ok(Self(index))
     }
 }
-
-/// Packed input retains the ordinary decoder's four-chip, 2,048-row, 128-part mapping.
-type Packed = HostTensor<bf16, m![{ Chips }, { m![Rows, Parts] }]>;
 
 pub(crate) const LATENT_SHAPE: [usize; 5] = [1, CHANNELS, LATENT_TIME, LATENT_HEIGHT, LATENT_WIDTH];
 pub(crate) const OUTPUT_SHAPE: [usize; 5] = [
@@ -106,14 +51,16 @@ pub(crate) const OUTPUT_SHAPE: [usize; 5] = [
     WIDTH,
 ];
 pub(super) const GROUPS: usize = CLIPS * SPATIAL_GROUPS;
-/// Contiguous decoded FP32 values, including each chip's padding rows.
-pub(super) const DECODED_VALUES: usize = Chips::SIZE * Rows::SIZE * Patch::SIZE;
 pub(super) const TILE_SHAPE: [usize; 4] = [
     3,
     TOKENS / (TILE_LATENTS * TILE_LATENTS) * TEMPORAL_RATIO,
     TILE_SIZE,
     TILE_SIZE,
 ];
+pub(super) const LIVE_SCALARS: usize = video::TOKENS * CHANNELS;
+pub(super) const TILE_VALUES: usize = 5_505_024;
+pub(super) const HEIGHT: usize = LATENT_HEIGHT * SPATIAL_RATIO;
+pub(super) const WIDTH: usize = LATENT_WIDTH * SPATIAL_RATIO;
 pub(crate) const CLIP_FRAMES: usize = 17;
 pub(crate) const TILE_SIZE: usize = 256;
 pub(crate) const MIN_OVERLAP: usize = 64;
@@ -129,18 +76,68 @@ const CHANNELS: usize = 24;
 const LATENT_TIME: usize = 37;
 const LATENT_HEIGHT: usize = 48;
 const LATENT_WIDTH: usize = 84;
-const HEIGHT: usize = LATENT_HEIGHT * SPATIAL_RATIO;
-const WIDTH: usize = LATENT_WIDTH * SPATIAL_RATIO;
 const CLIP_STRIDE: usize = CLIP_FRAMES.div_ceil(TEMPORAL_RATIO);
 const PRE_PADDING: usize = CLIP_STRIDE * TEMPORAL_RATIO - CLIP_FRAMES;
 const TILE_LATENTS: usize = TILE_SIZE / SPATIAL_RATIO;
 const MAX_STRIDE: usize = (TILE_SIZE - MIN_OVERLAP) / SPATIAL_RATIO;
 const LATENT_TOPS: [usize; tile_count(LATENT_HEIGHT)] = tile_origins(LATENT_HEIGHT);
 const LATENT_LEFTS: [usize; tile_count(LATENT_WIDTH)] = tile_origins(LATENT_WIDTH);
-pub(super) const SPATIAL_GROUPS: usize = TILES / Chips::SIZE;
+pub(super) const SPATIAL_GROUPS: usize = TILES / ModelChips::SIZE;
 pub(super) const TILES: usize = LATENT_TOPS.len() * LATENT_LEFTS.len();
 pub(super) const PIXEL_TOPS: [usize; LATENT_TOPS.len()] = pixel_origins(LATENT_TOPS);
 pub(super) const PIXEL_LEFTS: [usize; LATENT_LEFTS.len()] = pixel_origins(LATENT_LEFTS);
+
+/// A tile's owned output rectangle and its source-neighbor overlap extents.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Geometry {
+    pub(super) top: usize,
+    pub(super) left: usize,
+    pub(super) keep_y: usize,
+    pub(super) keep_x: usize,
+    pub(super) above: Option<Neighbor>,
+    pub(super) left_neighbor: Option<Neighbor>,
+}
+
+/// The preceding tile and the number of rows or columns that overlap it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Neighbor {
+    pub(super) tile: usize,
+    pub(super) overlap: usize,
+}
+
+/// Geometry for one row-major tile in the decoded spatial grid.
+pub(super) fn geometry(tile: usize) -> Geometry {
+    let row = tile / LATENT_LEFTS.len();
+    let column = tile % LATENT_LEFTS.len();
+    let top = PIXEL_TOPS[row];
+    let left = PIXEL_LEFTS[column];
+    let keep_y = PIXEL_TOPS.get(row + 1).map_or(TILE_SIZE, |next| next - top);
+    let keep_x = PIXEL_LEFTS
+        .get(column + 1)
+        .map_or(TILE_SIZE, |next| next - left);
+    let above = (row > 0).then(|| {
+        let previous = tile - LATENT_LEFTS.len();
+        Neighbor {
+            tile: previous,
+            overlap: TILE_SIZE - (top - PIXEL_TOPS[row - 1]),
+        }
+    });
+    let left_neighbor = (column > 0).then(|| {
+        let previous = tile - 1;
+        Neighbor {
+            tile: previous,
+            overlap: TILE_SIZE - (left - PIXEL_LEFTS[column - 1]),
+        }
+    });
+    Geometry {
+        top,
+        left,
+        keep_y,
+        keep_x,
+        above,
+        left_neighbor,
+    }
+}
 
 const fn tile_count(extent: usize) -> usize {
     (extent - TILE_LATENTS).div_ceil(MAX_STRIDE) + 1
@@ -172,16 +169,130 @@ const fn pixel_origins<const N: usize>(mut origins: [usize; N]) -> [usize; N] {
 }
 
 const _: () = {
-    assert!(Chips::SIZE == 4 && Rows::SIZE == 2048 && Parts::SIZE == 128);
-    assert!(TOKENS == 1792 && Patch::SIZE == 3072);
-    assert!(TILES.is_multiple_of(Chips::SIZE));
+    assert!(ModelChips::SIZE == 4 && Rows::SIZE == 2048 && Parts::SIZE == 128);
+    assert!(TOKENS == 1792 && PixelPatch::SIZE == 3072 && LatentPatch::SIZE == 96);
+    assert!(TILES.is_multiple_of(ModelChips::SIZE));
 };
+
+/// Byte offsets for four chips' `[token, channel]` rows, one table per temporal/spatial group.
+/// The table is uploaded once with the decoder and reused for every request.
+pub(super) fn pack_offsets(group: GroupIndex) -> Vec<i32> {
+    let mut offsets = Vec::with_capacity(ModelChips::SIZE * LIVE_SCALARS);
+    for chip in 0..ModelChips::SIZE {
+        let tile = group.spatial() * ModelChips::SIZE + chip;
+        let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];
+        let left = LATENT_LEFTS[tile % LATENT_LEFTS.len()];
+        for token in 0..video::TOKENS {
+            for channel in 0..CHANNELS {
+                let source = ((channel * LATENT_TIME + group.clip() * CLIP_STRIDE + token / 256)
+                    * LATENT_HEIGHT
+                    + top
+                    + token / 16 % 16)
+                    * LATENT_WIDTH
+                    + left
+                    + token % 16;
+                offsets.push(i32::try_from(source * size_of::<f32>()).expect("H3 offsets fit I32"));
+            }
+        }
+    }
+    offsets
+}
+
+/// Byte offsets for the same tile in canonical `[VIDEO_TOKENS, Patch]` latent order.
+pub(super) fn packed_offsets(group: GroupIndex) -> Vec<i32> {
+    pack_offsets(group)
+        .into_iter()
+        .map(|offset| {
+            let source = usize::try_from(offset / size_of::<f32>() as i32)
+                .expect("H3 offsets are nonnegative");
+            let x = source % LATENT_WIDTH;
+            let y = source / LATENT_WIDTH % LATENT_HEIGHT;
+            let frame = source / (LATENT_WIDTH * LATENT_HEIGHT) % LATENT_TIME;
+            let channel = source / (LATENT_WIDTH * LATENT_HEIGHT * LATENT_TIME);
+            let token = (frame * (LATENT_HEIGHT / 2) + y / 2) * (LATENT_WIDTH / 2) + x / 2;
+            let patch = (channel * 2 + y % 2) * 2 + x % 2;
+            i32::try_from((token * LatentPatch::SIZE + patch) * size_of::<f32>())
+                .expect("H3 packed offsets fit I32")
+        })
+        .collect()
+}
+
+/// Byte offsets that unpatchify the decoder's `[rows, patch]` result into `[C,T,H,W]` tiles.
+pub(super) fn unpack_offsets() -> Vec<i32> {
+    (0..TILE_VALUES)
+        .map(|at| {
+            let x = at % TILE_SIZE;
+            let y = at / TILE_SIZE % TILE_SIZE;
+            let frame = at / (TILE_SIZE * TILE_SIZE) % TILE_SHAPE[1];
+            let channel = at / (TILE_SIZE * TILE_SIZE * TILE_SHAPE[1]);
+            let token = (frame / TEMPORAL_RATIO * SPATIAL_RATIO + y / SPATIAL_RATIO)
+                * SPATIAL_RATIO
+                + x / SPATIAL_RATIO;
+            let patch = ((channel * TEMPORAL_RATIO + frame % TEMPORAL_RATIO) * SPATIAL_RATIO
+                + y % SPATIAL_RATIO)
+                * SPATIAL_RATIO
+                + x % SPATIAL_RATIO;
+            i32::try_from((token * LatentPatch::SIZE + patch) * size_of::<f32>())
+                .expect("H3 offsets fit I32")
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensor::{Dtype, Tensor, host};
 
-    fn latents(values: &[f32], shape: [usize; 5]) -> Result<Latents, Error> {
+    /// The fixed request's owned latent values in channel, time, row, column order.
+    struct Latents {
+        values: Vec<f32>,
+    }
+
+    impl Latents {
+        fn new(latents: &Tensor<host::Dram>) -> Result<Self, ModelError> {
+            if latents.dtype() != Dtype::F32 || latents.shape() != LATENT_SHAPE {
+                return Err(ModelError::InvalidInput(
+                    "video decoding requires float32 [1,24,37,48,84] latents".into(),
+                ));
+            }
+            Ok(Self {
+                values: bytemuck::pod_collect_to_vec(latents.bytes()?),
+            })
+        }
+
+        fn pack(&self, group: GroupIndex) -> Vec<bf16> {
+            let mut values = vec![bf16::from_f32(0.0); ModelChips::SIZE * Rows::SIZE * Parts::SIZE];
+            for chip in 0..ModelChips::SIZE {
+                let tile = group.spatial() * ModelChips::SIZE + chip;
+                let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];
+                let left = LATENT_LEFTS[tile % LATENT_LEFTS.len()];
+                for token in 0..video::TOKENS {
+                    for channel in 0..CHANNELS {
+                        let index =
+                            ((channel * LATENT_TIME + group.clip() * CLIP_STRIDE + token / 256)
+                                * LATENT_HEIGHT
+                                + top
+                                + token / 16 % 16)
+                                * LATENT_WIDTH
+                                + left
+                                + token % 16;
+                        let value = self.values[index];
+                        let high = bf16::from_f32(value);
+                        let low = bf16::from_f32(value - high.to_f32());
+                        for (part, value) in [high, low, high].into_iter().enumerate() {
+                            let at = (chip * Rows::SIZE + token) * Parts::SIZE
+                                + part * CHANNELS
+                                + channel;
+                            values[at] = value;
+                        }
+                    }
+                }
+            }
+            values
+        }
+    }
+
+    fn latents(values: &[f32], shape: [usize; 5]) -> Result<Latents, ModelError> {
         let bytes = f32::to_buf(values);
         let latents = Tensor::<host::Dram>::from_bytes(&bytes, shape.to_vec(), Dtype::F32)?;
         Latents::new(&latents)
@@ -189,13 +300,13 @@ mod tests {
 
     /// Another shape of as many values, and another dtype of the same shape, are refused.
     #[test]
-    fn refuses_other_latent_layouts() -> Result<(), Error> {
+    fn refuses_other_latent_layouts() -> Result<(), ModelError> {
         let values = vec![0.0; 24 * 37 * 48 * 84];
         assert!(latents(&values, [1, 24, 37, 48, 84]).is_ok());
         let transposed = latents(&values, [1, 24, 37, 84, 48]);
         let narrow = Tensor::<host::Dram>::empty(LATENT_SHAPE.to_vec(), Dtype::Bf16)?;
         for refused in [transposed, Latents::new(&narrow)] {
-            assert!(matches!(refused, Err(Error::InvalidInput(_))));
+            assert!(matches!(refused, Err(ModelError::InvalidInput(_))));
         }
         Ok(())
     }
@@ -234,8 +345,7 @@ mod tests {
             }
             let rows = latents(&latent, LATENT_SHAPE)
                 .unwrap()
-                .pack(GroupIndex::try_from(group).unwrap())
-                .into_vec();
+                .pack(GroupIndex::try_from(group).unwrap());
             assert_eq!(rows.len(), expected.len());
             for (index, (got, want)) in rows.iter().zip(&expected).enumerate() {
                 assert_eq!(
@@ -243,6 +353,92 @@ mod tests {
                     want.to_bits(),
                     "group {group}, offset {index}"
                 );
+            }
+        }
+    }
+
+    /// Production gather tables follow the independent channel/time/y/x coordinate mapping.
+    #[test]
+    fn production_gather_offsets_match_video_coordinates() {
+        // These are the checkpoint profile's latent tile origins, written independently of
+        // `tile_origins` and `geometry` so the oracle can catch changes to either calculation.
+        const TOPS: [usize; 4] = [0, 10, 21, 32];
+        const LEFTS: [usize; 7] = [0, 11, 22, 33, 44, 56, 68];
+
+        for (group_index, clip, spatial) in
+            [(0, 0, 0), (6, 0, 6), (24, 3, 3), (42, 6, 0), (48, 6, 6)]
+        {
+            let group = GroupIndex::try_from(group_index).unwrap();
+            let gathered = pack_offsets(group);
+            let packed = packed_offsets(group);
+            assert_eq!(gathered.len(), ModelChips::SIZE * video::TOKENS * CHANNELS);
+            assert_eq!(packed.len(), gathered.len());
+
+            for chip in 0..ModelChips::SIZE {
+                let tile = spatial * ModelChips::SIZE + chip;
+                let tile_row = tile / LEFTS.len();
+                let tile_column = tile % LEFTS.len();
+                let top = TOPS[tile_row];
+                let left = LEFTS[tile_column];
+                for token in 0..video::TOKENS {
+                    let frame = clip * CLIP_STRIDE + token / 256;
+                    let y = top + token / 16 % 16;
+                    let x = left + token % 16;
+                    for channel in 0..CHANNELS {
+                        let at = (chip * video::TOKENS + token) * CHANNELS + channel;
+                        let source = ((channel * LATENT_TIME + frame) * LATENT_HEIGHT + y)
+                            * LATENT_WIDTH
+                            + x;
+                        assert_eq!(
+                            gathered[at],
+                            i32::try_from(source * size_of::<f32>()).unwrap(),
+                            "group {group_index}, chip {chip}, token {token}, channel {channel}"
+                        );
+
+                        // The decoder's canonical input is token-major, with each 2x2 patch
+                        // ordered as channel, row, column.
+                        let packed_token =
+                            (frame * (LATENT_HEIGHT / 2) + y / 2) * (LATENT_WIDTH / 2) + x / 2;
+                        let patch = (channel * 2 + y % 2) * 2 + x % 2;
+                        let packed_source = packed_token * LatentPatch::SIZE + patch;
+                        assert_eq!(
+                            packed[at],
+                            i32::try_from(packed_source * size_of::<f32>()).unwrap(),
+                            "packed group {group_index}, chip {chip}, token {token}, channel {channel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Production unpatch offsets map every output coordinate to its VAE token and patch lane.
+    #[test]
+    fn production_unpatch_offsets_match_video_coordinates() {
+        let offsets = unpack_offsets();
+        assert_eq!(offsets.len(), TILE_VALUES);
+        for channel in 0..TILE_SHAPE[0] {
+            for frame in 0..TILE_SHAPE[1] {
+                for y in 0..TILE_SIZE {
+                    for x in 0..TILE_SIZE {
+                        let output =
+                            ((channel * TILE_SHAPE[1] + frame) * TILE_SIZE + y) * TILE_SIZE + x;
+                        let token = ((frame / TEMPORAL_RATIO * SPATIAL_RATIO + y / SPATIAL_RATIO)
+                            * SPATIAL_RATIO)
+                            + x / SPATIAL_RATIO;
+                        let patch = (((channel * TEMPORAL_RATIO + frame % TEMPORAL_RATIO)
+                            * SPATIAL_RATIO
+                            + y % SPATIAL_RATIO)
+                            * SPATIAL_RATIO)
+                            + x % SPATIAL_RATIO;
+                        let source = token * LatentPatch::SIZE + patch;
+                        assert_eq!(
+                            offsets[output],
+                            i32::try_from(source * size_of::<f32>()).unwrap(),
+                            "channel {channel}, frame {frame}, y {y}, x {x}"
+                        );
+                    }
+                }
             }
         }
     }

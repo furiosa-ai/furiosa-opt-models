@@ -9,18 +9,20 @@ use crate::checkpoint::transfer::{
     upload,
 };
 use crate::models::forward;
+use crate::tensor::{Dtype, Tensor, device};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::text::request::Prepared as HostPrompt;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::Chips, packing::DEFAULT_MAX_TEXT, text,
 };
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
+use furiosa_opt_kernels::ops::embedding::Ids;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
 pub(crate) use parameters::{Delta, Parameters};
-use text::request::Prepared as HostPrompt;
 use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
 
 mod budget;
@@ -95,9 +97,24 @@ impl Encoder {
     pub(crate) async fn encode(
         &self,
         device: &mut Device,
-        tokens: &[i32],
+        tokens: &Tensor<device::Dram>,
     ) -> Result<HbmBuffer, Error> {
-        let prompt = upload_prompt(device, tokens).await?;
+        if tokens.dtype() != Dtype::I32 {
+            return Err(Error::InvalidInput(
+                "H3 text IDs must be I32 [tokens]".into(),
+            ));
+        }
+        let &[count] = tokens.shape() else {
+            return Err(Error::InvalidInput(
+                "H3 text IDs must be I32 [tokens]".into(),
+            ));
+        };
+        if !(1..=DEFAULT_MAX_TEXT).contains(&count) {
+            return Err(Error::InvalidInput(format!(
+                "token count {count} must be in 1..={DEFAULT_MAX_TEXT}"
+            )));
+        }
+        let prompt = upload_prompt(device, tokens, count).await?;
         let embedding = borrow::<text::Embedding<P>>(&self.embedding);
         let work = launch(forward, (&mut *device, &embedding, &prompt)).submit();
         let mut next = match self.resident.is_empty() {
@@ -117,7 +134,7 @@ impl Encoder {
             }
             rows = work.await?;
         }
-        let bytes = tokens.len() * text::Hidden::SIZE * size_of::<bf16>();
+        let bytes = count * text::Hidden::SIZE * size_of::<bf16>();
         Ok(rows.into_buffer().alias(..bytes)?)
     }
 
@@ -184,11 +201,24 @@ impl Encoder {
     }
 }
 
-/// Uploads a prompt's checked IDs and panel count to every chip.
-async fn upload_prompt(device: &mut Device, tokens: &[i32]) -> Result<Tokens, Error> {
-    let prompt = HostPrompt::new(tokens, DEFAULT_MAX_TEXT)?;
-    let image = HostBuffer::from_vec(prompt.image().repeat(Chips::SIZE));
-    let storage = image.to_hbm(&mut device.pdma).await?;
-    let (_, tokens) = prompt.bind(&storage)?;
-    Ok(tokens)
+/// Pads HBM token IDs with token zero and uploads only the panel-count scalar metadata.
+async fn upload_prompt(
+    device: &mut Device,
+    tokens: &Tensor<device::Dram>,
+    count: usize,
+) -> Result<Tokens, Error> {
+    let ids: HbmTensor<i32, Chips, m![ChunkRows]> =
+        super::zeros::<i32, m![ChunkRows]>(device).await?;
+    let mut storage = ids.into_buffer();
+    device
+        .pdma
+        .copy([(
+            tokens.buffer().slice(.., ..)?,
+            storage.slice_mut(.., ..count * size_of::<i32>())?,
+        )])
+        .await?;
+    let padded: HbmTensor<i32, Chips, m![ChunkRows]> = HbmTensor::try_from(storage)?;
+    // SAFETY: both layouts name the same 2,048 I32 values; `Ids` only adds packet grouping.
+    let ids: Ids<ChunkRows, Chips> = unsafe { padded.view().alias() };
+    Ok(Tokens::from_ids(device, ids, count).await?)
 }
