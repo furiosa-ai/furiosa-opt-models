@@ -88,9 +88,7 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         expected_item_lens = cache.transfer_item_lens()
         layers = len(expected_item_lens) // 2
         if getattr(self.kv_args, "num_draft_entries", 0):
-            raise NotImplementedError(
-                "SGLang Mooncake does not transfer a separate draft KV pool"
-            )
+            raise NotImplementedError("SGLang Mooncake does not transfer a separate draft KV pool")
         if self.kv_args.kv_data_ptrs or self.kv_args.kv_data_lens:
             raise ValueError("SGLang Mooncake engine cache must not expose device KV pointers")
         if self.kv_args.kv_item_lens != expected_item_lens:

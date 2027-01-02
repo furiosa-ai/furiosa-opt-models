@@ -657,9 +657,7 @@ class NixlPullConnector(_NixlPullConnector):
                 config, self.engine_id, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = BoundedNixlPullWorker(
-                config, self.engine_id, kv_cache_config
-            )
+            self.connector_worker = BoundedNixlPullWorker(config, self.engine_id, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
@@ -696,9 +694,7 @@ class NixlPushConnector(_NixlPushConnector):
                 config, self.engine_id, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = BoundedNixlPushWorker(
-                config, self.engine_id, kv_cache_config
-            )
+            self.connector_worker = BoundedNixlPushWorker(config, self.engine_id, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
