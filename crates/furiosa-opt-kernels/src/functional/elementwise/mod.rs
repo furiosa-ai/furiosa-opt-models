@@ -225,6 +225,21 @@ pub fn cast<Out, A: Cast<Out>>(device: &mut Device, args: A) -> Out {
     args.forward(device)
 }
 
+/// `sqrt(x)` elementwise in FP32, rounded once to the scalar of the input.
+#[inline(always)]
+pub fn sqrt<D: Float, S: Cells, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.sqrt()),
+            input.view(),
+        )
+    })
+}
+
 /// `min(max(x, LOWER), UPPER)` of every element, the bounds given as FP32 bits.
 #[inline(always)]
 pub fn clamp<D: Float, S: Cells, P: M, const LOWER: usize, const UPPER: usize>(

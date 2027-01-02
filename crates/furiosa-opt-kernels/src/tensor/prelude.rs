@@ -14,4 +14,6 @@ pub use furiosa_opt_std::prelude::{
     DmTensor, DmTensorView, DmTensorViewMut, HbmTensor, HbmTensorView, HbmTensorViewMut,
     HostTensor, Slice, SpmTensor, TrfTensor, VrfTensor,
 };
-pub use furiosa_opt_std::prelude::{MaterializableScalar, Scalar, bf16, f4e2m1, f8e4m3, i4};
+pub use furiosa_opt_std::prelude::{
+    MaterializableScalar, Scalar, bf16, f4e2m1, f8e4m3, f8e5m2, i4,
+};

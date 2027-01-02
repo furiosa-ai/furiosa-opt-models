@@ -31,6 +31,12 @@ pub enum Quantization {
     Fp8Channel,
     /// E4M3 weights under one FP32 scale a block of `group` outputs by `group` inputs.
     Fp8Block { group: usize },
+    /// E4M3 weights under one UE8M0 scale a block of `group` outputs by `group` inputs, with
+    /// per-`group` UE8M0 E4M3 activations.
+    Mxfp8 { group: usize },
+    /// E2M1 weights under one UE8M0 scale per `group` inputs of a row, with per-`group` UE8M0
+    /// E4M3 activations.
+    Mxfp4 { group: usize },
     /// E2M1 weights under one E4M3 scale for `group` inputs of a row and one FP32 tensor scale.
     Nvfp4 {
         group: usize,
@@ -42,6 +48,12 @@ pub enum Quantization {
 impl Quantization {
     /// FP8 in the 128 x 128 blocks that checkpoints store.
     pub const FP8_BLOCK: Self = Self::Fp8Block { group: 128 };
+
+    /// MXFP8 in 32 x 32 blocks with UE8M0 scales.
+    pub const MXFP8: Self = Self::Mxfp8 { group: 32 };
+
+    /// MXFP4 in 1 x 32 groups with UE8M0 scales.
+    pub const MXFP4: Self = Self::Mxfp4 { group: 32 };
 
     /// NVFP4 in the groups of 16 that checkpoints store.
     pub const fn nvfp4(activations: Activations, scale: ScalePoint) -> Self {
@@ -55,7 +67,10 @@ impl Quantization {
     /// The consecutive inputs that share one scale; a tensor or channel scale has no group.
     pub const fn group(self) -> Option<usize> {
         match self {
-            Self::Fp8Block { group } | Self::Nvfp4 { group, .. } => Some(group),
+            Self::Fp8Block { group }
+            | Self::Mxfp8 { group }
+            | Self::Mxfp4 { group }
+            | Self::Nvfp4 { group, .. } => Some(group),
             Self::Fp8Tensor | Self::Fp8Channel => None,
         }
     }
@@ -67,7 +82,8 @@ impl fmt::Display for Quantization {
         formatter.write_str(match self {
             Self::Fp8Tensor => "fp8_per_tensor",
             Self::Fp8Channel => "fp8_per_channel",
-            Self::Fp8Block { .. } => "fp8",
+            Self::Fp8Block { .. } | Self::Mxfp8 { .. } => "fp8",
+            Self::Mxfp4 { .. } => "mxfp4",
             Self::Nvfp4 { .. } => "nvfp4",
         })
     }

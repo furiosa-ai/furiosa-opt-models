@@ -243,6 +243,15 @@ pub fn unflatten<D: Scalar, P: M, C: M, S: M, E: Cells>(
     unsafe { tensor.reshape() }
 }
 
+/// Undoes [`flatten`] on a vector register tensor.
+#[inline(always)]
+pub fn unflatten_vrf<D: MaterializableScalar, X: M, C: M, S: M, E: M + 'static>(
+    tensor: VrfTensor<D, X, C, S, m![{ Symbol<Flat<E>> }]>,
+) -> VrfTensor<D, X, C, S, E> {
+    // SAFETY: the axis numbers the cells of `E` in their order.
+    unsafe { tensor.reshape() }
+}
+
 /// The `LEN` positions of `Index` from `at`, as elements of `E`.
 ///
 /// `tile::<m![Row], 8, m![Row = 8 # Row, Width], _>(rows.view(), at)`

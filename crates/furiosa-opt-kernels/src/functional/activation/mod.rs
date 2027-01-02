@@ -5,15 +5,110 @@ use crate::functional::elementwise::{Elements, Registers, Rows, Slices, Window};
 use crate::functional::normalization::Spread;
 use crate::functional::shape::packed::Timestep;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::order::{Lanes as _, Own};
+use crate::primitives::order::{Lanes as _, Own, Packets};
 use crate::primitives::stage::Stash;
+use crate::primitives::tag::{self, Guard};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::{layout::Flat, live::Live, prelude::*, scalar::Float, view};
+use crate::tensor::{
+    hbm,
+    layout::{BroadcastClusters, Flat},
+    live::Live,
+    prelude::*,
+    scalar::{F32, Float},
+    view,
+};
 
 pub mod swiglu;
 
 /// Above it torch's `softplus` returns its argument.
 const THRESHOLD: f32 = 20.0;
+
+/// The logistic function, optionally over signed `sqrt(max(|x|, CLAMP))`: [`sigmoid`].
+pub trait Sigmoid {
+    type Output;
+
+    fn forward(self, device: &mut Device) -> Self::Output;
+}
+
+impl<D: Float, S: Cells, P: M> Sigmoid for &HbmTensor<D, P, S> {
+    type Output = HbmTensor<D, P, S>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        Window::<S>::map(device, self, |device, input| {
+            map(
+                device,
+                Map::<Rows<f32, S, P>>::on(|x| x.sigmoid()),
+                input.view(),
+            )
+        })
+    }
+}
+
+/// `sigmoid(copysign(sqrt(max(|x|, CLAMP)), x))` over `[R, W]` FP32 gates.
+impl<R: AxisName, W: AxisName, P: M, const CLAMP: usize> Sigmoid
+    for (&HbmTensor<f32, P, m![R, W]>, F32<CLAMP>)
+{
+    type Output = HbmTensor<f32, P, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        const { assert!(R::SIZE <= 256) };
+        type RowTile<R, W, P> = DmTensor<f32, P, BroadcastClusters, m![R # 256], m![W]>;
+        type PaddedTile<R, W, P> = DmTensor<f32, P, BroadcastClusters, m![R # 256], m![W # 8]>;
+        type RowOrder<W> = Packets<m![1], m![W # 8]>;
+        let (input, floor) = self;
+        let min_abs = f32::from(floor);
+        let x_dm = contramap::<RowTile<R, W, P>, { Transport::Tdma }, (), _>(&mut *device, input);
+        let x_pad = view::pad::<m![W # 8], _>(x_dm.view());
+        let sign: PaddedTile<R, W, P> = map(
+            &mut *device,
+            Map::<PaddedTile<R, W, P>, RowOrder<W>>::tagged(
+                [Cmp::Less(0.0f32), Cmp::False, Cmp::False, Cmp::False],
+                |v| {
+                    v.bits()
+                        .and(0)
+                        .or(tag::imm(Guard::set(0), (-1.0f32).to_bits() as i32)
+                            .imm(Guard::all().into(), 1.0f32.to_bits() as i32))
+                        .floats()
+                },
+            ),
+            x_pad.clone(),
+        );
+        let clamped: PaddedTile<R, W, P> = map(
+            &mut *device,
+            Map::<PaddedTile<R, W, P>, RowOrder<W>>::on(|v| v.abs().max(min_abs)),
+            x_pad,
+        );
+        let mag: PaddedTile<R, W, P> = map(
+            &mut *device,
+            Map::<PaddedTile<R, W, P>, RowOrder<W>>::on(|v| v.fp(|v| v.sqrt())),
+            clamped.view(),
+        );
+        let sign_vrf = contramap::<
+            VrfTensor<f32, P, BroadcastClusters, m![R # 256], m![W # 8]>,
+            { Transport::Direct(Tu::Sub) },
+            RowOrder<W>,
+            _,
+        >(&mut *device, sign.view());
+        let signed = zip_with(
+            &mut *device,
+            ZipWith::<PaddedTile<R, W, P>>::on(|m, s| m.mul(s)),
+            (mag.view(), &sign_vrf),
+        );
+        let gated: PaddedTile<R, W, P> = map(
+            &mut *device,
+            Map::<PaddedTile<R, W, P>>::on(|v| v.sigmoid()),
+            signed.view(),
+        );
+        let mut res: HbmTensor<f32, P, m![R, W]> = hbm();
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (gated.view().unpad::<m![W]>(), res.view_mut()),
+        );
+        res
+    }
+}
 
 /// The rows of an activation, by where they lie: [`silu`].
 pub trait Silu {
@@ -176,17 +271,8 @@ pub fn gelu_tanh<D: Float, S: Cells, P: M + 'static>(
 
 /// The logistic function.
 #[inline(always)]
-pub fn sigmoid<D: Float, S: Cells, P: M>(
-    device: &mut Device,
-    input: &HbmTensor<D, P, S>,
-) -> HbmTensor<D, P, S> {
-    Window::<S>::map(device, input, |device, input| {
-        map(
-            device,
-            Map::<Rows<f32, S, P>>::on(|x| x.sigmoid()),
-            input.view(),
-        )
-    })
+pub fn sigmoid<A: Sigmoid>(device: &mut Device, args: A) -> A::Output {
+    args.forward(device)
 }
 
 /// The hyperbolic tangent.

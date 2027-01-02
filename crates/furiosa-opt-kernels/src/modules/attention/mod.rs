@@ -3,15 +3,17 @@
 //! key/value projections or cache writers, `attend` attends and `o_proj` projects the result.
 
 use crate::Module;
+use crate::functional::activation;
 use crate::functional::attention::table;
 use crate::functional::attention::table::{Access, Length, Offsets};
+use crate::functional::elementwise;
 use crate::functional::embedding::embedding;
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::embedding::scatter;
 use crate::modules::normalization::RmsNorm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
-use crate::tensor::{dm, memory::Transfer, prelude::*, view};
+use crate::tensor::{dm, memory::Transfer, prelude::*, scalar::F32, view};
 use core::borrow::Borrow;
 
 pub mod dot_product;
@@ -854,6 +856,121 @@ where
             .attend
             .forward(&mut *device, (&query, keys, values, &*read));
         self.o_proj.forward(device, &hidden)
+    }
+}
+
+/// Token compressor producing shared compressed KV latents (ratio 2 with learned gate, or ratio 1).
+#[derive(DeviceSend, Transfer)]
+pub struct Compressor<Kv, Gate, Norm> {
+    pub wkv: Kv,
+    pub wgate: Gate,
+    pub norm: Norm,
+}
+
+impl<X, K, Y, Kv, Norm> Module<&X> for Compressor<Kv, (), Norm>
+where
+    Kv: for<'x> Module<&'x X, Output = K>,
+    Norm: for<'k> Module<&'k K, Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
+        let kv = self.wkv.forward(&mut *device, input);
+        self.norm.forward(device, &kv)
+    }
+}
+
+impl<R: AxisName, Hidden: AxisName, Head: AxisName, C: M, Kv, Gate, Norm>
+    Module<(
+        &HbmTensor<bf16, C, m![R, Hidden]>,
+        &HbmTensor<bf16, C, m![R, Hidden]>,
+    )> for Compressor<Kv, Gate, Norm>
+where
+    Kv: for<'x> Module<
+            &'x HbmTensor<f32, C, m![R, Hidden]>,
+            Output = HbmTensor<f32, C, m![R, Head]>,
+        >,
+    Gate: for<'x> Module<
+            &'x HbmTensor<f32, C, m![R, Hidden]>,
+            Output = HbmTensor<f32, C, m![R, Head]>,
+        >,
+    Norm: for<'k> Module<
+            &'k HbmTensor<bf16, C, m![R, Head]>,
+            Output = HbmTensor<bf16, C, m![R, Head]>,
+        >,
+{
+    type Output = HbmTensor<bf16, C, m![R, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (x0, x1): (
+            &HbmTensor<bf16, C, m![R, Hidden]>,
+            &HbmTensor<bf16, C, m![R, Hidden]>,
+        ),
+    ) -> Self::Output {
+        const NEG_ONE: usize = (-1.0_f32).to_bits() as usize;
+        let x0_f32: HbmTensor<f32, C, m![R, Hidden]> = elementwise::cast(&mut *device, x0);
+        let x1_f32: HbmTensor<f32, C, m![R, Hidden]> = elementwise::cast(&mut *device, x1);
+        let kv0 = self.wkv.forward(&mut *device, &x0_f32);
+        let kv1 = self.wkv.forward(&mut *device, &x1_f32);
+        let s0 = self.wgate.forward(&mut *device, &x0_f32);
+        let s1 = self.wgate.forward(&mut *device, &x1_f32);
+
+        let neg_s1 = elementwise::mul(&mut *device, (&s1, F32::<NEG_ONE>));
+        let d01 = elementwise::add(&mut *device, (&s0, &neg_s1));
+        let neg_s0 = elementwise::mul(&mut *device, (&s0, F32::<NEG_ONE>));
+        let d10 = elementwise::add(&mut *device, (&s1, &neg_s0));
+
+        let w0 = activation::sigmoid(&mut *device, &d01);
+        let w1 = activation::sigmoid(&mut *device, &d10);
+        let p0 = elementwise::mul(&mut *device, (&w0, &kv0));
+        let p1 = elementwise::mul(&mut *device, (&w1, &kv1));
+        let pooled_f32 = elementwise::add(&mut *device, (&p0, &p1));
+        let pooled: HbmTensor<bf16, C, m![R, Head]> = elementwise::cast(&mut *device, &pooled_f32);
+        self.norm.forward(device, &pooled)
+    }
+}
+
+/// Sparse attention indexer producing top-k compressed KV indices and level-1 candidate blocks.
+#[derive(DeviceSend, Transfer)]
+pub struct Indexer<Query, Weights, Key, Norm> {
+    pub wq_b: Query,
+    pub weights_proj: Weights,
+    pub wk: Key,
+    pub k_norm: Norm,
+}
+
+impl<X, Qr, Q, W, Query, Weights> Module<(&X, &Qr)> for Indexer<Query, Weights, (), ()>
+where
+    Query: for<'a> Module<&'a Qr, Output = Q>,
+    Weights: for<'a> Module<&'a X, Output = W>,
+{
+    type Output = (Q, W);
+
+    fn forward(&self, device: &mut Device, (x, qr): (&X, &Qr)) -> Self::Output {
+        let q = self.wq_b.forward(&mut *device, qr);
+        let w = self.weights_proj.forward(device, x);
+        (q, w)
+    }
+}
+
+impl<X, Qr, L, Q, W, KRaw, K, Query, Weights, Key, Norm> Module<(&X, &Qr, &L)>
+    for Indexer<Query, Weights, Key, Norm>
+where
+    Query: for<'a> Module<&'a Qr, Output = Q>,
+    Weights: for<'a> Module<&'a X, Output = W>,
+    Key: for<'a> Module<&'a L, Output = KRaw>,
+    Norm: for<'a> Module<&'a KRaw, Output = K>,
+{
+    type Output = (Q, W, K);
+
+    fn forward(&self, device: &mut Device, (x, qr, latent): (&X, &Qr, &L)) -> Self::Output {
+        let q = self.wq_b.forward(&mut *device, qr);
+        let w = self.weights_proj.forward(&mut *device, x);
+        let k_raw = self.wk.forward(&mut *device, latent);
+        let k = self.k_norm.forward(device, &k_raw);
+        (q, w, k)
     }
 }
 

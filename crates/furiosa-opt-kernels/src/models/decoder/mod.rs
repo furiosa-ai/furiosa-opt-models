@@ -34,6 +34,7 @@ use std::marker::{ConstParamTy, PhantomData};
 pub mod bamba;
 pub mod deepseek_v2;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
 pub mod gemma4;
 pub mod llama;
 pub mod mamba;

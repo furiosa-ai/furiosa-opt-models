@@ -137,132 +137,394 @@ impl<Experts: AxisName, R: AxisName, K: AxisName, P: M> Normalize
     }
 }
 
+/// What each row's `Selected` experts come from: [`topk`].
+pub trait Topk<Selected: AxisName> {
+    type Output;
+
+    fn forward(self, device: &mut Device) -> Self::Output;
+}
+
 /// Each row's `Selected` largest logits, best first and `-0` as `+0`, and their indices.
-#[inline(always)]
-pub fn topk<Experts: AxisName, Selected: AxisName, R: AxisName, P: M>(
-    device: &mut Device,
-    logits: &HbmTensor<bf16, P, m![R, Experts]>,
-    ranks: &HbmTensor<i32, P, m![Experts]>,
-) -> (Logits<R, Selected, P>, Indices<R, Selected, P>) {
-    const {
-        assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
-        assert!(0 < Selected::SIZE && Selected::SIZE <= Experts::SIZE);
-    };
-    let logits =
-        contramap::<PerExpert<bf16, R, Experts, P>, { Transport::Tdma }, (), _>(device, logits);
-    let ranks =
-        contramap::<DmTensor<i32, P, Cluster, m![256], m![Experts]>, { Transport::Tdma }, (), _>(
-            device, ranks,
-        );
-    let ranks = contramap::<
-        VrfTensor<i32, P, Cluster, m![256], m![Experts]>,
-        { Transport::Direct(Tu::Sub) },
-        OfExperts<Experts>,
-        _,
-    >(&mut *device, ranks.view());
-    let ranks: VrfTensor<i32, P, Cluster, m![R # 256], m![Experts]> = view::relabel(ranks);
-    // Flipping a negative logit's magnitude bits makes the signed key follow the float.
-    let zero = Guard::set(1);
-    let keys = map(
-        &mut *device,
-        Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::tagged(
-            [Cmp::Less(0.0f32), Cmp::Equal(0.0), Cmp::False, Cmp::False],
-            |logit| {
-                logit
-                    .bits()
-                    .xor(tag::imm(NEGATIVE, 0x7fff_0000))
-                    .and(tag::imm(zero, 0))
-                    .sar(7)
-                    .plus(&ranks)
-            },
-        ),
-        logits.view(),
-    );
-    type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
-    type Largest<R, Selected, P> = DmTensor<i32, P, Cluster, m![R # 256], Choice<Selected>>;
-    let mut chosen: PerSelection<i32, R, Selected, P> = dm();
-    primitives::reduce(
-        &mut *device,
-        primitives::Reduce::<
-            { ReduceOp::Max },
-            Largest<R, Selected, P>,
-            OverExperts<Experts, m![1 # 2]>,
-        >::words(|key| key.fours(), |largest| largest.pad()),
-        (
-            keys.view(),
-            view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), 0),
-        ),
-    );
-    // Each selection is the largest key below the one before: keys at or above it are masked.
-    let selected = Guard::clear(0);
-    #[unroll]
-    for at in 0..Selected::SIZE - 1 {
-        let previous = contramap::<
-            VrfTensor<i32, P, Cluster, m![R # 256], m![1 # 8]>,
-            { Transport::Direct(Tu::Sub) },
-            OfSelection<m![1], m![1 # 8]>,
+impl<Experts: AxisName, Selected: AxisName, R: AxisName, P: M> Topk<Selected>
+    for (
+        &HbmTensor<bf16, P, m![R, Experts]>,
+        &HbmTensor<i32, P, m![Experts]>,
+    )
+{
+    type Output = (Logits<R, Selected, P>, Indices<R, Selected, P>);
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        let (logits, ranks) = self;
+        const {
+            assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
+            assert!(0 < Selected::SIZE && Selected::SIZE <= Experts::SIZE);
+        };
+        let logits =
+            contramap::<PerExpert<bf16, R, Experts, P>, { Transport::Tdma }, (), _>(device, logits);
+        let ranks = contramap::<
+            DmTensor<i32, P, Cluster, m![256], m![Experts]>,
+            { Transport::Tdma },
+            (),
             _,
-        >(
+        >(device, ranks);
+        let ranks = contramap::<
+            VrfTensor<i32, P, Cluster, m![256], m![Experts]>,
+            { Transport::Direct(Tu::Sub) },
+            OfExperts<Experts>,
+            _,
+        >(&mut *device, ranks.view());
+        let ranks: VrfTensor<i32, P, Cluster, m![R # 256], m![Experts]> = view::relabel(ranks);
+        // Flipping a negative logit's magnitude bits makes the signed key follow the float.
+        let zero = Guard::set(1);
+        let keys = map(
             &mut *device,
-            view::tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2], _>(
-                chosen.view(),
-                at,
+            Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::tagged(
+                [Cmp::Less(0.0f32), Cmp::Equal(0.0), Cmp::False, Cmp::False],
+                |logit| {
+                    logit
+                        .bits()
+                        .xor(tag::imm(NEGATIVE, 0x7fff_0000))
+                        .and(tag::imm(zero, 0))
+                        .sar(7)
+                        .plus(&ranks)
+                },
             ),
+            logits.view(),
         );
-        let distance = map(
-            &mut *device,
-            Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::words(|key| {
-                key.sub(&previous)
-            }),
-            keys.view(),
-        );
+        type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
+        type Largest<R, Selected, P> = DmTensor<i32, P, Cluster, m![R # 256], Choice<Selected>>;
+        let mut chosen: PerSelection<i32, R, Selected, P> = dm();
         primitives::reduce(
             &mut *device,
             primitives::Reduce::<
                 { ReduceOp::Max },
                 Largest<R, Selected, P>,
                 OverExperts<Experts, m![1 # 2]>,
-            >::words(
-                |distance| {
-                    distance
-                        .or(tag::imm(selected, MASKED))
-                        .add(&previous)
-                        .fours()
-                },
-                |largest| largest.pad(),
-            )
-            .tagged([Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False]),
+            >::words(|key| key.fours(), |largest| largest.pad()),
             (
-                distance.view(),
-                view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), at + 1),
+                keys.view(),
+                view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), 0),
             ),
         );
+        // Each selection is the largest key below the one before: keys at or above it are masked.
+        let selected = Guard::clear(0);
+        #[unroll]
+        for at in 0..Selected::SIZE - 1 {
+            let previous = contramap::<
+                VrfTensor<i32, P, Cluster, m![R # 256], m![1 # 8]>,
+                { Transport::Direct(Tu::Sub) },
+                OfSelection<m![1], m![1 # 8]>,
+                _,
+            >(
+                &mut *device,
+                view::tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2], _>(
+                    chosen.view(),
+                    at,
+                ),
+            );
+            let distance = map(
+                &mut *device,
+                Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::words(|key| {
+                    key.sub(&previous)
+                }),
+                keys.view(),
+            );
+            primitives::reduce(
+                &mut *device,
+                primitives::Reduce::<
+                    { ReduceOp::Max },
+                    Largest<R, Selected, P>,
+                    OverExperts<Experts, m![1 # 2]>,
+                >::words(
+                    |distance| {
+                        distance
+                            .or(tag::imm(selected, MASKED))
+                            .add(&previous)
+                            .fours()
+                    },
+                    |largest| largest.pad(),
+                )
+                .tagged([Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False]),
+                (
+                    distance.view(),
+                    view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), at + 1),
+                ),
+            );
+        }
+        let indices = map(
+            &mut *device,
+            Map::<PerSelection<i32, R, Selected, P>, OfSelection<m![Selected]>>::words(|key| {
+                key.and(511).rsub(const { Experts::SIZE as i32 - 1 })
+            }),
+            chosen.view(),
+        );
+        // A key without its rank, shifted back and unflipped, is the logit's FP32 bits.
+        let values = map(
+            &mut *device,
+            Map::<PerSelection<f32, R, Selected, P>, OfSelection<m![Selected]>>::tagged(
+                [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
+                |key| {
+                    key.and(-512)
+                        .xor(tag::imm(NEGATIVE, 0x00ff_fe00))
+                        .shl1(7)
+                        .floats()
+                },
+            ),
+            chosen.view(),
+        );
+        (
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &values),
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &indices),
+        )
     }
-    let indices = map(
-        &mut *device,
-        Map::<PerSelection<i32, R, Selected, P>, OfSelection<m![Selected]>>::words(|key| {
-            key.and(511).rsub(const { Experts::SIZE as i32 - 1 })
-        }),
-        chosen.view(),
-    );
-    // A key without its rank, shifted back and unflipped, is the logit's FP32 bits.
-    let values = map(
-        &mut *device,
-        Map::<PerSelection<f32, R, Selected, P>, OfSelection<m![Selected]>>::tagged(
-            [Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False],
-            |key| {
-                key.and(-512)
-                    .xor(tag::imm(NEGATIVE, 0x00ff_fe00))
-                    .shl1(7)
-                    .floats()
-            },
-        ),
-        chosen.view(),
-    );
-    (
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &values),
-        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &indices),
+}
+
+/// Bias-guided `noaux_tc` top-`Selected` routing over FP32 scores, returning selected expert
+/// indices and unbiased weights scaled by `scale`.
+impl<Experts: AxisName, Selected: AxisName, R: AxisName, P: M, const SCALE: usize> Topk<Selected>
+    for (
+        &HbmTensor<f32, P, m![R, Experts]>,
+        &HbmTensor<f32, P, m![Experts]>,
+        &HbmTensor<i32, P, m![Experts]>,
+        crate::tensor::scalar::F32<SCALE>,
     )
+{
+    type Output = (Indices<R, Selected, P>, Probabilities<R, Selected, P>);
+
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> Self::Output {
+        let (scores, bias, ranks, scale) = self;
+        const {
+            assert!(R::SIZE <= 256 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
+            assert!(0 < Selected::SIZE && Selected::SIZE <= Experts::SIZE);
+        };
+        let scores_dm =
+            contramap::<PerExpert<f32, R, Experts, P>, { Transport::Tdma }, (), _>(device, scores);
+        let bias_dm = contramap::<
+            DmTensor<f32, P, Cluster, m![256], m![Experts]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, bias);
+        let bias_vrf = contramap::<
+            VrfTensor<f32, P, Cluster, m![256], m![Experts]>,
+            { Transport::Direct(Tu::Sub) },
+            OfExperts<Experts>,
+            _,
+        >(&mut *device, bias_dm.view());
+        let bias_vrf: VrfTensor<f32, P, Cluster, m![R # 256], m![Experts]> =
+            view::relabel(bias_vrf);
+        let biased: PerExpert<f32, R, Experts, P> = map(
+            &mut *device,
+            Map::<PerExpert<f32, R, Experts, P>, OfExperts<Experts>>::on(|s| {
+                s.fp(|s| s.add(&bias_vrf))
+            }),
+            scores_dm.view(),
+        );
+        let ranks_dm = contramap::<
+            DmTensor<i32, P, Cluster, m![256], m![Experts]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, ranks);
+        let ranks_vrf = contramap::<
+            VrfTensor<i32, P, Cluster, m![256], m![Experts]>,
+            { Transport::Direct(Tu::Sub) },
+            OfExperts<Experts>,
+            _,
+        >(&mut *device, ranks_dm.view());
+        let ranks_vrf: VrfTensor<i32, P, Cluster, m![R # 256], m![Experts]> =
+            view::relabel(ranks_vrf);
+        let zero = Guard::set(1);
+        let keys = map(
+            &mut *device,
+            Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::tagged(
+                [Cmp::Less(0.0f32), Cmp::Equal(0.0), Cmp::False, Cmp::False],
+                |val| {
+                    val.bits()
+                        .xor(tag::imm(NEGATIVE, 0x7fff_fe00))
+                        .and(tag::imm(zero, 0).imm(Guard::all().into(), -512))
+                        .plus(&ranks_vrf)
+                },
+            ),
+            biased.view(),
+        );
+        type Choice<Selected> = m![Selected = 1 #{!} (Selected), 1 # 2];
+        type Largest<R, Selected, P> = DmTensor<i32, P, Cluster, m![R # 256], Choice<Selected>>;
+        type WeightChoice<R, Selected, P> =
+            DmTensor<f32, P, Cluster, m![R # 256], Choice<Selected>>;
+        type OverExperts<E, Kept = m![1 # 8]> = Along<E, OfExperts<E>, m![1], Kept>;
+        let mut chosen: PerSelection<i32, R, Selected, P> = dm();
+        primitives::reduce(
+            &mut *device,
+            primitives::Reduce::<
+                { ReduceOp::Max },
+                Largest<R, Selected, P>,
+                OverExperts<Experts, m![1 # 2]>,
+            >::words(|key| key.fours(), |largest| largest.pad()),
+            (
+                keys.view(),
+                view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), 0),
+            ),
+        );
+        let selected = Guard::clear(0);
+        #[unroll]
+        for at in 0..Selected::SIZE - 1 {
+            let previous = contramap::<
+                VrfTensor<i32, P, Cluster, m![R # 256], m![1 # 8]>,
+                { Transport::Direct(Tu::Sub) },
+                OfSelection<m![1], m![1 # 8]>,
+                _,
+            >(
+                &mut *device,
+                view::tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2], _>(
+                    chosen.view(),
+                    at,
+                ),
+            );
+            let distance = map(
+                &mut *device,
+                Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::words(|key| {
+                    key.sub(&previous)
+                }),
+                keys.view(),
+            );
+            primitives::reduce(
+                &mut *device,
+                primitives::Reduce::<
+                    { ReduceOp::Max },
+                    Largest<R, Selected, P>,
+                    OverExperts<Experts, m![1 # 2]>,
+                >::words(
+                    |distance| {
+                        distance
+                            .or(tag::imm(selected, MASKED))
+                            .add(&previous)
+                            .fours()
+                    },
+                    |largest| largest.pad(),
+                )
+                .tagged([Cmp::Less(0), Cmp::False, Cmp::False, Cmp::False]),
+                (
+                    distance.view(),
+                    view::tile::<m![Selected], 1, Choice<Selected>, _>(chosen.view_mut(), at + 1),
+                ),
+            );
+        }
+        let chosen_ranks = map(
+            &mut *device,
+            Map::<PerSelection<i32, R, Selected, P>, OfSelection<m![Selected]>>::words(|key| {
+                key.and(511)
+            }),
+            chosen.view(),
+        );
+        let mut raw_weights: PerSelection<f32, R, Selected, P> = dm();
+        let ranks_rows: DmTensorView<'_, i32, P, Cluster, m![R # 256], m![Experts]> =
+            view::relabel(ranks_dm.view());
+        let hit = Guard::set(0);
+        #[unroll]
+        for at in 0..Selected::SIZE {
+            let target = contramap::<
+                VrfTensor<i32, P, Cluster, m![R # 256], m![1 # 8]>,
+                { Transport::Direct(Tu::Sub) },
+                OfSelection<m![1], m![1 # 8]>,
+                _,
+            >(
+                &mut *device,
+                view::tile::<m![Selected], 1, m![Selected = 1 # (Selected), 1 # 2], _>(
+                    chosen_ranks.view(),
+                    at,
+                ),
+            );
+            let diff: PerExpert<i32, R, Experts, P> = map(
+                &mut *device,
+                Map::<PerExpert<i32, R, Experts, P>, OfExperts<Experts>>::words(|r| r.sub(&target)),
+                ranks_rows.clone(),
+            );
+            let mask: PerExpert<f32, R, Experts, P> = map(
+                &mut *device,
+                Map::<PerExpert<f32, R, Experts, P>, OfExperts<Experts>>::tagged(
+                    [Cmp::Equal(0), Cmp::False, Cmp::False, Cmp::False],
+                    |d| {
+                        d.and(0)
+                            .or(tag::imm(hit, 1.0f32.to_bits() as i32).imm(Guard::all().into(), 0))
+                            .floats()
+                    },
+                ),
+                diff.view(),
+            );
+            let mask_vrf = contramap::<
+                VrfTensor<f32, P, Cluster, m![R # 256], m![Experts]>,
+                { Transport::Direct(Tu::Sub) },
+                OfExperts<Experts>,
+                _,
+            >(&mut *device, mask.view());
+            let picked: PerExpert<f32, R, Experts, P> = map(
+                &mut *device,
+                Map::<PerExpert<f32, R, Experts, P>, OfExperts<Experts>>::on(|s| {
+                    s.fp(|s| s.mul(&mask_vrf))
+                }),
+                scores_dm.view(),
+            );
+            primitives::reduce(
+                &mut *device,
+                primitives::Reduce::<
+                    { ReduceOp::Sum },
+                    WeightChoice<R, Selected, P>,
+                    OverExperts<Experts, m![1 # 2]>,
+                >::on(|v| v.fours(), |sum| sum.pad()),
+                (
+                    picked.view(),
+                    view::tile::<m![Selected], 1, Choice<Selected>, _>(raw_weights.view_mut(), at),
+                ),
+            );
+        }
+        let sum = primitives::reduce(
+            &mut *device,
+            primitives::Reduce::<
+                { ReduceOp::Sum },
+                PerRow<f32, R, P>,
+                Along<Selected, OfSelection<m![Selected]>, m![1]>,
+            >::on(|p| p.first(), |sum| sum.pad()),
+            raw_weights.view(),
+        );
+        let sum = map(
+            &mut *device,
+            Map::<PerRow<f32, R, P>, Packets<m![1], m![1 # 8]>>::on(|s| s.fp(|s| s.add(1e-20f32))),
+            sum.view(),
+        );
+        let sum =
+            contramap::<VrfTensor<f32, _, _, _, m![1 # 8]>, { Transport::Direct(Tu::Sub) }, (), _>(
+                &mut *device,
+                sum.view(),
+            );
+        let factor = f32::from(scale);
+        let probabilities = map(
+            &mut *device,
+            Map::<PerSelection<f32, R, Selected, P>, OfSelection<m![Selected]>>::on(|p| {
+                p.first().mul(factor).div(&sum).pad()
+            }),
+            raw_weights.view(),
+        );
+        let indices = map(
+            &mut *device,
+            Map::<PerSelection<i32, R, Selected, P>, OfSelection<m![Selected]>>::words(|key| {
+                key.and(511).rsub(const { Experts::SIZE as i32 - 1 })
+            }),
+            chosen.view(),
+        );
+        (
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &indices),
+            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &probabilities),
+        )
+    }
+}
+
+/// Each row's `Selected` largest entries: logits and indices, or bias-guided indices and weights.
+#[inline(always)]
+pub fn topk<Selected: AxisName, A: Topk<Selected>>(device: &mut Device, args: A) -> A::Output {
+    args.forward(device)
 }
 
 /// Each row's values as probabilities.
@@ -368,7 +630,7 @@ mod tests {
         logits: &HbmTensor<bf16, Chip, m![Rows, Experts]>,
         ranks: &HbmTensor<i32, Chip, m![Experts]>,
     ) -> (Logits<Rows, Selected>, Indices<Rows, Selected>) {
-        topk(device, logits, ranks)
+        topk::<Selected, _>(device, (logits, ranks))
     }
 
     #[device(chip = 1)]

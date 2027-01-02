@@ -1,7 +1,7 @@
 //! Language model structure: embeddings, context-bearing bodies, final normalization and heads.
 
 pub use backbone::Backbone;
-pub use embedding::Embedding;
+pub use embedding::{Embedding, Engram};
 pub use head::{Classifier, Pooler, Readout, Selected};
 
 mod backbone;

@@ -5,6 +5,7 @@ use crate::tensor::layout::RowGroups as Layout;
 use crate::tensor::{Chip, prelude::*};
 
 pub mod full;
+pub mod sparse;
 pub mod table;
 
 /// Queries, the keys and values they see and the multiplier of their scores, by how the history lies:

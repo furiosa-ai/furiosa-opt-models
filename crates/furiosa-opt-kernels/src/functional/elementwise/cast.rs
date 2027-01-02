@@ -1,9 +1,9 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
-use super::{Cast, Flat};
+use super::{Batch, BatchMut, Cast, Extent, Flat, Rows, Width, Window};
 use crate::primitives::order::Packets;
-use crate::primitives::{Map, map};
-use crate::tensor::{layout, prelude::*, scalar::Float, view};
+use crate::primitives::{Map, Transport, contramap, map};
+use crate::tensor::{hbm, layout, prelude::*, scalar::Float, view};
 
 /// How the flattened elements move: fetched as wide as `D` packs them.
 type Order<D, E> = Packets<
@@ -59,5 +59,41 @@ impl<In: Float, Out: Float, P: M, C: M, S: M, E: Cells> Cast<DmTensor<Out, P, C,
             input,
         );
         view::unflatten(output)
+    }
+}
+
+/// Every element of an HBM tensor converted from `In` to `Out` over bounded windows.
+impl<In: Float, Out: Float, S: Cells, Chips: M> Cast<HbmTensor<Out, Chips, S>>
+    for &HbmTensor<In, Chips, S>
+{
+    #[inline(always)]
+    fn forward(self, device: &mut Device) -> HbmTensor<Out, Chips, S> {
+        let input = self;
+        let mut result = hbm::<Out, Chips, m![{ Width<S> }]>();
+        for index in 0..S::SIZE / Window::<S>::SIZE {
+            let chunk = contramap::<Rows<In, S, Chips>, { Transport::Tdma }, (), _>(
+                &mut *device,
+                view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>, _>(
+                    view::relabel::<HbmTensorView<_, Chips, m![{ Width<S> }]>, _>(input.view()),
+                    index,
+                ),
+            );
+            let out: Rows<Out, S, Chips> = map(
+                &mut *device,
+                Map::<Rows<Out, S, Chips>>::on(|x| x),
+                chunk.view(),
+            );
+            contramap::<_, { Transport::Tdma }, (), _>(
+                &mut *device,
+                (
+                    out.view(),
+                    view::tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>, _>(
+                        result.view_mut(),
+                        index,
+                    ),
+                ),
+            );
+        }
+        view::relabel(result)
     }
 }

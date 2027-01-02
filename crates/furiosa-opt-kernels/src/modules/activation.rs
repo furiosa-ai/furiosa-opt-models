@@ -1,11 +1,18 @@
 //! Activations, each elementwise over rows, as `torch.nn` names them.
 
 use crate::Module;
-use crate::functional::activation;
-use crate::functional::activation::{swiglu, swiglu::GateUp};
+use crate::functional::activation::{self, swiglu, swiglu::GateUp};
+use crate::functional::elementwise;
 use crate::functional::normalization::Spread;
 use crate::functional::shape::packed::Timestep;
-use crate::tensor::{hbm, live::Live, memory::Transfer, prelude::*, scalar::Float};
+use crate::tensor::{
+    hbm,
+    layout::Cells,
+    live::Live,
+    memory::Transfer,
+    prelude::*,
+    scalar::{F32, Float},
+};
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
@@ -198,5 +205,34 @@ impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, P: M>
     ) -> Self::Output {
         let mut output = hbm();
         Module::forward(self, device, (input, &mut output)).with(output)
+    }
+}
+
+/// Asymmetric clamped SwiGLU: `silu(min(gate, upper)) * clamp(up, lower, upper)`.
+impl<D: Float, S: Cells, Chips: M, const LOWER: usize, const UPPER: usize>
+    Module<(
+        &HbmTensor<D, Chips, S>,
+        &HbmTensor<D, Chips, S>,
+        F32<LOWER>,
+        F32<UPPER>,
+    )> for SwiGlu
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (gate, up, lower, upper): (
+            &HbmTensor<D, Chips, S>,
+            &HbmTensor<D, Chips, S>,
+            F32<LOWER>,
+            F32<UPPER>,
+        ),
+    ) -> Self::Output {
+        const NEG_INF: usize = f32::NEG_INFINITY.to_bits() as usize;
+        let gate = elementwise::clamp(&mut *device, (gate, F32::<NEG_INF>, upper));
+        let up = elementwise::clamp(&mut *device, (up, lower, upper));
+        let act = activation::silu(&mut *device, &gate);
+        elementwise::mul(device, (&act, &up))
     }
 }

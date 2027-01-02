@@ -7,5 +7,6 @@
 //!   values and refuses those that are not finite or positive when a transfer runs it.
 
 pub(super) mod fp8;
+pub(crate) mod mxfp;
 pub(super) mod nvfp4;
 pub(crate) mod online;
