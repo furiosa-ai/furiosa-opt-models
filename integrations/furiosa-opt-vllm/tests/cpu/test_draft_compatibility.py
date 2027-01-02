@@ -15,7 +15,7 @@ from vllm.engine.arg_utils import EngineArgs
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
-from furiosa_opt_vllm.decoder.speculative.draft import paged_blocks
+from furiosa_opt_vllm.decoder.speculative.draft import _pages_through, paged_blocks
 from furiosa_opt_vllm.decoder.speculative.drafter import (
     Drafter,
     draft_placement,
@@ -23,6 +23,11 @@ from furiosa_opt_vllm.decoder.speculative.drafter import (
 )
 
 MODEL = "Qwen/Qwen3-0.6B"
+
+
+def test_limits_draft_page_tables_to_each_call_end() -> None:
+    tables = ((10, 11, 12), (20, 21, 22, 23, 24))
+    assert _pages_through(tables, (4, 2), 5) == [(10, 11), (20, 21, 22)]
 
 
 @pytest.mark.usefixtures("platform_env")

@@ -51,6 +51,13 @@ def paged_blocks(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[
     return sizes
 
 
+def _pages_through(
+    tables: Sequence[Sequence[int]], sizes: Sequence[int], end: int
+) -> list[Sequence[int]]:
+    """Each block table through the last position a call appends."""
+    return [table[: -(-end // size)] for table, size in zip(tables, sizes, strict=True)]
+
+
 def validate_draft_decoder(
     target: engine.decoder.Spec,
     draft: engine.decoder.Spec,
@@ -286,7 +293,8 @@ class DraftSession:
         for run, kept_rows in kept:
             length = run.stop - run.start
             keep = engine.decoder.Keep.Range(length - kept_rows, length)
-            sequences.append((length, run.start, run.plan.request.blocks, keep, None))
+            pages = _pages_through(run.plan.request.blocks, self._sizes, run.stop)
+            sequences.append((length, run.start, pages, keep, None))
         metadata = prepare_paged(model, self._device, sequences, self._caches)
         output = model.forward(
             self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
