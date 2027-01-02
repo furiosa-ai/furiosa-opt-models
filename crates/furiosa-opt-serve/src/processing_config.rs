@@ -34,6 +34,7 @@ pub struct ProcessingInputLimits {
     pub max_video_frames: usize,
     pub max_video_seconds: u32,
     pub max_audio_seconds: u32,
+    pub max_decoded_audio_bytes: usize,
 }
 
 impl Default for ProcessingInputLimits {
@@ -45,6 +46,7 @@ impl Default for ProcessingInputLimits {
             max_video_frames: 128,
             max_video_seconds: 120,
             max_audio_seconds: 600,
+            max_decoded_audio_bytes: 128 * 1024 * 1024,
         }
     }
 }
@@ -58,6 +60,7 @@ impl ProcessingInputLimits {
             self.max_video_frames,
             self.max_video_seconds as usize,
             self.max_audio_seconds as usize,
+            self.max_decoded_audio_bytes,
         ]
         .contains(&0)
         {
@@ -237,6 +240,7 @@ fn take_input_limits(value: &mut Value) -> Result<ProcessingInputLimits, EngineE
         "max_video_frames",
         "max_video_seconds",
         "max_audio_seconds",
+        "max_decoded_audio_bytes",
     ];
     let mut values = toml::map::Map::new();
     if let Some(input) = value

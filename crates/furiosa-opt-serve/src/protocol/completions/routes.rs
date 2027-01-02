@@ -2,10 +2,59 @@
 
 use super::*;
 use crate::http::HttpError;
+use futures_util::StreamExt;
 use std::sync::Arc;
 
+fn owned_choice_stream(
+    state: Arc<crate::http::HttpState>,
+    request: ServiceRequest<GenerateInput>,
+    choices: usize,
+    cancel: CancellationToken,
+) -> crate::GenerationStream {
+    Box::pin(async_stream::stream! {
+        let mut generation = match state.engine.generate_choices(request, choices, cancel).await {
+            Ok(generation) => generation,
+            Err(error) => {
+                yield Err(error);
+                return;
+            }
+        };
+        while let Some(event) = generation.next().await {
+            yield event;
+        }
+    })
+}
+
+fn owned_prompt_batch_stream(
+    state: Arc<crate::http::HttpState>,
+    model: String,
+    prompts: Vec<GenerateInput>,
+    metadata: RequestMetadata,
+    choices_per_prompt: usize,
+    cancel: CancellationToken,
+) -> crate::GenerationStream {
+    Box::pin(async_stream::stream! {
+        let mut generation = match state.engine.generate_prompt_batch(
+            model,
+            prompts,
+            metadata,
+            choices_per_prompt,
+            cancel,
+        ).await {
+            Ok(generation) => generation,
+            Err(error) => {
+                yield Err(error);
+                return;
+            }
+        };
+        while let Some(event) = generation.next().await {
+            yield event;
+        }
+    })
+}
+
 pub(crate) async fn chat_completions(
-    axum::extract::State(engine): axum::extract::State<Arc<crate::ServeState>>,
+    axum::extract::State(state): axum::extract::State<Arc<crate::http::HttpState>>,
     request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
     let wire = crate::http::parse_json(request)?;
@@ -31,10 +80,10 @@ pub(crate) async fn chat_completions(
     {
         None
     } else {
-        engine.text_processors.get(&wire.model)?.reasoning_parser()
+        state.text_processors.get(&wire.model)?.reasoning_parser()
     };
     let tool_context = if !tools.is_empty() && tool_choice != RequestedToolChoice::None {
-        let parser = engine
+        let parser = state
             .text_processors
             .get(&wire.model)?
             .tool_parser()
@@ -136,7 +185,7 @@ pub(crate) async fn chat_completions(
         }
         (_, Some(new)) => new,
         (Some(old), None) => old,
-        (None, None) => engine.config().limits().input.max_output_tokens,
+        (None, None) => state.engine.config().limits().input.max_output_tokens,
     };
     let streaming = wire.stream.unwrap_or(false);
     validate_stream_options(wire.stream_options.as_ref(), streaming)?;
@@ -147,7 +196,8 @@ pub(crate) async fn chat_completions(
         .unwrap_or(false);
     let model = wire.model;
     let cancel = CancellationToken::new();
-    let prepared = engine
+    let cancel_on_drop = cancel.clone().drop_guard();
+    let prepared = state
         .text_processors
         .prepare_generation(&model, prompt, max_output_tokens, sampling, &cancel)
         .await?;
@@ -163,10 +213,7 @@ pub(crate) async fn chat_completions(
             .with_adapter(wire.adapter),
     );
     let created = unix_seconds();
-    let cancel_on_drop = cancel.clone().drop_guard();
-    let generation = Arc::clone(&engine.engine)
-        .generate_choices(request, choice_count, cancel.clone())
-        .await?;
+    let generation = owned_choice_stream(state, request, choice_count, cancel.clone());
     let generation = crate::http::relay_generation_stream(generation, cancel.clone(), choice_count);
     let generation = crate::text::detokenize_generation(generation, processor, skip_special_tokens);
     if streaming {
@@ -205,7 +252,7 @@ pub(crate) async fn chat_completions(
 }
 
 pub(crate) async fn completions(
-    axum::extract::State(engine): axum::extract::State<Arc<crate::ServeState>>,
+    axum::extract::State(state): axum::extract::State<Arc<crate::http::HttpState>>,
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
     let wire = crate::http::parse_json(request)?;
@@ -221,7 +268,9 @@ pub(crate) async fn completions(
     let streaming = wire.stream.unwrap_or(false);
     validate_stream_options(wire.stream_options.as_ref(), streaming)?;
     let prompt_count = wire.prompt.count();
-    let output_count = engine.validate_prompt_batch_bounds(prompt_count, choice_count)?;
+    let output_count = state
+        .engine
+        .validate_prompt_batch_bounds(prompt_count, choice_count)?;
 
     let mut sampling = OpenAiSamplingOptions {
         temperature: wire.temperature,
@@ -253,14 +302,15 @@ pub(crate) async fn completions(
         .unwrap_or(false);
     let model = wire.model;
     let max_output_tokens = wire.max_tokens.unwrap_or(COMPLETION_DEFAULT_MAX_TOKENS);
-    let text_processor = engine.text_processors.get(&model)?;
+    let text_processor = state.text_processors.get(&model)?;
     let processor = text_processor.processor_handle();
     let skip_special_tokens = sampling.skip_special_tokens;
     let cancel = CancellationToken::new();
+    let cancel_on_drop = cancel.clone().drop_guard();
     let mut prepared_prompts = Vec::with_capacity(prompts.len());
     let mut echo_prefixes = Vec::with_capacity(prompts.len());
     for (prompt, requested_prefix) in prompts {
-        let prepared = engine
+        let prepared = state
             .text_processors
             .prepare_generation(&model, prompt, max_output_tokens, sampling.clone(), &cancel)
             .await?;
@@ -279,19 +329,17 @@ pub(crate) async fn completions(
         .with_tenant(wire.user)
         .with_adapter(wire.adapter);
     let created = unix_seconds();
-    let cancel_on_drop = cancel.clone().drop_guard();
-    let generation = Arc::clone(&engine.engine)
-        .generate_prompt_batch(
-            model.clone(),
-            prepared_prompts
-                .into_iter()
-                .map(|prepared| prepared.input)
-                .collect(),
-            metadata,
-            choice_count,
-            cancel.clone(),
-        )
-        .await?;
+    let generation = owned_prompt_batch_stream(
+        state,
+        model.clone(),
+        prepared_prompts
+            .into_iter()
+            .map(|prepared| prepared.input)
+            .collect(),
+        metadata,
+        choice_count,
+        cancel.clone(),
+    );
     let generation = crate::http::relay_generation_stream(generation, cancel.clone(), output_count);
     let generation = crate::text::detokenize_generation(generation, processor, skip_special_tokens);
     if streaming {

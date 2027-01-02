@@ -24,8 +24,11 @@ pub trait Executor: Send + Sync + 'static {
     async fn shutdown(&self) -> Result<(), EngineError>;
 }
 
-pub type GenerationStream =
-    Pin<Box<dyn Stream<Item = Result<GenerationEvent, EngineError>> + Send + 'static>>;
+pub type ChoiceStream<'a> =
+    Pin<Box<dyn Stream<Item = Result<GenerationEvent, EngineError>> + Send + 'a>>;
+
+/// An owned generation stream returned by a task executor.
+pub type GenerationStream = ChoiceStream<'static>;
 
 /// A model that runs generation requests through the shared Rust service path.
 #[async_trait]

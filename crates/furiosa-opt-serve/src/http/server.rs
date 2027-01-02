@@ -22,11 +22,10 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 
-use crate::{
-    EngineError, ProcessingConfig, ServeState, engine::Engine, metrics::prometheus_handle,
-};
+use crate::{EngineError, ProcessingConfig, engine::Engine};
+use furiosa_opt_engine::metrics::prometheus_handle;
 
-use super::{HttpConfig, HttpError, encode, native_generate, ready};
+use super::{HttpConfig, HttpError, HttpState, encode, native_generate, ready};
 use crate::protocol::{classify, embeddings, models, rerank, videos_sync};
 
 #[derive(Clone, Copy)]
@@ -48,8 +47,9 @@ impl Drop for HttpResponseTiming {
 
 /// Run the HTTP listener until a process shutdown signal or server exit.
 ///
-/// The caller owns the engine lifecycle and should pass a cloned `Arc` when it needs to call
-/// [`Engine::shutdown`] after this function returns.
+/// Axum's graceful shutdown waits for active requests and response bodies to finish before this
+/// function returns. The caller owns the engine lifecycle and should call [`Engine::shutdown`]
+/// after this function returns.
 pub async fn serve(
     engine: Arc<Engine>,
     http_config: HttpConfig,
@@ -79,8 +79,40 @@ async fn bind(
     let auth = auth_state(&http_config)?;
     let listener = TcpListener::bind(http_config.bind()).await?;
     let metrics = prometheus_handle()?;
-    let state = Arc::new(ServeState::new(engine, &processing_config).await?);
-    let app = Router::new()
+    let state = Arc::new(HttpState::new(engine, &processing_config).await?);
+    let app = router(
+        state,
+        auth,
+        http_config.max_request_bytes(),
+        metrics.clone(),
+    );
+    Ok((listener, app, metrics))
+}
+
+#[cfg(test)]
+async fn bind_with_test_state(
+    state: Arc<HttpState>,
+    http_config: HttpConfig,
+) -> Result<(TcpListener, Router, PrometheusHandle), HttpError> {
+    let auth = auth_state(&http_config)?;
+    let listener = TcpListener::bind(http_config.bind()).await?;
+    let metrics = prometheus_handle()?;
+    let app = router(
+        state,
+        auth,
+        http_config.max_request_bytes(),
+        metrics.clone(),
+    );
+    Ok((listener, app, metrics))
+}
+
+fn router(
+    state: Arc<HttpState>,
+    auth: AuthState,
+    max_request_bytes: usize,
+    metrics: PrometheusHandle,
+) -> Router {
+    Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics_endpoint))
@@ -98,13 +130,12 @@ async fn bind(
         .route("/classify", post(classify))
         .route("/v1/videos/sync", post(videos_sync))
         .route("/v1/encode", post(encode))
-        .layer(DefaultBodyLimit::max(http_config.max_request_bytes()))
+        .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn_with_state(auth, authenticate))
         .layer(middleware::from_fn(record_http_metrics))
-        .layer(Extension(metrics.clone()))
-        .with_state(state);
-    Ok((listener, app, metrics))
+        .layer(Extension(metrics))
+        .with_state(state)
 }
 
 async fn shutdown_signal() {
@@ -204,7 +235,7 @@ pub(super) fn token_matches(token: &str, expected_hash: &[u8; 32]) -> bool {
 }
 
 async fn metrics_endpoint(Extension(handle): Extension<PrometheusHandle>) -> Response {
-    crate::metrics::record_kv_cache_occupancy();
+    furiosa_opt_engine::metrics::record_kv_cache_occupancy();
     let mut response = handle.render().into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -290,7 +321,7 @@ mod tests {
     use crate::{
         config::EngineConfig,
         ports::{Executor, GenerationExecutor, GenerationStream},
-        request::{GenerateInput, RequestContext},
+        request::{GenerateInput, GenerationEvent, RequestContext},
     };
     use axum::http::HeaderMap;
     use sha2::{Digest, Sha256};
@@ -343,6 +374,50 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct StreamingProbe {
+        shutdown_calls: Arc<AtomicUsize>,
+        generation_calls: AtomicUsize,
+        started: tokio::sync::Notify,
+        cancel: std::sync::Mutex<Option<CancellationToken>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for StreamingProbe {
+        fn is_ready(&self) -> bool {
+            self.shutdown_calls.load(Ordering::Acquire) == 0
+        }
+
+        async fn shutdown(&self) -> Result<(), EngineError> {
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GenerationExecutor for StreamingProbe {
+        fn context_window(&self) -> usize {
+            32
+        }
+
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: RequestContext,
+            cancel: CancellationToken,
+        ) -> Result<GenerationStream, EngineError> {
+            self.generation_calls.fetch_add(1, Ordering::AcqRel);
+            *self.cancel.lock().unwrap() = Some(cancel);
+            self.started.notify_one();
+            Ok(Box::pin(async_stream::stream! {
+                yield Ok(GenerationEvent::Started {
+                    id: crate::RequestId::new(),
+                });
+                std::future::pending::<()>().await;
+            }))
+        }
+    }
+
     #[tokio::test]
     async fn serve_bind_failure_leaves_engine_shutdown_to_caller() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -379,7 +454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn processing_configuration_failure_leaves_engine_shutdown_to_caller() {
+    async fn missing_api_key_failure_leaves_engine_shutdown_to_caller() {
         let calls = Arc::new(AtomicUsize::new(0));
         let engine = Arc::new(crate::engine::test_support::engine(
             EngineConfig::default(),
@@ -459,9 +534,8 @@ mod tests {
             Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
         ));
         let config = http_config("127.0.0.1:0", Some(key_name), 16 * 1024 * 1024);
-        let (listener, app, _) = bind(Arc::clone(&engine), config, ProcessingConfig::default())
-            .await
-            .unwrap();
+        let state = Arc::new(HttpState::without_text(Arc::clone(&engine)));
+        let (listener, app, _) = bind_with_test_state(state, config).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
         let server = axum::serve(listener, app)
@@ -488,7 +562,7 @@ mod tests {
         assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(wrong.headers()[header::WWW_AUTHENTICATE], "Bearer");
         let valid = client
-            .get(format!("http://{address}/v1/models"))
+            .get(format!("http://{address}/metrics"))
             .bearer_auth("secret")
             .send()
             .await
@@ -535,9 +609,8 @@ mod tests {
             Arc::new(ShutdownProbe(Arc::new(AtomicUsize::new(0)))),
         ));
         let config = http_config("127.0.0.1:0", None, 128);
-        let (listener, app, _) = bind(Arc::clone(&engine), config, ProcessingConfig::default())
-            .await
-            .unwrap();
+        let state = Arc::new(HttpState::without_text(Arc::clone(&engine)));
+        let (listener, app, _) = bind_with_test_state(state, config).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
         let server = axum::serve(listener, app)
@@ -579,6 +652,72 @@ mod tests {
             .unwrap()
             .unwrap();
         engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_http_shutdown_drains_response_body_before_engine_shutdown() {
+        let executor = Arc::new(StreamingProbe::default());
+        let engine = Arc::new(crate::engine::test_support::engine(
+            EngineConfig::default(),
+            executor.clone(),
+        ));
+        let state = Arc::new(HttpState::with_test_text(
+            Arc::clone(&engine),
+            "transport-fixture",
+        ));
+        let (listener, app, _) =
+            bind_with_test_state(state, http_config("127.0.0.1:0", None, 16 * 1024 * 1024))
+                .await
+                .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
+        let server = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_receiver.await;
+            })
+            .into_future();
+        let mut server = tokio::spawn(server);
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/native/generate"))
+            .header("content-type", "application/json")
+            .body(
+                r#"{"model":"transport-fixture","prompt":{"kind":"text","value":"hello"},"max_output_tokens":1}"#,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        executor.started.notified().await;
+
+        stop_sender.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut server)
+                .await
+                .is_err()
+        );
+        assert!(!server.is_finished());
+        assert_eq!(executor.shutdown_calls.load(Ordering::Acquire), 0);
+
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            executor
+                .cancel
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_cancelled()
+        );
+        assert_eq!(executor.shutdown_calls.load(Ordering::Acquire), 0);
+
+        engine.shutdown().await.unwrap();
+        assert_eq!(executor.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(executor.generation_calls.load(Ordering::Acquire), 1);
     }
 
     #[cfg(backend = "npu")]

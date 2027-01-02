@@ -18,15 +18,10 @@ pub(crate) fn preflight_generation(
             limits.max_output_tokens
         )));
     }
-    check_tokens(request.prompt_tokens(), limits)
+    check_token_limit(request.prompt_tokens(), limits)
 }
 
-fn check_tokens(tokens: &[u32], limits: &InputLimits) -> Result<(), EngineError> {
-    if tokens.is_empty() {
-        return Err(EngineError::InvalidRequest(
-            "token sequence must not be empty".into(),
-        ));
-    }
+fn check_token_limit(tokens: &[u32], limits: &InputLimits) -> Result<(), EngineError> {
     if tokens.len() > limits.max_prompt_tokens {
         return Err(EngineError::InvalidRequest(format!(
             "prompt token count exceeds configured limit {}",
@@ -64,7 +59,7 @@ pub(crate) fn preflight_embedding(
 ) -> Result<(), EngineError> {
     check_batch_bound(request.count(), limits, "embedding")?;
     for tokens in request.token_ids() {
-        check_tokens(tokens, &limits.input)?;
+        check_token_limit(tokens, &limits.input)?;
     }
     Ok(())
 }
@@ -75,7 +70,7 @@ pub(crate) fn preflight_rerank(
 ) -> Result<(), EngineError> {
     check_batch_bound(request.pair_tokens().len(), limits, "rerank")?;
     for tokens in request.pair_tokens() {
-        check_tokens(tokens, &limits.input)?;
+        check_token_limit(tokens, &limits.input)?;
     }
     Ok(())
 }
@@ -86,7 +81,7 @@ pub(crate) fn preflight_classification(
 ) -> Result<(), EngineError> {
     check_batch_bound(request.token_ids().len(), limits, "classification")?;
     for tokens in request.token_ids() {
-        check_tokens(tokens, &limits.input)?;
+        check_token_limit(tokens, &limits.input)?;
     }
     Ok(())
 }
@@ -95,6 +90,5 @@ pub(crate) fn preflight_video_generation(
     request: &VideoGenerationInput,
     limits: &RequestLimits,
 ) -> Result<(), EngineError> {
-    request.validate()?;
-    check_tokens(request.prompt_tokens(), &limits.input)
+    check_token_limit(request.prompt_tokens(), &limits.input)
 }

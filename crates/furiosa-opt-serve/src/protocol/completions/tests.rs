@@ -23,15 +23,46 @@ const COMPLETION_STREAM: &str = include_str!("../../../fixtures/http/completions
 
 fn state(
     engine: &std::sync::Arc<crate::Engine>,
-) -> axum::extract::State<std::sync::Arc<crate::ServeState>> {
-    axum::extract::State(crate::ServeState::with_test_text(
+) -> axum::extract::State<std::sync::Arc<crate::http::HttpState>> {
+    axum::extract::State(crate::http::HttpState::with_test_text(
         std::sync::Arc::clone(engine),
         "transport-fixture",
     ))
 }
 
-#[derive(Default)]
-struct GenerationCapture(std::sync::Mutex<Vec<(GenerateInput, RequestContext)>>);
+fn state_with_processing_config(
+    engine: &std::sync::Arc<crate::Engine>,
+    config: crate::ModelProcessingConfig,
+) -> axum::extract::State<std::sync::Arc<crate::http::HttpState>> {
+    axum::extract::State(crate::http::HttpState::with_test_processing_model(
+        std::sync::Arc::clone(engine),
+        "transport-fixture",
+        config,
+    ))
+}
+
+struct GenerationCapture {
+    calls: std::sync::Mutex<Vec<(GenerateInput, RequestContext)>>,
+    output_tokens: Vec<u32>,
+}
+
+impl Default for GenerationCapture {
+    fn default() -> Self {
+        Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            output_tokens: vec![31],
+        }
+    }
+}
+
+impl GenerationCapture {
+    fn with_output_tokens(output_tokens: Vec<u32>) -> Self {
+        Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            output_tokens,
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl crate::ports::Executor for GenerationCapture {
@@ -61,14 +92,15 @@ impl crate::ports::GenerationExecutor for GenerationCapture {
         _: CancellationToken,
     ) -> Result<GenerationStream, EngineError> {
         let choice = context.choice_index();
-        self.0.lock().unwrap().push((input, context));
+        self.calls.lock().unwrap().push((input, context));
+        let output_tokens = self.output_tokens.clone();
         Ok(Box::pin(futures_util::stream::iter([
             Ok(EngineGenerationEvent::Started {
                 id: RequestId::new(),
             }),
             Ok(EngineGenerationEvent::Delta {
                 choice,
-                token_ids: vec![31],
+                token_ids: output_tokens,
             }),
             Ok(EngineGenerationEvent::Finished {
                 choice,
@@ -95,6 +127,7 @@ async fn completion_route_forwards_supported_sampling_and_request_metadata() {
         "max_tokens": 7,
         "temperature": 0.0,
         "top_p": 1.0,
+        "min_p": 0.2,
         "seed": 42,
         "stop": "END",
         "include_stop_str_in_output": true,
@@ -110,13 +143,14 @@ async fn completion_route_forwards_supported_sampling_and_request_metadata() {
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let captured = executor.0.lock().unwrap();
+    let captured = executor.calls.lock().unwrap();
     let (input, context) = captured.first().unwrap();
     assert_eq!(input.prompt_tokens(), [11, 12]);
     assert_eq!(input.max_output_tokens(), 7);
     assert_eq!(input.sampling().seed, Some(42));
     assert_eq!(input.sampling().temperature, 0.0);
     assert_eq!(input.sampling().top_p, 1.0);
+    assert_eq!(input.sampling().min_p, Some(0.2));
     assert_eq!(input.sampling().stop_token_ids, [3, 9]);
     assert_eq!(input.stop_sequences()[0].token_ids, [8]);
     assert!(input.stop_sequences()[0].include_in_output);
@@ -138,6 +172,7 @@ async fn chat_route_forwards_supported_sampling_and_request_metadata() {
         "max_completion_tokens": 5,
         "temperature": 0.0,
         "top_p": 1.0,
+        "min_p": 0.3,
         "seed": 17,
         "stop": ["STOP"],
         "user": "tenant-chat",
@@ -149,16 +184,93 @@ async fn chat_route_forwards_supported_sampling_and_request_metadata() {
         .await
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let captured = executor.0.lock().unwrap();
+    let captured = executor.calls.lock().unwrap();
     let (input, context) = captured.first().unwrap();
     assert_eq!(input.prompt_tokens(), [4, 2, 5]);
     assert_eq!(input.max_output_tokens(), 5);
     assert_eq!(input.sampling().seed, Some(17));
+    assert_eq!(input.sampling().min_p, Some(0.3));
     assert_eq!(input.stop_sequences()[0].token_ids, [0]);
     assert_eq!(context.tenant(), Some("tenant-chat"));
     assert_eq!(context.adapter(), Some("adapter-chat"));
     drop(captured);
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_auto_function_tools_are_returned_in_both_response_modes() {
+    for streaming in [false, true] {
+        let executor = std::sync::Arc::new(GenerationCapture::with_output_tokens(vec![32]));
+        let engine = std::sync::Arc::new(crate::engine::test_support::engine(
+            crate::EngineConfig::default(),
+            executor,
+        ));
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "transport-fixture",
+            "messages": [{"role": "user", "content": "What's the weather?"}],
+            "tools": [{"type": "function", "function": {
+                "name": "weather",
+                "description": "Current weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false,
+            "max_completion_tokens": 1,
+            "stream": streaming
+        }))
+        .unwrap();
+        let config = crate::ModelProcessingConfig {
+            tool_parser: Some(crate::protocol::ChatToolParser::OpenAiJson),
+            ..crate::ModelProcessingConfig::default()
+        };
+
+        let response = chat_completions(
+            state_with_processing_config(&engine, config),
+            Ok(Json(request)),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        if streaming {
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            let chunks = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim_start)
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                .collect::<Vec<_>>();
+            assert!(chunks.iter().any(|chunk| {
+                chunk["choices"][0]["delta"]["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| {
+                        calls
+                            .iter()
+                            .any(|call| call["function"]["name"] == "weather")
+                    })
+            }));
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| { chunk["choices"][0]["finish_reason"] == "tool_calls" })
+            );
+        } else {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let choice = &body["choices"][0];
+            assert_eq!(choice["finish_reason"], "tool_calls");
+            assert_eq!(
+                choice["message"]["tool_calls"][0]["function"]["name"],
+                "weather"
+            );
+            assert_eq!(
+                choice["message"]["tool_calls"][0]["function"]["arguments"],
+                "{\"city\":\"Seoul\"}"
+            );
+        }
+        engine.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -178,7 +290,7 @@ async fn omitted_chat_output_limit_uses_configured_request_limit() {
         .await
         .unwrap();
     assert_eq!(
-        executor.0.lock().unwrap()[0].0.max_output_tokens(),
+        executor.calls.lock().unwrap()[0].0.max_output_tokens(),
         crate::RequestLimits::default().input.max_output_tokens
     );
     engine.shutdown().await.unwrap();
@@ -212,7 +324,7 @@ async fn chat_route_fans_out_two_choices_with_distinct_indexes() {
         .map(|choice| choice["index"].as_u64().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(indexes, [0, 1]);
-    assert_eq!(executor.0.lock().unwrap().len(), 2);
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
     engine.shutdown().await.unwrap();
 }
 
@@ -244,7 +356,7 @@ async fn text_completion_route_fans_out_two_choices_with_distinct_indexes() {
         .map(|choice| choice["index"].as_u64().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(indexes, [0, 1]);
-    assert_eq!(executor.0.lock().unwrap().len(), 2);
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
     engine.shutdown().await.unwrap();
 }
 

@@ -11,6 +11,7 @@ pub(crate) struct LoadedEncoder {
 pub struct MediaEncoderLoadPlan {
     vision: Option<Vision<host::Storage>>,
     audio: Option<Audio<host::Storage>>,
+    spec: encoder::Spec,
 }
 
 impl MediaEncoderLoadPlan {
@@ -30,27 +31,33 @@ impl MediaEncoderLoadPlan {
     ) -> Result<Self, EngineError> {
         let vision = Vision::<host::Storage>::new(checkpoint, options.clone());
         let audio = Audio::<host::Storage>::new(checkpoint, options);
-        if vision.is_err() && audio.is_err() {
-            return Err(EngineError::Unsupported(format!(
-                "checkpoint serves neither vision ({}) nor audio ({})",
-                vision.unwrap_err(),
-                audio.unwrap_err()
-            )));
-        }
+        let (vision, audio, spec) = match (vision, audio) {
+            (Ok(vision), Ok(audio)) => {
+                let spec = *vision.spec();
+                (Some(vision), Some(audio), spec)
+            }
+            (Ok(vision), Err(_)) => {
+                let spec = *vision.spec();
+                (Some(vision), None, spec)
+            }
+            (Err(_), Ok(audio)) => {
+                let spec = *audio.spec();
+                (None, Some(audio), spec)
+            }
+            (Err(vision_error), Err(audio_error)) => {
+                return Err(EngineError::Unsupported(format!(
+                    "checkpoint serves neither vision ({vision_error}) nor audio ({audio_error})"
+                )));
+            }
+        };
         Ok(Self {
-            vision: vision.ok(),
-            audio: audio.ok(),
+            vision,
+            audio,
+            spec,
         })
     }
     pub(crate) fn spec(&self) -> &encoder::Spec {
-        if let Some(vision) = &self.vision {
-            vision.spec()
-        } else {
-            self.audio
-                .as_ref()
-                .expect("one encoder root was selected")
-                .spec()
-        }
+        &self.spec
     }
     pub(crate) fn load(self, device: &mut Device) -> Result<Box<LoadedEncoder>, EngineError> {
         let vision = self

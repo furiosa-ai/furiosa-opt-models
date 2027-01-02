@@ -243,11 +243,12 @@ struct OpenAiClassificationResult {
 }
 
 pub(crate) async fn models(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
 ) -> Json<ModelListResponse> {
     Json(ModelListResponse {
         object: "list",
-        data: engine
+        data: state
+            .engine
             .model_aliases()
             .map(|id| ModelListEntry {
                 id: id.to_owned(),
@@ -259,7 +260,7 @@ pub(crate) async fn models(
 }
 
 pub(crate) async fn embeddings(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<OpenAiEmbeddingRequest>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let wire = parse_json(request)?;
@@ -271,15 +272,16 @@ pub(crate) async fn embeddings(
     }
     let model_alias = wire.model;
     let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
     let token_ids = match wire.input {
         OpenAiEmbeddingInput::One(text) => {
-            engine
+            state
                 .text_processors
                 .prepare_embedding_batch(&model_alias, vec![text], &cancel)
                 .await?
         }
         OpenAiEmbeddingInput::Many(texts) => {
-            engine
+            state
                 .text_processors
                 .prepare_embedding_batch(&model_alias, texts, &cancel)
                 .await?
@@ -296,8 +298,7 @@ pub(crate) async fn embeddings(
             .with_tenant(wire.user)
             .with_adapter(wire.adapter),
     );
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    let response = engine.embed(request, cancel.clone()).await?;
+    let response = state.engine.embed(request, cancel.clone()).await?;
     let (model, output) = response.into_parts();
     let encoding_format = encoding_format.to_owned();
     let deadline = None;
@@ -375,7 +376,7 @@ fn serialize_embedding_response(
 }
 
 pub(crate) async fn rerank(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<OpenAiRerankRequest>, JsonRejection>,
 ) -> Result<Json<OpenAiRerankResponse>, HttpError> {
     let wire = parse_json(request)?;
@@ -385,7 +386,8 @@ pub(crate) async fn rerank(
     };
     let documents: Arc<[String]> = documents.into();
     let cancel = CancellationToken::new();
-    let pair_tokens = engine
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let pair_tokens = state
         .text_processors
         .prepare_rerank_batch(&wire.model, wire.query, Arc::clone(&documents), &cancel)
         .await?;
@@ -396,8 +398,7 @@ pub(crate) async fn rerank(
             .with_id(id.clone())
             .with_tenant(wire.user),
     );
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    let (model, response) = engine.rerank(request, cancel).await?.into_parts();
+    let (model, response) = state.engine.rerank(request, cancel).await?.into_parts();
     Ok(Json(openai_rerank_response(
         id,
         model.as_str().to_owned(),
@@ -440,7 +441,7 @@ fn openai_rerank_response(
 }
 
 pub(crate) async fn classify(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<OpenAiClassificationRequest>, JsonRejection>,
 ) -> Result<Json<OpenAiClassificationResponse>, HttpError> {
     let wire = parse_json(request)?;
@@ -451,7 +452,8 @@ pub(crate) async fn classify(
     let id = RequestId::new();
     let model_alias = wire.model;
     let cancel = CancellationToken::new();
-    let token_ids = engine
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let token_ids = state
         .text_processors
         .prepare_classification_batch(&model_alias, inputs, &cancel)
         .await?;
@@ -461,8 +463,7 @@ pub(crate) async fn classify(
             .with_id(id.clone())
             .with_tenant(wire.user),
     );
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    let (model, response) = engine.classify(request, cancel).await?.into_parts();
+    let (model, response) = state.engine.classify(request, cancel).await?.into_parts();
     Ok(Json(openai_classification_response(
         id,
         model.as_str().to_owned(),
@@ -514,7 +515,7 @@ fn openai_classification_response(
 }
 
 pub(crate) async fn videos_sync(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<OpenAiVideoGenerationRequest>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let wire = parse_json(request)?;
@@ -545,7 +546,8 @@ pub(crate) async fn videos_sync(
         .sigma_shift_scales
         .map(|[video, audio]| SigmaShifts { video, audio });
     let cancel = CancellationToken::new();
-    let prompt_tokens = engine
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let prompt_tokens = state
         .text_processors
         .prepare_video_prompt(&wire.model, wire.prompt, &cancel)
         .await?;
@@ -557,9 +559,9 @@ pub(crate) async fn videos_sync(
             .with_tenant(wire.user),
     );
     let started = std::time::Instant::now();
-    let _cancel_on_drop = cancel.clone().drop_guard();
     let encode_cancel = cancel.clone();
-    let (model, latents) = engine
+    let (model, latents) = state
+        .engine
         .generate_video(request, cancel.clone())
         .await?
         .into_parts();
@@ -827,7 +829,7 @@ mod wire_conformance_fixtures {
             "size": "1920x1080"
         }))
         .unwrap();
-        let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
+        let state = crate::http::HttpState::with_test_text(engine.clone(), "transport-fixture");
         let result = videos_sync(State(state), Ok(Json(request))).await;
         assert!(matches!(
             result,
@@ -857,7 +859,7 @@ mod wire_conformance_fixtures {
                 request[key] = value.clone();
             }
             let request: OpenAiVideoGenerationRequest = serde_json::from_value(request).unwrap();
-            let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
+            let state = crate::http::HttpState::with_test_text(engine.clone(), "transport-fixture");
             let result = videos_sync(State(state), Ok(Json(request))).await;
             assert!(matches!(
                 result,
@@ -881,7 +883,7 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
 
-        let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
+        let state = crate::http::HttpState::with_test_text(engine.clone(), "transport-fixture");
         let result = videos_sync(State(state), Ok(Json(request))).await;
         assert!(matches!(
             result,
@@ -912,7 +914,7 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
 
-        let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
+        let state = crate::http::HttpState::with_test_text(engine.clone(), "transport-fixture");
         let result = videos_sync(State(state), Ok(Json(request))).await;
         assert!(matches!(
             result,
@@ -955,7 +957,8 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
 
-        let state = crate::ServeState::with_test_text(Arc::clone(&engine), "transport-fixture");
+        let state =
+            crate::http::HttpState::with_test_text(Arc::clone(&engine), "transport-fixture");
         let response = embeddings(State(state), Ok(Json(request))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(
@@ -1002,7 +1005,8 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
 
-        let state = crate::ServeState::with_test_text(Arc::clone(&engine), "transport-fixture");
+        let state =
+            crate::http::HttpState::with_test_text(Arc::clone(&engine), "transport-fixture");
         let response = embeddings(State(state), Ok(Json(request))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(
@@ -1042,7 +1046,8 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
 
-        let state = crate::ServeState::with_test_text(Arc::clone(&engine), "transport-fixture");
+        let state =
+            crate::http::HttpState::with_test_text(Arc::clone(&engine), "transport-fixture");
         let Json(response) = rerank(State(state), Ok(Json(request))).await.unwrap();
         assert_eq!(response.results[0].index, 1);
         assert_eq!(response.results[0].document.text, "best answer");
@@ -1074,7 +1079,8 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
 
-        let state = crate::ServeState::with_test_text(Arc::clone(&engine), "transport-fixture");
+        let state =
+            crate::http::HttpState::with_test_text(Arc::clone(&engine), "transport-fixture");
         let Json(response) = classify(State(state), Ok(Json(request))).await.unwrap();
         assert_eq!(response.model, "transport-fixture");
         assert_eq!(response.data.len(), 2);
@@ -1121,7 +1127,7 @@ mod wire_conformance_fixtures {
         .unwrap();
         assert_eq!(embedding.encoding_format, None);
         let state =
-            crate::ServeState::with_test_text(embedding_engine.clone(), "transport-fixture");
+            crate::http::HttpState::with_test_text(embedding_engine.clone(), "transport-fixture");
         let response = embeddings(State(state), Ok(Json(embedding))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(
@@ -1134,7 +1140,7 @@ mod wire_conformance_fixtures {
         let capture = executor.capture.lock().unwrap();
         let (input, _) = capture.embedding.as_ref().unwrap();
         assert_eq!(input.count(), 1);
-        assert_eq!(input.pooling(), crate::profiles::EmbeddingPooling::First);
+        assert_eq!(input.pooling(), crate::profiles::EmbeddingPooling::Last);
         assert!(input.normalize());
         assert!(!input.return_token_embeddings());
         assert_eq!(input.token_ids().len(), 1);
@@ -1152,7 +1158,8 @@ mod wire_conformance_fixtures {
         }))
         .unwrap();
         assert_eq!(rerank_request.top_n, None);
-        let state = crate::ServeState::with_test_text(rerank_engine.clone(), "transport-fixture");
+        let state =
+            crate::http::HttpState::with_test_text(rerank_engine.clone(), "transport-fixture");
         let Json(response) = rerank(State(state), Ok(Json(rerank_request)))
             .await
             .unwrap();
@@ -1176,7 +1183,8 @@ mod wire_conformance_fixtures {
             }))
             .unwrap();
         assert!(classify_request.use_activation);
-        let state = crate::ServeState::with_test_text(classify_engine.clone(), "transport-fixture");
+        let state =
+            crate::http::HttpState::with_test_text(classify_engine.clone(), "transport-fixture");
         let Json(response) = classify(State(state), Ok(Json(classify_request)))
             .await
             .unwrap();

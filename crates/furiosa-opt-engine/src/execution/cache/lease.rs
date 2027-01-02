@@ -20,7 +20,6 @@ impl PromptTokens {
 /// Request-owned page references managed by one [`PagedCache`].
 #[derive(Debug)]
 pub struct RequestPages {
-    pub(super) cache_id: u64,
     pub(super) cache: Weak<Mutex<PagedCacheInner>>,
     pub(super) by_pool: Vec<Vec<PageRef>>,
 }
@@ -90,8 +89,8 @@ impl SequenceCacheLease {
         self.cached_prefix_tokens
     }
 
-    pub(crate) const fn cache_id(&self) -> u64 {
-        self.cache.id
+    pub(crate) fn belongs_to(&self, cache: &PagedCache) -> bool {
+        self.cache.same_cache(cache)
     }
 
     /// Validate the exact prompt slice or next decode append before reserving cache pages.

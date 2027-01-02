@@ -100,7 +100,7 @@ async fn call_with_model_config(
 ) -> Result<Response, crate::http::HttpError> {
     let engine = Arc::new(engine);
     responses(
-        State(crate::ServeState::with_test_processing_model(
+        State(crate::http::HttpState::with_test_processing_model(
             engine,
             "transport-fixture",
             model_config,
@@ -158,7 +158,7 @@ async fn text_response_preserves_generation_identity_text_usage_and_request_meta
     let calls = probe.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     let (input, context, cancel) = &calls[0];
-    assert_eq!(input.prompt_tokens(), [6, 0, 0, 4, 1, 5]);
+    assert_eq!(input.prompt_tokens(), [6, 0, 0, 0, 4, 1, 5]);
     assert_eq!(input.max_output_tokens(), 8);
     assert_eq!(context.id().as_str(), "responses-fixture");
     assert_eq!(context.tenant(), Some("tenant-a"));
@@ -182,7 +182,7 @@ async fn message_history_maps_text_parts_in_order_and_uses_the_shared_default_li
     let calls = probe.calls.lock().unwrap();
     let input = &calls[0].0;
     assert_eq!(input.max_output_tokens(), default_output);
-    assert_eq!(input.prompt_tokens(), [4, 9, 10, 5, 0, 4, 12, 5]);
+    assert_eq!(input.prompt_tokens(), [4, 9, 10, 5, 11, 4, 12, 5]);
 }
 
 #[tokio::test]
@@ -528,12 +528,21 @@ async fn dropping_an_unpolled_stream_body_cancels_generation() {
 }
 
 fn tool_engine(probe: Arc<Probe>) -> Engine {
-    let config = EngineConfig::default()
-        .with_model(
-            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"tool_parser":"openai_json"})).unwrap(),
-        )
-        .unwrap();
-    crate::engine::test_support::engine(config, probe)
+    engine(probe)
+}
+
+fn tool_model_config() -> crate::ModelProcessingConfig {
+    crate::ModelProcessingConfig {
+        tool_parser: Some(crate::protocol::ChatToolParser::OpenAiJson),
+        ..crate::ModelProcessingConfig::default()
+    }
+}
+
+fn reasoning_model_config() -> crate::ModelProcessingConfig {
+    crate::ModelProcessingConfig {
+        reasoning_parser: Some(crate::text::ReasoningParser::Qwen3),
+        ..crate::ModelProcessingConfig::default()
+    }
 }
 
 fn function_tool() -> Value {
@@ -557,7 +566,10 @@ async fn automatic_function_tools_use_the_shared_parser_and_stream_argument_life
         wire["tools"] = json!([function_tool()]);
         wire["stream"] = json!(streaming);
         wire["parallel_tool_calls"] = json!(false);
-        let response = call(tool_engine(probe.clone()), wire).await.unwrap();
+        let response =
+            call_with_model_config(tool_engine(probe.clone()), wire, tool_model_config())
+                .await
+                .unwrap();
         let response = if streaming {
             let events = stream_events(response).await;
             assert_eq!(
@@ -614,7 +626,9 @@ async fn function_history_and_stop_controls_map_to_existing_generation_contracts
         {"role":"user","content":"Summarize"},
     ]);
     let probe = completed(FinishReason::Stop);
-    call(tool_engine(probe.clone()), wire).await.unwrap();
+    call_with_model_config(tool_engine(probe.clone()), wire, tool_model_config())
+        .await
+        .unwrap();
     let calls = probe.calls.lock().unwrap();
     assert_eq!(calls[0].0.prompt_tokens(), [4, 0, 5, 0, 0, 0, 4, 0, 5]);
     assert_eq!(calls[0].0.stop_sequences()[0].token_ids, [8]);
@@ -638,7 +652,7 @@ async fn forced_strict_and_unknown_tools_are_explicitly_rejected() {
         wire["tools"] = json!([function_tool()]);
         wire[field] = value;
         assert!(matches!(
-            call(tool_engine(probe.clone()), wire).await,
+            call_with_model_config(tool_engine(probe.clone()), wire, tool_model_config()).await,
             Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY
         ));
         assert!(probe.calls.lock().unwrap().is_empty());
@@ -648,17 +662,9 @@ async fn forced_strict_and_unknown_tools_are_explicitly_rejected() {
 #[tokio::test]
 async fn configured_reasoning_is_rejected_when_accurate_usage_is_unavailable() {
     let probe = Arc::new(Probe::default());
-    let config = EngineConfig::default()
-        .with_model(
-            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"reasoning_parser":"qwen3"})).unwrap(),
-        )
-        .unwrap();
-    let error = call(
-        crate::engine::test_support::engine(config, probe.clone()),
-        request(),
-    )
-    .await
-    .unwrap_err();
+    let error = call_with_model_config(engine(probe.clone()), request(), reasoning_model_config())
+        .await
+        .unwrap_err();
     assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(error.to_string().contains("reasoning-token usage"));
     assert!(probe.calls.lock().unwrap().is_empty());
@@ -699,17 +705,13 @@ async fn shared_greedy_sampling_and_template_controls_are_preserved() {
 
 #[tokio::test]
 async fn explicit_thinking_opt_out_uses_text_response_on_reasoning_profile() {
-    let config = EngineConfig::default()
-        .with_model(
-            serde_json::from_value(json!({"alias":"transport-fixture","checkpoint":"transport-fixture","chips":[0],"reasoning_parser":"qwen3"})).unwrap(),
-        )
-        .unwrap();
     let mut wire = request();
     wire["chat_template_kwargs"] = json!({"enable_thinking":false});
     let response = body(
-        call(
-            crate::engine::test_support::engine(config, completed(FinishReason::Stop)),
+        call_with_model_config(
+            engine(completed(FinishReason::Stop)),
             wire,
+            reasoning_model_config(),
         )
         .await
         .unwrap(),

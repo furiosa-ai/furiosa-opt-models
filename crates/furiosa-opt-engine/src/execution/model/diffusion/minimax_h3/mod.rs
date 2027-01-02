@@ -30,6 +30,13 @@ impl H3PipelineInstance {
     pub fn shifts(&self) -> SigmaShifts {
         self.shifts
     }
+
+    pub(crate) async fn synchronize(&self) -> Result<(), EngineError> {
+        self.device.synchronize().await.map_err(|error| {
+            EngineError::Device(format!("H3 device synchronization failed: {error}"))
+        })
+    }
+
     pub async fn encode_text(
         &mut self,
         tokens: &[i32],
@@ -147,10 +154,9 @@ impl H3PipelineInstance {
                 state.residual = Some(residual);
                 probe
             } else {
-                let residual = state
-                    .residual
-                    .take()
-                    .expect("cache decision requires residual");
+                let residual = state.residual.take().ok_or_else(|| {
+                    EngineError::Internal("TeaCache selected reuse without a saved residual".into())
+                })?;
                 let dtype = hidden.dtype();
                 let reuse_cancel = cancel.clone();
                 let deadline = context.deadline();

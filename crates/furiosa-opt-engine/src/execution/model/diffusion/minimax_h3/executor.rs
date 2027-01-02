@@ -37,8 +37,13 @@ pub(crate) struct H3VideoExecutor {
 
 struct VideoGroupHandle {
     alias: String,
-    pipeline: Mutex<H3PipelineInstance>,
+    pipeline: Mutex<VideoWorkerState>,
     healthy: AtomicBool,
+}
+
+struct VideoWorkerState {
+    pipeline: H3PipelineInstance,
+    needs_sync: bool,
 }
 
 impl VideoGroupHandle {
@@ -58,8 +63,21 @@ impl VideoGroupHandle {
                 self.alias
             )));
         }
+        let VideoWorkerState {
+            pipeline: h3_pipeline,
+            needs_sync,
+        } = &mut *pipeline;
+        let mut synchronize_on_drop = crate::lifecycle::SynchronizeOnDrop::new(needs_sync);
+        if synchronize_on_drop.take_pending() {
+            let synchronized =
+                wait_with_lifecycle(h3_pipeline.synchronize(), &cancel, deadline).await?;
+            if let Err(error) = synchronized {
+                self.healthy.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
         match std::panic::AssertUnwindSafe(run_video_request(
-            &mut pipeline,
+            h3_pipeline,
             &tokens,
             &input,
             tea_cache.as_ref(),
@@ -69,11 +87,15 @@ impl VideoGroupHandle {
         .catch_unwind()
         .await
         {
-            Ok(result) => {
-                if matches!(result, Err(EngineError::Device(_))) {
+            Ok(Ok(latents)) => {
+                synchronize_on_drop.disarm();
+                Ok(latents)
+            }
+            Ok(Err(error)) => {
+                if matches!(&error, EngineError::Device(_)) {
                     self.healthy.store(false, Ordering::Release);
                 }
-                result
+                Err(error)
             }
             Err(payload) => {
                 self.healthy.store(false, Ordering::Release);
@@ -87,8 +109,11 @@ impl VideoGroupHandle {
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
-        drop(self.pipeline.lock().await);
         self.healthy.store(false, Ordering::Release);
+        let mut worker = self.pipeline.lock().await;
+        worker.needs_sync = true;
+        worker.pipeline.synchronize().await?;
+        worker.needs_sync = false;
         Ok(())
     }
 }
@@ -130,7 +155,10 @@ impl H3VideoExecutor {
             devices = remaining_devices;
             workers.push(VideoGroupHandle {
                 alias: model.alias.clone(),
-                pipeline: Mutex::new(pipeline),
+                pipeline: Mutex::new(VideoWorkerState {
+                    pipeline,
+                    needs_sync: false,
+                }),
                 healthy: AtomicBool::new(true),
             });
         }

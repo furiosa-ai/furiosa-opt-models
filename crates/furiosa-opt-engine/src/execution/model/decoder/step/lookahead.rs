@@ -74,10 +74,16 @@ impl PendingDecoderStep {
         device: &mut Device,
         hints: Vec<PrefillLookahead>,
     ) -> Result<Option<PreparedPrefill>, EngineError> {
-        if hints.len() != 1 {
+        let mut hints = hints.into_iter();
+        let Some(hint) = hints.next() else {
+            return Ok(None);
+        };
+        if hints.next().is_some() {
             return Ok(None);
         }
-        let hint = hints.into_iter().next().expect("one hint");
+        let Some(hint_len) = std::num::NonZeroUsize::new(hint.tokens.len()) else {
+            return Ok(None);
+        };
         let Some(call) = self
             .batch
             .calls
@@ -86,10 +92,11 @@ impl PendingDecoderStep {
         else {
             return Ok(None);
         };
-        if hint.start != call.input_start + call.token_ids.len()
-            || hint.tokens.is_empty()
-            || hint.tokens.len() > instance.profile.row_limit()
-        {
+        let next_start = call
+            .input_start
+            .checked_add(call.token_ids.len())
+            .ok_or_else(|| EngineError::Capacity("prefill lookahead start overflows".into()))?;
+        if hint.start != next_start || hint.tokens.len() > instance.profile.row_limit() {
             return Ok(None);
         }
         call.check_lifecycle()?;
@@ -109,7 +116,7 @@ impl PendingDecoderStep {
         let tables =
             instance.rows_for_tokens(&self.request_cache, call.lease.request_pages(), end)?;
         let sequence = decoder::Sequence {
-            len: std::num::NonZeroUsize::new(hint.tokens.len()).expect("nonempty hint"),
+            len: hint_len,
             past: hint.start,
             cache: tables
                 .into_iter()

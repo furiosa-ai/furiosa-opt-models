@@ -2,10 +2,10 @@
 
 use crate::metrics::{record_task_input_tokens, record_task_outcome};
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
-use futures_util::StreamExt;
-use tokio::{sync::mpsc, task::JoinSet};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-use super::{Engine, GenerationStream, TaskExecutors};
+use super::{ChoiceStream, Engine, GenerationStream, TaskExecutors};
 
 struct ChoiceGenerationRequest {
     request: ServiceRequest<GenerateInput>,
@@ -32,46 +32,57 @@ struct ChoiceGenerationRequest {
 }
 
 impl Engine {
-    pub(super) fn executors<'a>(
-        &self,
-        state: &'a super::EngineState,
-        alias: &str,
-    ) -> Result<&'a TaskExecutors, EngineError> {
-        state
-            .executors
-            .get(alias)
-            .ok_or_else(|| EngineError::NotFound(alias.to_owned()))
-    }
-
     pub async fn generate(
         &self,
         request: ServiceRequest<GenerateInput>,
         cancel: CancellationToken,
     ) -> Result<GenerationStream, EngineError> {
-        let state = self.admit().await?;
+        self.check_admission()?;
+        self.generate_inner(request, cancel).await
+    }
+
+    async fn generate_inner(
+        &self,
+        request: ServiceRequest<GenerateInput>,
+        cancel: CancellationToken,
+    ) -> Result<GenerationStream, EngineError> {
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
-        let executors = self.executors(&state, &model)?;
+        let executors = self.executors(&model)?;
         preflight_generation(&input, &self.config.limits().input)?;
         let executor = executors.generation().ok_or_else(|| {
             EngineError::Unsupported(format!("model {:?} does not support generation", model))
         })?;
-        executor
+        let stream = executor
             .generate(input, metadata.into_context(), cancel)
-            .await
+            .await?;
+        Ok(stream)
     }
 
     /// Run one prompt as independent completions and merge their choice-indexed events.
-    pub async fn generate_choices(
-        self: Arc<Self>,
+    ///
+    /// The returned coordinator borrows the Engine for its complete response lifetime. It polls
+    /// sibling streams alongside lazy child admissions so a bounded executor can make progress
+    /// while another child admission waits for output to be consumed.
+    pub async fn generate_choices<'a>(
+        &'a self,
         request: ServiceRequest<GenerateInput>,
         choices: usize,
         cancel: CancellationToken,
-    ) -> Result<GenerationStream, EngineError> {
+    ) -> Result<ChoiceStream<'a>, EngineError> {
+        self.check_admission()?;
+        self.generate_choices_inner(request, choices, cancel).await
+    }
+
+    async fn generate_choices_inner<'a>(
+        &'a self,
+        request: ServiceRequest<GenerateInput>,
+        choices: usize,
+        cancel: CancellationToken,
+    ) -> Result<ChoiceStream<'a>, EngineError> {
         if choices == 1 {
-            return self.generate(request, cancel).await;
+            return self.generate_inner(request, cancel).await;
         }
-        let state = self.admit().await?;
         if choices == 0 {
             return Err(EngineError::InvalidRequest(
                 "n must be greater than zero".into(),
@@ -86,7 +97,7 @@ impl Engine {
         let (alias, mut metadata, input) = request.into_parts();
         let response_id = metadata.ensure_id().clone();
         let model = alias.as_str();
-        let executors = self.executors(&state, &model)?;
+        let executors = self.executors(&model)?;
         preflight_generation(&input, &self.config.limits().input)?;
         let executor = executors.generation().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support generation"))
@@ -98,11 +109,7 @@ impl Engine {
         }
 
         let requests = build_choice_requests(alias.as_str(), input, metadata, choices)?;
-
-        let engine = Arc::clone(&self);
-        Ok(fanout_stream(cancel, move |child_cancel, sender| {
-            merge_choice_streams(engine, requests, response_id, child_cancel, sender)
-        }))
+        Ok(merge_choice_streams(self, requests, response_id, cancel))
     }
 
     pub fn validate_prompt_batch_bounds(
@@ -139,28 +146,45 @@ impl Engine {
     }
 
     /// Run a bounded prompt batch as independent completions with flattened choice indexes.
-    pub async fn generate_prompt_batch(
-        self: Arc<Self>,
+    ///
+    /// The coordinator lazily admits and polls child streams for the same backpressure reason as
+    /// [`Self::generate_choices`].
+    pub async fn generate_prompt_batch<'a>(
+        &'a self,
         model: String,
         prompts: Vec<GenerateInput>,
         metadata: RequestMetadata,
         choices_per_prompt: usize,
         cancel: CancellationToken,
-    ) -> Result<GenerationStream, EngineError> {
+    ) -> Result<ChoiceStream<'a>, EngineError> {
+        self.check_admission()?;
+        self.generate_prompt_batch_inner(model, prompts, metadata, choices_per_prompt, cancel)
+            .await
+    }
+
+    async fn generate_prompt_batch_inner<'a>(
+        &'a self,
+        model: String,
+        prompts: Vec<GenerateInput>,
+        metadata: RequestMetadata,
+        choices_per_prompt: usize,
+        cancel: CancellationToken,
+    ) -> Result<ChoiceStream<'a>, EngineError> {
         let output_count = self.validate_prompt_batch_bounds(prompts.len(), choices_per_prompt)?;
         if prompts.len() == 1 {
+            let prompt = prompts
+                .into_iter()
+                .next()
+                .ok_or_else(|| EngineError::InvalidRequest("prompt batch is empty".into()))?;
             return self
-                .generate_choices(
-                    ServiceRequest::new(model, prompts.into_iter().next().unwrap())?
-                        .with_metadata(metadata),
+                .generate_choices_inner(
+                    ServiceRequest::new(model, prompt)?.with_metadata(metadata),
                     choices_per_prompt,
                     cancel,
                 )
                 .await;
         }
-        let state = self.admit().await?;
-
-        let executors = self.executors(&state, &model)?;
+        let executors = self.executors(&model)?;
         for prompt in &prompts {
             preflight_generation(prompt, &self.config.limits().input)?;
         }
@@ -194,10 +218,7 @@ impl Engine {
             }
         }
 
-        let engine = Arc::clone(&self);
-        Ok(fanout_stream(cancel, move |child_cancel, sender| {
-            merge_choice_streams(engine, requests, response_id, child_cancel, sender)
-        }))
+        Ok(merge_choice_streams(self, requests, response_id, cancel))
     }
 
     /// Pool validated native hidden rows into sequence or token embeddings.
@@ -206,6 +227,7 @@ impl Engine {
         request: ServiceRequest<EmbeddingInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<EmbeddingResponse>, EngineError> {
+        self.check_admission()?;
         let started = Instant::now();
         let result = self.embed_inner(request, cancel).await;
         record_task_outcome("embedding", started, &result);
@@ -220,12 +242,11 @@ impl Engine {
         request: ServiceRequest<EmbeddingInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<EmbeddingResponse>, EngineError> {
-        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_embedding(&input, self.config.limits())?;
         let count = input.count();
-        let executors = self.executors(&state, model)?;
+        let executors = self.executors(model)?;
         let executor = executors.embedding().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support embeddings"))
         })?;
@@ -251,6 +272,7 @@ impl Engine {
         request: ServiceRequest<RerankInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<RerankResponse>, EngineError> {
+        self.check_admission()?;
         let started = Instant::now();
         let result = self.rerank_inner(request, cancel).await;
         record_task_outcome("rerank", started, &result);
@@ -265,13 +287,12 @@ impl Engine {
         request: ServiceRequest<RerankInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<RerankResponse>, EngineError> {
-        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_rerank(&input, self.config.limits())?;
         let document_count = input.pair_tokens().len();
         let top_n = input.top_n();
-        let executors = self.executors(&state, model)?;
+        let executors = self.executors(model)?;
         let executor = executors.reranking().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support reranking"))
         })?;
@@ -288,6 +309,7 @@ impl Engine {
         request: ServiceRequest<ClassificationInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<ClassificationResponse>, EngineError> {
+        self.check_admission()?;
         let started = Instant::now();
         let result = self.classify_inner(request, cancel).await;
         record_task_outcome("classify", started, &result);
@@ -302,13 +324,12 @@ impl Engine {
         request: ServiceRequest<ClassificationInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<ClassificationResponse>, EngineError> {
-        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_classification(&input, self.config.limits())?;
         let input_count = input.token_ids().len();
         let use_activation = input.use_activation();
-        let executors = self.executors(&state, model)?;
+        let executors = self.executors(model)?;
         let executor = executors.classification().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support classification"))
         })?;
@@ -325,6 +346,7 @@ impl Engine {
         request: ServiceRequest<EncodeInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<EncodeResponse>, EngineError> {
+        self.check_admission()?;
         let started = Instant::now();
         let result = self.encode_inner(request, cancel).await;
         record_task_outcome("encode", started, &result);
@@ -336,11 +358,10 @@ impl Engine {
         request: ServiceRequest<EncodeInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<EncodeResponse>, EngineError> {
-        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_encode(&input, self.config.limits())?;
-        let executors = self.executors(&state, model)?;
+        let executors = self.executors(model)?;
         let executor = executors.encoding().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support media encoding"))
         })?;
@@ -357,6 +378,7 @@ impl Engine {
         request: ServiceRequest<VideoGenerationInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<VideoLatents>, EngineError> {
+        self.check_admission()?;
         let started = Instant::now();
         let result = self.generate_video_inner(request, cancel).await;
         record_task_outcome("video_generation", started, &result);
@@ -368,11 +390,10 @@ impl Engine {
         request: ServiceRequest<VideoGenerationInput>,
         cancel: CancellationToken,
     ) -> Result<ServiceResponse<VideoLatents>, EngineError> {
-        let state = self.admit().await?;
         let (alias, metadata, input) = request.into_parts();
         let model = alias.as_str();
         preflight_video_generation(&input, self.config.limits())?;
-        let executors = self.executors(&state, model)?;
+        let executors = self.executors(model)?;
         let executor = executors.video_generation().ok_or_else(|| {
             EngineError::Unsupported(format!("model {model:?} does not support video generation"))
         })?;
@@ -390,279 +411,303 @@ impl Engine {
             .map(|model| model.alias.as_str())
     }
 
-    /// Exclude new API calls, then drain work accepted by each executor.
+    /// Exclude new API calls and shut down each executor.
+    ///
+    /// Direct callers must stop submitting requests, cancel abandoned setup futures through their
+    /// request tokens, and await or drop in-flight operations and streams before calling this
+    /// method. The HTTP server in `furiosa-opt-serve` waits for Axum's graceful shutdown to drain
+    /// requests and response streams before it calls this method. Callers may wrap the shutdown
+    /// future in `tokio::time::timeout`; if the timeout expires, admission remains closed and a
+    /// later call may continue executor shutdown.
     pub async fn shutdown(&self) -> Result<(), EngineError> {
-        let mut state = self.state.write().await;
-        match &state.lifecycle {
-            crate::lifecycle::LifecycleState::Running
-            | crate::lifecycle::LifecycleState::ShuttingDown => {}
-            crate::lifecycle::LifecycleState::Complete => return Ok(()),
-            crate::lifecycle::LifecycleState::Failed(message) => {
-                return Err(EngineError::Internal(format!(
-                    "previous shutdown failed: {message}"
-                )));
-            }
-        }
-        state.lifecycle = crate::lifecycle::LifecycleState::ShuttingDown;
-        let results =
-            futures_util::future::join_all(state.executors.values().map(TaskExecutors::shutdown))
+        self.stop_admission.cancel();
+        self.shutdown_cell
+            .get_or_try_init(|| async {
+                let results = futures_util::future::join_all(
+                    self.executors.values().map(TaskExecutors::shutdown),
+                )
                 .await;
-        let result = crate::lifecycle::collect_shutdown_results(results);
-        state.lifecycle = match &result {
-            Ok(()) => crate::lifecycle::LifecycleState::Complete,
-            Err(error) => crate::lifecycle::LifecycleState::Failed(error.to_string()),
-        };
-        result
+                crate::lifecycle::collect_shutdown_results(results)
+            })
+            .await
+            .map(|_| ())
     }
 
     /// Report whether every configured model executor is ready to accept work.
     pub fn is_ready(&self) -> bool {
-        let Ok(state) = self.state.try_read() else {
+        if self.stop_admission.is_cancelled() {
             return false;
-        };
-        matches!(&state.lifecycle, crate::lifecycle::LifecycleState::Running)
-            && !self.config.models().is_empty()
+        }
+        !self.config.models().is_empty()
             && self.config.models().iter().all(|model| {
-                state
-                    .executors
+                self.executors
                     .get(&model.alias)
                     .is_some_and(TaskExecutors::is_ready)
             })
     }
 }
 
-/// Give a fan-out coordinator an isolated child token and expose its bounded event buffer as a
-/// caller-owned stream. Dropping the stream cancels the parent request; an internal child error
-/// remains deliverable through the buffer instead of cancelling its own response path.
-fn fanout_stream<F, Fut>(cancel: CancellationToken, run: F) -> GenerationStream
-where
-    F: FnOnce(CancellationToken, mpsc::Sender<Result<GenerationEvent, EngineError>>) -> Fut
-        + Send
-        + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (sender, receiver) = mpsc::channel(16);
-    let response_cancel = cancel;
-    let child_cancel = response_cancel.child_token();
-    let task_cancel = response_cancel.clone();
-    tokio::spawn(async move {
-        let coordinator = run(child_cancel.clone(), sender);
-        tokio::select! {
-            biased;
-            _ = task_cancel.cancelled() => {},
-            _ = coordinator => {},
-        }
-    });
-    let cancel_on_drop = response_cancel.drop_guard();
+enum ChoiceStreamEvent {
+    Started,
+    Output(GenerationEvent),
+}
+
+type ChoiceUsage = (usize, usize, usize);
+type ChoiceUsageEntry = (usize, ChoiceUsage);
+
+/// Poll child admissions and streams together, with bounded event backpressure.
+///
+/// The coordinator borrows the Engine so the outer tracked response owns all lazy child work.
+/// Keeping child admissions inside this poll-driven mux also lets sibling streams make progress
+/// when one executor admission waits for their output to be consumed.
+fn merge_choice_streams<'a>(
+    engine: &'a Engine,
+    requests: Vec<ChoiceGenerationRequest>,
+    response_id: RequestId,
+    cancel: CancellationToken,
+) -> ChoiceStream<'a> {
+    let cancel_on_drop = cancel.clone().drop_guard();
     let stream = async_stream::stream! {
         let _cancel_on_drop = cancel_on_drop;
-        let mut receiver = receiver;
-        while let Some(event) = receiver.recv().await {
-            yield event;
+        let coordinator_cancel = cancel.child_token();
+        let (event_sender, mut event_receiver) = mpsc::channel(16);
+        let request_count = requests.len();
+        let mut tasks = FuturesUnordered::new();
+        for (request_index, choice_request) in requests.into_iter().enumerate() {
+            let engine = engine;
+            let events = event_sender.clone();
+            let child_cancel = coordinator_cancel.child_token();
+            tasks.push(async move {
+                let result = std::panic::AssertUnwindSafe(run_choice(
+                    engine,
+                    choice_request,
+                    request_index,
+                    child_cancel,
+                    events,
+                ))
+                .catch_unwind()
+                .await;
+                match result {
+                    Ok(result) => result.map(|usage| (request_index, usage)),
+                    Err(payload) => Err(EngineError::Internal(format!(
+                        "choice generation task failed: {}",
+                        choice_panic_reason(payload.as_ref())
+                    ))),
+                }
+            });
+        }
+        drop(event_sender);
+
+        let mut usage_by_request = vec![None; request_count];
+        let mut tasks_remaining = request_count;
+        let mut events_open = true;
+        let mut started = false;
+        while tasks_remaining > 0 || events_open {
+            tokio::select! {
+                biased;
+                event = event_receiver.recv(), if events_open => match event {
+                    Some(ChoiceStreamEvent::Started) => {
+                        if !started {
+                            started = true;
+                            yield Ok(GenerationEvent::Started { id: response_id.clone() });
+                        }
+                    }
+                    Some(ChoiceStreamEvent::Output(event)) => yield Ok(event),
+                    None => events_open = false,
+                },
+                _ = cancel.cancelled() => {
+                    coordinator_cancel.cancel();
+                    return;
+                }
+                result = tasks.next(), if tasks_remaining > 0 => {
+                    let Some(result) = result else {
+                        tasks_remaining = 0;
+                        continue;
+                    };
+                    tasks_remaining -= 1;
+                    match result {
+                        Ok((request_index, usage)) => {
+                            usage_by_request[request_index] = Some(usage);
+                        }
+                        Err(error) => {
+                            coordinator_cancel.cancel();
+                            let buffered_events = event_receiver.len();
+                            for _ in 0..buffered_events {
+                                match event_receiver.recv().await {
+                                    Some(ChoiceStreamEvent::Started) if !started => {
+                                        started = true;
+                                        yield Ok(GenerationEvent::Started { id: response_id.clone() });
+                                    }
+                                    Some(ChoiceStreamEvent::Started) => {}
+                                    Some(ChoiceStreamEvent::Output(event)) => yield Ok(event),
+                                    None => break,
+                                }
+                            }
+                            yield Err(error);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        match aggregate_choice_usage(usage_by_request) {
+            Ok((prompt_tokens, cached_tokens, completion_tokens)) => {
+                yield Ok(GenerationEvent::Usage {
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                });
+            }
+            Err(error) => yield Err(error),
         }
     };
     Box::pin(stream)
 }
 
-/// Merge child generations, remap local choice indexes, and count each prompt once.
-async fn merge_choice_streams(
-    engine: Arc<Engine>,
-    requests: Vec<ChoiceGenerationRequest>,
-    response_id: RequestId,
+async fn run_choice(
+    engine: &Engine,
+    choice_request: ChoiceGenerationRequest,
+    request_index: usize,
     cancel: CancellationToken,
-    events: mpsc::Sender<Result<GenerationEvent, EngineError>>,
-) {
-    let mut tasks = JoinSet::new();
-    let started = Arc::new(tokio::sync::OnceCell::new());
-    let request_count = requests.len();
-    for (request_index, choice_request) in requests.into_iter().enumerate() {
-        let ChoiceGenerationRequest {
-            request,
-            expected_choice,
-            output_choice,
-            prompt_group,
-        } = choice_request;
-        let engine = Arc::clone(&engine);
-        // A completed stream drops its cancellation guard. Isolate that from siblings,
-        // while cancellation of the parent request still reaches every choice.
-        let cancel = cancel.child_token();
-        let events = events.clone();
-        let started = started.clone();
-        let response_id = response_id.clone();
-        tasks.spawn(async move {
-            let mut stream = engine.generate(request, cancel.clone()).await?;
-            let mut child_started = false;
-            let mut child_finished = false;
-            let mut usage = None;
-            while let Some(item) = stream.next().await {
-                match item? {
-                    GenerationEvent::Started { .. } => {
-                        if std::mem::replace(&mut child_started, true)
-                            || child_finished
-                            || usage.is_some()
-                        {
-                            return Err(EngineError::Internal(format!(
-                                "request {request_index} emitted started out of order"
-                            )));
-                        }
-                        started.get_or_try_init(|| async {
-                            events.send(Ok(GenerationEvent::Started { id: response_id.clone() }))
-                                .await.map_err(|_| EngineError::Cancelled)
-                        }).await?;
-                    }
-                    GenerationEvent::Usage {
-                        prompt_tokens,
-                        cached_tokens,
-                        completion_tokens,
-                    } => {
-                        if !child_started
-                            || !child_finished
-                            || usage
-                                .replace((prompt_tokens, cached_tokens, completion_tokens))
-                                .is_some()
-                        {
-                            return Err(EngineError::Internal(format!(
-                                "request {request_index} emitted usage out of order or more than once"
-                            )));
-                        }
-                    }
-                    mut event => {
-                        if !child_started || child_finished || usage.is_some() {
-                            return Err(EngineError::Internal(format!(
-                                "request {request_index} emitted output out of order"
-                            )));
-                        }
-                        let event_choice = match &mut event {
-                            GenerationEvent::Delta { choice, .. } => {
-                                let event_choice = *choice;
-                                *choice = output_choice;
-                                event_choice
-                            }
-                            GenerationEvent::Finished { choice, .. } => {
-                                child_finished = true;
-                                let event_choice = *choice;
-                                *choice = output_choice;
-                                event_choice
-                            }
-                            GenerationEvent::Started { .. } | GenerationEvent::Usage { .. } => {
-                                unreachable!("handled above")
-                            }
-                        };
-                        if event_choice != expected_choice {
-                            return Err(EngineError::Internal(format!(
-                                "request {request_index} executor emitted choice {event_choice}; expected {expected_choice}"
-                            )));
-                        }
-                        events
-                            .send(Ok(event))
-                            .await
-                            .map_err(|_| EngineError::Cancelled)?;
-                    }
+    events: mpsc::Sender<ChoiceStreamEvent>,
+) -> Result<ChoiceUsageEntry, EngineError> {
+    let ChoiceGenerationRequest {
+        request,
+        expected_choice,
+        output_choice,
+        prompt_group,
+    } = choice_request;
+    // Keep each lazy child inside the parent stream so the transport owns the complete response
+    // lifetime. Direct Engine callers must finish or drop that outer stream before shutdown.
+    let mut stream = engine.generate_inner(request, cancel).await?;
+    let mut child_started = false;
+    let mut child_finished = false;
+    let mut usage = None;
+    while let Some(item) = stream.next().await {
+        match item? {
+            GenerationEvent::Started { .. } => {
+                if std::mem::replace(&mut child_started, true) || child_finished || usage.is_some()
+                {
+                    return Err(EngineError::Internal(format!(
+                        "request {request_index} emitted started out of order"
+                    )));
+                }
+                events
+                    .send(ChoiceStreamEvent::Started)
+                    .await
+                    .map_err(|_| EngineError::Cancelled)?;
+            }
+            GenerationEvent::Usage {
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+            } => {
+                if !child_started
+                    || !child_finished
+                    || usage
+                        .replace((prompt_tokens, cached_tokens, completion_tokens))
+                        .is_some()
+                {
+                    return Err(EngineError::Internal(format!(
+                        "request {request_index} emitted usage out of order or more than once"
+                    )));
                 }
             }
-            if !child_started || !child_finished {
-                return Err(EngineError::Internal(format!(
-                    "request {request_index} ended without start and finish events"
-                )));
+            GenerationEvent::Delta { choice, token_ids } => {
+                if !child_started || child_finished || usage.is_some() {
+                    return Err(EngineError::Internal(format!(
+                        "request {request_index} emitted output out of order"
+                    )));
+                }
+                if choice != expected_choice {
+                    return Err(EngineError::Internal(format!(
+                        "request {request_index} executor emitted choice {choice}; expected {expected_choice}"
+                    )));
+                }
+                events
+                    .send(ChoiceStreamEvent::Output(GenerationEvent::Delta {
+                        choice: output_choice,
+                        token_ids,
+                    }))
+                    .await
+                    .map_err(|_| EngineError::Cancelled)?;
             }
-            let usage = usage.ok_or_else(|| {
-                EngineError::Internal(format!("request {request_index} ended without usage"))
-            })?;
-            Ok::<_, EngineError>((request_index, prompt_group, usage))
-        });
-    }
-
-    let mut usage_by_request = vec![None; request_count];
-    let mut failure = None;
-    while let Some(result) = tasks.join_next().await {
-        match result {
-            Ok(Ok((request_index, prompt_group, usage))) => {
-                usage_by_request[request_index] = Some((prompt_group, usage));
-            }
-            Ok(Err(error)) => {
-                failure = Some(error);
-                break;
-            }
-            Err(error) => {
-                failure = Some(EngineError::Internal(format!(
-                    "choice generation task failed: {error}"
-                )));
-                break;
+            GenerationEvent::Finished { choice, reason } => {
+                if !child_started || child_finished || usage.is_some() {
+                    return Err(EngineError::Internal(format!(
+                        "request {request_index} emitted output out of order"
+                    )));
+                }
+                if choice != expected_choice {
+                    return Err(EngineError::Internal(format!(
+                        "request {request_index} executor emitted choice {choice}; expected {expected_choice}"
+                    )));
+                }
+                child_finished = true;
+                events
+                    .send(ChoiceStreamEvent::Output(GenerationEvent::Finished {
+                        choice: output_choice,
+                        reason,
+                    }))
+                    .await
+                    .map_err(|_| EngineError::Cancelled)?;
             }
         }
     }
-    if let Some(error) = failure {
-        cancel.cancel();
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        let _ = events.send(Err(error)).await;
-        return;
+    if !child_started || !child_finished {
+        return Err(EngineError::Internal(format!(
+            "request {request_index} ended without start and finish events"
+        )));
     }
+    let usage = usage.ok_or_else(|| {
+        EngineError::Internal(format!("request {request_index} ended without usage"))
+    })?;
+    Ok((prompt_group, usage))
+}
 
+fn choice_panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+fn aggregate_choice_usage(
+    usage_by_request: Vec<Option<ChoiceUsageEntry>>,
+) -> Result<ChoiceUsage, EngineError> {
     let mut usage_by_prompt = BTreeMap::<usize, (usize, usize)>::new();
     let mut prompt_tokens = 0usize;
     let mut cached_tokens = 0usize;
     let mut completion_tokens = 0usize;
     for (request_index, usage) in usage_by_request.into_iter().enumerate() {
-        let Some((
-            prompt_group,
-            (choice_prompt_tokens, choice_cached_tokens, choice_completion_tokens),
-        )) = usage
-        else {
-            let _ = events
-                .send(Err(EngineError::Internal(format!(
-                    "request {request_index} completed without usage"
-                ))))
-                .await;
-            return;
-        };
+        let (prompt_group, (choice_prompt_tokens, choice_cached_tokens, choice_completion_tokens)) =
+            usage.ok_or_else(|| {
+                EngineError::Internal(format!("request {request_index} completed without usage"))
+            })?;
         if let Some((group_prompt_tokens, _)) = usage_by_prompt.get(&prompt_group) {
             if *group_prompt_tokens != choice_prompt_tokens {
-                let _ = events
-                    .send(Err(EngineError::Internal(format!(
-                        "choices for prompt {prompt_group} reported different prompt token counts"
-                    ))))
-                    .await;
-                return;
+                return Err(EngineError::Internal(format!(
+                    "choices for prompt {prompt_group} reported different prompt token counts"
+                )));
             }
         } else {
-            let Some(total) = prompt_tokens.checked_add(choice_prompt_tokens) else {
-                let _ = events
-                    .send(Err(EngineError::Internal(
-                        "prompt token total overflows".into(),
-                    )))
-                    .await;
-                return;
-            };
-            prompt_tokens = total;
-            let Some(total) = cached_tokens.checked_add(choice_cached_tokens) else {
-                let _ = events
-                    .send(Err(EngineError::Internal(
-                        "cached prompt token total overflows".into(),
-                    )))
-                    .await;
-                return;
-            };
-            cached_tokens = total;
+            prompt_tokens = prompt_tokens
+                .checked_add(choice_prompt_tokens)
+                .ok_or_else(|| EngineError::Internal("prompt token total overflows".into()))?;
+            cached_tokens = cached_tokens
+                .checked_add(choice_cached_tokens)
+                .ok_or_else(|| {
+                    EngineError::Internal("cached prompt token total overflows".into())
+                })?;
             usage_by_prompt.insert(prompt_group, (choice_prompt_tokens, choice_cached_tokens));
         }
-        let Some(total) = completion_tokens.checked_add(choice_completion_tokens) else {
-            let _ = events
-                .send(Err(EngineError::Internal(
-                    "completion token total overflows".into(),
-                )))
-                .await;
-            return;
-        };
-        completion_tokens = total;
+        completion_tokens = completion_tokens
+            .checked_add(choice_completion_tokens)
+            .ok_or_else(|| EngineError::Internal("completion token total overflows".into()))?;
     }
-    let _ = events
-        .send(Ok(GenerationEvent::Usage {
-            prompt_tokens,
-            cached_tokens,
-            completion_tokens,
-        }))
-        .await;
+    Ok((prompt_tokens, cached_tokens, completion_tokens))
 }
 
 fn build_choice_requests(
@@ -759,7 +804,7 @@ mod cancellation_tests {
                 GenerateInput::new(vec![1, 2], 1, crate::SamplingOptions::default(), Vec::new())
                     .unwrap();
             let stream = if batch {
-                Arc::clone(&engine)
+                engine
                     .generate_prompt_batch(
                         "transport-fixture".into(),
                         vec![input],
@@ -770,7 +815,7 @@ mod cancellation_tests {
                     .await
                     .unwrap()
             } else {
-                Arc::clone(&engine)
+                engine
                     .generate_choices(
                         ServiceRequest::new("transport-fixture", input).unwrap(),
                         2,
@@ -834,7 +879,7 @@ mod cancellation_tests {
                         token_ids: vec![token],
                     });
                 }
-                // Started plus these deltas fill the bounded response channel.
+                // Started plus these deltas fill the bounded event buffer before finish.
                 sibling_filled_buffer.send_replace(true);
                 yield Ok(GenerationEvent::Finished {
                     choice,
@@ -851,7 +896,7 @@ mod cancellation_tests {
 
     #[tokio::test]
     async fn choice_failure_reaches_response_after_sibling_fills_buffer() {
-        let (sibling_filled_buffer, mut filled_buffer) = watch::channel(false);
+        let (sibling_filled_buffer, filled_buffer) = watch::channel(false);
         let executor = Arc::new(FailingChoice {
             sibling_filled_buffer,
         });
@@ -871,13 +916,21 @@ mod cancellation_tests {
             .await
             .unwrap();
 
+        let mut emitted_before_failure = 0;
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while !*filled_buffer.borrow() {
-                filled_buffer.changed().await.unwrap();
+                match stream.next().await {
+                    Some(Ok(_)) => emitted_before_failure += 1,
+                    Some(Err(error)) => {
+                        panic!("choice failed before sibling filled its buffer: {error}")
+                    }
+                    None => panic!("choice stream ended before sibling filled its buffer"),
+                }
             }
         })
         .await
-        .expect("sibling should fill the response buffer");
+        .expect("polling the borrowed stream should let the sibling fill its bounded buffer");
+        assert!(emitted_before_failure > 0);
 
         let mut error = None;
         while let Some(event) = stream.next().await {
@@ -887,5 +940,261 @@ mod cancellation_tests {
             }
         }
         assert!(matches!(error, Some(EngineError::Device(message)) if message == "choice failed"));
+    }
+
+    struct CancellationProbe {
+        admission_started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        child_cancelled: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for CancellationProbe {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for CancellationProbe {
+        fn context_window(&self) -> usize {
+            1024
+        }
+
+        fn supports_choice_fanout(&self) -> bool {
+            true
+        }
+
+        async fn generate(
+            &self,
+            _: GenerateInput,
+            _: crate::RequestContext,
+            cancel: CancellationToken,
+        ) -> Result<GenerationStream, EngineError> {
+            if let Some(started) = self.admission_started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            let child_cancelled = Arc::clone(&self.child_cancelled);
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                if let Some(cancelled) = child_cancelled.lock().unwrap().take() {
+                    let _ = cancelled.send(());
+                }
+            });
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn canceling_polled_borrowed_choice_stream_stops_pending_admissions() {
+        let (admission_started, admission_started_rx) = tokio::sync::oneshot::channel();
+        let (child_cancelled, child_cancelled_rx) = tokio::sync::oneshot::channel();
+        let executor = Arc::new(CancellationProbe {
+            admission_started: std::sync::Mutex::new(Some(admission_started)),
+            child_cancelled: Arc::new(std::sync::Mutex::new(Some(child_cancelled))),
+        });
+        let engine = Arc::new(crate::engine::test_support::engine(
+            crate::EngineConfig::default(),
+            executor,
+        ));
+        let cancel = CancellationToken::new();
+        let input =
+            GenerateInput::new(vec![1, 2], 1, crate::SamplingOptions::default(), Vec::new())
+                .unwrap();
+        let mut stream = engine
+            .generate_choices(
+                ServiceRequest::new("transport-fixture", input).unwrap(),
+                2,
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::select! {
+                _ = admission_started_rx => {},
+                item = stream.next() => panic!("pending admission unexpectedly produced {item:?}"),
+            }
+        })
+        .await
+        .expect("polling the choice stream should begin child admission");
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), child_cancelled_rx)
+            .await
+            .expect("parent cancellation should reach the pending child")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+                .await
+                .expect("the borrowed stream should stop after cancellation")
+                .is_none()
+        );
+        engine.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod engine_shutdown_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct FailShutdownOnce {
+        calls: AtomicUsize,
+        lifecycle: crate::lifecycle::Lifecycle,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for FailShutdownOnce {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), EngineError> {
+            crate::lifecycle::shutdown_workers(
+                &self.lifecycle,
+                [async {
+                    if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        Err(EngineError::Device("injected shutdown failure".into()))
+                    } else {
+                        Ok(())
+                    }
+                }],
+            )
+            .await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for FailShutdownOnce {
+        fn context_window(&self) -> usize {
+            32
+        }
+
+        async fn generate(
+            &self,
+            _: crate::request::GenerateInput,
+            _: crate::request::RequestContext,
+            _: tokio_util::sync::CancellationToken,
+        ) -> Result<GenerationStream, EngineError> {
+            Err(EngineError::Unsupported("test executor".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_engine_shutdown_remains_failed_without_retrying_executor() {
+        let executor = Arc::new(FailShutdownOnce {
+            calls: AtomicUsize::new(0),
+            lifecycle: crate::lifecycle::Lifecycle::new(),
+        });
+        let engine =
+            crate::engine::test_support::engine(crate::EngineConfig::default(), executor.clone());
+        assert!(engine.is_ready());
+
+        assert!(matches!(
+            engine.shutdown().await,
+            Err(EngineError::Device(message)) if message == "injected shutdown failure"
+        ));
+        assert!(!engine.is_ready());
+        assert!(matches!(
+            engine.shutdown().await,
+            Err(EngineError::Internal(message)) if message.contains("previous shutdown failed")
+        ));
+        assert_eq!(executor.calls.load(Ordering::Acquire), 1);
+    }
+
+    struct BlockingShutdown {
+        lifecycle: crate::lifecycle::Lifecycle,
+        shutdown_calls: AtomicUsize,
+        calls: AtomicUsize,
+        entered: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::Executor for BlockingShutdown {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        async fn shutdown(&self) -> Result<(), EngineError> {
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+            crate::lifecycle::shutdown_workers(
+                &self.lifecycle,
+                [async {
+                    self.calls.fetch_add(1, Ordering::AcqRel);
+                    self.entered.add_permits(1);
+                    self.release
+                        .acquire()
+                        .await
+                        .map_err(|error| EngineError::Internal(error.to_string()))?
+                        .forget();
+                    Ok(())
+                }],
+            )
+            .await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::GenerationExecutor for BlockingShutdown {
+        fn context_window(&self) -> usize {
+            32
+        }
+
+        async fn generate(
+            &self,
+            _: crate::request::GenerateInput,
+            _: crate::request::RequestContext,
+            _: tokio_util::sync::CancellationToken,
+        ) -> Result<GenerationStream, EngineError> {
+            Err(EngineError::Unsupported("test executor".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_shutdown_callers_wait_for_the_same_executor_drain() {
+        let executor = Arc::new(BlockingShutdown {
+            lifecycle: crate::lifecycle::Lifecycle::new(),
+            shutdown_calls: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let engine = Arc::new(crate::engine::test_support::engine(
+            crate::EngineConfig::default(),
+            executor.clone(),
+        ));
+
+        let first_engine = Arc::clone(&engine);
+        let first = tokio::spawn(async move { first_engine.shutdown().await });
+        executor.entered.acquire().await.unwrap().forget();
+        let second_engine = Arc::clone(&engine);
+        let second = tokio::spawn(async move { second_engine.shutdown().await });
+        tokio::task::yield_now().await;
+        assert_eq!(executor.calls.load(Ordering::Acquire), 1);
+
+        executor.release.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(executor.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(executor.calls.load(Ordering::Acquire), 1);
+
+        engine.shutdown().await.unwrap();
+        assert_eq!(executor.shutdown_calls.load(Ordering::Acquire), 1);
     }
 }

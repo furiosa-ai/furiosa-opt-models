@@ -158,7 +158,7 @@ fn register_task<E: ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Engine, EngineState};
+    use super::super::Engine;
     use super::*;
     use crate::{
         config::EngineConfig,
@@ -259,10 +259,9 @@ mod tests {
         let engine = Engine {
             config,
             model_info: BTreeMap::new(),
-            state: tokio::sync::RwLock::new(EngineState {
-                lifecycle: crate::lifecycle::LifecycleState::Running,
-                executors: BTreeMap::from([("m".into(), tasks)]),
-            }),
+            executors: BTreeMap::from([("m".into(), tasks)]),
+            stop_admission: tokio_util::sync::CancellationToken::new(),
+            shutdown_cell: tokio::sync::OnceCell::new(),
         };
         let input = EmbeddingInput::new(vec![vec![1, 2]], None).unwrap();
         assert!(matches!(

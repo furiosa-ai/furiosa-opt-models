@@ -15,7 +15,6 @@ use prefix::{PrefixHit, PrefixIndex};
 
 use crate::EngineError;
 
-static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEQUENCE_LEASE_ID: AtomicU64 = AtomicU64::new(1);
 static KV_CACHE_CAPACITY_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static KV_CACHE_RESIDENT_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -89,7 +88,6 @@ impl PagedPoolConfig {
 /// Logical page ownership and prefix caching for one decoder cache geometry.
 #[derive(Clone, Debug)]
 pub struct PagedCache {
-    id: u64,
     inner: Arc<Mutex<PagedCacheInner>>,
 }
 
@@ -124,17 +122,11 @@ impl PagedCache {
                 Ok((id, BlockPool::new(id, config.capacity)?))
             })
             .collect::<Result<BTreeMap<_, _>, EngineError>>()?;
-        let id = NEXT_CACHE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| EngineError::Internal("paged-cache ID space exhausted".into()))?;
         let capacity = pools
             .values()
             .fold(0usize, |total, pool| total.saturating_add(pool.capacity()));
         add_metric_blocks(&KV_CACHE_CAPACITY_BLOCKS, capacity);
         Ok(Self {
-            id,
             inner: Arc::new(Mutex::new(PagedCacheInner {
                 pools,
                 block_tokens,
@@ -143,9 +135,9 @@ impl PagedCache {
         })
     }
 
-    /// Cache identity used by the loaded-decoder adapter to reject pages from another cache.
-    pub(super) const fn id(&self) -> u64 {
-        self.id
+    /// Compare the shared cache allocation used to reject foreign leases and pages.
+    pub(super) fn same_cache(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Copy only the decoder's required block IDs for one pool after checking cache ownership.
@@ -295,7 +287,6 @@ impl PagedCache {
         Ok(PrefixReuse {
             tokens: hit.tokens,
             pages: RequestPages {
-                cache_id: self.id,
                 cache: Arc::downgrade(&self.inner),
                 by_pool,
             },
@@ -348,7 +339,6 @@ impl PagedCache {
             .map_err(|_| EngineError::Internal("paged-cache lock is poisoned".into()))?;
         let counts_by_pool = cache.required_counts(token_count);
         let mut pages = RequestPages {
-            cache_id: self.id,
             cache: Arc::downgrade(&self.inner),
             by_pool: vec![Vec::new(); cache.pool_count()],
         };
@@ -599,7 +589,7 @@ impl PagedCache {
     }
 
     fn check_owner(&self, pages: &RequestPages) -> Result<(), EngineError> {
-        if pages.cache_id != self.id {
+        if !std::ptr::eq(Arc::as_ptr(&self.inner), pages.cache.as_ptr()) {
             return Err(EngineError::InvalidRequest(
                 "request pages belong to another paged cache".into(),
             ));
@@ -752,6 +742,45 @@ mod tests {
             .unwrap();
         assert_eq!(cache.probe_prefix(&namespace, &[1, 2, 3]), 2);
         assert_eq!(cache.probe_prefix(&namespace, &[1, 2]), 0);
+    }
+
+    #[test]
+    fn cache_identity_rejects_foreign_and_expired_page_owners() {
+        let config = PagedPoolConfig::new(1, 4).unwrap();
+        let first = PagedCache::new(vec![config]).unwrap();
+        let second = PagedCache::new(vec![config]).unwrap();
+        let mut pages = first.allocate_for_tokens(1).unwrap();
+
+        assert!(matches!(
+            second.grow_for_tokens(&mut pages, 2),
+            Err(EngineError::InvalidRequest(_))
+        ));
+        assert_eq!(pages.counts_by_pool(), [1]);
+        assert!(first.clone().grow_for_tokens(&mut pages, 2).is_ok());
+
+        let mut orphaned_pages = {
+            let temporary = PagedCache::new(vec![config]).unwrap();
+            temporary.allocate_for_tokens(0).unwrap()
+        };
+        assert!(orphaned_pages.cache.upgrade().is_none());
+        assert!(matches!(
+            second.grow_for_tokens(&mut orphaned_pages, 1),
+            Err(EngineError::InvalidRequest(_))
+        ));
+        assert_eq!(orphaned_pages.counts_by_pool(), [0]);
+    }
+
+    #[test]
+    fn sequence_lease_identity_uses_the_shared_cache_allocation() {
+        let config = PagedPoolConfig::new(1, 4).unwrap();
+        let cache = PagedCache::new(vec![config]).unwrap();
+        let other = PagedCache::new(vec![config]).unwrap();
+        let lease = cache
+            .reserve_sequence(CacheNamespace::new("lease-identity"), vec![1])
+            .unwrap();
+
+        assert!(lease.belongs_to(&cache.clone()));
+        assert!(!lease.belongs_to(&other));
     }
 
     fn index_prompt(

@@ -344,12 +344,18 @@ impl DecoderGroupInstance {
                 }
             };
             let (rows, sequences) = result.into_parts();
-            lease = sequences
-                .into_iter()
-                .next()
-                .expect("one draft sequence")
-                .into_parts()
-                .1;
+            let mut sequences = sequences.into_iter();
+            let Some(sequence) = sequences.next() else {
+                return Err(DraftProposalError::Failed(EngineError::Internal(
+                    "draft step returned no sequence".into(),
+                )));
+            };
+            if sequences.next().is_some() {
+                return Err(DraftProposalError::Failed(EngineError::Internal(
+                    "single-call draft step returned multiple sequences".into(),
+                )));
+            }
+            lease = sequence.into_parts().1;
             if let Some(tokens) = rows.tokens() {
                 proposal.extend(
                     tokens

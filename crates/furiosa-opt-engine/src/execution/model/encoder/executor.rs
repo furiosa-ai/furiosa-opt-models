@@ -43,6 +43,7 @@ struct MediaGroupHandle {
 struct MediaWorkerState {
     encoder: Box<Encoder>,
     device: Device,
+    needs_sync: bool,
 }
 
 impl MediaGroupHandle {
@@ -58,15 +59,40 @@ impl MediaGroupHandle {
                 "media encoder stopped before accepting work".into(),
             ));
         }
-        match std::panic::AssertUnwindSafe(execute_encode(&mut state, items, &cancel, deadline))
-            .catch_unwind()
-            .await
+        let MediaWorkerState {
+            encoder,
+            device,
+            needs_sync,
+        } = &mut *state;
+        let mut synchronize_on_drop = crate::lifecycle::SynchronizeOnDrop::new(needs_sync);
+        if synchronize_on_drop.take_pending() {
+            let synchronized = wait_with_lifecycle(device.synchronize(), &cancel, deadline).await?;
+            if let Err(error) = synchronized {
+                self.healthy.store(false, Ordering::Release);
+                return Err(EngineError::Device(format!(
+                    "media encoder synchronization failed: {error}"
+                )));
+            }
+        }
+        match std::panic::AssertUnwindSafe(execute_encode(
+            device,
+            encoder.as_ref(),
+            items,
+            &cancel,
+            deadline,
+        ))
+        .catch_unwind()
+        .await
         {
-            Ok(result) => {
-                if matches!(result, Err(EngineError::Device(_))) {
+            Ok(Ok(response)) => {
+                synchronize_on_drop.disarm();
+                Ok(response)
+            }
+            Ok(Err(error)) => {
+                if matches!(&error, EngineError::Device(_)) {
                     self.healthy.store(false, Ordering::Release);
                 }
-                result
+                Err(error)
             }
             Err(payload) => {
                 self.healthy.store(false, Ordering::Release);
@@ -79,9 +105,18 @@ impl MediaGroupHandle {
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
-        drop(self.state.lock().await);
         self.healthy.store(false, Ordering::Release);
-        Ok(())
+        let mut state = self.state.lock().await;
+        state.needs_sync = true;
+        match state.device.synchronize().await {
+            Ok(()) => {
+                state.needs_sync = false;
+                Ok(())
+            }
+            Err(error) => Err(EngineError::Device(format!(
+                "media encoder shutdown synchronization failed: {error}"
+            ))),
+        }
     }
 }
 
@@ -209,11 +244,16 @@ fn initialize_media_group(
         })
         .map_err(|error| EngineError::Device(error.to_string()))?;
     let encoder = load_plan.load(&mut device)?;
-    Ok(MediaWorkerState { device, encoder })
+    Ok(MediaWorkerState {
+        encoder,
+        device,
+        needs_sync: false,
+    })
 }
 
 async fn execute_encode(
-    state: &mut MediaWorkerState,
+    device: &mut Device,
+    encoder: &Encoder,
     items: Vec<ProcessedMedia>,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
@@ -222,14 +262,9 @@ async fn execute_encode(
     for item in items {
         check_lifecycle(cancel, deadline)?;
         output.push(
-            encode_processed_media_with_check(
-                &mut state.device,
-                state.encoder.as_ref(),
-                item,
-                cancel,
-                deadline,
-                || check_lifecycle(cancel, deadline),
-            )
+            encode_processed_media_with_check(device, encoder, item, cancel, deadline, || {
+                check_lifecycle(cancel, deadline)
+            })
             .await?,
         );
         check_lifecycle(cancel, deadline)?;

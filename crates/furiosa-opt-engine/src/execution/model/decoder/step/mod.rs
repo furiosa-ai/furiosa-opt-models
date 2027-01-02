@@ -81,11 +81,12 @@ impl PendingDecoderStep {
         for (index, call) in batch.calls.iter_mut().enumerate() {
             let retained = rows.rows_per_call[index];
             let accepted = if call.verify_drafts {
-                let targets = rows.tokens().ok_or_else(|| {
-                    DecoderStepError::FailedAfterAccept(EngineError::Device(
+                let Some(targets) = rows.tokens() else {
+                    request_cache.retire();
+                    return Err(DecoderStepError::FailedAfterAccept(EngineError::Device(
                         "speculation requires token output".into(),
-                    ))
-                })?;
+                    )));
+                };
                 let end = at + retained;
                 let selected = crate::execution::speculative::accepted(
                     &targets[at..end],
@@ -93,17 +94,18 @@ impl PendingDecoderStep {
                 );
                 verified
                     .as_mut()
-                    .expect("verification initializes the compacted token buffer")
+                    .expect("a verifying call initialized the verified-token buffer")
                     .extend_from_slice(&targets[at..at + selected]);
                 rows.rows_per_call[index] = selected;
                 selected
             } else {
                 if let Some(verified) = &mut verified {
-                    let tokens = rows.tokens().ok_or_else(|| {
-                        DecoderStepError::FailedAfterAccept(EngineError::Device(
+                    let Some(tokens) = rows.tokens() else {
+                        request_cache.retire();
+                        return Err(DecoderStepError::FailedAfterAccept(EngineError::Device(
                             "speculation requires token output".into(),
-                        ))
-                    })?;
+                        )));
+                    };
                     verified.extend_from_slice(&tokens[at..at + retained]);
                 }
                 call.token_ids.len()
@@ -116,8 +118,10 @@ impl PendingDecoderStep {
         }
 
         if let Some(verified) = verified {
-            rows.replace_tokens(verified)
-                .map_err(DecoderStepError::FailedAfterAccept)?;
+            if let Err(cause) = rows.replace_tokens(verified) {
+                request_cache.retire();
+                return Err(DecoderStepError::FailedAfterAccept(cause));
+            }
         }
         Ok(DecoderBatchResult {
             rows,

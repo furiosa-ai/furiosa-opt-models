@@ -73,7 +73,7 @@ pub(super) fn validate_batch(
     let mut expected_output_rows = 0usize;
     let mut calls = Vec::with_capacity(batch.calls.len());
     for call in &batch.calls {
-        if call.lease.cache_id() != request_cache.id() {
+        if !call.lease.belongs_to(request_cache) {
             return Err(EngineError::InvalidRequest(
                 "decoder batch contains a lease from another cache".into(),
             ));
@@ -157,9 +157,11 @@ pub(super) async fn upload_requests(
                 call.lease.request_pages(),
                 call_plan.extent,
             )?;
+            let len = std::num::NonZeroUsize::new(call.token_ids.len()).ok_or_else(|| {
+                EngineError::Internal("decoder batch contains an empty token call".into())
+            })?;
             Ok(decoder::Sequence {
-                len: std::num::NonZeroUsize::new(call.token_ids.len())
-                    .expect("batch construction refuses empty calls"),
+                len,
                 past: call.input_start,
                 cache: rows.into_iter().map(decoder::cache::Table::Paged).collect(),
                 position: decoder::Position::Sequential,

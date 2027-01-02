@@ -174,6 +174,18 @@ async fn mutate(
         // every actor paused so requests cannot observe a mixed model state.
         return operated.map(|groups| ModelControlResponse { groups });
     }
+    if !allows_unready && let Ok(groups) = &operated {
+        let unready = groups
+            .iter()
+            .filter(|status| !status.ready)
+            .map(|status| status.group)
+            .collect::<Vec<_>>();
+        if !unready.is_empty() {
+            return Err(EngineError::ModelUnavailable(format!(
+                "model groups {unready:?} remain unavailable after operation; admission remains paused"
+            )));
+        }
+    }
 
     let resumed = join_all(
         workers
@@ -335,6 +347,22 @@ mod tests {
         unsupported_sleep: bool,
         check_idle_hold: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     ) -> TestActor {
+        spawn_actor_with_operate_readiness(
+            group,
+            fail_operation,
+            unsupported_sleep,
+            check_idle_hold,
+            true,
+        )
+    }
+
+    fn spawn_actor_with_operate_readiness(
+        group: usize,
+        fail_operation: bool,
+        unsupported_sleep: bool,
+        check_idle_hold: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+        operate_ready: bool,
+    ) -> TestActor {
         let (commands, mut receiver) = mpsc::channel(16);
         let worker = ControlWorker {
             id: GroupId::new(group as u32),
@@ -399,7 +427,7 @@ mod tests {
                                     Err(EngineError::Device("injected operation failure".into()))
                                 } else {
                                     phases.push("operate");
-                                    Ok(status(group, true))
+                                    Ok(status(group, operate_ready))
                                 }
                             }
                             ControlCommand::Resume => {
@@ -572,6 +600,40 @@ mod tests {
         assert!(first_phases.contains(&"submit-rejected"));
         assert!(second_phases.contains(&"submit-rejected"));
         stop_actor(unrelated).await;
+    }
+
+    #[tokio::test]
+    async fn mixed_readiness_after_mutation_keeps_every_target_group_paused() {
+        let ready = spawn_actor_with_operate_readiness(0, false, false, None, true);
+        let unavailable = spawn_actor_with_operate_readiness(1, false, false, None, false);
+
+        let error = mutate(
+            vec![ready.worker.clone(), unavailable.worker.clone()],
+            ModelControl::Reload,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            EngineError::ModelUnavailable(message)
+                if message.contains("[1]") && message.contains("admission remains paused")
+        ));
+        assert!(matches!(
+            submit(&ready.worker).await,
+            Err(EngineError::ModelUnavailable(_))
+        ));
+        assert!(matches!(
+            submit(&unavailable.worker).await,
+            Err(EngineError::ModelUnavailable(_))
+        ));
+
+        let ready_phases = stop_actor(ready).await;
+        let unavailable_phases = stop_actor(unavailable).await;
+        assert!(!ready_phases.contains(&"resume"));
+        assert!(!unavailable_phases.contains(&"resume"));
+        assert!(ready_phases.contains(&"submit-rejected"));
+        assert!(unavailable_phases.contains(&"submit-rejected"));
     }
 
     #[tokio::test]

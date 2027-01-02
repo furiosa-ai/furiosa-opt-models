@@ -63,11 +63,8 @@ impl Engine {
     }
 
     pub fn inspect(&self, alias: Option<&str>) -> Result<InspectionReport, EngineError> {
-        let state = self.state.try_read().map_err(|_| {
-            EngineError::ModelUnavailable("serving engine state is being shut down".into())
-        })?;
         if let Some(alias) = alias {
-            if !state.executors.contains_key(alias) {
+            if !self.executors.contains_key(alias) {
                 return Err(EngineError::NotFound(alias.to_owned()));
             }
         }
@@ -77,7 +74,7 @@ impl Engine {
             .iter()
             .filter(|model| alias.is_none_or(|alias| model.alias == alias))
             .map(|config| {
-                let executor = state.executors.get(&config.alias);
+                let executor = self.executors.get(&config.alias);
                 InspectionModel {
                     model: self.model_info[&config.alias].clone(),
                     loaded: executor.is_some_and(TaskExecutors::is_loaded),
@@ -88,11 +85,10 @@ impl Engine {
                 }
             })
             .collect();
-        let ready = matches!(&state.lifecycle, crate::lifecycle::LifecycleState::Running)
+        let ready = !self.stop_admission.is_cancelled()
             && !self.config.models().is_empty()
             && self.config.models().iter().all(|model| {
-                state
-                    .executors
+                self.executors
                     .get(&model.alias)
                     .is_some_and(TaskExecutors::is_ready)
             });

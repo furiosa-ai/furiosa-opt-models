@@ -11,42 +11,65 @@ pub(super) fn process_audio(
     input: MediaInput,
     profile: Gemma4MediaProfile,
     limits: &ProcessingInputLimits,
+    decoded_audio_bytes_remaining: &mut usize,
     check: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<Vec<f32>, EngineError> {
-    let decoded = crate::codec::audio::decode_audio(&input, limits.max_audio_seconds, check)?;
-    if decoded.channels == 0 || decoded.sample_rate == 0 || profile.audio_sampling_rate == 0 {
+    let decoded = crate::codec::audio::decode_audio(
+        &input,
+        limits.max_audio_seconds,
+        *decoded_audio_bytes_remaining,
+        check,
+    )?;
+    let decoded_bytes = decoded
+        .interleaved_samples
+        .len()
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| EngineError::RequestTooLarge("decoded audio size overflows".into()))?;
+    *decoded_audio_bytes_remaining = (*decoded_audio_bytes_remaining)
+        .checked_sub(decoded_bytes)
+        .ok_or_else(|| {
+            EngineError::RequestTooLarge("decoded audio size exceeds its limit".into())
+        })?;
+    let sample_rate = decoded.sample_rate;
+    let channels = decoded.channels;
+    let interleaved_samples = decoded.interleaved_samples;
+    if channels == 0 || sample_rate == 0 || profile.audio_sampling_rate == 0 {
         return Err(EngineError::InvalidRequest(
             "audio source and target formats must have positive channel and sample rates".into(),
         ));
     }
-    let mut mono = Vec::with_capacity(decoded.interleaved_samples.len() / decoded.channels);
-    for (index, frame) in decoded
-        .interleaved_samples
-        .chunks_exact(decoded.channels)
-        .enumerate()
-    {
+    let mut mono = Vec::new();
+    mono.try_reserve_exact(interleaved_samples.len() / channels)
+        .map_err(|error| EngineError::Capacity(format!("mono audio allocation failed: {error}")))?;
+    for (index, frame) in interleaved_samples.chunks_exact(channels).enumerate() {
         if index % RESAMPLE_CHECK_INTERVAL == 0 {
             check()?;
         }
-        mono.push(frame.iter().copied().sum::<f32>() / decoded.channels as f32);
+        mono.push(frame.iter().copied().sum::<f32>() / channels as f32);
     }
+    drop(interleaved_samples);
     if mono.is_empty() {
         return Err(EngineError::InvalidRequest(
             "audio contains no decoded samples".into(),
         ));
     }
-    let mut resampled = resample_audio_sinc(
-        mono,
-        decoded.sample_rate,
-        profile.audio_sampling_rate,
-        check,
-    )?;
+    let mut resampled = resample_audio_sinc(mono, sample_rate, profile.audio_sampling_rate, check)?;
     let frame = profile.audio_samples_per_token;
+    if frame == 0 {
+        return Err(EngineError::Config(
+            "audio samples per token must be positive".into(),
+        ));
+    }
     let padded = resampled
         .len()
         .div_ceil(frame)
         .checked_mul(frame)
         .ok_or_else(|| EngineError::InvalidRequest("audio frame padding overflows".into()))?;
+    resampled
+        .try_reserve_exact(padded - resampled.len())
+        .map_err(|error| {
+            EngineError::Capacity(format!("padded audio allocation failed: {error}"))
+        })?;
     resampled.resize(padded, 0.0);
     check()?;
     Ok(resampled)
@@ -108,14 +131,22 @@ fn resample_audio_sinc(
         })?;
     let filter_scale = cutoff / source_reduced as f32;
     let pi = std::f32::consts::PI;
-    let mut phase_kernels = Vec::with_capacity(target_reduced_usize);
+    let mut phase_kernels = Vec::new();
+    phase_kernels
+        .try_reserve_exact(target_reduced_usize)
+        .map_err(|error| {
+            EngineError::Capacity(format!("audio kernel allocation failed: {error}"))
+        })?;
 
     for phase in 0..target_reduced_usize {
         check()?;
         let center_offset =
             (phase as u64 * u64::from(source_reduced) / u64::from(target_reduced)) as i64;
         let phase_offset = phase as f32 / target_reduced as f32;
-        let mut kernel = Vec::with_capacity(taps_per_phase);
+        let mut kernel = Vec::new();
+        kernel.try_reserve_exact(taps_per_phase).map_err(|error| {
+            EngineError::Capacity(format!("audio phase allocation failed: {error}"))
+        })?;
         for offset in (center_offset - width)..=(center_offset + width + 1) {
             let mut t = (offset as f32 / source_reduced as f32 - phase_offset) * cutoff;
             t = t.clamp(-(LOWPASS_FILTER_WIDTH as f32), LOWPASS_FILTER_WIDTH as f32);
@@ -129,7 +160,10 @@ fn resample_audio_sinc(
         phase_kernels.push(kernel);
     }
 
-    let mut output = Vec::with_capacity(output_len);
+    let mut output = Vec::new();
+    output.try_reserve_exact(output_len).map_err(|error| {
+        EngineError::Capacity(format!("resampled audio allocation failed: {error}"))
+    })?;
     for output_at in 0..output_len {
         if output_at % 16_384 == 0 {
             check()?;

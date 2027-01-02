@@ -261,12 +261,12 @@ impl ResponsesRequest {
 }
 
 pub(crate) async fn responses(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<ResponsesRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
     let wire = crate::http::parse_json(request)?;
     let streaming = wire.stream.unwrap_or(false);
-    let parser = engine.text_processors.get(&wire.model)?.tool_parser();
+    let parser = state.text_processors.get(&wire.model)?.tool_parser();
     let thinking_disabled = wire
         .chat_template_kwargs
         .as_ref()
@@ -274,7 +274,7 @@ pub(crate) async fn responses(
         .and_then(Value::as_bool)
         == Some(false);
     if !thinking_disabled
-        && engine
+        && state
             .text_processors
             .get(&wire.model)?
             .reasoning_parser()
@@ -285,18 +285,19 @@ pub(crate) async fn responses(
         ));
     }
     let cancel = CancellationToken::new();
+    // Cancellation also covers an interrupted preparation or admission future.
+    let cancel_on_drop = cancel.clone().drop_guard();
     let (request, settings, processor, skip_special_tokens) = wire
         .into_generation(
             parser,
-            engine.config().limits().input.max_output_tokens,
-            &engine.text_processors,
+            state.engine.config().limits().input.max_output_tokens,
+            &state.text_processors,
             &cancel,
         )
         .await?;
     let created = unix_seconds();
-    // Cancellation also covers an interrupted admission future, before a stream is returned.
-    let cancel_on_drop = cancel.clone().drop_guard();
-    let generation = engine.generate(request, cancel.clone()).await?;
+    let generation = state.engine.generate(request, cancel.clone()).await?;
+    let generation = crate::http::keep_http_state_alive(state, generation);
     let generation = crate::http::relay_generation_stream(generation, cancel.clone(), 1);
     let generation = crate::text::detokenize_generation(generation, processor, skip_special_tokens);
     if streaming {

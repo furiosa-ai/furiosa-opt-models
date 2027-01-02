@@ -26,11 +26,46 @@ pub(crate) fn round_robin_healthy<'a, T>(
     if workers.is_empty() {
         return None;
     }
+    if workers.len() == 1 {
+        return is_healthy(&workers[0]).then_some((0, &workers[0]));
+    }
     let start = next.fetch_add(1, Ordering::Relaxed) % workers.len();
     (0..workers.len()).find_map(|offset| {
         let index = (start + offset) % workers.len();
         is_healthy(&workers[index]).then_some((index, &workers[index]))
     })
+}
+
+#[cfg(test)]
+mod round_robin_tests {
+    use super::*;
+
+    #[test]
+    fn a_single_replica_does_not_increment_the_rotation_counter() {
+        let next = AtomicUsize::new(7);
+        let workers = [true];
+
+        let selected = round_robin_healthy(&next, &workers, |healthy| *healthy);
+
+        assert!(matches!(selected, Some((0, true))));
+        assert_eq!(next.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn multiple_replicas_still_rotate_and_skip_unhealthy_workers() {
+        let next = AtomicUsize::new(0);
+        let workers = [true, false, true];
+        let selected = (0..4)
+            .map(|_| {
+                round_robin_healthy(&next, &workers, |healthy| *healthy)
+                    .unwrap()
+                    .0
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(selected, [0, 2, 2, 0]);
+        assert_eq!(next.load(Ordering::Relaxed), 4);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -97,8 +132,11 @@ impl DpRouter {
             .collect();
         let min_pressure = *pressures.iter().min().unwrap_or(&0);
         let max_pressure = *pressures.iter().max().unwrap_or(&0);
-        let mut best: Option<(f64, GroupId)> = None;
-        for ((id, _), pressure) in candidates.into_iter().zip(pressures) {
+        let mut scored = candidates.into_iter().zip(pressures);
+        let ((first_id, _), first_pressure) = scored
+            .next()
+            .expect("healthy candidates were checked nonempty above");
+        let score_for = |id: &GroupId, pressure: usize| {
             let matched = prefix_matches
                 .get(id)
                 .copied()
@@ -110,18 +148,21 @@ impl DpRouter {
             } else {
                 1.0 - (pressure - min_pressure) as f64 / (max_pressure - min_pressure) as f64
             };
-            let score = match self.profile {
+            match self.profile {
                 DpRoutingProfile::Balanced => 0.55 * prefix + 0.45 * load,
                 DpRoutingProfile::Locality => 0.90 * prefix + 0.10 * load,
                 DpRoutingProfile::Load => 0.10 * prefix + 0.90 * load,
-            };
-            if best.is_none_or(|(best_score, best_id)| {
-                score > best_score || (score == best_score && *id < best_id)
-            }) {
-                best = Some((score, *id));
+            }
+        };
+        let mut group = *first_id;
+        let mut best_score = score_for(first_id, first_pressure);
+        for ((id, _), pressure) in scored {
+            let score = score_for(id, pressure);
+            if score > best_score || (score == best_score && *id < group) {
+                group = *id;
+                best_score = score;
             }
         }
-        let group = best.expect("healthy candidate exists").1;
         self.reservations
             .entry(group)
             .and_modify(|reserved| *reserved = reserved.saturating_add(prompt_tokens))

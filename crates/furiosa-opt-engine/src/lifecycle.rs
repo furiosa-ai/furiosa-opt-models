@@ -8,6 +8,40 @@ use tokio_util::sync::CancellationToken;
 
 use crate::EngineError;
 
+/// Mark worker-owned device state as needing synchronization unless its operation completes.
+///
+/// Keep this guard inside the worker's serialization lock and declare it after the lock guard, so
+/// dropping a canceled request marks the state before another request can acquire that lock.
+pub(crate) struct SynchronizeOnDrop<'a> {
+    needs_sync: &'a mut bool,
+    armed: bool,
+}
+
+impl<'a> SynchronizeOnDrop<'a> {
+    pub(crate) fn new(needs_sync: &'a mut bool) -> Self {
+        Self {
+            needs_sync,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn take_pending(&mut self) -> bool {
+        std::mem::replace(self.needs_sync, false)
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SynchronizeOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.needs_sync = true;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) enum LifecycleState {
     #[default]
@@ -185,6 +219,116 @@ mod shutdown_tests {
             Err(EngineError::Internal(message)) if message.contains("worker drain failed")
         ));
         assert!(lifecycle.is_shut_down());
+    }
+}
+
+#[cfg(test)]
+mod worker_synchronization_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::{oneshot, watch};
+
+    async fn cancelled_accepted_call(
+        needs_sync: Arc<tokio::sync::Mutex<bool>>,
+        cancel: CancellationToken,
+        accepted: oneshot::Sender<()>,
+    ) -> Result<(), EngineError> {
+        let mut needs_sync = needs_sync.lock().await;
+        let mut synchronization = SynchronizeOnDrop::new(&mut needs_sync);
+        accepted.send(()).expect("test receiver is alive");
+        wait_with_lifecycle(std::future::pending::<()>(), &cancel, None).await?;
+        synchronization.disarm();
+        Ok(())
+    }
+
+    async fn drain_before_next_use(
+        needs_sync: Arc<tokio::sync::Mutex<bool>>,
+        force_sync: bool,
+        mut native_done: watch::Receiver<bool>,
+        sync_started: oneshot::Sender<()>,
+        finished: oneshot::Sender<()>,
+    ) {
+        let mut needs_sync = needs_sync.lock().await;
+        if force_sync {
+            *needs_sync = true;
+        }
+        let mut synchronization = SynchronizeOnDrop::new(&mut needs_sync);
+        if synchronization.take_pending() {
+            sync_started.send(()).expect("test receiver is alive");
+            while !*native_done.borrow() {
+                if native_done.changed().await.is_err() {
+                    break;
+                }
+            }
+            assert!(
+                *native_done.borrow(),
+                "fake synchronization must drain accepted work"
+            );
+        }
+        synchronization.disarm();
+        finished.send(()).expect("test receiver is alive");
+    }
+
+    #[tokio::test]
+    async fn cancellation_drains_before_reuse_and_shutdown() {
+        for (force_shutdown_sync, abort_caller) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let needs_sync = Arc::new(tokio::sync::Mutex::new(false));
+            let (release_native, native_release) = oneshot::channel();
+            let (native_done_sender, native_done_receiver) = watch::channel(false);
+            let native = tokio::spawn(async move {
+                let _ = native_release.await;
+                native_done_sender.send_replace(true);
+            });
+
+            let cancel = CancellationToken::new();
+            let operation_cancel = cancel.clone();
+            let (accepted_sender, accepted_receiver) = oneshot::channel();
+            let call_needs_sync = Arc::clone(&needs_sync);
+            let call = tokio::spawn(async move {
+                cancelled_accepted_call(call_needs_sync, operation_cancel, accepted_sender).await
+            });
+            accepted_receiver
+                .await
+                .expect("fake device work was accepted");
+            // The observer is canceled while the independent fake device task remains pending.
+            // Its worker lock is released only after SynchronizeOnDrop marks the state dirty.
+            if abort_caller {
+                call.abort();
+                assert!(call.await.unwrap_err().is_cancelled());
+            } else {
+                cancel.cancel();
+                assert!(matches!(call.await.unwrap(), Err(EngineError::Cancelled)));
+            }
+            assert!(*needs_sync.lock().await);
+
+            let (sync_started_sender, sync_started_receiver) = oneshot::channel();
+            let (finished_sender, finished_receiver) = oneshot::channel();
+            let drain_needs_sync = Arc::clone(&needs_sync);
+            let drain = tokio::spawn(async move {
+                drain_before_next_use(
+                    drain_needs_sync,
+                    force_shutdown_sync,
+                    native_done_receiver,
+                    sync_started_sender,
+                    finished_sender,
+                )
+                .await;
+            });
+            sync_started_receiver
+                .await
+                .expect("worker began synchronization");
+            assert!(finished_receiver.try_recv().is_err());
+            release_native
+                .send(())
+                .expect("fake native work is still pending");
+            finished_receiver
+                .await
+                .expect("reuse or shutdown follows synchronization");
+            native.await.expect("fake device worker joins");
+            drain.await.expect("worker drain completes");
+        }
     }
 }
 

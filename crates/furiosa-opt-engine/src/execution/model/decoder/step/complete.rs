@@ -119,10 +119,10 @@ pub(super) async fn read_output(
             }
             values.truncate(plan.logical_rows() * shape[1]);
             shape[0] = plan.logical_rows();
-            let data = match output_kind {
-                DecoderOutput::Hidden => DecoderRowsData::Hidden(values),
-                DecoderOutput::Scores => DecoderRowsData::Scores(values),
-                DecoderOutput::Tokens => unreachable!("token output handled above"),
+            let data = if output_kind == DecoderOutput::Hidden {
+                DecoderRowsData::Hidden(values)
+            } else {
+                DecoderRowsData::Scores(values)
             };
             Ok(DecoderRows {
                 data,

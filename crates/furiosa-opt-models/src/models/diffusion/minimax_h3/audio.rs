@@ -169,6 +169,7 @@ mod tests {
                     );
                 }
             }
+            expected.extend([0.0; Channels::SIZE]);
         }
         assert_eq!(rows, expected);
         for (shape, dtype) in [

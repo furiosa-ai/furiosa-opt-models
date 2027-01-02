@@ -102,7 +102,11 @@ impl TeaCacheState {
                         .to_le_bytes(),
                 ),
                 furiosa_opt_models::Dtype::F32 => bytes.extend_from_slice(&value.to_le_bytes()),
-                _ => unreachable!("dtype was validated"),
+                other => {
+                    return Err(EngineError::Unsupported(format!(
+                        "TeaCache does not support hidden dtype {other:?}"
+                    )));
+                }
             }
         }
         Ok((probe, residual, bytes))

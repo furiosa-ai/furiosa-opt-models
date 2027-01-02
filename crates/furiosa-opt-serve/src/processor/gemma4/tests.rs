@@ -206,6 +206,43 @@ fn decoded_image_pixels_obey_the_shared_request_limit() {
 }
 
 #[test]
+fn decoded_image_at_the_pixel_limit_is_accepted() {
+    use super::{Gemma4MediaProfile, Gemma4Processor};
+    use crate::{EncodeItem, MediaInput, ProcessingInputLimits};
+
+    let processor = Gemma4Processor {
+        profile: Gemma4MediaProfile {
+            patch_size: 16,
+            pooling_kernel: 3,
+            image_tokens: 70,
+            video_tokens: 70,
+            audio_samples_per_token: 640,
+            audio_sampling_rate: 16_000,
+        },
+    };
+    let pixels = RgbImage::from_pixel(512, 512, Rgb([10, 20, 30]));
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut encoded, ImageFormat::Png)
+        .unwrap();
+    let mut limits = ProcessingInputLimits::default();
+    limits.max_media_pixels = 512 * 512;
+
+    let result = processor.process_with_check(
+        vec![EncodeItem::Image {
+            input: MediaInput {
+                bytes: encoded.into_inner(),
+                mime_type: "image/png".into(),
+            },
+        }],
+        &limits,
+        || Ok(()),
+    );
+
+    assert!(result.is_ok());
+}
+
+#[test]
 fn decoded_audio_duration_obeys_the_shared_request_limit() {
     use super::{Gemma4MediaProfile, Gemma4Processor};
     use crate::{EncodeItem, MediaInput, ProcessingInputLimits};
@@ -234,6 +271,100 @@ fn decoded_audio_duration_obeys_the_shared_request_limit() {
         error,
         Err(EngineError::InvalidRequest(message)) if message.contains("duration exceeds")
     ));
+}
+
+#[test]
+fn decoded_audio_at_the_duration_limit_is_accepted() {
+    use super::{Gemma4MediaProfile, Gemma4Processor};
+    use crate::{EncodeItem, MediaInput, ProcessingInputLimits};
+
+    let processor = Gemma4Processor {
+        profile: Gemma4MediaProfile {
+            patch_size: 16,
+            pooling_kernel: 3,
+            image_tokens: 70,
+            video_tokens: 70,
+            audio_samples_per_token: 640,
+            audio_sampling_rate: 16_000,
+        },
+    };
+    let input = MediaInput {
+        bytes: mono_pcm16_wav(16_000, 16_000),
+        mime_type: "audio/wav".into(),
+    };
+    let mut limits = ProcessingInputLimits::default();
+    limits.max_audio_seconds = 1;
+
+    let result =
+        processor.process_with_check(vec![EncodeItem::Audio { input }], &limits, || Ok(()));
+
+    assert!(result.is_ok());
+}
+
+#[test]
+fn decoded_audio_sample_bytes_obey_the_shared_request_limit() {
+    use super::{Gemma4MediaProfile, Gemma4Processor};
+    use crate::{EncodeItem, MediaInput, ProcessingInputLimits};
+    use furiosa_opt_engine::EngineError;
+
+    let processor = Gemma4Processor {
+        profile: Gemma4MediaProfile {
+            patch_size: 16,
+            pooling_kernel: 3,
+            image_tokens: 70,
+            video_tokens: 70,
+            audio_samples_per_token: 640,
+            audio_sampling_rate: 16_000,
+        },
+    };
+    let input = MediaInput {
+        bytes: mono_pcm16_wav(16_000, 16_000),
+        mime_type: "audio/wav".into(),
+    };
+    let mut limits = ProcessingInputLimits::default();
+    limits.max_decoded_audio_bytes = 1024;
+
+    let error = processor.process_with_check(vec![EncodeItem::Audio { input }], &limits, || Ok(()));
+
+    assert!(matches!(
+        error,
+        Err(EngineError::RequestTooLarge(message)) if message.contains("decoded audio")
+    ));
+}
+
+#[test]
+fn decoded_audio_sample_byte_limit_applies_to_the_whole_request() {
+    use super::{Gemma4MediaProfile, Gemma4Processor};
+    use crate::{EncodeItem, MediaInput, ProcessingInputLimits};
+    use furiosa_opt_engine::EngineError;
+
+    let processor = Gemma4Processor {
+        profile: Gemma4MediaProfile {
+            patch_size: 16,
+            pooling_kernel: 3,
+            image_tokens: 70,
+            video_tokens: 70,
+            audio_samples_per_token: 640,
+            audio_sampling_rate: 16_000,
+        },
+    };
+    let audio = || MediaInput {
+        bytes: mono_pcm16_wav(16_000, 256),
+        mime_type: "audio/wav".into(),
+    };
+    let mut limits = ProcessingInputLimits::default();
+    limits.max_decoded_audio_bytes = 256 * std::mem::size_of::<f32>();
+
+    let error = processor.process_with_check(
+        vec![
+            EncodeItem::Audio { input: audio() },
+            EncodeItem::Audio { input: audio() },
+        ],
+        &limits,
+        || Ok(()),
+    );
+
+    assert!(matches!(error, Err(EngineError::RequestTooLarge(_))));
 }
 
 fn mono_pcm16_wav(sample_rate: u32, sample_frames: usize) -> Vec<u8> {

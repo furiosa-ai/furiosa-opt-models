@@ -460,18 +460,30 @@ impl Scheduler {
                 "scheduler queues changed while a step plan was outstanding".into(),
             ));
         }
-        for &id in &plan.admitted {
-            let queued = self
-                .waiting
-                .pop_front()
-                .expect("validated step admission must remain at queue front");
-            debug_assert_eq!(queued.id, id);
-            self.queued_prompt_tokens = self
-                .queued_prompt_tokens
+        let mut queued_prompt_tokens = self.queued_prompt_tokens;
+        for queued in self.waiting.iter().take(plan.admitted.len()) {
+            queued_prompt_tokens = queued_prompt_tokens
                 .checked_sub(queued.prompt_tokens)
-                .expect("queued prompt-token accounting must not underflow");
-            self.active.push_back(id);
+                .ok_or_else(|| {
+                    EngineError::Internal(
+                        "queued prompt-token accounting underflowed during commit".into(),
+                    )
+                })?;
         }
+        for &id in &plan.admitted {
+            let Some(queued) = self.waiting.pop_front() else {
+                return Err(EngineError::Internal(
+                    "validated scheduler admission disappeared during commit".into(),
+                ));
+            };
+            if queued.id != id {
+                return Err(EngineError::Internal(
+                    "validated scheduler admission changed during commit".into(),
+                ));
+            }
+            self.active.push_back(queued.id);
+        }
+        self.queued_prompt_tokens = queued_prompt_tokens;
         self.decode_cursor = if self.active.is_empty() {
             0
         } else {

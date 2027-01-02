@@ -173,6 +173,7 @@ fn process_encode_items(
     check: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<Vec<ProcessedMedia>, EngineError> {
     let mut output = Vec::new();
+    let mut decoded_audio_bytes_remaining = limits.max_decoded_audio_bytes;
     for item in items {
         check()?;
         match item {
@@ -187,7 +188,13 @@ fn process_encode_items(
                 )?);
             }
             EncodeItem::Audio { input } => {
-                let values = process_audio(input, profile, limits, check)?;
+                let values = process_audio(
+                    input,
+                    profile,
+                    limits,
+                    &mut decoded_audio_bytes_remaining,
+                    check,
+                )?;
                 check()?;
                 let frame = profile.audio_samples_per_token;
                 output.push(ProcessedMedia::Audio {

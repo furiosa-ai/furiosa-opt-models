@@ -1,7 +1,7 @@
 # Diffusion serving
 
 vLLM-Omni and SGLang Diffusion use their native plugin APIs; `furiosa-opt-serve` exposes the MiniMax H3 profile through its Rust HTTP API.
-This page owns the supported H3 profile and plugin workflows. The HTTP request and response contract is in the [opt-serve reference](../reference/serve.md#media-encoding-and-video-generation).
+This page documents MiniMax H3 FL2VA and the diffusion plugin workflows. The HTTP request and response contract is in the [opt-serve reference](../reference/serve.md#media-encoding-and-video-generation).
 To run a pipeline's components without a serving engine, see [Diffusion pipelines](../reference/models.md#diffusion-pipelines).
 
 ## Serving-engine integrations
@@ -21,7 +21,7 @@ TeaCache reuses transformer residuals on selected denoising steps. vLLM-Omni sel
 
 ## Example: MiniMax H3 FL2VA
 
-MiniMax H3 FL2VA is the supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and serving-engine limits.
+MiniMax H3 FL2VA is one supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and serving-engine limits.
 See [Testing and benchmarking](../develop/testing.md) for the general test workflow.
 
 ### Selected profile

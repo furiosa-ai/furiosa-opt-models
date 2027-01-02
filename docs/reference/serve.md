@@ -1,8 +1,8 @@
 # furiosa-opt-serve HTTP reference
 
-`furiosa-opt-serve` is the Rust HTTP serving engine. It uses `furiosa-opt-engine` for transport- and codec-independent typed task execution, then provides HTTP transport, protocol mapping, text processing, media codecs, and model-specific media processing around it. The engine accepts generation token IDs and returns token IDs. vLLM and SGLang are peer serving engines; their plugins call `furiosa-opt-models` through Python and do not use `furiosa-opt-engine`.
+`furiosa-opt-serve` is the Rust HTTP serving engine. It uses `furiosa-opt-engine` for transport- and codec-independent typed task execution, then provides HTTP transport, protocol mapping, text processing, media codecs, and model-specific media processing around it. The engine accepts generation token IDs and returns token IDs. vLLM and SGLang are independent serving engines; their plugins call `furiosa-opt-models` through Python and do not use `furiosa-opt-engine`.
 
-The [opt-engine reference](engine.md) owns typed task inputs, outputs, limits, and lifecycle. This page is the canonical contract for opt-serve routes, wire fields, defaults, HTTP configuration, and HTTP error mapping. The [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) covers installation, CLI use, and application setup.
+The [opt-engine reference](engine.md) documents typed task inputs, outputs, limits, and lifecycle. This page is the canonical contract for opt-serve routes, wire fields, defaults, HTTP configuration, and HTTP error mapping. The [crate guide](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) covers installation, CLI use, and application setup.
 
 ## Request and response boundary
 
@@ -42,11 +42,12 @@ The CLI keeps the existing flat TOML form: `bind`, `api_key_env`, and `[limits].
 | `input_limits.max_video_frames` | 128 | Frame limit for a request. |
 | `input_limits.max_video_seconds` | 120 | Duration limit for input video. |
 | `input_limits.max_audio_seconds` | 600 | Duration limit for input audio. |
+| `input_limits.max_decoded_audio_bytes` | 128 MiB | Maximum decoded interleaved audio sample bytes across the request. |
 | `models.<alias>.tool_parser` | unset | Optional parser for automatic chat function calls. |
 | `models.<alias>.reasoning_parser` | unset | Optional chat reasoning parser. |
 | `models.<alias>.rerank_pair_template` | unset | Required when the engine registers a reranking task; rejected when it does not. |
 
-All input bounds must be positive. The CLI extracts the text/media byte, pixel, frame, and duration fields from `[limits.input]`; token limits remain in `EngineConfig`. It extracts `tool_parser`, `reasoning_parser`, and a rerank `task_profile.pair_template` from each flat `[[models]]` entry. Library callers pass `ProcessingConfig` separately.
+All input bounds must be positive. The CLI extracts the text, compressed media, decoded audio byte, pixel, frame, and duration fields from `[limits.input]`; token limits remain in `EngineConfig`. It extracts `tool_parser`, `reasoning_parser`, and a rerank `task_profile.pair_template` from each flat `[[models]]` entry. Library callers pass `ProcessingConfig` separately.
 
 ## Routes
 
@@ -122,7 +123,7 @@ With `stream: true`, named SSE events carry a monotonically increasing `sequence
 
 `POST /v1/encode` accepts `items` tagged as `image`, `audio`, or `video`, with base64 `data` and a `mime_type`; video items contain timestamped base64 frames. Opt-serve decodes compressed media and applies model-specific processing before the engine's typed encode task. The response contains model-ready features, not an encoded media artifact.
 
-`POST /v1/videos/sync` accepts `model`, a text `prompt`, and optional `seed`, `num_inference_steps`, and `[video, audio]` `sigma_shift_scales`. The supported text-to-video-and-audio profile fixes size at `1344x768`, duration at `5` seconds, frame rate at `24`, and frame count at `124`; explicitly supplied values must match. It returns an MP4 body with `x-request-id`, `x-model`, and `x-inference-time-s` headers. The [diffusion serving guide](../serving/diffusion.md) owns the profile and runtime workflow.
+`POST /v1/videos/sync` accepts `model`, a text `prompt`, and optional `seed`, `num_inference_steps`, and `[video, audio]` `sigma_shift_scales`. The supported text-to-video-and-audio profile fixes size at `1344x768`, duration at `5` seconds, frame rate at `24`, and frame count at `124`; explicitly supplied values must match. It returns an MP4 body with `x-request-id`, `x-model`, and `x-inference-time-s` headers. The [diffusion serving guide](../serving/diffusion.md) documents MiniMax H3 as one supported diffusion profile and describes its runtime workflow.
 
 ## Model control
 

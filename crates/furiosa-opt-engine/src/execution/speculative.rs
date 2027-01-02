@@ -92,12 +92,14 @@ impl Speculation {
         if history.len() > max_corpus_tokens {
             return;
         }
-        while self.corpus_tokens + history.len() > max_corpus_tokens {
-            self.corpus_tokens -= self
-                .corpus
-                .pop_front()
-                .expect("nonempty bounded corpus")
-                .len();
+        let retained_limit = max_corpus_tokens - history.len();
+        while self.corpus_tokens > retained_limit {
+            let Some(old) = self.corpus.pop_front() else {
+                // Repair inconsistent accounting instead of panicking in request execution.
+                self.corpus_tokens = 0;
+                break;
+            };
+            self.corpus_tokens = self.corpus_tokens.saturating_sub(old.len());
         }
         self.corpus_tokens += history.len();
         self.corpus.push_back(history);
@@ -199,6 +201,26 @@ mod tests {
         history.push(2);
         assert!(suffix.propose(&history, 3).is_empty());
         assert!(suffix.propose(&history, 0).is_empty());
+    }
+
+    #[test]
+    fn public_suffix_search_falls_back_when_a_match_is_beyond_its_work_budget() {
+        let mut suffix = Speculation::new(Some(SpeculationConfig::Suffix {
+            max_tokens: 1,
+            max_corpus_tokens: 65_539,
+        }));
+        let mut corpus = vec![1; 65_537];
+        corpus.extend([7, 42]);
+        suffix.remember(corpus);
+        let history = [7];
+
+        assert!(suffix.propose(&history, 1).is_empty());
+
+        let mut reference_budget = usize::MAX;
+        assert_eq!(
+            suffix.propose_parts_with_budget(&history, &[], 1, &mut reference_budget),
+            vec![42]
+        );
     }
 
     #[test]

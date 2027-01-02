@@ -25,5 +25,5 @@ pub fn encode_h3_video(
     cancel: &tokio_util::sync::CancellationToken,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<u8>, furiosa_opt_engine::EngineError> {
-    minimax_h3::encode_artifact(video, audio, cancel, deadline)
+    minimax_h3::encode(video, audio, cancel, deadline)
 }

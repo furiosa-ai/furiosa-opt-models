@@ -179,8 +179,8 @@ where
     result
 }
 
-pub(super) async fn ready(State(engine): State<Arc<crate::ServeState>>) -> impl IntoResponse {
-    if engine.is_ready() {
+pub(super) async fn ready(State(state): State<Arc<crate::http::HttpState>>) -> impl IntoResponse {
+    if state.engine.is_ready() {
         (StatusCode::OK, "ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "not ready")
@@ -188,15 +188,16 @@ pub(super) async fn ready(State(engine): State<Arc<crate::ServeState>>) -> impl 
 }
 
 pub(super) async fn native_generate(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<NativeGenerateRequest>, JsonRejection>,
 ) -> Result<Response, HttpError> {
     let wire = parse_json(request)?;
     let cancel = CancellationToken::new();
+    let cancel_on_drop = cancel.clone().drop_guard();
     let max_output_tokens = wire
         .max_output_tokens
-        .unwrap_or(engine.config().limits().input.max_output_tokens);
-    let input = engine
+        .unwrap_or(state.engine.config().limits().input.max_output_tokens);
+    let input = state
         .text_processors
         .prepare_generation(
             &wire.model,
@@ -209,13 +210,13 @@ pub(super) async fn native_generate(
         .input;
     let request = ServiceRequest::new(wire.model, input)?
         .with_metadata(crate::RequestMetadata::default().with_adapter(wire.adapter));
-    let cancel_on_drop = cancel.clone().drop_guard();
-    let stream = engine.engine.generate(request, cancel.clone()).await?;
+    let stream = state.engine.generate(request, cancel.clone()).await?;
+    let stream = keep_http_state_alive(state, stream);
     Ok(stream_response(stream, cancel_on_drop.disarm()))
 }
 
 pub(super) async fn encode(
-    State(engine): State<Arc<crate::ServeState>>,
+    State(state): State<Arc<crate::http::HttpState>>,
     request: Result<Json<NativeEncodeRequest>, JsonRejection>,
 ) -> Result<Json<ServiceResponse<EncodeResponse>>, HttpError> {
     let wire = parse_json(request)?;
@@ -271,8 +272,8 @@ pub(super) async fn encode(
         Ok::<_, HttpError>((wire.model, items))
     })
     .await?;
-    let request_limits = engine.engine.config().limits();
-    crate::codec::validate_batch(&items, &engine.input_limits).map_err(HttpError::from)?;
+    let request_limits = state.engine.config().limits();
+    crate::codec::validate_batch(&items, &state.input_limits).map_err(HttpError::from)?;
     if items.len() > request_limits.max_batch_items {
         return Err(EngineError::Capacity(format!(
             "encode batch has {} items; configured batch-item bound is {}",
@@ -281,13 +282,13 @@ pub(super) async fn encode(
         ))
         .into());
     }
-    let processed = engine
+    let processed = state
         .media_processors
-        .process(&model, items, &engine.input_limits, cancel.clone())
+        .process(&model, items, &state.input_limits, cancel.clone())
         .await?;
     let input = EncodeInput::new(processed).map_err(HttpError::from)?;
     let request = ServiceRequest::new(model, input).map_err(HttpError::from)?;
-    let result = engine.encode(request, cancel).await?;
+    let result = state.engine.encode(request, cancel).await?;
     Ok(Json(result))
 }
 
@@ -296,6 +297,20 @@ pub(crate) fn no_cache_response(mut response: Response) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
+}
+
+/// Keep the shared HTTP processors and their Engine alive for the lifetime of a response stream.
+pub(crate) fn keep_http_state_alive(
+    state: Arc<crate::http::HttpState>,
+    stream: GenerationStream,
+) -> GenerationStream {
+    Box::pin(async_stream::stream! {
+        let _state = state;
+        futures_util::pin_mut!(stream);
+        while let Some(item) = stream.next().await {
+            yield item;
+        }
+    })
 }
 
 fn stream_response(stream: GenerationStream, cancel: CancellationToken) -> Response {
@@ -327,7 +342,7 @@ pub(crate) fn relay_generation_stream(
     let terminal_slots = choice_count.saturating_add(1);
     let (event_sender, mut event_receiver) = mpsc::channel(BUFFERED_EVENTS + terminal_slots);
     let relay_cancel = cancel.clone();
-    tokio::spawn(async move {
+    let relay_task = RelayTask(Some(tokio::spawn(async move {
         futures_util::pin_mut!(stream);
         let mut started = false;
         let mut finished = std::collections::HashSet::new();
@@ -375,6 +390,26 @@ pub(crate) fn relay_generation_stream(
                     return;
                 }
             };
+            let invalid_choice = match &event {
+                GenerationEvent::Delta { choice, .. }
+                | GenerationEvent::Finished { choice, .. }
+                    if *choice >= choice_count =>
+                {
+                    Some(*choice)
+                }
+                _ => None,
+            };
+            if let Some(choice) = invalid_choice {
+                let error = EngineError::Internal(format!(
+                    "generation stream reported choice {choice} outside declared range 0..{choice_count}"
+                ));
+                tokio::select! {
+                    _ = event_sender.closed() => {},
+                    _ = event_sender.send(Err(error)) => {},
+                };
+                relay_cancel.cancel();
+                return;
+            }
             match &event {
                 GenerationEvent::Started { .. } => started = true,
                 GenerationEvent::Finished { choice, .. } => {
@@ -399,7 +434,7 @@ pub(crate) fn relay_generation_stream(
                 return;
             }
         }
-    });
+    })));
 
     let cancel_on_drop = cancel.drop_guard();
     let events = async_stream::stream! {
@@ -407,17 +442,43 @@ pub(crate) fn relay_generation_stream(
         while let Some(event) = event_receiver.recv().await {
             yield event;
         }
+        if let Err(error) = relay_task.finish().await {
+            yield Err(error);
+        }
     };
     Box::pin(events)
 }
 
+/// Keep the relay producer owned by its response stream. A dropped response aborts the task;
+/// normal channel closure awaits it so task failures cannot become silent EOF.
+struct RelayTask(Option<tokio::task::JoinHandle<()>>);
+
+impl RelayTask {
+    async fn finish(mut self) -> Result<(), EngineError> {
+        let Some(task) = self.0.take() else {
+            return Ok(());
+        };
+        task.await
+            .map_err(|error| EngineError::Internal(format!("generation relay task: {error}")))
+    }
+}
+
+impl Drop for RelayTask {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
 pub(super) async fn model_control(
-    axum::extract::State(engine): axum::extract::State<Arc<crate::ServeState>>,
+    axum::extract::State(state): axum::extract::State<Arc<crate::http::HttpState>>,
     axum::extract::Path(model): axum::extract::Path<String>,
     request: Result<axum::Json<crate::ModelControl>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<crate::ServiceResponse<crate::ModelControlResponse>>, HttpError> {
     let operation = parse_json(request)?;
-    let response = engine
+    let response = state
+        .engine
         .control(
             crate::ServiceRequest::new(model, operation)?,
             CancellationToken::new(),
@@ -433,7 +494,7 @@ mod tests {
     use futures_util::StreamExt;
 
     async fn assert_encode_rejected(
-        state: &std::sync::Arc<crate::ServeState>,
+        state: &std::sync::Arc<crate::http::HttpState>,
         alias: &str,
         item: NativeEncodeItem,
         status: StatusCode,
@@ -494,7 +555,7 @@ mod tests {
             crate::EngineConfig::default(),
             probe.clone(),
         ));
-        let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
+        let state = crate::http::HttpState::with_test_text(engine.clone(), "transport-fixture");
         let task = tokio::spawn(native_generate(
             State(state),
             Ok(Json(NativeGenerateRequest {
@@ -527,6 +588,7 @@ mod tests {
     #[derive(Default)]
     struct BodyDropAdmission {
         cancel: std::sync::Mutex<Option<CancellationToken>>,
+        source_dropped: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     #[async_trait::async_trait]
@@ -553,7 +615,12 @@ mod tests {
             cancel: CancellationToken,
         ) -> Result<GenerationStream, EngineError> {
             *self.cancel.lock().unwrap() = Some(cancel);
-            Ok(Box::pin(futures_util::stream::pending()))
+            let (source_dropped, dropped) = tokio::sync::oneshot::channel();
+            *self.source_dropped.lock().unwrap() = Some(dropped);
+            Ok(Box::pin(async_stream::stream! {
+                let _drop_probe = DropProbe(Some(source_dropped));
+                std::future::pending::<()>().await;
+            }))
         }
     }
 
@@ -564,7 +631,7 @@ mod tests {
             crate::EngineConfig::default(),
             executor.clone(),
         ));
-        let state = crate::ServeState::with_test_text(engine.clone(), "transport-fixture");
+        let state = crate::http::HttpState::with_test_text(engine.clone(), "transport-fixture");
         let response = native_generate(
             State(state),
             Ok(Json(NativeGenerateRequest {
@@ -587,6 +654,11 @@ mod tests {
         })
         .await
         .expect("dropping the response body cancels the generation token");
+        let source_dropped = executor.source_dropped.lock().unwrap().take().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), source_dropped)
+            .await
+            .expect("dropping the response body aborts the relay and drops its source stream")
+            .expect("source drop probe completes");
         engine.shutdown().await.unwrap();
     }
 
@@ -596,7 +668,7 @@ mod tests {
             crate::EngineConfig::default(),
             std::sync::Arc::new(PendingAdmission::default()),
         ));
-        let state = crate::ServeState::without_text(engine.clone());
+        let state = crate::http::HttpState::without_text(engine.clone());
         assert_encode_rejected(
             &std::sync::Arc::new(state),
             "transport-fixture",
@@ -634,7 +706,7 @@ mod tests {
         input_limits.max_media_bytes = 1;
         input_limits.max_video_frames = 1;
         input_limits.max_video_seconds = 1;
-        let state = std::sync::Arc::new(crate::ServeState {
+        let state = std::sync::Arc::new(crate::http::HttpState {
             engine: engine.clone(),
             text_processors: crate::TextProcessors::default(),
             media_processors: crate::processor::MediaProcessors::default(),
@@ -732,7 +804,7 @@ mod tests {
         let mut input_limits = crate::ProcessingInputLimits::default();
         input_limits.max_media_pixels = 200_000;
         input_limits.max_audio_seconds = 1;
-        let state = std::sync::Arc::new(crate::ServeState {
+        let state = std::sync::Arc::new(crate::http::HttpState {
             engine: engine.clone(),
             text_processors: crate::TextProcessors::default(),
             media_processors: crate::processor::MediaProcessors::with_test_gemma4_aliases(aliases),
@@ -882,16 +954,73 @@ mod tests {
         ));
         assert!(matches!(
             relayed.next().await,
-            Some(Ok(GenerationEvent::Finished { .. }))
-        ));
-        assert!(matches!(
-            relayed.next().await,
-            Some(Ok(GenerationEvent::Usage { .. }))
-        ));
-        assert!(matches!(
-            relayed.next().await,
             Some(Err(EngineError::Internal(message)))
-                if message.contains("ended before all choices finished")
+                if message.contains("choice 1 outside declared range 0..1")
         ));
+        assert!(relayed.next().await.is_none());
+    }
+
+    struct DropProbe(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_awaits_the_owned_producer_on_normal_completion() {
+        let (source_dropped, dropped) = tokio::sync::oneshot::channel();
+        let stream: GenerationStream = Box::pin(async_stream::stream! {
+            let _drop_probe = DropProbe(Some(source_dropped));
+            yield Ok(GenerationEvent::Started { id: crate::RequestId::new() });
+            yield Ok(GenerationEvent::Finished {
+                choice: 0,
+                reason: crate::FinishReason::Stop,
+            });
+            yield Ok(GenerationEvent::Usage {
+                prompt_tokens: 1,
+                cached_tokens: 0,
+                completion_tokens: 1,
+            });
+        });
+        let mut relayed = relay_generation_stream(stream, CancellationToken::new(), 1);
+        let mut events = Vec::new();
+        while let Some(event) = relayed.next().await {
+            events.push(event.unwrap());
+        }
+
+        assert_eq!(events.len(), 3);
+        assert!(matches!(&events[0], GenerationEvent::Started { .. }));
+        dropped.await.expect("normal EOF drops the source stream");
+    }
+
+    #[tokio::test]
+    async fn dropping_relayed_stream_cancels_and_aborts_its_pending_producer() {
+        let cancel = CancellationToken::new();
+        let (source_dropped, dropped) = tokio::sync::oneshot::channel();
+        let (pending_sender, pending_receiver) = tokio::sync::oneshot::channel();
+        let stream: GenerationStream = Box::pin(async_stream::stream! {
+            let _drop_probe = DropProbe(Some(source_dropped));
+            yield Ok(GenerationEvent::Started { id: crate::RequestId::new() });
+            let _ = pending_sender.send(());
+            std::future::pending::<()>().await;
+        });
+        let mut relayed = relay_generation_stream(stream, cancel.clone(), 1);
+
+        assert!(matches!(
+            relayed.next().await,
+            Some(Ok(GenerationEvent::Started { .. }))
+        ));
+        pending_receiver.await.unwrap();
+        drop(relayed);
+
+        assert!(cancel.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped)
+            .await
+            .expect("dropping the relay must abort its producer and drop the source stream")
+            .expect("source drop probe completes");
     }
 }

@@ -204,6 +204,7 @@ mod tests {
     [limits.input]
     max_text_bytes = 4096
     max_media_bytes = 8192
+    max_decoded_audio_bytes = 16384
     "#,
         )
         .unwrap();
@@ -212,6 +213,7 @@ mod tests {
         assert_eq!(http.max_request_bytes(), 1024);
         assert_eq!(processing.input_limits().max_text_bytes, 4096);
         assert_eq!(processing.input_limits().max_media_bytes, 8192);
+        assert_eq!(processing.input_limits().max_decoded_audio_bytes, 16384);
         assert_eq!(engine.limits().max_batch_items, 8);
         assert!(processing.models().is_empty());
     }

@@ -99,8 +99,17 @@ fn process_image_rgb_with_check(
             "processed image has {count} patches; profile limit is {max_tokens}"
         )));
     }
-    let mut values = Vec::with_capacity(count * patch_values);
-    let mut positions = Vec::with_capacity(count);
+    let value_count = count
+        .checked_mul(patch_values)
+        .ok_or_else(|| EngineError::RequestTooLarge("image patch value count overflows".into()))?;
+    let mut values = Vec::new();
+    values.try_reserve_exact(value_count).map_err(|error| {
+        EngineError::Capacity(format!("image patch allocation failed: {error}"))
+    })?;
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(count).map_err(|error| {
+        EngineError::Capacity(format!("image patch-position allocation failed: {error}"))
+    })?;
     for y in 0..rows {
         for x in 0..columns {
             check()?;
@@ -114,10 +123,29 @@ fn process_image_rgb_with_check(
             ]);
             for patch_y in 0..cell {
                 for patch_x in 0..cell {
-                    let pixel = resized.get_pixel(
-                        u32::try_from(x * cell + patch_x).expect("bounded by decoded width"),
-                        u32::try_from(y * cell + patch_y).expect("bounded by decoded height"),
-                    );
+                    let pixel_x = x
+                        .checked_mul(cell)
+                        .and_then(|origin| origin.checked_add(patch_x))
+                        .ok_or_else(|| {
+                            EngineError::InvalidRequest("image patch x coordinate overflows".into())
+                        })?;
+                    let pixel_y = y
+                        .checked_mul(cell)
+                        .and_then(|origin| origin.checked_add(patch_y))
+                        .ok_or_else(|| {
+                            EngineError::InvalidRequest("image patch y coordinate overflows".into())
+                        })?;
+                    let pixel_x = u32::try_from(pixel_x).map_err(|_| {
+                        EngineError::InvalidRequest("image patch x coordinate exceeds u32".into())
+                    })?;
+                    let pixel_y = u32::try_from(pixel_y).map_err(|_| {
+                        EngineError::InvalidRequest("image patch y coordinate exceeds u32".into())
+                    })?;
+                    let pixel = resized.get_pixel_checked(pixel_x, pixel_y).ok_or_else(|| {
+                        EngineError::Internal(
+                            "computed Gemma4 image patch is outside the resized image".into(),
+                        )
+                    })?;
                     values.extend(
                         pixel
                             .0
@@ -222,7 +250,19 @@ fn resample_rgb_axis(
     }
 
     let kernels = cached_resample_kernels(input_size, output_size);
-    let mut output = image::RgbImage::new(output_width, output_height);
+    let output_bytes = (output_width as usize)
+        .checked_mul(output_height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| EngineError::RequestTooLarge("resized image size overflows".into()))?;
+    let mut output_raw = Vec::new();
+    output_raw
+        .try_reserve_exact(output_bytes)
+        .map_err(|error| {
+            EngineError::Capacity(format!("resized image allocation failed: {error}"))
+        })?;
+    output_raw.resize(output_bytes, 0);
+    let mut output = image::RgbImage::from_raw(output_width, output_height, output_raw)
+        .expect("resized RGB buffer was sized from checked dimensions");
     let source = image.as_raw();
     let destination = output.as_mut();
     let input_width = input_width as usize;
@@ -355,9 +395,9 @@ fn bicubic_filter(value: f64) -> f64 {
     let value = value.abs();
     let a = -0.5;
     if value < 1.0 {
-        (a + 2.0) * value.powi(3) - (a + 3.0) * value.powi(2) + 1.0
+        ((a + 2.0) * value - (a + 3.0)) * value * value + 1.0
     } else if value < 2.0 {
-        a * value.powi(3) - 5.0 * a * value.powi(2) + 8.0 * a * value - 4.0 * a
+        (((value - 5.0) * value + 8.0) * value - 4.0) * a
     } else {
         0.0
     }
@@ -408,10 +448,16 @@ fn aspect_ratio_size(
         .checked_mul(pooling)
         .ok_or_else(|| EngineError::Config("image resize side overflows".into()))?;
     let factor = (target_pixels as f64 / (height as f64 * width as f64)).sqrt();
-    let floor_multiple = |value: f64| ((value / side as f64).floor() as usize) * side;
-    let mut target_height = floor_multiple(factor * height as f64);
-    let mut target_width = floor_multiple(factor * width as f64);
-    let max_side = (max_patches / (pooling * pooling)) * side;
+    let floor_multiple = |value: f64| {
+        ((value / side as f64).floor() as usize)
+            .checked_mul(side)
+            .ok_or_else(|| EngineError::Config("image resize target overflows".into()))
+    };
+    let mut target_height = floor_multiple(factor * height as f64)?;
+    let mut target_width = floor_multiple(factor * width as f64)?;
+    let max_side = max_tokens
+        .checked_mul(side)
+        .ok_or_else(|| EngineError::Config("image resize side budget overflows".into()))?;
     if target_height == 0 && target_width == 0 {
         return Err(EngineError::InvalidRequest(
             "image is too small for Gemma4 Unified patch geometry".into(),
@@ -419,12 +465,21 @@ fn aspect_ratio_size(
     }
     if target_height == 0 {
         target_height = side;
-        target_width = ((width / height) * side).min(max_side);
+        target_width = (width / height)
+            .checked_mul(side)
+            .ok_or_else(|| EngineError::Config("image resize width overflows".into()))?
+            .min(max_side);
     } else if target_width == 0 {
         target_width = side;
-        target_height = ((height / width) * side).min(max_side);
+        target_height = (height / width)
+            .checked_mul(side)
+            .ok_or_else(|| EngineError::Config("image resize height overflows".into()))?
+            .min(max_side);
     }
-    if target_height == 0 || target_width == 0 || target_height * target_width > target_pixels {
+    let resized_pixels = target_height
+        .checked_mul(target_width)
+        .ok_or_else(|| EngineError::Config("resized image pixel count overflows".into()))?;
+    if target_height == 0 || target_width == 0 || resized_pixels > target_pixels {
         return Err(EngineError::InvalidRequest(
             "image cannot fit configured Gemma4 Unified patch budget".into(),
         ));

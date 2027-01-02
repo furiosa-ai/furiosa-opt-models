@@ -16,6 +16,7 @@ fn config() -> EngineConfig {
             "alias": "gemma4-encoder",
             "checkpoint": GEMMA4_REPOSITORY,
             "revision": GEMMA4_REVISION,
+            "chips": [0],
             "execution": "media_encoder"
         }]
     }))

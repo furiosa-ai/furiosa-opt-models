@@ -156,11 +156,9 @@ impl DecoderGroupInstance {
         else {
             return Ok(lease);
         };
-        let entry = self
-            .host_prefixes
-            .entries
-            .remove(index)
-            .expect("selected host prefix exists");
+        let entry = self.host_prefixes.entries.remove(index).ok_or_else(|| {
+            EngineError::Internal("selected host prefix disappeared before restore".into())
+        })?;
         self.host_prefixes.entries.push_back(entry.clone());
         self.cache
             .grow_for_tokens(lease.request_pages_mut(), matched)?;

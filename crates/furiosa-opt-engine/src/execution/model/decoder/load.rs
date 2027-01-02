@@ -208,7 +208,6 @@ pub struct DecoderInstance {
     pub(super) cache: Vec<decoder::Cache>,
     pub(super) limits: decoder::Spec,
     pub(super) profile: DecoderProfile,
-    pub(super) request_cache_id: Option<u64>,
     request_pool_indexes: Vec<usize>,
     pub(super) budget: CacheBudget,
     pub(super) adapters: std::collections::BTreeMap<String, super::residency::LoadedAdapter>,
@@ -257,7 +256,6 @@ impl DecoderInstance {
             cache,
             limits,
             profile,
-            request_cache_id: None,
             request_pool_indexes,
             budget,
             adapters: Default::default(),
@@ -310,7 +308,7 @@ impl DecoderInstance {
         request_cache: &PagedCache,
         pool_indexes: Vec<usize>,
     ) -> Result<(), EngineError> {
-        if self.request_cache_id.is_some() || pool_indexes.len() != self.limits.cache.len() {
+        if self.request_cache.is_some() || pool_indexes.len() != self.limits.cache.len() {
             return Err(EngineError::Config(
                 "invalid or repeated request cache attachment".into(),
             ));
@@ -330,7 +328,6 @@ impl DecoderInstance {
                 ));
             }
         }
-        self.request_cache_id = Some(request_cache.id());
         self.request_pool_indexes = pool_indexes;
         self.request_cache = Some(request_cache.clone());
         Ok(())
@@ -341,7 +338,11 @@ impl DecoderInstance {
         pages: &RequestPages,
         token_count: usize,
     ) -> Result<Vec<Vec<u32>>, EngineError> {
-        if self.request_cache_id != Some(request_cache.id()) {
+        if !self
+            .request_cache
+            .as_ref()
+            .is_some_and(|attached| attached.same_cache(request_cache))
+        {
             return Err(EngineError::InvalidRequest(
                 "request cache does not belong to loaded decoder".into(),
             ));

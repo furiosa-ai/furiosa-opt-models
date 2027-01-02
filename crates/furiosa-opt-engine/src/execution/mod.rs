@@ -296,7 +296,8 @@ impl DecoderExecutor {
             );
         }
         let router = DpRouter::new(router_profile, route_states)?;
-        let info = common_info.expect("positive DP degree has at least one group");
+        let info =
+            common_info.expect("validated model configuration requires positive data_parallel");
         Ok((
             Arc::new(Self {
                 workers,

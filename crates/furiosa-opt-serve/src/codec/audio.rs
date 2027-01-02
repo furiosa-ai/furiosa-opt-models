@@ -17,6 +17,7 @@ pub(crate) struct DecodedAudio {
 pub(crate) fn decode_audio(
     input: &MediaInput,
     max_seconds: u32,
+    max_decoded_bytes: usize,
     check: &mut impl FnMut() -> Result<(), EngineError>,
 ) -> Result<DecodedAudio, EngineError> {
     if !input.mime_type.starts_with("audio/") {
@@ -102,13 +103,24 @@ pub(crate) fn decode_audio(
                 "audio duration exceeds configured limit {max_seconds} seconds"
             )));
         }
+        let next_samples = next_frames
+            .checked_mul(channels)
+            .ok_or_else(|| EngineError::RequestTooLarge("decoded audio size overflows".into()))?;
+        let next_bytes = next_samples
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| EngineError::RequestTooLarge("decoded audio size overflows".into()))?;
+        if next_bytes > max_decoded_bytes {
+            return Err(EngineError::RequestTooLarge(format!(
+                "decoded audio exceeds the remaining request byte limit {max_decoded_bytes}"
+            )));
+        }
         let frame_capacity = u64::try_from(frames)
             .map_err(|_| EngineError::RequestTooLarge("decoded audio size overflows".into()))?;
         let mut samples = SampleBuffer::<f32>::new(frame_capacity, *decoded.spec());
         samples.copy_interleaved_ref(decoded);
         let samples = samples.samples();
         interleaved_samples
-            .try_reserve(samples.len())
+            .try_reserve_exact(samples.len())
             .map_err(|error| {
                 EngineError::Capacity(format!("audio sample allocation failed: {error}"))
             })?;

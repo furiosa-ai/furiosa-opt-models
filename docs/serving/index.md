@@ -2,8 +2,8 @@
 {%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-`furiosa-opt-engine` is the typed Rust task API. `furiosa-opt-serve` is a Rust HTTP serving engine built on it; vLLM and SGLang are peer serving engines that use the repository's Python plugins.
-This page owns the cross-engine feature-support matrix and the vLLM/SGLang plugin workflows. For typed task behavior, see the [opt-engine reference](../reference/engine.md); for opt-serve routes, fields, defaults, and HTTP configuration, see the [HTTP reference](../reference/serve.md).
+`furiosa-opt-engine` is the typed Rust task API. `furiosa-opt-serve` is a Rust HTTP serving engine built on it; vLLM and SGLang use the repository's Python plugins as independent serving engines.
+This page documents the cross-engine feature-support matrix and the vLLM/SGLang plugin workflows. For typed task behavior, see the [opt-engine reference](../reference/engine.md); for opt-serve routes, fields, defaults, and HTTP configuration, see the [HTTP reference](../reference/serve.md).
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 
 ## Feature support

@@ -190,9 +190,13 @@ impl H3LatentLayout {
     }
 
     pub fn positions_for_tokens(text_tokens: usize) -> io::Result<Vec<[f64; 3]>> {
+        let sequence = text_tokens
+            .checked_add(AUDIO_TOKENS)
+            .and_then(|length| length.checked_add(VIDEO_TOKENS))
+            .ok_or_else(|| io::Error::other("H3 position sequence length overflows"))?;
         t2va_positions(
             text_tokens,
-            text_tokens + AUDIO_TOKENS + VIDEO_TOKENS,
+            sequence,
             VIDEO_LATENT_T,
             VIDEO_LATENT_H,
             VIDEO_LATENT_W,
@@ -217,6 +221,35 @@ fn t2va_positions(
     const FRAME_RESCALE: f64 = 5.0 / 3.0;
     const FRAME_PER_TOKEN: [f64; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
 
+    if latent_t == 0
+        || latent_h == 0
+        || latent_w == 0
+        || patch_h == 0
+        || patch_w == 0
+        || audio_t == 0
+        || latent_h < patch_h
+        || latent_w < patch_w
+    {
+        return Err(io::Error::other("H3 positional geometry must be positive"));
+    }
+    let video_rows = latent_t
+        .checked_mul(latent_h / patch_h)
+        .and_then(|rows| rows.checked_mul(latent_w / patch_w))
+        .ok_or_else(|| io::Error::other("H3 positional video row count overflows"))?;
+    let expected_sequence = text_tokens
+        .checked_add(
+            audio_t
+                .checked_mul(2)
+                .ok_or_else(|| io::Error::other("H3 positional audio row count overflows"))?,
+        )
+        .and_then(|rows| rows.checked_add(video_rows))
+        .ok_or_else(|| io::Error::other("H3 position sequence length overflows"))?;
+    if sequence != expected_sequence {
+        return Err(io::Error::other(format!(
+            "H3 position sequence has {sequence} rows; expected {expected_sequence}"
+        )));
+    }
+
     let mut positions = Vec::new();
     positions
         .try_reserve_exact(sequence)
@@ -238,15 +271,21 @@ fn t2va_positions(
     };
     let h_grid = axis(latent_h, patch_h);
     let w_grid = axis(latent_w, patch_w);
+    let Some(first_width) = w_grid.first().copied() else {
+        return Err(io::Error::other("H3 positional width grid is empty"));
+    };
+    let Some(last_width) = w_grid.last().copied() else {
+        return Err(io::Error::other("H3 positional width grid is empty"));
+    };
     let audio_start = text_tokens;
     for channel in 0..2 {
         for time in 0..audio_t {
             let row = audio_start + channel * audio_t + time;
             positions[row][0] = text_tokens as f64 + time as f64;
             positions[row][2] = if channel == 0 {
-                w_grid[0]
+                first_width
             } else {
-                *w_grid.last().expect("positive fixed H3 width")
+                last_width
             };
         }
     }

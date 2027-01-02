@@ -103,7 +103,7 @@ impl DecoderInstance {
     pub(crate) fn is_ready(&self) -> bool {
         self.decoder.model.active.is_some()
             && self.cache.len() == self.limits.cache.len()
-            && self.request_cache_id.is_some()
+            && self.request_cache.is_some()
     }
     pub(crate) fn asleep(&self) -> Vec<ResidencyTag> {
         let mut tags = Vec::new();
@@ -126,7 +126,6 @@ impl DecoderInstance {
                 cache.retire();
             }
             self.request_cache = None;
-            self.request_cache_id = None;
             self.cache.clear();
         }
         if tags.is_empty() || tags.contains(&ResidencyTag::Weights) {
@@ -183,7 +182,6 @@ impl DecoderInstance {
         self.decoder.model.reload(&source, device, keep)
     }
     pub(crate) fn reset_attachment(&mut self) {
-        self.request_cache_id = None;
         self.request_cache = None;
         self.prepared_prefill = None;
     }

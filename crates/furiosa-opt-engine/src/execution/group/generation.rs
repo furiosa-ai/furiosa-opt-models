@@ -270,31 +270,32 @@ pub(super) async fn execute_step(
     let mut calls = Vec::with_capacity(work.len());
     let mut executed_work = Vec::new();
     let mut lookahead = Vec::new();
-    let used_rows: usize = work
+    let used_rows = work
         .iter()
-        .map(|item| match item.kind() {
-            WorkKind::Prefill { token_count } => token_count,
-            WorkKind::Decode => 1,
+        .try_fold(0usize, |rows, item| {
+            rows.checked_add(match item.kind() {
+                WorkKind::Prefill { token_count } => token_count,
+                WorkKind::Decode => 1,
+            })
         })
-        .sum();
+        .ok_or_else(|| EngineError::Capacity("decoder step row count overflows".into()))?;
     let mut spare_rows = state.step_budget.saturating_sub(used_rows);
     let mut prompt_slots = state.group.profile().decoder().prompt_slots().unwrap_or(usize::MAX)
         .saturating_sub(work.iter().filter(|item| matches!(item.kind(), WorkKind::Prefill { token_count } if token_count > 1)).count());
     for item in &work {
         let sequence_id = item.sequence();
-        if !state.sequences.contains_key(&sequence_id) {
-            state.scheduler.abort_step(plan)?;
-            return Err(EngineError::Internal(format!(
-                "missing sequence {}",
-                sequence_id.get()
-            )));
-        }
         if finish_if_lifecycle_expired(state, sequence_id) {
             restore_decoder_calls(state, calls)?;
             state.scheduler.abort_step(plan)?;
             return Ok(());
         }
-        let sequence = &state.sequences[&sequence_id];
+        let Some(sequence) = state.sequences.get(&sequence_id) else {
+            state.scheduler.abort_step(plan)?;
+            return Err(EngineError::Internal(format!(
+                "scheduler sequence {} has no execution state",
+                sequence_id.get()
+            )));
+        };
         let input_start = sequence
             .lease
             .as_ref()
@@ -342,13 +343,16 @@ pub(super) async fn execute_step(
                         .profile()
                         .decoder()
                         .context_window()
-                        .saturating_sub(input_start + 1),
+                        .saturating_sub(input_start.saturating_add(1)),
                 );
             let proposed = if state.speculation.is_model() {
-                let draft_history = sequence
-                    .draft_history
-                    .as_ref()
-                    .expect("model drafting retains the sequence token history");
+                let Some(draft_history) = sequence.draft_history.as_ref() else {
+                    restore_decoder_calls(state, calls)?;
+                    state.scheduler.abort_step(plan)?;
+                    return Err(EngineError::Internal(
+                        "model drafting has no sequence token history".into(),
+                    ));
+                };
                 match state
                     .group
                     .propose_draft(
@@ -371,6 +375,7 @@ pub(super) async fn execute_step(
                     }
                     Err(crate::execution::model::DraftProposalError::Rejected(_)) => Vec::new(),
                     Err(crate::execution::model::DraftProposalError::Failed(error)) => {
+                        restore_decoder_calls(state, calls)?;
                         state.scheduler.abort_step(plan)?;
                         return Err(error);
                     }
@@ -390,11 +395,23 @@ pub(super) async fn execute_step(
                 verifying = true;
             }
         }
-        let append_end = input_start + tokens.len();
+        let Some(append_end) = input_start.checked_add(tokens.len()) else {
+            restore_decoder_calls(state, calls)?;
+            state.scheduler.abort_step(plan)?;
+            return Err(EngineError::Capacity("decoder append end overflows".into()));
+        };
         let cancel = sequence.cancel.clone();
         let deadline = sequence.deadline;
+        let adapter = sequence.adapter.clone();
         if lookahead.is_empty() && matches!(item.kind(), WorkKind::Prefill { .. }) {
-            let sequence = &state.sequences[&sequence_id];
+            let Some(sequence) = state.sequences.get(&sequence_id) else {
+                restore_decoder_calls(state, calls)?;
+                state.scheduler.abort_step(plan)?;
+                return Err(EngineError::Internal(format!(
+                    "scheduler sequence {} disappeared during step preparation",
+                    sequence_id.get()
+                )));
+            };
             let rows = if state.group.profile().decoder().prompt_slots() == Some(0) {
                 1
             } else {
@@ -404,8 +421,16 @@ pub(super) async fn execute_step(
                 .saturating_add(rows)
                 .min(sequence.prompt_tokens.len());
             if end > append_end {
+                let Some(lease) = sequence.lease.as_ref() else {
+                    restore_decoder_calls(state, calls)?;
+                    state.scheduler.abort_step(plan)?;
+                    return Err(EngineError::Internal(format!(
+                        "sequence {} has no cache lease for lookahead",
+                        sequence_id.get()
+                    )));
+                };
                 lookahead.push(crate::execution::model::decoder::PrefillLookahead {
-                    lease_id: sequence.lease.as_ref().expect("owned lease").id(),
+                    lease_id: lease.id(),
                     start: append_end,
                     tokens: sequence.prompt_tokens[append_end..end].to_vec(),
                     keep: if end == sequence.prompt_tokens.len() {
@@ -422,7 +447,7 @@ pub(super) async fn execute_step(
             .and_then(|sequence| sequence.lease.take())
             .ok_or_else(|| EngineError::Internal("live sequence has no cache lease".into()))?;
         let mut call = DecoderCall::new(Some(sequence_id), lease, input_start, tokens, keep)
-            .with_adapter(state.sequences[&sequence_id].adapter.clone())
+            .with_adapter(adapter)
             .with_lifecycle(cancel.clone(), deadline);
         if verifying {
             call = call.verifying();

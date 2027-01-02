@@ -307,12 +307,10 @@ pub(super) async fn run_group_actor(
                 return Ok(());
             }
         }
-        if ready
-            .take()
-            .expect("startup sender is present until worker becomes ready")
-            .send(Ok((info, devices)))
-            .is_err()
-        {
+        let Some(ready) = ready.take() else {
+            return Ok(());
+        };
+        if ready.send(Ok((info, devices))).is_err() {
             return Ok(());
         }
         started = true;
@@ -663,11 +661,24 @@ async fn handle_message(
         WorkerMessage::Control { command, reply } => {
             let (next_state, result) = control::handle(state, command).await;
             state = next_state;
-            healthy.store(state.group.is_ready() && !state.paused, Ordering::Release);
+            let poisoned = state.group.is_poisoned();
+            healthy.store(
+                state.group.is_ready() && !state.paused && !poisoned,
+                Ordering::Release,
+            );
             let _ = reply.send(result);
-            (state, false)
+            if poisoned {
+                fail_worker(
+                    &mut state,
+                    healthy,
+                    "decoder group is poisoned after model control".into(),
+                );
+                (state, true)
+            } else {
+                (state, false)
+            }
         }
-        WorkerMessage::Shutdown => unreachable!("shutdown is handled by the worker loop"),
+        WorkerMessage::Shutdown => (state, true),
         WorkerMessage::Submit(command) => {
             if let Err(error) = super::control::check_group_admission(state.paused) {
                 let _ = command.accepted.send(Err(error));

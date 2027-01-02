@@ -14,7 +14,7 @@ mod control;
 mod dispatch;
 mod executors;
 mod inspection;
-pub use crate::ports::GenerationStream;
+pub use crate::ports::{ChoiceStream, GenerationStream};
 pub use crate::ports::{
     ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, GenerationExecutor, RerankExecutor,
     VideoGenerationExecutor,
@@ -22,57 +22,84 @@ pub use crate::ports::{
 use executors::{ExecutorRegistration, TaskExecutors};
 pub use inspection::{InspectionModel, InspectionReport, TopologyInfo};
 
-struct EngineState {
-    lifecycle: crate::lifecycle::LifecycleState,
-    executors: BTreeMap<String, TaskExecutors>,
+#[derive(Clone, Copy)]
+enum ExecutorTask {
+    Encode,
+    GenerateVideo,
+    Decoder(DecoderTask),
+}
+
+#[derive(Clone, Copy)]
+enum DecoderTask {
+    Generate,
+    Embed,
+    Rerank,
+    Classify,
+}
+
+impl From<TaskKind> for ExecutorTask {
+    fn from(task: TaskKind) -> Self {
+        match task {
+            TaskKind::Encode => Self::Encode,
+            TaskKind::GenerateVideo => Self::GenerateVideo,
+            TaskKind::Generate => Self::Decoder(DecoderTask::Generate),
+            TaskKind::Embed => Self::Decoder(DecoderTask::Embed),
+            TaskKind::Rerank => Self::Decoder(DecoderTask::Rerank),
+            TaskKind::Classify => Self::Decoder(DecoderTask::Classify),
+        }
+    }
 }
 
 /// Typed task requests, admission, scheduling, routing, cancellation, and lifecycle.
 ///
-/// Pass an `Arc` to a transport adapter when needed. Call [`Self::shutdown`] to close admission
-/// and drain accepted work before releasing model and cache resources. The HTTP listener runs
-/// through `furiosa-opt-serve`. Dropping without successful shutdown warns but does not drain
+/// Pass an `Arc` to a transport adapter when needed. Before calling [`Self::shutdown`], direct API
+/// callers must stop submitting requests, cancel abandoned setup futures through their request
+/// tokens, and await or drop in-flight operations and streams. The HTTP listener in
+/// `furiosa-opt-serve` owns and gracefully drains HTTP requests and response streams before its
+/// caller shuts the engine down. Dropping without successful shutdown warns but does not drain
 /// accepted work.
 pub struct Engine {
     config: EngineConfig,
     model_info: BTreeMap<String, ModelInfo>,
-    state: tokio::sync::RwLock<EngineState>,
+    executors: BTreeMap<String, TaskExecutors>,
+    stop_admission: tokio_util::sync::CancellationToken,
+    shutdown_cell: tokio::sync::OnceCell<()>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let lifecycle = self
-            .state
-            .try_read()
-            .map(|state| state.lifecycle.clone())
-            .unwrap_or(crate::lifecycle::LifecycleState::ShuttingDown);
-        if let Some(reason) = shutdown_drop_warning(&lifecycle) {
+        let reason = self.shutdown_cell.get().is_none().then(|| {
+            if self.stop_admission.is_cancelled() {
+                "shutdown completion was unconfirmed".to_owned()
+            } else {
+                "shutdown was not completed".to_owned()
+            }
+        });
+        if let Some(reason) = reason {
             tracing::warn!(%reason, "Engine dropped without a successful shutdown");
         }
     }
 }
 
-fn shutdown_drop_warning(state: &crate::lifecycle::LifecycleState) -> Option<&str> {
-    match state {
-        crate::lifecycle::LifecycleState::Running => Some("shutdown was not completed"),
-        crate::lifecycle::LifecycleState::ShuttingDown => {
-            Some("shutdown completion was unconfirmed")
-        }
-        crate::lifecycle::LifecycleState::Complete => None,
-        crate::lifecycle::LifecycleState::Failed(error) => Some(error),
-    }
-}
-
 impl Engine {
-    async fn admit(&self) -> Result<tokio::sync::RwLockReadGuard<'_, EngineState>, EngineError> {
-        let state = self.state.read().await;
-        if matches!(&state.lifecycle, crate::lifecycle::LifecycleState::Running) {
-            Ok(state)
-        } else {
+    /// Reject public work after shutdown has closed admission.
+    ///
+    /// The serving owner coordinates shutdown with direct Engine callers; the HTTP server drains
+    /// its active request and response bodies before calling `Engine::shutdown`.
+    pub(super) fn check_admission(&self) -> Result<(), EngineError> {
+        if self.stop_admission.is_cancelled() {
             Err(EngineError::ModelUnavailable(
                 "serving engine is shutting down".into(),
             ))
+        } else {
+            Ok(())
         }
+    }
+
+    pub(super) fn executors(&self, alias: &str) -> Result<&TaskExecutors, EngineError> {
+        self.executors
+            .get(alias)
+            .ok_or_else(|| EngineError::NotFound(alias.to_owned()))
     }
 
     /// Read the validated configuration used to construct this engine.
@@ -110,37 +137,36 @@ impl Engine {
             crate::devices::Devices::supplied,
         );
         let mut executors = BTreeMap::<String, TaskExecutors>::new();
-        let mut inspected_models = BTreeMap::new();
+        let mut inspected_models = Vec::with_capacity(config.models().len());
         for model in config.models() {
             let (info, snapshot) = inspect_checkpoint_async(model).await?;
-            inspected_models.insert(model.alias.clone(), (info, snapshot));
+            inspected_models.push((info, snapshot));
         }
-        let model_info = inspected_models
+        let model_info = config
+            .models()
             .iter()
-            .map(|(alias, (info, _))| (alias.clone(), (*info).clone()))
+            .zip(&inspected_models)
+            .map(|(model, (info, _))| (model.alias.clone(), (*info).clone()))
             .collect::<BTreeMap<_, _>>();
         let production_tasks = config
             .models()
             .iter()
-            .map(|model| {
-                let (info, snapshot) = inspected_models
-                    .remove(&model.alias)
-                    .expect("every configured model has been inspected");
+            .zip(inspected_models)
+            .map(|(model, (info, snapshot))| {
                 let task = info.task.ok_or_else(|| {
                     EngineError::Unsupported(format!(
                         "model {:?} has no production task adapter for its registered output",
                         model.alias
                     ))
                 })?;
-                Ok((model, task, snapshot))
+                Ok((model, ExecutorTask::from(task), snapshot))
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
-        drop(inspected_models);
         let start_result = async {
             let mut devices = devices;
             for (model, task, snapshot) in production_tasks {
                 let (registered, remaining_devices) = match task {
-                    TaskKind::Encode => {
+                    ExecutorTask::Encode => {
                         let (executor, devices) =
                             MediaEncoderExecutor::load(model.clone(), snapshot, devices).await?;
                         let executor: Arc<dyn EncodeExecutor> = executor;
@@ -149,7 +175,7 @@ impl Engine {
                             .register(&model.alias, ExecutorRegistration::Encode(executor))?;
                         (registered, devices)
                     }
-                    TaskKind::GenerateVideo => {
+                    ExecutorTask::GenerateVideo => {
                         let (executor, devices) =
                             H3VideoExecutor::load(model.clone(), snapshot, devices).await?;
                         let executor: Arc<dyn VideoGenerationExecutor> = executor;
@@ -157,10 +183,7 @@ impl Engine {
                         registered.register(&model.alias, ExecutorRegistration::Video(executor))?;
                         (registered, devices)
                     }
-                    TaskKind::Generate
-                    | TaskKind::Embed
-                    | TaskKind::Rerank
-                    | TaskKind::Classify => {
+                    ExecutorTask::Decoder(task) => {
                         let (executor, devices) = DecoderExecutor::load(
                             model.clone(),
                             snapshot,
@@ -173,36 +196,33 @@ impl Engine {
                         let mut registered = TaskExecutors::default();
                         registered.with_controller(executor.clone());
                         match task {
-                            TaskKind::Generate => {
+                            DecoderTask::Generate => {
                                 let executor: Arc<dyn GenerationExecutor> = executor;
                                 registered.register(
                                     &model.alias,
                                     ExecutorRegistration::Generate(executor),
                                 )?;
                             }
-                            TaskKind::Embed => {
+                            DecoderTask::Embed => {
                                 let executor: Arc<dyn EmbeddingExecutor> = executor;
                                 registered.register(
                                     &model.alias,
                                     ExecutorRegistration::Embed(executor),
                                 )?;
                             }
-                            TaskKind::Rerank => {
+                            DecoderTask::Rerank => {
                                 let executor: Arc<dyn RerankExecutor> = executor;
                                 registered.register(
                                     &model.alias,
                                     ExecutorRegistration::Rerank(executor),
                                 )?;
                             }
-                            TaskKind::Classify => {
+                            DecoderTask::Classify => {
                                 let executor: Arc<dyn ClassificationExecutor> = executor;
                                 registered.register(
                                     &model.alias,
                                     ExecutorRegistration::Classify(executor),
                                 )?;
-                            }
-                            TaskKind::Encode | TaskKind::GenerateVideo => {
-                                unreachable!("production decoder task was preflighted")
                             }
                         }
                         (registered, devices)
@@ -228,10 +248,9 @@ impl Engine {
         Ok(Self {
             config,
             model_info,
-            state: tokio::sync::RwLock::new(EngineState {
-                lifecycle: crate::lifecycle::LifecycleState::Running,
-                executors,
-            }),
+            executors,
+            stop_admission: tokio_util::sync::CancellationToken::new(),
+            shutdown_cell: tokio::sync::OnceCell::new(),
         })
     }
 }
@@ -283,10 +302,9 @@ pub mod test_support {
         Engine {
             config,
             model_info: BTreeMap::new(),
-            state: tokio::sync::RwLock::new(EngineState {
-                lifecycle: crate::lifecycle::LifecycleState::Running,
-                executors,
-            }),
+            executors,
+            stop_admission: tokio_util::sync::CancellationToken::new(),
+            shutdown_cell: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -346,34 +364,15 @@ pub mod test_support {
         Engine {
             config,
             model_info: BTreeMap::new(),
-            state: tokio::sync::RwLock::new(EngineState {
-                lifecycle: crate::lifecycle::LifecycleState::Running,
-                executors: BTreeMap::from([("transport-fixture".into(), tasks)]),
-            }),
+            executors: BTreeMap::from([("transport-fixture".into(), tasks)]),
+            stop_admission: tokio_util::sync::CancellationToken::new(),
+            shutdown_cell: tokio::sync::OnceCell::new(),
         }
     }
 }
 
 #[cfg(test)]
-mod drop_tests {
-    use super::shutdown_drop_warning;
-    use crate::lifecycle::LifecycleState;
-
-    #[test]
-    fn drop_warning_distinguishes_incomplete_complete_and_failed_shutdown() {
-        assert_eq!(
-            shutdown_drop_warning(&LifecycleState::Running),
-            Some("shutdown was not completed")
-        );
-        assert_eq!(shutdown_drop_warning(&LifecycleState::Complete), None);
-
-        let failed = LifecycleState::Failed("worker drain failed".into());
-        assert_eq!(shutdown_drop_warning(&failed), Some("worker drain failed"));
-    }
-}
-
-#[cfg(test)]
-mod state_lock_tests {
+mod shutdown_admission_tests {
     use super::*;
     use crate::{
         error::EngineError,
@@ -383,44 +382,41 @@ mod state_lock_tests {
         },
     };
     use async_trait::async_trait;
-    use std::{collections::BTreeMap, sync::Mutex, time::Duration};
-    use tokio::sync::{Semaphore, oneshot};
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
     use tokio_util::sync::CancellationToken;
 
-    struct BlockingExecutor {
-        generation_entered: Mutex<Option<oneshot::Sender<()>>>,
-        generation_release: Semaphore,
-        shutdown_entered: Mutex<Option<oneshot::Sender<()>>>,
-        shutdown_release: Semaphore,
-    }
-
-    impl BlockingExecutor {
-        fn signal(slot: &Mutex<Option<oneshot::Sender<()>>>) {
-            if let Some(sender) = slot.lock().unwrap().take() {
-                let _ = sender.send(());
-            }
-        }
+    struct ShutdownProbe {
+        generation_calls: AtomicUsize,
+        shutdown_calls: AtomicUsize,
+        lifecycle: crate::lifecycle::Lifecycle,
     }
 
     #[async_trait]
-    impl Executor for BlockingExecutor {
+    impl Executor for ShutdownProbe {
         fn is_ready(&self) -> bool {
-            true
+            self.shutdown_calls.load(Ordering::Acquire) == 0
         }
 
         async fn shutdown(&self) -> Result<(), EngineError> {
-            Self::signal(&self.shutdown_entered);
-            self.shutdown_release
-                .acquire()
-                .await
-                .map_err(|error| EngineError::Internal(error.to_string()))?
-                .forget();
-            Ok(())
+            crate::lifecycle::shutdown_workers(
+                &self.lifecycle,
+                [async {
+                    self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                }],
+            )
+            .await
         }
     }
 
     #[async_trait]
-    impl GenerationExecutor for BlockingExecutor {
+    impl GenerationExecutor for ShutdownProbe {
         fn context_window(&self) -> usize {
             32
         }
@@ -431,19 +427,14 @@ mod state_lock_tests {
             _: RequestContext,
             _: CancellationToken,
         ) -> Result<GenerationStream, EngineError> {
-            Self::signal(&self.generation_entered);
-            self.generation_release
-                .acquire()
-                .await
-                .map_err(|error| EngineError::Internal(error.to_string()))?
-                .forget();
+            self.generation_calls.fetch_add(1, Ordering::AcqRel);
             Ok(Box::pin(futures_util::stream::empty::<
                 Result<GenerationEvent, EngineError>,
             >()))
         }
     }
 
-    fn engine(executor: Arc<BlockingExecutor>) -> Engine {
+    fn engine(executor: Arc<ShutdownProbe>) -> Engine {
         let mut tasks = TaskExecutors::default();
         tasks
             .register("m", ExecutorRegistration::Generate(executor))
@@ -451,71 +442,44 @@ mod state_lock_tests {
         Engine {
             config: EngineConfig::default(),
             model_info: BTreeMap::new(),
-            state: tokio::sync::RwLock::new(EngineState {
-                lifecycle: crate::lifecycle::LifecycleState::Running,
-                executors: BTreeMap::from([("m".into(), tasks)]),
-            }),
+            executors: BTreeMap::from([("m".into(), tasks)]),
+            stop_admission: tokio_util::sync::CancellationToken::new(),
+            shutdown_cell: tokio::sync::OnceCell::new(),
         }
     }
 
-    #[tokio::test]
-    async fn engine_state_read_guard_covers_executor_admission_and_shutdown_drain() {
-        let (generation_entered, generation_entered_rx) = oneshot::channel();
-        let (shutdown_entered, mut shutdown_entered_rx) = oneshot::channel();
-        let executor = Arc::new(BlockingExecutor {
-            generation_entered: Mutex::new(Some(generation_entered)),
-            generation_release: Semaphore::new(0),
-            shutdown_entered: Mutex::new(Some(shutdown_entered)),
-            shutdown_release: Semaphore::new(0),
-        });
-        let engine = Arc::new(engine(Arc::clone(&executor)));
-        let request = ServiceRequest::new(
+    fn generation_request() -> ServiceRequest<GenerateInput> {
+        ServiceRequest::new(
             "m",
             GenerateInput::new(vec![1], 1, SamplingOptions::default(), Vec::new()).unwrap(),
         )
-        .unwrap();
-        let request_engine = Arc::clone(&engine);
-        let generation = tokio::spawn(async move {
-            request_engine
-                .generate(request, CancellationToken::new())
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(5), generation_entered_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        .unwrap()
+    }
 
-        let shutdown_engine = Arc::clone(&engine);
-        let shutdown = tokio::spawn(async move { shutdown_engine.shutdown().await });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut shutdown_entered_rx)
-                .await
-                .is_err()
-        );
+    fn executor() -> Arc<ShutdownProbe> {
+        Arc::new(ShutdownProbe {
+            generation_calls: AtomicUsize::new(0),
+            shutdown_calls: AtomicUsize::new(0),
+            lifecycle: crate::lifecycle::Lifecycle::new(),
+        })
+    }
 
-        executor.generation_release.add_permits(1);
-        let stream = tokio::time::timeout(Duration::from_secs(5), generation)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), shutdown_entered_rx)
-            .await
-            .unwrap()
-            .unwrap();
+    #[tokio::test]
+    async fn shutdown_rejects_late_calls_before_executor_access() {
+        let executor = executor();
+        let engine = engine(Arc::clone(&executor));
+        engine.shutdown().await.unwrap();
 
-        let mut later_admission = Box::pin(engine.admit());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut later_admission)
-                .await
-                .is_err()
-        );
-        executor.shutdown_release.add_permits(1);
-        shutdown.await.unwrap().unwrap();
+        assert!(!engine.is_ready());
+        assert!(engine.shutdown_cell.get().is_some());
+        assert_eq!(executor.shutdown_calls.load(Ordering::Acquire), 1);
+
         assert!(matches!(
-            later_admission.await,
+            engine
+                .generate(generation_request(), CancellationToken::new())
+                .await,
             Err(EngineError::ModelUnavailable(_))
         ));
-        drop(stream);
+        assert_eq!(executor.generation_calls.load(Ordering::Acquire), 0);
     }
 }

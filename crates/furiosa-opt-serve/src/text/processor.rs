@@ -309,6 +309,19 @@ impl TokenizerBackend {
     }
 }
 
+fn chat_conversation_messages(messages: &[ChatMessage]) -> Vec<ChatConversationMessage> {
+    messages
+        .iter()
+        .map(|message| ChatConversationMessage {
+            role: message.role.clone(),
+            content: message.content.clone(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        })
+        .collect()
+}
+
 impl TextProcessor {
     pub(crate) fn same_vocabulary(&self, other: &Self) -> bool {
         fn mapping(backend: &TokenizerBackend) -> std::collections::BTreeMap<String, u32> {
@@ -530,16 +543,7 @@ impl TextProcessor {
                             "checkpoint has no tokenizer chat_template".into(),
                         ));
                     }
-                    let messages = messages
-                        .iter()
-                        .map(|m| ChatConversationMessage {
-                            role: m.role.clone(),
-                            content: m.content.clone(),
-                            name: None,
-                            tool_call_id: None,
-                            tool_calls: Vec::new(),
-                        })
-                        .collect::<Vec<_>>();
+                    let messages = chat_conversation_messages(messages);
                     (
                         self.render_chat_template("chat", &messages, None, None, Some(kwargs))?,
                         false,
@@ -716,16 +720,7 @@ impl TextProcessor {
                 "checkpoint has no tokenizer chat_template".into(),
             ));
         }
-        let messages = messages
-            .iter()
-            .map(|message| ChatConversationMessage {
-                role: message.role.clone(),
-                content: message.content.clone(),
-                name: None,
-                tool_call_id: None,
-                tool_calls: Vec::new(),
-            })
-            .collect::<Vec<_>>();
+        let messages = chat_conversation_messages(messages);
         self.render_chat_template("chat", &messages, enable_thinking, None, None)
     }
 
@@ -1073,11 +1068,7 @@ impl PromptUsage {
         media: &crate::MediaInput,
         limits: &ProcessingInputLimits,
     ) -> Result<(), EngineError> {
-        if media.bytes.is_empty() || media.mime_type.trim().is_empty() {
-            return Err(EngineError::InvalidRequest(
-                "media payload and MIME type must not be empty".into(),
-            ));
-        }
+        media.validate()?;
         self.media_bytes = self
             .media_bytes
             .checked_add(media.bytes.len())

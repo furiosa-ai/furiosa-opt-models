@@ -3,9 +3,14 @@ use super::super::control::{pause_group_for_mutation, resume_group_after_mutatio
 use super::WorkerState;
 use crate::{
     EngineError,
-    checkpoint::CheckpointSnapshot,
+    checkpoint::{CheckpointRevision, CheckpointSnapshot},
     execution::ControlCommand,
     request::{ModelControl, ModelGroupStatus},
+};
+use std::{
+    any::Any,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex},
 };
 
 pub(super) async fn handle(
@@ -98,10 +103,7 @@ pub(super) async fn operate(
                     )),
                 );
             }
-            let revision = match revision
-                .map(crate::checkpoint::CheckpointRevision::parse)
-                .transpose()
-            {
+            let revision = match parse_adapter_revision(revision) {
                 Ok(revision) => revision,
                 Err(error) => return (state, Err(error)),
             };
@@ -146,16 +148,123 @@ pub(super) async fn operate(
     }
 }
 
-async fn blocking_state<T, F>(state: WorkerState, operation: F) -> (WorkerState, T)
+fn parse_adapter_revision(
+    revision: Option<String>,
+) -> Result<Option<CheckpointRevision>, EngineError> {
+    revision
+        .map(|revision| {
+            CheckpointRevision::parse(revision).map_err(|error| match error {
+                EngineError::Config(message) => EngineError::InvalidRequest(message),
+                error => error,
+            })
+        })
+        .transpose()
+}
+
+async fn blocking_state<F>(
+    state: WorkerState,
+    operation: F,
+) -> (WorkerState, Result<(), EngineError>)
 where
-    T: Send + 'static,
-    F: FnOnce(&mut WorkerState) -> T + Send + 'static,
+    F: FnOnce(&mut WorkerState) -> Result<(), EngineError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let mut state = state;
-        let result = operation(&mut state);
-        (state, result)
+    let returned_state = Arc::new(Mutex::new(Some(state)));
+    let worker_state = Arc::clone(&returned_state);
+    match tokio::task::spawn_blocking(move || {
+        let state = worker_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .expect("blocking model-management task owns the saved worker state");
+        let mut state = ReturnWorkerState {
+            state: Some(state),
+            returned_state: Arc::clone(&worker_state),
+        };
+        let result = match catch_unwind(AssertUnwindSafe(|| operation(state.as_mut()))) {
+            Ok(result) => result,
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                state.as_mut().group.retire_cache();
+                return (
+                    state.take(),
+                    Err(EngineError::Internal(format!(
+                        "model-management operation panicked: {message}"
+                    ))),
+                );
+            }
+        };
+        (state.take(), result)
     })
     .await
-    .unwrap_or_else(|error| panic!("blocking model-management task failed: {error}"))
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let state = returned_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("blocking model-management task returns its worker state on failure");
+            let mut state = state;
+            state.group.retire_cache();
+            (
+                state,
+                Err(crate::EngineError::Internal(format!(
+                    "blocking model-management task failed: {error}"
+                ))),
+            )
+        }
+    }
+}
+
+struct ReturnWorkerState {
+    state: Option<WorkerState>,
+    returned_state: Arc<Mutex<Option<WorkerState>>>,
+}
+
+impl ReturnWorkerState {
+    fn as_mut(&mut self) -> &mut WorkerState {
+        self.state
+            .as_mut()
+            .expect("worker state remains owned until blocking operation completes")
+    }
+
+    fn take(&mut self) -> WorkerState {
+        self.state
+            .take()
+            .expect("worker state is returned exactly once")
+    }
+}
+
+impl Drop for ReturnWorkerState {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let mut returned = self
+                .returned_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *returned = Some(state);
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&'static str>().copied())
+        .unwrap_or("non-string panic payload")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_adapter_revision;
+    use crate::EngineError;
+
+    #[test]
+    fn malformed_adapter_revision_is_an_invalid_request() {
+        assert!(matches!(
+            parse_adapter_revision(Some("branch-name".into())),
+            Err(EngineError::InvalidRequest(_))
+        ));
+    }
 }

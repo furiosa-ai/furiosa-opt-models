@@ -26,7 +26,9 @@ pub use config::{
     DecodeProfile, DpRoutingProfile, EngineConfig, InputLimits, ModelConfig, ModelExecution,
     RequestLimits,
 };
-pub use engine::{Engine, GenerationStream, InspectionModel, InspectionReport, TopologyInfo};
+pub use engine::{
+    ChoiceStream, Engine, GenerationStream, InspectionModel, InspectionReport, TopologyInfo,
+};
 pub use error::{EngineError, Result};
 pub use execution::ModelInfo;
 pub use ports::{

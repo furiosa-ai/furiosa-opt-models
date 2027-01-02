@@ -104,12 +104,10 @@ pub(crate) fn parse(
                 Ok(value) => value,
                 Err(_) => return Ok(None),
             };
-            let values = if value.is_array() {
-                value.as_array().expect("array").clone()
-            } else if value.get("name").is_some() {
-                vec![value]
-            } else {
-                return Ok(None);
+            let values = match value {
+                Value::Array(values) => values,
+                value if value.get("name").is_some() => vec![value],
+                _ => return Ok(None),
             };
             let calls = values
                 .into_iter()
