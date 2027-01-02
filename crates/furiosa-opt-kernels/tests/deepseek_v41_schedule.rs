@@ -10,13 +10,14 @@ use furiosa_opt_kernels::functional::elementwise::mul;
 use furiosa_opt_kernels::functional::linear::linear;
 use furiosa_opt_kernels::functional::normalization::rms_norm;
 use furiosa_opt_kernels::models::decoder::deepseek_v41::{
-    Codes46080, Csa2Attention, EPSILON, Expert, GateUp, GroupInput, Groups8, Head, Heads, Hidden,
-    Intermediate, LayerAttn, Mxfp4Weight, Mxfp8Weight, OutputRank, OutputWidth, PackedE2RoutedPair,
-    PackedMxfp4, PackedMxfp8, PackedOutput, PackedQkv, PackedRoutedExpert, PackedSharedExpert,
-    Pair2, QueryRank, QueryWidth, RoutedExpert, SWIGLU_LOWER, SWIGLU_UPPER, ScaleRows, Scales1440,
-    SharedExpert, Slices256, Three, forward_packed_shared, prefill_routed_64, project_output_fused,
-    project_output_fused_packed, project_output_group, project_output_merge, project_qkv,
-    project_qkv_packed, sweep_e2_routed, sweep_packed_routed, sweep_routed_experts,
+    Codes46080, Csa2Attention, EPSILON, Expert, Four4, GateUp, GroupInput, Groups8, Half2, Head,
+    Heads, Hidden, Intermediate, LayerAttn, Local2, Mxfp4Weight, Mxfp8Weight, OutputRank,
+    OutputWidth, PackedE2RoutedPair, PackedE4RoutedQuad, PackedMxfp4, PackedMxfp8, PackedOutput,
+    PackedQkv, PackedRoutedExpert, PackedSharedExpert, Pair2, QueryRank, QueryWidth, RoutedExpert,
+    SWIGLU_LOWER, SWIGLU_UPPER, ScaleRows, Scales1440, SharedExpert, Six6, Slices256, Three,
+    forward_packed_shared, prefill_routed_64, project_output_fused, project_output_fused_packed,
+    project_output_group, project_output_merge, project_qkv, project_qkv_packed, sweep_e2_routed,
+    sweep_e4_routed, sweep_packed_routed, sweep_routed_experts,
 };
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::linear::Linear;
@@ -178,6 +179,162 @@ async fn upload_packed_mxfp4<Cl: M, S: Cells, Out: Cells, In: Cells>(
             rep_s,
         )
         .to_hbm::<Chips, m![{ Cl }, { S }, { Out }, { In } / 32]>(&mut device.pdma)
+        .await
+        .unwrap(),
+    }
+}
+
+fn pack_e4_quad_vecs(seeds: [u64; 4]) -> (Vec<f4e2m1>, Vec<f4e2m1>, Vec<f8e5m2>) {
+    let mut w13_codes = Vec::with_capacity(2 * 256 * 4 * 46_080);
+    let mut w2_codes = Vec::with_capacity(2 * 256 * 2 * 46_080);
+    let mut scales = Vec::with_capacity(2 * 256 * 6 * 1440);
+    let to_f8 =
+        |v: &[bf16]| -> Vec<f8e5m2> { v.iter().map(|&x| f8e5m2::from_f32(x.to_f32())).collect() };
+    for base in seeds {
+        let w1_c = make_mxfp4_codes(Intermediate::SIZE * Hidden::SIZE, base);
+        let w1_s = to_f8(&make_ue8m0_bf16_scales(
+            Intermediate::SIZE * (Hidden::SIZE / 32),
+            base ^ 0x55AA,
+        ));
+        let w3_c = make_mxfp4_codes(Intermediate::SIZE * Hidden::SIZE, base + 2);
+        let w3_s = to_f8(&make_ue8m0_bf16_scales(
+            Intermediate::SIZE * (Hidden::SIZE / 32),
+            (base + 2) ^ 0x55AA,
+        ));
+        let w2_c = make_mxfp4_codes(Hidden::SIZE * Intermediate::SIZE, base + 1);
+        let w2_s = to_f8(&make_ue8m0_bf16_scales(
+            Hidden::SIZE * (Intermediate::SIZE / 32),
+            (base + 1) ^ 0x55AA,
+        ));
+        let p_w1_c = pack_tile_2d(
+            &w1_c,
+            Intermediate::SIZE,
+            Hidden::SIZE,
+            1,
+            8,
+            32,
+            288,
+            160,
+            288,
+            f4e2m1::from_f32(0.0),
+        );
+        let p_w1_s = pack_tile_2d(
+            &w1_s,
+            Intermediate::SIZE,
+            Hidden::SIZE / 32,
+            1,
+            8,
+            32,
+            288,
+            5,
+            288,
+            f8e5m2::from_f32(0.0),
+        );
+        let p_w3_c = pack_tile_2d(
+            &w3_c,
+            Intermediate::SIZE,
+            Hidden::SIZE,
+            1,
+            8,
+            32,
+            288,
+            160,
+            288,
+            f4e2m1::from_f32(0.0),
+        );
+        let p_w3_s = pack_tile_2d(
+            &w3_s,
+            Intermediate::SIZE,
+            Hidden::SIZE / 32,
+            1,
+            8,
+            32,
+            288,
+            5,
+            288,
+            f8e5m2::from_f32(0.0),
+        );
+        let p_w2_c = pack_tile_2d(
+            &w2_c,
+            Hidden::SIZE,
+            Intermediate::SIZE,
+            1,
+            32,
+            8,
+            160,
+            288,
+            160,
+            f4e2m1::from_f32(0.0),
+        );
+        let p_w2_s = pack_tile_2d(
+            &w2_s,
+            Hidden::SIZE,
+            Intermediate::SIZE / 32,
+            1,
+            32,
+            8,
+            160,
+            9,
+            160,
+            f8e5m2::from_f32(0.0),
+        );
+        for s_loc in 0..128usize {
+            let (i_up, h_up) = (s_loc / 16, s_loc % 16);
+            let s_up0 = i_up * 32 + 2 * h_up;
+            let s_up1 = s_up0 + 1;
+            let (h_dn, i_dn) = (s_loc / 8, s_loc % 8);
+            let s_dn0 = (2 * h_dn) * 8 + i_dn;
+            let s_dn1 = (2 * h_dn + 1) * 8 + i_dn;
+            w13_codes.extend_from_slice(&p_w1_c[s_up0 * 46_080..(s_up0 + 1) * 46_080]);
+            w13_codes.extend_from_slice(&p_w1_c[s_up1 * 46_080..(s_up1 + 1) * 46_080]);
+            w13_codes.extend_from_slice(&p_w3_c[s_up0 * 46_080..(s_up0 + 1) * 46_080]);
+            w13_codes.extend_from_slice(&p_w3_c[s_up1 * 46_080..(s_up1 + 1) * 46_080]);
+            w2_codes.extend_from_slice(&p_w2_c[s_dn0 * 46_080..(s_dn0 + 1) * 46_080]);
+            w2_codes.extend_from_slice(&p_w2_c[s_dn1 * 46_080..(s_dn1 + 1) * 46_080]);
+            scales.extend_from_slice(&p_w1_s[s_up0 * 1440..(s_up0 + 1) * 1440]);
+            scales.extend_from_slice(&p_w1_s[s_up1 * 1440..(s_up1 + 1) * 1440]);
+            scales.extend_from_slice(&p_w3_s[s_up0 * 1440..(s_up0 + 1) * 1440]);
+            scales.extend_from_slice(&p_w3_s[s_up1 * 1440..(s_up1 + 1) * 1440]);
+            scales.extend_from_slice(&p_w2_s[s_dn0 * 1440..(s_dn0 + 1) * 1440]);
+            scales.extend_from_slice(&p_w2_s[s_dn1 * 1440..(s_dn1 + 1) * 1440]);
+        }
+    }
+    (w13_codes, w2_codes, scales)
+}
+
+async fn upload_e4_quad_from_vecs(
+    device: &mut Device,
+    w13_one: &[f4e2m1],
+    w2_one: &[f4e2m1],
+    scales_one: &[f8e5m2],
+) -> PackedE4RoutedQuad<Chips> {
+    let mut rep_13 = Vec::with_capacity(8 * w13_one.len());
+    let mut rep_2 = Vec::with_capacity(8 * w2_one.len());
+    let mut rep_s = Vec::with_capacity(8 * scales_one.len());
+    for _ in 0..8 {
+        rep_13.extend_from_slice(w13_one);
+        rep_2.extend_from_slice(w2_one);
+        rep_s.extend_from_slice(scales_one);
+    }
+    PackedE4RoutedQuad {
+        w13_codes:
+            HostTensor::<f4e2m1, m![{ Chips }, Pair2, Slices256, Four4, Codes46080]>::from_vec(
+                rep_13,
+            )
+            .to_hbm::<Chips, m![Pair2, Slices256, Four4, Codes46080]>(&mut device.pdma)
+            .await
+            .unwrap(),
+        w2_codes:
+            HostTensor::<f4e2m1, m![{ Chips }, Pair2, Slices256, Half2, Codes46080]>::from_vec(
+                rep_2,
+            )
+            .to_hbm::<Chips, m![Pair2, Slices256, Half2, Codes46080]>(&mut device.pdma)
+            .await
+            .unwrap(),
+        scales: HostTensor::<f8e5m2, m![{ Chips }, Pair2, Slices256, Six6, Scales1440]>::from_vec(
+            rep_s,
+        )
+        .to_hbm::<Chips, m![Pair2, Slices256, Six6, Scales1440]>(&mut device.pdma)
         .await
         .unwrap(),
     }
@@ -595,6 +752,66 @@ fn k_v41_layer_b512(
     let sh = forward_packed_shared(device, shared, x);
     let moe = sweep_e2_routed(device, pairs, r_xs, r_ws);
     (q, wo, sh, moe)
+}
+
+#[device(chip = 8)]
+fn k_sched_e4_sweep8(
+    device: &mut Device,
+    quads: &[PackedE4RoutedQuad<Chips>; 2],
+    inputs: &[HbmTensor<bf16, Chips, m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>;
+         2],
+    weights: &[HbmTensor<bf16, Chips, m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>;
+         2],
+) -> (
+    HbmTensor<bf16, Chips, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+    HbmTensor<bf16, Chips, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+) {
+    sweep_e4_routed(device, quads, inputs, weights)
+}
+
+#[device(chip = 8)]
+fn k_sched_e4_sweep48(
+    device: &mut Device,
+    quads: &[PackedE4RoutedQuad<Chips>; 12],
+    inputs: &[HbmTensor<bf16, Chips, m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>;
+         12],
+    weights: &[HbmTensor<bf16, Chips, m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>;
+         12],
+) -> (
+    HbmTensor<bf16, Chips, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+    HbmTensor<bf16, Chips, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+) {
+    sweep_e4_routed(device, quads, inputs, weights)
+}
+
+#[device(chip = 8)]
+#[allow(clippy::too_many_arguments)]
+fn k_v41_layer_e4_b512(
+    device: &mut Device,
+    qkv: &PackedQkv<Chips>,
+    q_norm: &HbmTensor<bf16, Chips, m![QueryRank]>,
+    kv_norm: &HbmTensor<bf16, Chips, m![Head]>,
+    x: &HbmTensor<bf16, Chips, m![Eight, Hidden]>,
+    wo_in: &HbmTensor<bf16, Chips, m![Groups8, GroupInput / 256, Eight, GroupInput % 256]>,
+    out_w: &PackedOutput<Chips>,
+    shared: &PackedSharedExpert<Chips>,
+    quads: &[PackedE4RoutedQuad<Chips>; 12],
+    r_xs: &[HbmTensor<bf16, Chips, m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>;
+         12],
+    r_ws: &[HbmTensor<bf16, Chips, m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>;
+         12],
+) -> (
+    HbmTensor<bf16, Chips, m![Eight, QueryWidth]>,
+    HbmTensor<bf16, Chips, m![Eight, Hidden]>,
+    HbmTensor<bf16, Chips, m![Eight, Hidden]>,
+    HbmTensor<bf16, Chips, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+    HbmTensor<bf16, Chips, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+) {
+    let (_, q, _) = project_qkv_packed(device, qkv, q_norm, kv_norm, x);
+    let wo = project_output_fused_packed(device, wo_in, out_w);
+    let sh = forward_packed_shared(device, shared, x);
+    let (m0, m1) = sweep_e4_routed(device, quads, r_xs, r_ws);
+    (q, wo, sh, m0, m1)
 }
 
 // Groups8 imported from deepseek_v41 above
@@ -1719,6 +1936,152 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
         100.0 * floor_48_hbm_peak_ms / e2_48_40l_ms
     );
 
+    // E4-F8 (12 quads x 4 experts parallel, 2 PEs / 128 slices per expert, 1B f8e5m2 UE8M0 scales)
+    let (e4_q0_c13, e4_q0_c2, e4_q0_s) = pack_e4_quad_vecs([100, 103, 106, 109]);
+    let e4_q0 = upload_e4_quad_from_vecs(&mut device, &e4_q0_c13, &e4_q0_c2, &e4_q0_s).await;
+    let e4_q1 = upload_e4_quad_from_vecs(&mut device, &e4_q0_c13, &e4_q0_c2, &e4_q0_s).await;
+    let e4_quads2 = [e4_q0, e4_q1];
+    let mut x_q0 = Vec::with_capacity(4 * 8 * Hidden::SIZE);
+    let mut w_q0 = Vec::with_capacity(4 * 8 * Intermediate::SIZE);
+    for e in 0..4usize {
+        let xe = make_bf16(8 * Hidden::SIZE, 200 + e as u64);
+        let we = make_bf16(8 * Intermediate::SIZE, 300 + e as u64);
+        x_q0.extend(pack_k_contig_bf16(&xe, 8, Hidden::SIZE, 160));
+        w_q0.extend(pack_k_contig_bf16(&we, 8, Intermediate::SIZE, 288));
+    }
+    let w_zero = vec![bf16::from_f32(0.0); 4 * 8 * Intermediate::SIZE];
+    let e4_xs2 = [
+        upload_repl_bf16::<m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>(
+            &mut device,
+            &x_q0,
+        )
+        .await,
+        upload_repl_bf16::<m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>(
+            &mut device,
+            &x_q0,
+        )
+        .await,
+    ];
+    let e4_ws2 = [
+        upload_repl_bf16::<m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>(
+            &mut device,
+            &w_q0,
+        )
+        .await,
+        upload_repl_bf16::<m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>(
+            &mut device,
+            &w_zero,
+        )
+        .await,
+    ];
+    let (e4_h0, e4_h1) = launch(
+        k_sched_e4_sweep8,
+        (&mut device, &e4_quads2, &e4_xs2, &e4_ws2),
+    )
+    .await
+    .unwrap();
+    let e4_h0_v = e4_h0
+        .to_host::<m![{ Chips }, Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>(
+            &mut device.pdma,
+        )
+        .await
+        .unwrap()
+        .into_vec();
+    let e4_h1_v = e4_h1
+        .to_host::<m![{ Chips }, Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>(
+            &mut device.pdma,
+        )
+        .await
+        .unwrap()
+        .into_vec();
+    let mut e4_sum = vec![bf16::from_f32(0.0); 8 * Hidden::SIZE];
+    for r in 0..8usize {
+        for h in 0..(Hidden::SIZE / 320) {
+            for j in 0..160usize {
+                let mut acc0 = 0.0_f32;
+                let mut acc1 = 0.0_f32;
+                for e in 0..4usize {
+                    let idx = ((e * 8 + r) * (Hidden::SIZE / 320) + h) * 160 + j;
+                    acc0 += e4_h0_v[idx].to_f32();
+                    acc1 += e4_h1_v[idx].to_f32();
+                }
+                e4_sum[r * Hidden::SIZE + h * 320 + j] = bf16::from_f32(acc0);
+                e4_sum[r * Hidden::SIZE + h * 320 + 160 + j] = bf16::from_f32(acc1);
+            }
+        }
+    }
+    check_parity(
+        "routed_e4_sweep8_vs_strided",
+        &e4_sum,
+        &got_sw4[..8 * Hidden::SIZE],
+        0.01,
+    );
+
+    let (e4_c13_p, e4_c2_p, e4_s_p) = pack_e4_quad_vecs([701, 704, 707, 710]);
+    let mut e4_quads12 = Vec::with_capacity(12);
+    let mut e4_xs12 = Vec::with_capacity(12);
+    let mut e4_ws12 = Vec::with_capacity(12);
+    let mut x_q_proto = Vec::with_capacity(4 * 8 * Hidden::SIZE);
+    let mut w_q_proto = Vec::with_capacity(4 * 8 * Intermediate::SIZE);
+    for _ in 0..4 {
+        x_q_proto.extend(pack_k_contig_bf16(&x_vec, 8, Hidden::SIZE, 160));
+        w_q_proto.extend(pack_k_contig_bf16(&w_vec, 8, Intermediate::SIZE, 288));
+    }
+    for _ in 0..12usize {
+        e4_quads12.push(upload_e4_quad_from_vecs(&mut device, &e4_c13_p, &e4_c2_p, &e4_s_p).await);
+        e4_xs12.push(
+            upload_repl_bf16::<m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>(
+                &mut device,
+                &x_q_proto,
+            )
+            .await,
+        );
+        e4_ws12.push(
+            upload_repl_bf16::<m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>(
+                &mut device,
+                &w_q_proto,
+            )
+            .await,
+        );
+    }
+    let e4_quads12: [PackedE4RoutedQuad<Chips>; 12] = e4_quads12.try_into().ok().unwrap();
+    let e4_xs12: [HbmTensor<
+        bf16,
+        Chips,
+        m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160],
+    >; 12] = e4_xs12.try_into().ok().unwrap();
+    let e4_ws12: [HbmTensor<
+        bf16,
+        Chips,
+        m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288],
+    >; 12] = e4_ws12.try_into().ok().unwrap();
+    for _ in 0..3 {
+        let _ = launch(
+            k_sched_e4_sweep48,
+            (&mut device, &e4_quads12, &e4_xs12, &e4_ws12),
+        )
+        .await
+        .unwrap();
+    }
+    let mut t_e4_48 = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let _ = launch(
+            k_sched_e4_sweep48,
+            (&mut device, &e4_quads12, &e4_xs12, &e4_ws12),
+        )
+        .await
+        .unwrap();
+        t_e4_48.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    let e4_48_us = median_us(t_e4_48);
+    let e4_48_40l_ms = e4_48_us * 40.0 / 1000.0;
+    eprintln!(
+        "BENCH [48x Routed MXFP4 E4-F8-QUAD 12 quads, 1 launch/L]: {e4_48_us:.1} us ({:.2} us/exp) -> 40L={e4_48_40l_ms:.2} ms | 1.265TB/s Floor={floor_48_hbm_peak_ms:.2} ms ({:.1}% SOL)",
+        e4_48_us / 48.0,
+        100.0 * floor_48_hbm_peak_ms / e4_48_40l_ms
+    );
+
     // Solver-optimized 512/512 Shared (`Cluster 0 = w1`, `Cluster 1 = w3`), QKV, and 1-burst 8x wo_a + wo_b
     type OShUpCl = m![Pair2];
     type OShUpSl = m![Intermediate / 288, Hidden / 160];
@@ -2117,6 +2480,53 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
     let layer_40l_ms = layer_us * 40.0 / 1000.0;
     let floor_total_hbm_peak_ms = 33.79;
 
+    // 1-launch full layer with E4-F8 (12 quads x 4 experts parallel)!
+    for _ in 0..3 {
+        let _ = launch(
+            k_v41_layer_e4_b512,
+            (
+                &mut device,
+                &p_qkv,
+                &attn.q_norm.weight.tensor,
+                &attn.kv_norm.weight.tensor,
+                &x_h,
+                &wo_in_h,
+                &p_out,
+                &p_shared,
+                &e4_quads12,
+                &e4_xs12,
+                &e4_ws12,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let mut t_layer_e4 = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let _ = launch(
+            k_v41_layer_e4_b512,
+            (
+                &mut device,
+                &p_qkv,
+                &attn.q_norm.weight.tensor,
+                &attn.kv_norm.weight.tensor,
+                &x_h,
+                &wo_in_h,
+                &p_out,
+                &p_shared,
+                &e4_quads12,
+                &e4_xs12,
+                &e4_ws12,
+            ),
+        )
+        .await
+        .unwrap();
+        t_layer_e4.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    let layer_e4_us = median_us(t_layer_e4);
+    let layer_e4_40l_ms = layer_e4_us * 40.0 / 1000.0;
+
     let dense_40l_ms = (sch_qkv_us + sch_wo_fused_us + sch_s_us) * 40.0 / 1000.0;
     let packed_dense_40l_ms = (packed_qkv_us + packed_wo_us + packed_s_us) * 40.0 / 1000.0;
     let dense_floor_hbm_peak_ms = 5.25;
@@ -2133,7 +2543,11 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
         100.0 * dense_floor_hbm_peak_ms / packed_dense_40l_ms
     );
     eprintln!(
-        "SUMMARY [40L B=512 1-LAUNCH FULL LAYER (QKV+wo+Shared+48E E2)]: {layer_us:.1} us/L -> {layer_40l_ms:.2} ms vs {floor_total_hbm_peak_ms:.2} ms 1.265TB/s Floor ({:.1}% SOL)",
+        "SUMMARY [40L B=512 1-LAUNCH FULL LAYER E2-F8 (QKV+wo+Shared+48E)]: {layer_us:.1} us/L -> {layer_40l_ms:.2} ms vs {floor_total_hbm_peak_ms:.2} ms 1.265TB/s Floor ({:.1}% SOL)",
         100.0 * floor_total_hbm_peak_ms / layer_40l_ms
+    );
+    eprintln!(
+        "SUMMARY [40L B=512 1-LAUNCH FULL LAYER E4-F8 (QKV+wo+Shared+48E)]: {layer_e4_us:.1} us/L -> {layer_e4_40l_ms:.2} ms vs {floor_total_hbm_peak_ms:.2} ms 1.265TB/s Floor ({:.1}% SOL)",
+        100.0 * floor_total_hbm_peak_ms / layer_e4_40l_ms
     );
 }

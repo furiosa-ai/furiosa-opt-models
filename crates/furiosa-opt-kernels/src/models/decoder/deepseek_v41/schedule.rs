@@ -24,8 +24,12 @@ use crate::tensor::{dm, hbm, prelude::*, view};
 axes![
     Groups8 = 8,
     Pair2 = 2,
+    Local2 = 2,
+    Half2 = 2,
     GateUp = 2,
     Three = 3,
+    Four4 = 4,
+    Six6 = 6,
     Codes46080 = 46_080,
     Scales1440 = 1440,
     Slices256 = 256
@@ -80,6 +84,20 @@ type E2UpSl = m![Intermediate / 288, Hidden / 160];
 type E2MidSl = m![Intermediate / 288, 1 # 32];
 type E2DownSl = m![Hidden / 160, Intermediate / 288];
 type E2DownOutSl = m![Hidden / 160, 1 # 8];
+
+type E4Cl = m![Pair2];
+type E4UpSl = m![Local2, Intermediate / 288, Hidden / 320];
+type E4MidSl = m![Local2, Intermediate / 288, 1 # 16];
+type E4DownSl = m![Local2, Hidden / 320, Intermediate / 288];
+type E4DownOutSl = m![Local2, Hidden / 320, 1 # 8];
+
+struct StagedE4Quad<C: M> {
+    w13_codes: DmTensor<f4e2m1, C, E4Cl, m![Slices256], m![Four4, Codes46080]>,
+    w2_codes: DmTensor<f4e2m1, C, E4Cl, m![Slices256], m![Half2, Codes46080]>,
+    scales: DmTensor<f8e5m2, C, E4Cl, m![Slices256], m![Six6, Scales1440]>,
+    x_dm: DmTensor<bf16, C, E4Cl, E4UpSl, m![Half2, Eight, Hidden % 160]>,
+    weight_dm: DmTensor<bf16, C, E4Cl, E4MidSl, m![Eight, Intermediate % 288]>,
+}
 
 struct StagedE2Pair<C: M> {
     w13_codes: DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![GateUp, Codes46080]>,
@@ -171,6 +189,17 @@ type WoBOutSl = m![Hidden / 160 % 16, 1 # 16];
 pub struct PackedMxfp4<C: M, Cl: M, S: Cells, Out: Cells, In: Cells> {
     pub codes: HbmTensor<f4e2m1, C, m![{ Cl }, { S }, { Out }, { In }]>,
     pub scales: HbmTensor<bf16, C, m![{ Cl }, { S }, { Out }, { In } / 32]>,
+}
+
+/// Cluster-local quad of four packed routed MXFP4 experts (`2` clusters x `2` local experts of `2`
+/// PEs / `128` slices each): halves loop trips (`24 -> 12`) and `mid_k` fan-out (`32 -> 16`),
+/// doubling weight bursts (`47.19 MB` `w13` + `23.59 MB` `w2` + `4.42 MB` 1-byte `f8e5m2` scales)
+/// while keeping each half-tile within the `7,168 B` per-slice VRF limit (`5,760 B` scales).
+#[derive(DeviceSend)]
+pub struct PackedE4RoutedQuad<C: M> {
+    pub w13_codes: HbmTensor<f4e2m1, C, m![Pair2, Slices256, Four4, Codes46080]>,
+    pub w2_codes: HbmTensor<f4e2m1, C, m![Pair2, Slices256, Half2, Codes46080]>,
+    pub scales: HbmTensor<f8e5m2, C, m![Pair2, Slices256, Six6, Scales1440]>,
 }
 
 /// Cluster-local pair of two packed routed MXFP4 experts (`Cluster 0` = even expert, `Cluster 1` =
@@ -2424,6 +2453,140 @@ pub fn sweep_e2_routed<C: M + 'static, const P: usize>(
     store_e2_out(device, &acc)
 }
 
+/// Four-expert-parallel (`E4`) ping-pong sweep over `Q` quads (`4 * Q` local MXFP4 experts): runs
+/// `4` experts concurrently (`2` PEs / `128` slices per expert) with `w13 / (w2 + 1B f8e5m2 scales
+/// + next_x)` split prefetch and two VRF-legal `160`-wide halves per slice (`152 MB` double-buffer
+/// in `256 MiB` chip SRAM).
+#[inline]
+pub fn sweep_e4_routed<C: M + 'static, const Q: usize>(
+    device: &mut Device,
+    quads: &[PackedE4RoutedQuad<C>; Q],
+    inputs: &[HbmTensor<bf16, C, m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>; Q],
+    weights: &[HbmTensor<bf16, C, m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>;
+         Q],
+) -> (
+    HbmTensor<bf16, C, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+    HbmTensor<bf16, C, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]>,
+) {
+    const {
+        assert!(
+            Q >= 2 && Q.is_multiple_of(2),
+            "even quad count >= 2 for E4 ping-pong sweep"
+        )
+    };
+    let mut even_w = StagedE4Quad {
+        w13_codes: contramap::<
+            DmTensor<f4e2m1, C, E4Cl, m![Slices256], m![Four4, Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, quads[0].w13_codes.view()),
+        w2_codes: contramap::<
+            DmTensor<f4e2m1, C, E4Cl, m![Slices256], m![Half2, Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, quads[0].w2_codes.view()),
+        scales: contramap::<
+            DmTensor<f8e5m2, C, E4Cl, m![Slices256], m![Six6, Scales1440]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, quads[0].scales.view()),
+        x_dm: contramap::<
+            DmTensor<bf16, C, E4Cl, E4UpSl, m![Half2, Eight, Hidden % 160]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, inputs[0].view()),
+        weight_dm: contramap::<
+            DmTensor<bf16, C, E4Cl, E4MidSl, m![Eight, Intermediate % 288]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, weights[0].view()),
+    };
+    let ((mut acc0, mut acc1), odd0) =
+        run_e4_quad_overlapped(device, &even_w, Some((&quads[1], &inputs[1], &weights[1])));
+    let odd0_w = odd0.unwrap();
+    if Q == 2 {
+        let ((p0, p1), _) = run_e4_quad_overlapped(device, &odd0_w, None);
+        add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc0, &p0);
+        add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc1, &p1);
+        return (store_e4_half(device, &acc0), store_e4_half(device, &acc1));
+    }
+    let ((p0, p1), next_even) =
+        run_e4_quad_overlapped(device, &odd0_w, Some((&quads[2], &inputs[2], &weights[2])));
+    add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc0, &p0);
+    add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc1, &p1);
+    even_w = next_even.unwrap();
+
+    for q in 1..(Q / 2 - 1) {
+        let i_even = q * 2;
+        let i_odd = i_even + 1;
+        let i_next = i_even + 2;
+        let ((pe0, pe1), next_odd) = run_e4_quad_overlapped(
+            device,
+            &even_w,
+            Some((&quads[i_odd], &inputs[i_odd], &weights[i_odd])),
+        );
+        add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc0, &pe0);
+        add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc1, &pe1);
+        let odd_w = next_odd.unwrap();
+        let ((po0, po1), next_ev) = run_e4_quad_overlapped(
+            device,
+            &odd_w,
+            Some((&quads[i_next], &inputs[i_next], &weights[i_next])),
+        );
+        add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc0, &po0);
+        add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc1, &po1);
+        even_w = next_ev.unwrap();
+    }
+
+    let last_odd = Q - 1;
+    let ((pe0, pe1), last_odd_w) = run_e4_quad_overlapped(
+        device,
+        &even_w,
+        Some((&quads[last_odd], &inputs[last_odd], &weights[last_odd])),
+    );
+    add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc0, &pe0);
+    add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc1, &pe1);
+    let odd_w = last_odd_w.unwrap();
+    let ((po0, po1), _) = run_e4_quad_overlapped(device, &odd_w, None);
+    add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc0, &po0);
+    add_dm_out::<C, E4Cl, E4DownOutSl, m![Hidden % 160]>(device, &mut acc1, &po1);
+    (store_e4_half(device, &acc0), store_e4_half(device, &acc1))
+}
+
+#[device(chip = 8)]
+pub fn v41_e4_sweep48(
+    device: &mut Device,
+    quads: &[PackedE4RoutedQuad<Symbol<crate::functional::collective::Shard<8>>>; 12],
+    inputs: &[HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160],
+    >; 12],
+    weights: &[HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288],
+    >; 12],
+) -> (
+    HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160],
+    >,
+    HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160],
+    >,
+) {
+    sweep_e4_routed(device, quads, inputs, weights)
+}
+
 #[device(chip = 8)]
 pub fn v41_e2_sweep48(
     device: &mut Device,
@@ -2558,6 +2721,440 @@ fn add_e2_acc<C: M>(
 }
 
 #[inline]
+fn add_dm_out<C: M, Cl: M, S: Cells, Out: Cells>(
+    device: &mut Device,
+    acc: &mut DmTensor<bf16, C, Cl, S, m![Eight, { Out }]>,
+    part: &DmTensor<bf16, C, Cl, S, m![Eight, { Out }]>,
+) {
+    type HalfOut<O> = Symbol<Flat<m![Eight % 4, { O }]>>;
+    let p_h = view::relabel::<DmTensorView<'_, bf16, C, Cl, S, m![Eight / 4, { HalfOut<Out> }]>, _>(
+        part.view(),
+    );
+    for half in 0..2usize {
+        let a_view = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfOut<Out> }], _>(
+            view::relabel::<DmTensorView<'_, bf16, C, Cl, S, m![Eight / 4, { HalfOut<Out> }]>, _>(
+                acc.view(),
+            ),
+            half,
+        );
+        let prev = contramap::<
+            VrfTensor<f32, C, Cl, S, HalfOut<Out>>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![1, { HalfOut<Out> } / 8],
+                m![{ HalfOut<Out> } % 8],
+                m![{ HalfOut<Out> } % 8],
+                m![{ HalfOut<Out> } / 8],
+                m![{ HalfOut<Out> } % 8],
+            >,
+            _,
+        >(device, a_view);
+        let pt = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfOut<Out> }], _>(
+            p_h.clone(),
+            half,
+        );
+        let out_tile = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 #{!} 2, { HalfOut<Out> }], _>(
+            view::relabel::<DmTensorViewMut<'_, bf16, C, Cl, S, m![Eight / 4, { HalfOut<Out> }]>, _>(
+                acc.view_mut(),
+            ),
+            half,
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, C, Cl, S, HalfOut<Out>>>::on(|p, a| p.add(a)),
+            (pt, &prev, out_tile),
+        );
+    }
+}
+
+#[inline]
+fn store_e4_half<C: M>(
+    device: &mut Device,
+    acc: &DmTensor<bf16, C, E4Cl, E4DownOutSl, m![Eight, Hidden % 160]>,
+) -> HbmTensor<bf16, C, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]> {
+    let mut dst: HbmTensor<bf16, C, m![Pair2, Local2, Eight, Hidden / 320, Hidden % 160]> = hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (acc.view(), dst.view_mut()));
+    dst
+}
+
+#[inline]
+fn run_e4_quad_overlapped<C: M + 'static>(
+    device: &mut Device,
+    w: &StagedE4Quad<C>,
+    next: Option<(
+        &PackedE4RoutedQuad<C>,
+        &HbmTensor<bf16, C, m![Pair2, Local2, Hidden / 320, Half2, Eight, Hidden % 160]>,
+        &HbmTensor<bf16, C, m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288]>,
+    )>,
+) -> (
+    (
+        DmTensor<bf16, C, E4Cl, E4DownOutSl, m![Eight, Hidden % 160]>,
+        DmTensor<bf16, C, E4Cl, E4DownOutSl, m![Eight, Hidden % 160]>,
+    ),
+    Option<StagedE4Quad<C>>,
+) {
+    type HalfMid = Symbol<Flat<m![Eight % 4, Intermediate % 288]>>;
+    type XOrder = Packets<
+        m![1, Eight, (Hidden % 160) / 16],
+        m![(Hidden % 160) % 16],
+        m![(Hidden % 160) % 16],
+        m![Eight, 1, (Hidden % 160) / 16],
+        m![(Hidden % 160) % 16],
+    >;
+    let lower = const { f32::from_bits(SWIGLU_LOWER as u32) };
+    let upper = const { f32::from_bits(SWIGLU_UPPER as u32) };
+    let x0 = contramap::<
+        TrfTensor<bf16, C, E4Cl, E4UpSl, EightRows, m![1, Hidden % 160]>,
+        { Transport::Direct(Tu::Sub) },
+        XOrder,
+        _,
+    >(
+        device,
+        view::tile::<m![Half2], 1, m![Half2 = 1 # 2, Eight, Hidden % 160], _>(w.x_dm.view(), 0),
+    );
+    let x1 = contramap::<
+        TrfTensor<bf16, C, E4Cl, E4UpSl, EightRows, m![1, Hidden % 160]>,
+        { Transport::Direct(Tu::Sub) },
+        XOrder,
+        _,
+    >(
+        device,
+        view::tile::<m![Half2], 1, m![Half2 = 1 # 2, Eight, Hidden % 160], _>(w.x_dm.view(), 1),
+    );
+    let next_w13 = next.map(|(q, _, _)| {
+        contramap::<
+            DmTensor<f4e2m1, C, E4Cl, m![Slices256], m![Four4, Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, q.w13_codes.view())
+    });
+    let w1_c0 = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E4Cl, E4UpSl, m![1 # 4, Intermediate % 288, Hidden % 160]>,
+        _,
+    >(
+        view::tile::<m![Four4], 1, m![Four4 = 1 # 4, Codes46080], _>(w.w13_codes.view(), 0),
+    );
+    let w1_s0 = view::relabel::<
+        DmTensorView<
+            '_,
+            f8e5m2,
+            C,
+            E4Cl,
+            E4UpSl,
+            m![1 # 6, Intermediate % 288, (Hidden % 160) / 32],
+        >,
+        _,
+    >(view::tile::<m![Six6], 1, m![Six6 = 1 # 6, Scales1440], _>(
+        w.scales.view(),
+        0,
+    ));
+    let mut gate = stream_mxfp4_f8_padded::<
+        C,
+        E4Cl,
+        E4UpSl,
+        E4MidSl,
+        m![Intermediate % 288],
+        m![Hidden % 160],
+        4,
+        6,
+    >(device, &x0, w1_c0, w1_s0);
+    let w1_c1 = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E4Cl, E4UpSl, m![1 # 4, Intermediate % 288, Hidden % 160]>,
+        _,
+    >(
+        view::tile::<m![Four4], 1, m![Four4 = 1 # 4, Codes46080], _>(w.w13_codes.view(), 1),
+    );
+    let w1_s1 = view::relabel::<
+        DmTensorView<
+            '_,
+            f8e5m2,
+            C,
+            E4Cl,
+            E4UpSl,
+            m![1 # 6, Intermediate % 288, (Hidden % 160) / 32],
+        >,
+        _,
+    >(view::tile::<m![Six6], 1, m![Six6 = 1 # 6, Scales1440], _>(
+        w.scales.view(),
+        1,
+    ));
+    let gate1 = stream_mxfp4_f8_padded::<
+        C,
+        E4Cl,
+        E4UpSl,
+        E4MidSl,
+        m![Intermediate % 288],
+        m![Hidden % 160],
+        4,
+        6,
+    >(device, &x1, w1_c1, w1_s1);
+    add_dm_out::<C, E4Cl, E4MidSl, m![Intermediate % 288]>(device, &mut gate, &gate1);
+
+    let w3_c0 = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E4Cl, E4UpSl, m![1 # 4, Intermediate % 288, Hidden % 160]>,
+        _,
+    >(
+        view::tile::<m![Four4], 1, m![Four4 = 1 # 4, Codes46080], _>(w.w13_codes.view(), 2),
+    );
+    let w3_s0 = view::relabel::<
+        DmTensorView<
+            '_,
+            f8e5m2,
+            C,
+            E4Cl,
+            E4UpSl,
+            m![1 # 6, Intermediate % 288, (Hidden % 160) / 32],
+        >,
+        _,
+    >(view::tile::<m![Six6], 1, m![Six6 = 1 # 6, Scales1440], _>(
+        w.scales.view(),
+        2,
+    ));
+    let mut up = stream_mxfp4_f8_padded::<
+        C,
+        E4Cl,
+        E4UpSl,
+        E4MidSl,
+        m![Intermediate % 288],
+        m![Hidden % 160],
+        4,
+        6,
+    >(device, &x0, w3_c0, w3_s0);
+    let w3_c1 = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E4Cl, E4UpSl, m![1 # 4, Intermediate % 288, Hidden % 160]>,
+        _,
+    >(
+        view::tile::<m![Four4], 1, m![Four4 = 1 # 4, Codes46080], _>(w.w13_codes.view(), 3),
+    );
+    let w3_s1 = view::relabel::<
+        DmTensorView<
+            '_,
+            f8e5m2,
+            C,
+            E4Cl,
+            E4UpSl,
+            m![1 # 6, Intermediate % 288, (Hidden % 160) / 32],
+        >,
+        _,
+    >(view::tile::<m![Six6], 1, m![Six6 = 1 # 6, Scales1440], _>(
+        w.scales.view(),
+        3,
+    ));
+    let up1 = stream_mxfp4_f8_padded::<
+        C,
+        E4Cl,
+        E4UpSl,
+        E4MidSl,
+        m![Intermediate % 288],
+        m![Hidden % 160],
+        4,
+        6,
+    >(device, &x1, w3_c1, w3_s1);
+    add_dm_out::<C, E4Cl, E4MidSl, m![Intermediate % 288]>(device, &mut up, &up1);
+
+    let g_h = view::relabel::<
+        DmTensorView<'_, bf16, C, E4Cl, E4MidSl, m![Eight / 4, { HalfMid }]>,
+        _,
+    >(gate.view());
+    let u_h = view::relabel::<
+        DmTensorView<'_, bf16, C, E4Cl, E4MidSl, m![Eight / 4, { HalfMid }]>,
+        _,
+    >(up.view());
+    let s_h = view::relabel::<
+        DmTensorView<'_, bf16, C, E4Cl, E4MidSl, m![Eight / 4, { HalfMid }]>,
+        _,
+    >(w.weight_dm.view());
+    let mut mid_h: DmTensor<bf16, C, E4Cl, E4MidSl, m![Eight / 4, { HalfMid }]> = dm();
+    for half in 0..2usize {
+        let gt = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfMid }], _>(
+            g_h.clone(),
+            half,
+        );
+        let ut = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfMid }], _>(
+            u_h.clone(),
+            half,
+        );
+        let st = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfMid }], _>(
+            s_h.clone(),
+            half,
+        );
+        let g_clamped: DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid> = map(
+            device,
+            Map::<DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid>, Own<HalfMid>>::on(move |v| {
+                v.min(upper)
+            }),
+            gt,
+        );
+        let g_silu: DmTensor<f32, C, E4Cl, E4MidSl, HalfMid> = map(
+            device,
+            Map::<DmTensor<f32, C, E4Cl, E4MidSl, HalfMid>>::on(|v| v.stash().sigmoid().mul(Stash)),
+            g_clamped.view(),
+        );
+        let u_clamped: DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid> = map(
+            device,
+            Map::<DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid>, Own<HalfMid>>::on(move |v| {
+                v.max(lower).min(upper)
+            }),
+            ut,
+        );
+        let u_vrf = contramap::<
+            VrfTensor<f32, C, E4Cl, E4MidSl, HalfMid>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![{ HalfMid } / 8], m![{ HalfMid } % 8]>,
+            _,
+        >(device, u_clamped.view());
+        let prod: DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid> = zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid>>::on(|g, u| g.mul(u)),
+            (g_silu.view(), &u_vrf),
+        );
+        let s_vrf = contramap::<
+            VrfTensor<f32, C, E4Cl, E4MidSl, HalfMid>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![{ HalfMid } / 8], m![{ HalfMid } % 8]>,
+            _,
+        >(device, st);
+        let out_tile = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 #{!} 2, { HalfMid }], _>(
+            mid_h.view_mut(),
+            half,
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, C, E4Cl, E4MidSl, HalfMid>>::on(|m, s| m.mul(s)),
+            (prod.view(), &s_vrf, out_tile),
+        );
+    }
+    let mut mid_k: HbmTensor<
+        bf16,
+        C,
+        m![Pair2, Local2, Intermediate / 288, Eight, Intermediate % 288],
+    > = hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            view::relabel::<
+                DmTensorView<'_, bf16, C, E4Cl, E4MidSl, m![Eight, Intermediate % 288]>,
+                _,
+            >(mid_h.view()),
+            mid_k.view_mut(),
+        ),
+    );
+    let mid_staged = contramap::<
+        DmTensor<bf16, C, E4Cl, E4DownSl, m![Eight, Intermediate % 288]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, mid_k.view());
+    let mid_act = contramap::<
+        TrfTensor<bf16, C, E4Cl, E4DownSl, EightRows, m![1, Intermediate % 288]>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            DmTensorView<'_, bf16, C, E4Cl, E4DownSl, m![Eight, 1, Intermediate % 288]>,
+            _,
+        >(mid_staged.view()),
+    );
+    let next_w = next_w13.zip(next).map(|(w13_codes, (q, nx, nw))| {
+        let w2_codes = contramap::<
+            DmTensor<f4e2m1, C, E4Cl, m![Slices256], m![Half2, Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, q.w2_codes.view());
+        let scales = contramap::<
+            DmTensor<f8e5m2, C, E4Cl, m![Slices256], m![Six6, Scales1440]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, q.scales.view());
+        let x_dm = contramap::<
+            DmTensor<bf16, C, E4Cl, E4UpSl, m![Half2, Eight, Hidden % 160]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, nx.view());
+        let weight_dm = contramap::<
+            DmTensor<bf16, C, E4Cl, E4MidSl, m![Eight, Intermediate % 288]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, nw.view());
+        StagedE4Quad {
+            w13_codes,
+            w2_codes,
+            scales,
+            x_dm,
+            weight_dm,
+        }
+    });
+    let w2_c0 = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E4Cl, E4DownSl, m![1 # 2, Hidden % 160, Intermediate % 288]>,
+        _,
+    >(
+        view::tile::<m![Half2], 1, m![Half2 = 1 # 2, Codes46080], _>(w.w2_codes.view(), 0),
+    );
+    let w2_s0 = view::relabel::<
+        DmTensorView<
+            '_,
+            f8e5m2,
+            C,
+            E4Cl,
+            E4DownSl,
+            m![1 # 6, Hidden % 160, (Intermediate % 288) / 32],
+        >,
+        _,
+    >(view::tile::<m![Six6], 1, m![Six6 = 1 # 6, Scales1440], _>(
+        w.scales.view(),
+        4,
+    ));
+    let out0 = stream_mxfp4_f8_padded::<
+        C,
+        E4Cl,
+        E4DownSl,
+        E4DownOutSl,
+        m![Hidden % 160],
+        m![Intermediate % 288],
+        2,
+        6,
+    >(device, &mid_act, w2_c0, w2_s0);
+    let w2_c1 = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E4Cl, E4DownSl, m![1 # 2, Hidden % 160, Intermediate % 288]>,
+        _,
+    >(
+        view::tile::<m![Half2], 1, m![Half2 = 1 # 2, Codes46080], _>(w.w2_codes.view(), 1),
+    );
+    let w2_s1 = view::relabel::<
+        DmTensorView<
+            '_,
+            f8e5m2,
+            C,
+            E4Cl,
+            E4DownSl,
+            m![1 # 6, Hidden % 160, (Intermediate % 288) / 32],
+        >,
+        _,
+    >(view::tile::<m![Six6], 1, m![Six6 = 1 # 6, Scales1440], _>(
+        w.scales.view(),
+        5,
+    ));
+    let out1 = stream_mxfp4_f8_padded::<
+        C,
+        E4Cl,
+        E4DownSl,
+        E4DownOutSl,
+        m![Hidden % 160],
+        m![Intermediate % 288],
+        2,
+        6,
+    >(device, &mid_act, w2_c1, w2_s1);
+    ((out0, out1), next_w)
+}
+
+#[inline]
 fn stream_mxfp4_f8_padded<
     C: M,
     Cl: M,
@@ -2566,15 +3163,16 @@ fn stream_mxfp4_f8_padded<
     Out: Cells,
     In: Cells + AxisFactor,
     const PAD: usize,
+    const SPAD: usize,
 >(
     device: &mut Device,
     rows: &TrfTensor<bf16, C, Cl, S, EightRows, m![1, { In }]>,
     codes: DmTensorView<'_, f4e2m1, C, Cl, S, m![1 # { PAD }, { Out }, { In }]>,
-    scales_dm: DmTensorView<'_, f8e5m2, C, Cl, S, m![1 # 3, { Out }, { In } / 32]>,
+    scales_dm: DmTensorView<'_, f8e5m2, C, Cl, S, m![1 # { SPAD }, { Out }, { In } / 32]>,
 ) -> DmTensor<bf16, C, Cl, To, m![Eight, { Out }]> {
     type ScaleMap<O, I> = m![{ O }, { I } / 32];
     let flat_scales = view::relabel::<
-        DmTensorView<'_, f8e5m2, C, Cl, S, m![1 # 3, { Symbol<Flat<ScaleMap<Out, In>>> }]>,
+        DmTensorView<'_, f8e5m2, C, Cl, S, m![1 # { SPAD }, { Symbol<Flat<ScaleMap<Out, In>>> }]>,
         _,
     >(scales_dm);
     let scales: VrfTensor<f32, C, Cl, S, Symbol<Flat<ScaleMap<Out, In>>>> =
@@ -2697,6 +3295,7 @@ fn run_e2_pair_overlapped<C: M + 'static>(
         m![Intermediate % 288],
         m![Hidden % 160],
         2,
+        3,
     >(device, &x, w1_c, w1_s);
     let w3_c = view::relabel::<
         DmTensorView<'_, f4e2m1, C, E2Cl, E2UpSl, m![1 # 2, Intermediate % 288, Hidden % 160]>,
@@ -2724,6 +3323,7 @@ fn run_e2_pair_overlapped<C: M + 'static>(
         m![Intermediate % 288],
         m![Hidden % 160],
         2,
+        3,
     >(device, &x, w3_c, w3_s);
     let g_h = view::relabel::<
         DmTensorView<'_, bf16, C, E2Cl, E2MidSl, m![Eight / 4, { HalfMid }]>,
@@ -2886,6 +3486,7 @@ fn run_e2_pair_overlapped<C: M + 'static>(
         m![Hidden % 160],
         m![Intermediate % 288],
         1,
+        3,
     >(device, &mid_act, w2_c, w2_s);
     (out, next_w)
 }
