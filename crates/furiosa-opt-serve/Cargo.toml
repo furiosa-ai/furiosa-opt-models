@@ -1,0 +1,51 @@
+[package]
+name = "furiosa-opt-serve"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "HTTP server for Furiosa model engines"
+repository = "https://github.com/furiosa-ai/furiosa-opt-models"
+readme = "README.md"
+
+[[bin]]
+name = "furiosa-opt-serve"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["json", "multipart", "http2"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+furiosa-opt-engine = { path = "../furiosa-opt-engine", version = "0.1.0" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+mp4 = "0.14.0"
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
+minijinja = { version = "2.12", features = ["builtins", "loader"] }
+openh264 = "0.9.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sentencepiece-rust = "0.1.1"
+sha2 = "0.11"
+rusty_aac = "2.3.0"
+subtle = "2.6"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokenizers = "0.21"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0", features = ["test-support"] }
+furiosa-opt-engine = { path = "../furiosa-opt-engine", version = "0.1.0", features = ["test-support"] }
+furiosa-opt-std = { workspace = true }
+tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(backend, values("npu"))'] }

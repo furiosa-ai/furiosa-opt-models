@@ -36,7 +36,7 @@ A compiler of another snapshot refuses the kernels with `this kernel was expande
 
 ## Install a plugin
 
-Clone the repository and create a Python environment for one framework, separate from other serving frameworks:
+Clone the repository and create a Python environment for the serving engine you will use, separate from other serving engines:
 
 ```bash
 git clone https://github.com/furiosa-ai/furiosa-opt-models && cd furiosa-opt-models
@@ -66,7 +66,7 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
-The plugin requires CPU torch for framework operations; furiosa-opt-models owns RNGD execution and memory.
+The plugin requires CPU PyTorch for vLLM or SGLang serving operations; furiosa-opt-models owns RNGD execution and memory.
 The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs:
 
 ```bash

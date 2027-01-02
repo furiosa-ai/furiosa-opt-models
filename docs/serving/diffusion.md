@@ -1,19 +1,19 @@
 # Diffusion serving
 
-Diffusion support uses each framework's native API, and furiosa-opt-models runs supported model computation on RNGD.
-The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
-To run a pipeline's components without a framework, see [Diffusion pipelines](../reference/models.md#diffusion-pipelines).
+vLLM-Omni and SGLang Diffusion use their native plugin APIs; `furiosa-opt-serve` exposes the MiniMax H3 profile through its Rust HTTP API.
+This page documents MiniMax H3 FL2VA and the diffusion plugin workflows. The HTTP request and response contract is in the [opt-serve reference](../reference/serve.md#media-encoding-and-video-generation).
+To run a pipeline's components without a serving engine, see [Diffusion pipelines](../reference/models.md#diffusion-pipelines).
 
-## Framework integrations
+## Serving-engine integrations
 
-Each integration has an optional package extra. Install it from the linked guide, then use the framework API shown in a supported model profile.
+Each integration has an optional package extra. Install it from the linked guide, then use the serving-engine API shown in a supported model profile.
 
-| Framework API | Plugin extra | Install guide |
+| Serving-engine API | Plugin extra | Install guide |
 | --- | --- | --- |
 | vLLM-Omni | `furiosa-opt-vllm[omni]` | [Install vLLM](../getting-started/installation.md#vllm) |
 | SGLang Diffusion | `furiosa-opt-sglang[diffusion]` | [Install SGLang](../getting-started/installation.md#sglang) |
 
-The profile defines the supported checkpoint, task, input shape, and resource limits. Support for one profile does not imply support for every diffusion model or task that a framework can load.
+The profile defines the supported checkpoint, task, model limits, and resource requirements. Support for this profile does not imply support for every diffusion model or task available in an upstream serving engine.
 
 ## TeaCache
 
@@ -21,7 +21,7 @@ TeaCache reuses transformer residuals on selected denoising steps. vLLM-Omni sel
 
 ## Example: MiniMax H3 FL2VA
 
-MiniMax H3 FL2VA is the supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
+MiniMax H3 FL2VA is one supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and serving-engine limits.
 See [Testing and benchmarking](../develop/testing.md) for the general test workflow.
 
 ### Selected profile
@@ -29,12 +29,12 @@ See [Testing and benchmarking](../develop/testing.md) for the general test workf
 | Setting | Profile |
 | --- | --- |
 | Checkpoint | `MiniMaxAI/MiniMax-H3`, revision pinned in the [model inventory](../models/inventory.json), FL2VA |
-| Placement | Four RNGD chips; one framework worker |
+| Placement | Four RNGD chips; one serving-engine worker |
 | Requests | One active request; batch size one |
-| Video | 1344 × 768, 124 frames at 24 FPS |
-| Requested duration | Five seconds |
 | Audio | Stereo, 32 kHz |
 | Text | Runtime prompt length up to 2048 tokens |
+
+The HTTP route's request fields and fixed video geometry are defined in the [opt-serve reference](../reference/serve.md#media-encoding-and-video-generation).
 
 The denoiser and video/audio decoders remain resident.
 The text encoder keeps a memory-sized prefix of its first 50 layers resident and streams the rest across the same four chips.
@@ -42,13 +42,12 @@ It returns rows before final normalization.
 Text length counts tokens after tokenization and prompt formatting, before padding.
 Runtime valid lengths control visibility; requests exceeding the configured capacity are rejected.
 
-Five seconds is the request value: 124 frames at 24 FPS represent about 5.167 seconds, and the audio profile contains 165600 samples per channel (5.175 seconds).
-Returned duration therefore extends beyond the requested five seconds.
+The fixed output frame and audio-sample counts make the returned media slightly longer than the requested five seconds.
 
 ### Serving
 
 Point the command at the `FL2VA` directory for the inventory-pinned revision.
-Each framework uses one control worker to drive four selected chips; replace the example chip IDs with yours.
+Each plugin uses one control worker to drive four selected chips; replace the example chip IDs with yours.
 
 === "vLLM-Omni"
 
@@ -67,7 +66,7 @@ Each framework uses one control worker to drive four selected chips; replace the
     --cache-backend tea_cache --cache-config '{"rel_l1_thresh": 0.17}'
     ```
 
-    The vLLM-Omni hook owns probe and residual state in framework memory and drives the denoiser's stateless `embed()`, `blocks()`, and `head()` stages over device tensors.
+    The vLLM-Omni hook owns probe and residual state in its worker process and drives the denoiser's stateless `embed()`, `blocks()`, and `head()` stages over device tensors.
 
 === "SGLang Diffusion"
 
@@ -111,7 +110,11 @@ Each framework uses one control worker to drive four selected chips; replace the
     Set `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang registers the out-of-tree pipeline for `MiniMaxAI/MiniMax-H3`.
     The custom pipeline keeps SGLang's text, timestep, solver, and media orchestration; furiosa-opt-models components own the model computations.
 
-furiosa-opt-models owns H3 computation and all four RNGD chips in both examples.
+### Rust HTTP path
+
+The `furiosa-opt-serve` HTTP serving engine exposes video generation through `POST /v1/videos/sync`. Its request fields, fixed input geometry, and MP4 response are documented in the [HTTP reference](../reference/serve.md#media-encoding-and-video-generation).
+
+`furiosa-opt-engine` coordinates the H3 pipeline across the four selected RNGD chips and runs the model components supplied by `furiosa-opt-models`.
 vLLM-Omni requires eager execution and `--trust-remote-code` to construct component skeletons from this checkpoint.
 Its startup timeouts accommodate observed loading time; they are startup limits, not request latency targets.
 Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
@@ -121,9 +124,9 @@ Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower
 Only FL2VA text-to-video-and-audio requests without conditioning media are supported. Ref2VA, other H3 tasks, additional resolutions or media shapes, batching or concurrent requests, LoRA, and FastH3 adapter fusion are outside this profile.
 Extra encoder chips and separate resident text stages are also outside scope.
 
-SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. furiosa-opt-models serializes active inference on its one H3 pipeline.
-vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
-furiosa-opt-models refuses still-image decoding, KV-cache options, batch-invariant attention tiling, and partial-layer loading.
+SGLang refuses multiple workers, request batching, compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. `furiosa-opt-engine` serializes active inference on its one H3 pipeline.
+vLLM-Omni refuses sleep/wake, weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
+`furiosa-opt-engine` refuses still-image decoding, KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
 ### Tests
@@ -149,9 +152,9 @@ cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
   -- --exact --test-threads 1
 ```
 
-#### Framework generation
+#### Plugin generation
 
-Each frontend runs one opt-in full-generation case with the same text prompt, seed, 50 denoising steps, shift settings, and output profile. The cases check the generated video/audio container rather than compare numerical values.
+Each plugin runs one opt-in full-generation case with the same text prompt, seed, 50 denoising steps, shift settings, and output profile. `furiosa-opt-engine` uses the seed to initialize its deterministic noise stream; the frontends do not promise byte-identical media across serving engines. The cases check the generated video/audio container rather than compare numerical values.
 
 === "vLLM-Omni"
 

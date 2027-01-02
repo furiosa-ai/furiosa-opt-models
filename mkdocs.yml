@@ -162,12 +162,14 @@ nav:
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
-      - develop/frameworks.md
+      - develop/serving-engines.md
       - develop/testing.md
       - design/testing.md
       - design/ci.md
   - Reference:
+      - reference/engine.md
       - reference/models.md
+      - reference/serve.md
       - reference/kernels.md
       - serving/vllm.md
       - serving/sglang.md

@@ -88,7 +88,7 @@ A decoder root's `adapter(checkpoint)` validates a PEFT checkpoint, and `to_devi
 `Diffusion.replace` and `Diffusion.overwrite` update staged or placed weights from tensors by checkpoint name, matching the other model roots.
 Every component's `forward`, or calling the component, takes the device and operands in `device.Dram`, checks them against the pipeline, and returns tensors in `device.Dram`.
 `metadata(input)` of the pipeline or a `Denoiser` packs what every step of a request shares, and its `to_device(device)` conditions the prompt once.
-A `Denoiser` takes a `Step` (`time` and `Latent`) with that `Metadata` and returns an `Output` (`video` and optional `audio` velocities), and exposes stateless `embed()`, `blocks()`, and `head()` views over device tensors for framework hooks such as TeaCache or layer skipping.
+A `Denoiser` takes a `Step` (`time` and `Latent`) with that `Metadata` and returns an `Output` (`video` and optional `audio` velocities), and exposes stateless `embed()`, `blocks()`, and `head()` views over device tensors for serving-engine hooks such as TeaCache or layer skipping.
 `Vae` decodes video or audio latents into media samples in `device.Dram`.
 
 See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.

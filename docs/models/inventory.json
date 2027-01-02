@@ -154,7 +154,8 @@
     },
     {
       "id": "unsloth/gemma-4-12b-it-NVFP4",
-      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
+      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+      "download": ["*.json", "*.safetensors"]
     },
     {
       "id": "Qwen/Qwen3-Reranker-0.6B",

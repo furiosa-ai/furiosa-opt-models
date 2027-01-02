@@ -1,0 +1,13 @@
+{
+  "response": {
+    "id": "request-classify",
+    "object": "list",
+    "created": 1,
+    "model": "fixture-classifier",
+    "data": [
+      {"index": 0, "label": "positive", "num_classes": 2, "probs": [0.8, 0.2]},
+      {"index": 1, "label": "negative", "num_classes": 2, "probs": [0.1, 0.9]}
+    ],
+    "usage": {"prompt_tokens": 6, "total_tokens": 6}
+  }
+}

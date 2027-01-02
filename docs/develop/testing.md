@@ -2,7 +2,7 @@
 {%- set served = inventory.models | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
-Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
+Test a model and run the serving-engine tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
 
 ## Test a model
 
@@ -21,7 +21,7 @@ furiosa-opt-models' tests of a published checkpoint's config and strict load fet
 Later runs read the cache and need no network.
 A gated checkpoint needs the token that `hf auth login` stores there.
 
-## Run the framework tests
+## Run the serving-engine tests
 
 Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
 Feature-specific tests may require additional extras; install those documented for the feature.
@@ -41,14 +41,14 @@ By default, inventory-parametrized tests run representative witnesses; pass `--a
 See the feature's serving guide for any additional test setup and model-specific inputs.
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
-Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
+Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both serving engines.
 `integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
 Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs
 
-A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
-A test compares with it when that framework cannot run beside the test host.
+A reference output is what the upstream serving engine returns for one fixed request, recorded on the hardware it runs on.
+A test compares with it when that serving engine cannot run beside the test host.
 It is never our own output, which would only pin today's behavior ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
 The following workflow applies to checkpoints with a published inventory reference.
@@ -66,7 +66,7 @@ gh release download "$tag" --repo furiosa-ai/furiosa-opt-models --dir "$refs/$ta
 
 Publish a reference with a newly served checkpoint, and a new one for a new checkpoint revision or upstream version:
 
-1. Record the request with the upstream framework at the checkpoint revision the row pins.
+1. Record the request with the upstream serving engine at the checkpoint revision the row pins.
    Hooks that read values must not change the computation: a second request without them gives the same outputs.
 2. Keep only what the test reads and asserts, in the smallest dtype that holds it, such as sampled video frames as `uint8`.
 3. Write `manifest.json` with the capture command, the software versions, the checkpoint revision, the workload and the `sha256` of every other file.

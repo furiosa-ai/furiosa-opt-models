@@ -177,7 +177,7 @@ A model with a new kind of call adds its arrays to the family's `metadata.rs`, a
 
 - `metadata` packs `Metadata<host::Dram>` on the CPU alone and refuses a request that breaks a rule of the call.
 - `to_device` places it.
-- `forward` reads what is placed and uploads nothing itself, so that a framework can prepare one call while another runs.
+- `forward` reads what is placed and uploads nothing itself, so that a serving engine can prepare one call while another runs.
 
 If the Python surface changes, regenerate the type stubs with `cargo furiosa-opt run -p furiosa-opt-python --release --bin stub` (pass `-- --ruff <path>` to use an installed `ruff` binary directly), putting `sysconfig.get_config_var("LIBDIR")` on `LD_LIBRARY_PATH`. CI fails when the stubs differ from the code.
 

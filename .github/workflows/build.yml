@@ -7,7 +7,7 @@ on:
       suites: {description: Archive device tests and check the source., type: boolean}
       reference: {description: Upload the Rust reference for docs deploy., type: boolean}
       write: {description: Allow writes to shared build caches., type: boolean}
-      wheel: {description: Build the engine and plugin wheels., type: boolean, default: true}
+      wheel: {description: Build the models and plugin wheels., type: boolean, default: true}
     secrets:
       AWS_SECRET_ACCESS_KEY: {required: false}
     outputs:
@@ -120,6 +120,9 @@ jobs:
     container:
       image: ${{ needs.compiler.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
+    env:
+      CARGO_TARGET_DIR: /tmp/rust-target
+      RUST_TEST_ARCHIVE: /tmp/rust.tar.zst
     # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
     timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 90 || 35 }}
     steps:
@@ -174,14 +177,19 @@ jobs:
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
           cargo furiosa-opt nextest archive -p furiosa-opt-kernels -p furiosa-opt-models \
-            -p furiosa-opt-python --release --locked --archive-file rust.tar.zst
+            -p furiosa-opt-python -p furiosa-opt-engine -p furiosa-opt-serve \
+            --release --locked --archive-file "$RUST_TEST_ARCHIVE" --zstd-level 9
 
       - name: Run Rust doc tests
         if: inputs.suites
-        run: cargo furiosa-opt test -p furiosa-opt-models -p furiosa-opt-kernels --release --doc --locked
+        run: cargo furiosa-opt test -p furiosa-opt-models -p furiosa-opt-kernels -p furiosa-opt-engine --release --doc --locked
 
       - name: Build kernels rustdoc
         run: cargo furiosa-opt doc -p furiosa-opt-kernels --no-deps
+
+      - name: Build engine rustdoc
+        if: inputs.reference
+        run: cargo furiosa-opt doc -p furiosa-opt-engine --no-deps
 
       # The models reference is optional because neither rustdoc solver builds it reliably.
       - name: Build models rustdoc
@@ -194,7 +202,7 @@ jobs:
       - name: Upload Rust reference
         if: inputs.reference
         uses: actions/upload-artifact@v4
-        with: {name: rust-reference, path: target/doc, overwrite: true, if-no-files-found: error, retention-days: 1}
+        with: {name: rust-reference, path: '${{ env.CARGO_TARGET_DIR }}/doc', overwrite: true, if-no-files-found: error, retention-days: 1}
 
       - name: Check generated Python stubs
         if: inputs.suites
@@ -225,16 +233,16 @@ jobs:
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
         run: >-
-          uvx --from awscli aws s3 cp rust.tar.zst
+          uvx --from awscli aws s3 cp "$RUST_TEST_ARCHIVE"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           --region "$AWS_REGION" --only-show-errors
 
       - name: Upload Rust test archive
         if: inputs.suites && needs.compiler.outputs.archive-source == 'artifact'
         uses: actions/upload-artifact@v4
-        with: {name: build-rust, path: rust.tar.zst, overwrite: true, if-no-files-found: error, compression-level: 0, retention-days: 1}
+        with: {name: build-rust, path: '${{ env.RUST_TEST_ARCHIVE }}', overwrite: true, if-no-files-found: error, compression-level: 0, retention-days: 1}
 
-  # The wheel builds the engine's extension module with features and flags of its own, so it reuses
+  # The wheel builds the models extension module with features and flags of its own, so it reuses
   # little of the tests' build and runs beside it rather than after it.
   python:
     if: inputs.wheel
@@ -284,20 +292,20 @@ jobs:
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
-      - name: Build engine wheel
+      - name: Build models wheel
         timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 35 || 25 }}
         env:
           CARGO: cargo-furiosa-opt
           # PyPI takes only manylinux wheels; maturin reads the tag here and verifies glibc 2.34.
           MATURIN_PEP517_ARGS: --compatibility manylinux_2_34
         run: |
-          while sleep 30 >/dev/null 2>&1; do echo "building the engine wheel"; done &
+          while sleep 30 >/dev/null 2>&1; do echo "building the models wheel"; done &
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
           uv build crates/furiosa-opt-python --wheel --out-dir products
 
-      - name: Build and verify framework wheels
+      - name: Build and verify plugin wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products

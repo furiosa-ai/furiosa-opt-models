@@ -5,12 +5,13 @@ Each concept has one owner. For API details, see the [models reference](../refer
 
 ## Overview
 
-Three crates and two framework plugins serve a checkpoint on RNGD.
-Each depends only on the one before it, so each works without the ones after it: a Rust caller serves from `furiosa-opt-models` without Python, and a kernel runs without a checkpoint.
+The model stack has a typed Rust task engine and an HTTP serving engine. `furiosa-opt-engine` provides transport- and codec-independent typed tasks; `furiosa-opt-serve` provides HTTP transport, protocol mapping, text processing, and media codecs around that API. vLLM and SGLang are peer serving engines whose plugins call the model API through the Python binding.
 
 ```mermaid
 flowchart LR
     kernels["furiosa-opt-kernels"] --> models["furiosa-opt-models"]
+    models --> engine["furiosa-opt-engine"]
+    engine --> serve["furiosa-opt-serve"]
     models --> python["furiosa-opt-python"]
     python --> vllm["furiosa-opt-vllm"]
     python --> sglang["furiosa-opt-sglang"]
@@ -18,12 +19,16 @@ flowchart LR
 
 An arrow points from a package to the one that depends on it.
 
-| Package | Owns | Public surface |
+| Package | Responsibilities | Public surface |
 | --- | --- | --- |
 | `furiosa-opt-kernels` | Device computation: operations, modules, sized model trees, execution order | `Module<Args>`, model types |
 | `furiosa-opt-models` | Checkpoint loading, config validation, the registry, memory transitions, KV cache storage, launches | `Checkpoint`, model roots, `Tensor`, `Metadata`, `Cache`, `Adapter` |
+| `furiosa-opt-engine` | Transport- and codec-independent typed tasks, request admission, scheduling, model execution, and lifecycle | `Engine`, typed task requests and outputs, executor traits |
+| `furiosa-opt-serve` | HTTP transport, OpenAI-compatible mapping, text processing, media codecs, CLI | `serve`, `HttpConfig`, `ProcessingConfig` |
 | `furiosa-opt-python` | The Python binding of `furiosa-opt-models`, one to one, as the `furiosa_opt_models` wheel | The same names in Python |
-| `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Each framework's plugin interfaces |
+| `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | vLLM and SGLang plugin interfaces |
+
+For the token and media boundary, use the [engine reference](../reference/engine.md); for HTTP routes and request behavior, use the [opt-serve reference](../reference/serve.md). The vLLM and SGLang plugins keep their upstream API and tokenizer paths.
 
 ## Memory
 
@@ -164,7 +169,7 @@ Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/fur
 
 - **Decoder:** `CausalLM`, `Decoder` and `Classifier` take an `Input` of token IDs, or of embeddings in place of some, and the call's [metadata](#metadata). Each `Sequence` of the metadata names its cached positions, a `cache::Table` for each cache, the rows to keep and its `Adapter`.
 - **Cache:** one `Cache` stores the layers of one `cache::Spec`, either paged blocks of keys and values or recurrent states, back to back in one HBM allocation. A hybrid model lists several specs, and a call takes one cache for each.
-  A cache allocates its layers or shares tensors the framework owns (`from_layers`), and exposes them for offload and RDMA.
+  A cache allocates its layers or shares tensors supplied by the serving engine (`from_layers`), and exposes them for offload and RDMA.
 - **Encoder:** `Vision` and `Audio` turn `Image` and `Clip` inputs into rows of the language model's width.
 - **Diffusion:** a `Diffusion` holds several components that share its memory. `Text` encodes token IDs, a `Denoiser` maps a `Step` (`time` and `Latent`) to an `Output` and exposes its `embed`, `blocks` and `head` stages, and a `Vae` decodes latents.
 - **Asynchronous execution:** buffer dependencies order launches on the device, so a call takes the output of the one before without a host stall. A `Tensor` copy between a host and a device is `Prepared` work, as [metadata](#metadata) is.
@@ -191,15 +196,15 @@ Two things exist only on the Python side:
 
 ## `furiosa-opt-vllm` and `furiosa-opt-sglang`
 
-Each plugin registers the RNGD platform with its framework and adapts the framework's model runner to `furiosa_opt_models`.
+Each plugin registers the RNGD platform with its serving engine and adapts that engine's model runner to `furiosa_opt_models`.
 
 - **Model choice:** the plugin picks the root by what it needs of each row (token IDs, hidden values or scores) and passes the checkpoint and its options; the registry chooses the model.
-- **Call path:** the plugin turns a scheduler step into sequences, packs and places their metadata, and calls `forward` ([Integrating frameworks](../develop/frameworks.md)).
+- **Call path:** the plugin turns a scheduler step into sequences, packs and places their metadata, and calls `forward` ([Integrating serving engines](../develop/serving-engines.md)).
 
 Invariants:
 
 - A plugin crosses one boundary only, the `furiosa_opt_models` package. It never touches kernels, checkpoint packing or HBM layout.
-- Framework policy stays in the plugin, so `furiosa-opt-models` carries no scheduler, sampler or speculative drafting.
+- Serving-engine policy stays in the plugin, so `furiosa-opt-models` carries no scheduler, sampler or speculative drafting.
 - The plugin keeps the `Device` for as long as anything lies on it. No model, tensor, cache or metadata holds one.
 
 ## End-to-end lifecycle

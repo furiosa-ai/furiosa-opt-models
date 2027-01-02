@@ -1,0 +1,37 @@
+[package]
+name = "furiosa-opt-engine"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Transport- and codec-independent typed model execution engine for Furiosa NPUs"
+repository = "https://github.com/furiosa-ai/furiosa-opt-models"
+
+[features]
+test-support = []
+
+[dependencies]
+async-stream = "0.3"
+async-trait = "0.1"
+futures-util = "0.3"
+furiosa-opt-models = { path = "../furiosa-opt-models", version = "0.1.0" }
+furiosa-opt-std = { workspace = true }
+hf-hub = { version = "1.0", default-features = false, features = ["rustls-tls"] }
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
+rand = "0.9"
+rand_chacha = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(backend, values("npu"))'] }

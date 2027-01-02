@@ -5,8 +5,8 @@
 <h1 align="center">furiosa-opt-models</h1>
 
 <p align="center">
-  <b>One model stack on FuriosaAI RNGD, for any serving framework.</b><br>
-  vLLM and SGLang today, Furiosa LLM soon: each serves Hugging Face checkpoints through its own API, on the same model functions written in Rust.
+  <b>One model stack on FuriosaAI RNGD, for any serving engine.</b><br>
+  furiosa-opt-engine runs typed model tasks; furiosa-opt-serve optionally adds HTTP. vLLM and SGLang use their own APIs through the repository's plugins.
 </p>
 
 <p align="center">
@@ -42,20 +42,14 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 ## What you get
 
-- **Framework agnostic.** `furiosa-opt-models` knows no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling. vLLM and SGLang work today, and FuriosaAI's own engine, Furiosa LLM, is next.
+- **Serving-engine integrations.** vLLM and SGLang use repository plugins to call `furiosa-opt-models` through Python. `furiosa-opt-serve` provides HTTP transport and media codecs around the separate typed `furiosa-opt-engine` API; see the [HTTP reference](docs/reference/serve.md).
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
-- **One stack underneath.** The same compiled functions are callable from Python without a framework.
+- **One stack underneath.** The same compiled functions are callable directly from Python.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.
 
-## How it fits together
+## Architecture
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up this repository; the kernels run on the RNGD accelerator." width="592"></picture></p>
-
-- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
-- **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
-- **Binding.** `furiosa-opt-python` is the Python binding of `furiosa-opt-models`, the extension module the `furiosa_opt_models` wheel installs.
-- **Kernels.** [`furiosa-opt-kernels`](crates/furiosa-opt-kernels/README.md) holds the model functions, written in Rust.
-- **Docs.** [`docs`](docs/index.md) is the source of the documentation site.
+The [architecture guide](docs/design/architecture.md) is the canonical package map. The [documentation site](docs/index.md) links serving and development guides.
 
 ## License
 

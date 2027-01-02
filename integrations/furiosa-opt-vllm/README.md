@@ -7,6 +7,6 @@ The plugin registers the RNGD platform and adapts vLLM requests to `furiosa-opt-
 
 - [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/)
 - [Quickstart](https://developer.furiosa.ai/furiosa-opt-models/getting-started/quickstart/)
-- [Integrating frameworks](https://developer.furiosa.ai/furiosa-opt-models/develop/frameworks/)
+- [Integrating serving engines](https://developer.furiosa.ai/furiosa-opt-models/develop/serving-engines/)
 - [vLLM options](https://developer.furiosa.ai/furiosa-opt-models/serving/vllm/)
 - [Integration tests](https://developer.furiosa.ai/furiosa-opt-models/design/testing/)
