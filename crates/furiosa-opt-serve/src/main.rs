@@ -97,12 +97,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(server), Ok(())) => Err(CliError::Http(server)),
                 (Ok(()), Err(error)) => Err(CliError::Engine(error)),
-                (Err(server), Err(shutdown)) => {
-                    Err(CliError::HttpAndEngine {
-                        http: server,
-                        engine: shutdown,
-                    })
-                }
+                (Err(server), Err(shutdown)) => Err(CliError::HttpAndEngine {
+                    http: server,
+                    engine: shutdown,
+                }),
             }
         }
         Some(Command::Inspect { model }) => {
