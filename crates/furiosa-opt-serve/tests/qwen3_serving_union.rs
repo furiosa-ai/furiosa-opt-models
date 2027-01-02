@@ -1,10 +1,11 @@
 //! Native coverage of the serving capabilities also exposed by the repository's plugins.
 
 use furiosa_opt_engine::{
-    DecoderOutputMode, EmbeddingInput, EmbeddingPooling, Engine, EngineError, GenerateInput,
-    GenerationEvent, ModelControl, ResidencyTag, SamplingOptions, SchedulerConfig, ServiceRequest,
-    SleepLevel, SpeculationConfig, TaskKind,
+    EmbeddingInput, EmbeddingPooling, Engine, EngineError, GenerateInput, GenerationEvent,
+    ModelControl, ResidencyTag, SamplingOptions, ServiceRequest, SleepLevel, SpeculationConfig,
+    TaskKind,
 };
+use furiosa_opt_engine::config::DecoderOutputMode;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -138,7 +139,7 @@ async fn hidden_token_rows_pool_and_normalize_after_dimension_truncation() {
         engine.inspect(Some("qwen3")).unwrap().models[0].supported_tasks,
         vec![TaskKind::Embed]
     );
-    let input = EmbeddingInput::from_token_ids(vec![PROMPT.to_vec()], Some(8))
+    let input = EmbeddingInput::new(vec![PROMPT.to_vec()], Some(8))
         .unwrap()
         .with_pooling(EmbeddingPooling::Mean)
         .with_normalization(false)
@@ -157,7 +158,7 @@ async fn hidden_token_rows_pool_and_normalize_after_dimension_truncation() {
         let mean = rows.iter().map(|row| row[column]).sum::<f32>() / rows.len() as f32;
         assert!((result.embeddings[0][column] - mean).abs() < 1e-4);
     }
-    let input = EmbeddingInput::from_token_ids(vec![PROMPT.to_vec()], Some(8)).unwrap();
+    let input = EmbeddingInput::new(vec![PROMPT.to_vec()], Some(8)).unwrap();
     let (_, normalized) = engine
         .embed(
             ServiceRequest::new("qwen3", input).unwrap(),

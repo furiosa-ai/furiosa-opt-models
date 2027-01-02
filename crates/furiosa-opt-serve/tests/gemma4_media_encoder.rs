@@ -4,11 +4,10 @@ use std::time::Duration;
 
 mod common;
 
-use common::gemma4::{GEMMA4_REPOSITORY, GEMMA4_REVISION, short_wav};
+use common::gemma4::{GEMMA4_REPOSITORY, GEMMA4_REVISION};
 use furiosa_opt_engine::{
-    EncodeInput, EncodeItem, EncodedFeatures, EngineConfig, Modality, ServiceRequest,
+    EncodeInput, EncodedFeatures, EngineConfig, Modality, ProcessedMedia, ServiceRequest,
 };
-use furiosa_opt_serve::{MediaInput, VideoFrame};
 use tokio_util::sync::CancellationToken;
 
 fn config() -> EngineConfig {
@@ -23,52 +22,39 @@ fn config() -> EngineConfig {
     .expect("the pinned Gemma4 standalone encoder profile is valid")
 }
 
-fn image() -> MediaInput {
-    MediaInput {
-        bytes: include_bytes!("../../../docs/assets/favicon-64.png").to_vec(),
-        mime_type: "image/png".into(),
+fn image_features(value: f32, timestamp: Option<Duration>) -> ProcessedMedia {
+    let shape = [1, 48 * 48 * 3];
+    let values = vec![value; shape[0] * shape[1]];
+    let positions = vec![[0, 0]];
+    match timestamp {
+        Some(timestamp) => ProcessedMedia::VideoFrame {
+            values,
+            shape,
+            positions,
+            timestamp,
+        },
+        None => ProcessedMedia::Image {
+            values,
+            shape,
+            positions,
+        },
     }
 }
 
-fn frame_image(brightness: u8) -> MediaInput {
-    let pixels = image::RgbImage::from_fn(64, 64, |x, y| {
-        if (x / 16 + y / 8) % 2 == 0 {
-            image::Rgb([brightness, 32, 255 - brightness])
-        } else {
-            image::Rgb([255 - brightness, brightness, 64])
-        }
-    });
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(pixels)
-        .write_to(&mut bytes, image::ImageFormat::Png)
-        .unwrap();
-    MediaInput {
-        bytes: bytes.into_inner(),
-        mime_type: "image/png".into(),
-    }
-}
-
-fn input(first: MediaInput, second: MediaInput) -> EncodeInput {
+fn input(reverse_video: bool) -> EncodeInput {
+    let (first, second) = if reverse_video {
+        (224.0 / 255.0, 32.0 / 255.0)
+    } else {
+        (32.0 / 255.0, 224.0 / 255.0)
+    };
     EncodeInput::new(vec![
-        EncodeItem::Image { input: image() },
-        EncodeItem::Audio {
-            input: MediaInput {
-                bytes: short_wav(),
-                mime_type: "audio/wav".into(),
-            },
+        image_features(0.25, None),
+        ProcessedMedia::Audio {
+            values: vec![0.0; 640],
+            shape: [1, 640],
         },
-        EncodeItem::Video {
-            frames: vec![
-                VideoFrame {
-                    timestamp: Duration::from_millis(10),
-                    image: first,
-                },
-                VideoFrame {
-                    timestamp: Duration::from_millis(40),
-                    image: second,
-                },
-            ],
-        },
+        image_features(first, Some(Duration::from_millis(10))),
+        image_features(second, Some(Duration::from_millis(40))),
     ])
     .unwrap()
 }
@@ -80,16 +66,14 @@ fn assert_encoded_item(item: &EncodedFeatures) {
     assert!(item.values().iter().all(|value| value.is_finite()));
 }
 
-/// The standalone service processor and encoder preserve modality and video-frame order.
+/// The model encoder preserves processed media modality and video-frame order.
 #[tokio::test(flavor = "multi_thread")]
 async fn gemma4_standalone_encode_preserves_image_audio_and_video_order() {
     let engine = common::device::build(config())
         .await
         .expect("the pinned Gemma4 standalone media encoder loads");
 
-    let dark = frame_image(32);
-    let bright = frame_image(224);
-    let media_input = input(dark.clone(), bright.clone());
+    let media_input = input(false);
     let request = ServiceRequest::new("gemma4-encoder", media_input)
         .expect("the configured encoder alias is valid");
     let response = engine
@@ -117,7 +101,7 @@ async fn gemma4_standalone_encode_preserves_image_audio_and_video_order() {
 
     let reversed = engine
         .encode(
-            ServiceRequest::new("gemma4-encoder", input(bright, dark)).unwrap(),
+            ServiceRequest::new("gemma4-encoder", input(true)).unwrap(),
             CancellationToken::new(),
         )
         .await

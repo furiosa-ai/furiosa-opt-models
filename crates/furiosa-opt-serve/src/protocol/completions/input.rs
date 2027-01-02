@@ -22,7 +22,7 @@ pub(super) fn completion_prompts(
         CompletionPrompt::TextBatch(texts) => {
             if texts.is_empty() {
                 return Err(HttpError::invalid_request(
-                    "prompt batch must contain at least one prompt".into(),
+                    "prompt batch must contain at least one prompt",
                 ));
             }
             Ok(texts
@@ -36,7 +36,7 @@ pub(super) fn completion_prompts(
         CompletionPrompt::TokenIdBatch(token_ids) => {
             if token_ids.is_empty() {
                 return Err(HttpError::invalid_request(
-                    "prompt batch must contain at least one prompt".into(),
+                    "prompt batch must contain at least one prompt",
                 ));
             }
             Ok(token_ids
@@ -59,7 +59,7 @@ pub(super) fn chat_output_constraint(value: Option<&Value>) -> Result<bool, Http
         ChatResponseFormat::JsonSchema { json_schema } => {
             if json_schema.name.trim().is_empty() {
                 return Err(HttpError::invalid_request(
-                    "response_format.json_schema.name must not be empty".into(),
+                    "response_format.json_schema.name must not be empty",
                 ));
             }
             let _ = (json_schema.description, json_schema.strict);
@@ -68,7 +68,7 @@ pub(super) fn chat_output_constraint(value: Option<&Value>) -> Result<bool, Http
     };
     if !schema.is_object() && !schema.is_boolean() {
         return Err(HttpError::invalid_request(
-            "JSON Schema must be an object or boolean".into(),
+            "JSON Schema must be an object or boolean",
         ));
     }
     Ok(true)
@@ -84,7 +84,7 @@ pub(super) fn chat_tools(values: Option<Vec<Value>>) -> Result<Vec<ChatToolDefin
             })?;
             if tool.kind != "function" {
                 return Err(HttpError::invalid_request(
-                    "tools entries must have type=function".into(),
+                    "tools entries must have type=function",
                 ));
             }
             Ok(ChatFunctionDefinition {
@@ -122,20 +122,20 @@ pub(super) fn requested_tool_choice(
                 })?;
             if named.kind != "function" || named.function.name.trim().is_empty() {
                 return Err(HttpError::invalid_request(
-                    "named tool_choice requires type=function and a nonempty function name".into(),
+                    "named tool_choice requires type=function and a nonempty function name",
                 ));
             }
             RequestedToolChoice::Named(named.function.name)
         }
         Some(_) => {
             return Err(HttpError::invalid_request(
-                "tool_choice must be none, auto, required, or a named function".into(),
+                "tool_choice must be none, auto, required, or a named function",
             ));
         }
     };
     match &choice {
         RequestedToolChoice::Required if tools.is_empty() => Err(HttpError::invalid_request(
-            "tool_choice=required needs at least one function tool".into(),
+            "tool_choice=required needs at least one function tool",
         )),
         RequestedToolChoice::Named(name)
             if !tools.iter().any(|tool| tool.function.name == *name) =>
@@ -154,7 +154,7 @@ pub(super) fn prompt(
 ) -> Result<Prompt, HttpError> {
     if messages.is_empty() {
         return Err(HttpError::invalid_request(
-            "messages must contain at least one item".into(),
+            "messages must contain at least one item",
         ));
     }
     let mut normalized = Vec::with_capacity(messages.len());
@@ -162,7 +162,7 @@ pub(super) fn prompt(
         let has_tool_calls = !message.tool_calls.is_empty();
         if message.content.is_none() && !(message.role == "assistant" && has_tool_calls) {
             return Err(HttpError::invalid_request(
-                "message content may be null only when assistant supplies tool_calls".into(),
+                "message content may be null only when assistant supplies tool_calls",
             ));
         }
         let content = match message.content {
@@ -182,7 +182,7 @@ pub(super) fn prompt(
             .map(|call| {
                 if call.id.trim().is_empty() || call.kind != "function" || call.function.name.trim().is_empty() {
                     return Err(HttpError::invalid_request(
-                        "assistant tool calls require a nonempty ID, type=function, and function name".into(),
+                        "assistant tool calls require a nonempty ID, type=function, and function name",
                     ));
                 }
                 let arguments = serde_json::from_str::<Value>(&call.function.arguments).map_err(|error| {
@@ -190,7 +190,7 @@ pub(super) fn prompt(
                 })?;
                 if !arguments.is_object() {
                     return Err(HttpError::invalid_request(
-                        "tool call arguments must decode to a JSON object".into(),
+                        "tool call arguments must decode to a JSON object",
                     ));
                 }
                 Ok(ChatToolCall {
@@ -249,7 +249,7 @@ pub(super) fn validate_stream_options(
 ) -> Result<(), HttpError> {
     if !streaming && options.is_some_and(|options| options.include_usage.is_some()) {
         return Err(HttpError::invalid_request(
-            "stream_options requires stream=true".into(),
+            "stream_options requires stream=true",
         ));
     }
     Ok(())

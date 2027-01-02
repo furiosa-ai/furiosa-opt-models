@@ -170,11 +170,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, HttpError> + Send + 'static,
 {
-    let result =
+    let joined =
         crate::lifecycle::wait_with_lifecycle(tokio::task::spawn_blocking(work), cancel, None)
             .await
             .map_err(HttpError::from)?;
-    result.map_err(|error| HttpError::server_error(format!("{operation}: {error}")))?
+    let result = joined
+        .map_err(|error| HttpError::server_error(format!("{operation}: {error}")))?;
+    result
 }
 
 pub(super) async fn ready(State(engine): State<Arc<crate::ServeState>>) -> impl IntoResponse {
@@ -589,6 +591,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocking_encode_worker_preserves_invalid_base64_status() {
+        let engine = std::sync::Arc::new(crate::engine::test_support::engine(
+            crate::EngineConfig::default(),
+            std::sync::Arc::new(PendingAdmission::default()),
+        ));
+        let state = crate::ServeState::without_text(engine.clone());
+        assert_encode_rejected(
+            &std::sync::Arc::new(state),
+            "transport-fixture",
+            NativeEncodeItem::Image {
+                data: "!".into(),
+                mime_type: "image/png".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+        )
+        .await;
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn encode_limits_apply_to_all_media_types_for_every_configured_alias() {
         let aliases = ["image-model", "audio-video-model"];
         let models: Vec<crate::ModelConfig> = aliases
@@ -685,6 +708,94 @@ mod tests {
         }
 
         engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn decoded_pixel_and_audio_duration_limits_apply_to_every_alias() {
+        let aliases = ["image-model", "audio-video-model"];
+        let models: Vec<crate::ModelConfig> = aliases
+            .iter()
+            .map(|alias| {
+                serde_json::from_value(serde_json::json!({
+                    "alias": alias,
+                    "checkpoint": "route-fixture",
+                    "chips": [0]
+                }))
+                .unwrap()
+            })
+            .collect();
+        let engine = std::sync::Arc::new(crate::engine::test_support::engine_with_generation_aliases(
+            crate::EngineConfig::new(models).unwrap(),
+            std::sync::Arc::new(PendingAdmission::default()),
+        ));
+        let mut input_limits = crate::ProcessingInputLimits::default();
+        input_limits.max_media_pixels = 200_000;
+        input_limits.max_audio_seconds = 1;
+        let state = std::sync::Arc::new(crate::ServeState {
+            engine: engine.clone(),
+            text_processors: crate::TextProcessors::default(),
+            media_processors: crate::processor::MediaProcessors::with_test_gemma4_aliases(
+                aliases,
+            ),
+            input_limits,
+        });
+
+        let image = encoded_png(512, 512);
+        let audio = BASE64_STANDARD.encode(mono_pcm16_wav(16_000, 16_001));
+        for alias in aliases {
+            assert_encode_rejected(
+                &state,
+                alias,
+                NativeEncodeItem::Image {
+                    data: image.clone(),
+                    mime_type: "image/png".into(),
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            )
+            .await;
+            assert_encode_rejected(
+                &state,
+                alias,
+                NativeEncodeItem::Audio {
+                    data: audio.clone(),
+                    mime_type: "audio/wav".into(),
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            )
+            .await;
+        }
+
+        engine.shutdown().await.unwrap();
+    }
+
+    fn encoded_png(width: u32, height: u32) -> String {
+        let pixels = ::image::RgbImage::from_pixel(width, height, ::image::Rgb([10, 20, 30]));
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::ImageRgb8(pixels)
+            .write_to(&mut encoded, ::image::ImageFormat::Png)
+            .unwrap();
+        BASE64_STANDARD.encode(encoded.into_inner())
+    }
+
+    fn mono_pcm16_wav(sample_rate: u32, sample_frames: usize) -> Vec<u8> {
+        let sample_bytes = u32::try_from(sample_frames * 2).unwrap();
+        let mut wav = Vec::with_capacity(44 + sample_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + sample_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&sample_bytes.to_le_bytes());
+        wav.resize(44 + sample_bytes as usize, 0);
+        wav
     }
 
     #[test]

@@ -31,7 +31,6 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0", features = ["test-support"] }
 tempfile = "3"
 
 [lints.rust]

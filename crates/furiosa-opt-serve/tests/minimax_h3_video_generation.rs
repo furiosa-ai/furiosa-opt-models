@@ -111,7 +111,6 @@ async fn minimax_h3_serves_fixed_mp4_video_audio() {
     let mp4 =
         furiosa_opt_serve::codec::encode_h3_video(latents.video, latents.audio, &cancel, None)
             .expect("the server codec packages the H3 latents as MP4");
-    let mp4 = mp4.as_slice();
     assert!(mp4.len() > 8, "the H3 MP4 artifact is nonempty");
     assert_eq!(&mp4[4..8], b"ftyp", "the artifact has an MP4 file-type box");
     let container = mp4::Mp4Reader::read_header(Cursor::new(mp4.as_slice()), mp4.len() as u64)

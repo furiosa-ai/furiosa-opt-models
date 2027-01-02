@@ -80,7 +80,7 @@ pub(crate) fn parse(
             let mut remaining = output;
             while let Some((_, after)) = remaining.split_once("<tool_call>") {
                 let (call, rest) = after.split_once("</tool_call>").ok_or_else(|| {
-                    HttpError::server_error("model returned unterminated tool_call".into())
+                    HttpError::server_error("model returned unterminated tool_call")
                 })?;
                 calls.push(
                     serde_json::from_str::<ToolCallValue>(call.trim()).map_err(|e| {
@@ -131,12 +131,12 @@ pub(crate) fn parse(
     };
     if envelope.tool_calls.is_empty() {
         return Err(HttpError::server_error(
-            "model returned an empty tool_calls array".into(),
+            "model returned an empty tool_calls array",
         ));
     }
     if !parallel && envelope.tool_calls.len() > 1 {
         return Err(HttpError::server_error(
-            "model returned multiple calls while parallel_tool_calls=false".into(),
+            "model returned multiple calls while parallel_tool_calls=false",
         ));
     }
     let allowed_names = tools

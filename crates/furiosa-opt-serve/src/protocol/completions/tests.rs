@@ -4,6 +4,7 @@ use super::*;
 use crate::RequestId;
 use crate::text::{TextGenerationEvent as GenerationEvent, TextGenerationStream};
 use crate::{
+    EngineError,
     engine::GenerationStream,
     request::{
         FinishReason, GenerateInput, GenerationEvent as EngineGenerationEvent, RequestContext,

@@ -43,7 +43,7 @@ impl Lifecycle {
                     || id != settings.id
                 {
                     return Err(HttpError::server_error(
-                        "Responses generation emitted an invalid started event".into(),
+                        "Responses generation emitted an invalid started event",
                     ));
                 }
                 self.started = true;
@@ -64,7 +64,7 @@ impl Lifecycle {
             GenerationEvent::Delta { choice, text, .. } => {
                 if !self.started || self.finish.is_some() || self.usage.is_some() || choice != 0 {
                     return Err(HttpError::server_error(
-                        "Responses generation emitted an out-of-order text delta".into(),
+                        "Responses generation emitted an out-of-order text delta",
                     ));
                 }
                 self.text.push_str(&text);
@@ -82,7 +82,7 @@ impl Lifecycle {
             GenerationEvent::Finished { choice, reason } => {
                 if !self.started || self.finish.is_some() || self.usage.is_some() || choice != 0 {
                     return Err(HttpError::server_error(
-                        "Responses generation emitted an invalid finish event".into(),
+                        "Responses generation emitted an invalid finish event",
                     ));
                 }
                 self.finish = Some(reason);
@@ -95,7 +95,7 @@ impl Lifecycle {
             } => {
                 if !self.started || self.finish.is_none() || self.usage.is_some() {
                     return Err(HttpError::server_error(
-                        "Responses generation emitted invalid usage".into(),
+                        "Responses generation emitted invalid usage",
                     ));
                 }
                 self.usage = Some((prompt_tokens, cached_tokens, completion_tokens));
@@ -106,10 +106,10 @@ impl Lifecycle {
 
     fn complete(&mut self, settings: &ResponseSettings) -> Result<CollectedGeneration, HttpError> {
         let reason = self.finish.clone().ok_or_else(|| {
-            HttpError::server_error("Responses generation ended before finishing".into())
+            HttpError::server_error("Responses generation ended before finishing")
         })?;
         let (prompt_tokens, cached_tokens, completion_tokens) = self.usage.ok_or_else(|| {
-            HttpError::server_error("Responses generation ended without usage".into())
+            HttpError::server_error("Responses generation ended without usage")
         })?;
         Ok(CollectedGeneration {
             id: settings.id.clone(),

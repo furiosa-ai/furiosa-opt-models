@@ -38,7 +38,7 @@ The CLI keeps the existing flat TOML form: `bind`, `api_key_env`, and `[limits].
 | --- | --- | --- |
 | `input_limits.max_text_bytes` | 16 MiB | Total text bytes processed for a request. |
 | `input_limits.max_media_bytes` | 32 MiB | Total compressed media bytes in a request. |
-| `input_limits.max_media_pixels` | 40,000,000 | Pixel limit for decoded input images and frames. |
+| `input_limits.max_media_pixels` | 40,000,000 | Per-image decoded pixel limit; Gemma4 also applies it to the aggregate patch pixels in one encode request. |
 | `input_limits.max_video_frames` | 128 | Frame limit for a request. |
 | `input_limits.max_video_seconds` | 120 | Duration limit for input video. |
 | `input_limits.max_audio_seconds` | 600 | Duration limit for input audio. |

@@ -1214,7 +1214,6 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
- "furiosa-opt-kernels",
  "furiosa-opt-models",
  "furiosa-opt-std",
  "futures-util",

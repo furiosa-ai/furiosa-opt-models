@@ -1167,6 +1167,11 @@ fn preflight_prompt(
                 ));
             }
             for message in messages {
+                if message.role.trim().is_empty() {
+                    return Err(EngineError::InvalidRequest(
+                        "chat message role must not be empty".into(),
+                    ));
+                }
                 usage.add_text(&message.role, limits)?;
                 usage.add_parts(&message.content, limits)?;
             }

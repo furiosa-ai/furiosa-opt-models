@@ -180,6 +180,7 @@ impl EncodedFeatures {
             || element_count != Some(self.values.len())
             || !matches!(self.dtype.as_str(), "BF16" | "F32")
             || self.values.iter().any(|value| !value.is_finite())
+            || self.modality == Modality::Text
             || (self.modality == Modality::Video) != self.timestamp.is_some()
         {
             return Err(EngineError::Device(
@@ -775,6 +776,16 @@ mod encoded_features_tests {
             EncodedFeatures::new(
                 Modality::Audio,
                 Some(Duration::from_secs(1)),
+                vec![1],
+                "F32".into(),
+                vec![0.0],
+            )
+            .is_err()
+        );
+        assert!(
+            EncodedFeatures::new(
+                Modality::Text,
+                None,
                 vec![1],
                 "F32".into(),
                 vec![0.0],

@@ -35,11 +35,21 @@ impl Speculation {
         generated: &[u32],
         count: usize,
     ) -> Vec<u32> {
+        let mut work_budget = 65_536usize;
+        self.propose_parts_with_budget(initial, generated, count, &mut work_budget)
+    }
+
+    fn propose_parts_with_budget(
+        &self,
+        initial: &[u32],
+        generated: &[u32],
+        count: usize,
+        work_budget: &mut usize,
+    ) -> Vec<u32> {
         if count == 0 {
             return Vec::new();
         }
         let history = TokenHistory::two(initial, generated);
-        let mut comparison_budget = 65_536usize;
         match self.config {
             Some(SpeculationConfig::Ngram {
                 min_ngram,
@@ -51,7 +61,7 @@ impl Speculation {
                 min_ngram,
                 max_ngram,
                 count,
-                &mut comparison_budget,
+                work_budget,
             ),
             Some(SpeculationConfig::Suffix { .. }) => {
                 for width in (1..=history.len()).rev() {
@@ -67,9 +77,9 @@ impl Speculation {
                             width,
                             width,
                             count,
-                            &mut comparison_budget,
+                            work_budget,
                         );
-                        if comparison_budget == 0 {
+                        if *work_budget == 0 {
                             return Vec::new();
                         }
                         if !candidate.is_empty() {
@@ -113,18 +123,23 @@ fn continuation(
     min: usize,
     max: usize,
     count: usize,
-    comparison_budget: &mut usize,
+    work_budget: &mut usize,
 ) -> Vec<u32> {
     if count == 0 || min > history.len() {
         return Vec::new();
     }
+    // A corpus entry with no candidate start positions still costs one scan in the outer loop.
+    if *work_budget == 0 {
+        return Vec::new();
+    }
+    *work_budget -= 1;
     for width in (min..=max.min(history.len()).min(corpus.len())).rev() {
         for start in 0..corpus.len().saturating_sub(width) {
-            if *comparison_budget < width {
-                *comparison_budget = 0;
+            if *work_budget < width {
+                *work_budget = 0;
                 return Vec::new();
             }
-            *comparison_budget -= width;
+            *work_budget -= width;
             if history.range_equals(history.len() - width, corpus, start, width) {
                 let end = (start + width + count).min(corpus.len());
                 return corpus.to_vec(start + width, end);
@@ -197,6 +212,24 @@ mod tests {
         history.push(2);
         assert!(suffix.propose(&history, 3).is_empty());
         assert!(suffix.propose(&history, 0).is_empty());
+    }
+
+    #[test]
+    fn suffix_search_charges_short_corpus_scans_to_the_work_budget() {
+        let mut suffix = Speculation::new(Some(SpeculationConfig::Suffix {
+            max_tokens: 3,
+            max_corpus_tokens: 1024,
+        }));
+        for _ in 0..512 {
+            suffix.remember(vec![1]);
+        }
+
+        let history = vec![2; 64];
+        let mut work_budget = 32;
+        let proposal = suffix.propose_parts_with_budget(&history, &[], 1, &mut work_budget);
+
+        assert!(proposal.is_empty());
+        assert_eq!(work_budget, 0);
     }
 
     #[test]

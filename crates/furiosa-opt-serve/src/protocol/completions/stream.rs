@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    EngineError, RequestId, http::HttpError, request::FinishReason,
+    RequestId, http::HttpError, request::FinishReason,
     text::TextGenerationEvent as GenerationEvent, text::TextGenerationStream,
 };
 
@@ -312,7 +312,7 @@ impl StreamFormat for TextCompletionStream {
 }
 
 pub(super) fn stream_response<F: StreamFormat>(
-    stream: TextGenerationStream,
+    mut stream: TextGenerationStream,
     cancel: CancellationToken,
     mut format: F,
     include_usage: bool,
@@ -329,7 +329,7 @@ pub(super) fn stream_response<F: StreamFormat>(
             let values = match item {
                 Ok(GenerationEvent::Started { id }) => {
                     if std::mem::replace(&mut started, true) || !finished.is_empty() || usage.is_some() {
-                        Err(HttpError::server_error("generation emitted an invalid started event".into()))
+                        Err(HttpError::server_error("generation emitted an invalid started event"))
                     } else {
                         Ok(format.started(&id).into_iter().collect::<Vec<_>>())
                     }
@@ -352,7 +352,7 @@ pub(super) fn stream_response<F: StreamFormat>(
                     if !started || finished.len() != choice_count || usage.replace((prompt_tokens, completion_tokens)).is_some() {
                         failed = true;
                         yield error_sse(&HttpError::server_error(
-                            "generation emitted invalid or duplicate usage".into(),
+                            "generation emitted invalid or duplicate usage",
                         ));
                         break;
                     }
@@ -472,7 +472,6 @@ mod lifecycle_tests {
         };
         let delta = GenerationEvent::Delta {
             choice: 0,
-            token_ids: vec![1],
             text: "hello".into(),
         };
         let finished = GenerationEvent::Finished {
@@ -513,7 +512,10 @@ mod lifecycle_tests {
                 None,
             )
             .await;
-            assert!(matches!(collected, Err(EngineError::Internal(_))));
+            assert!(matches!(
+                collected,
+                Err(error) if error.error_type() == "server_error"
+            ));
             let response = stream_response(
                 Box::pin(futures_util::stream::iter(events.into_iter().map(Ok))),
                 CancellationToken::new(),

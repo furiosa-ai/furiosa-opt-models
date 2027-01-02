@@ -14,7 +14,7 @@ pub(crate) async fn chat_completions(
         || wire.prompt_logprobs.is_some()
     {
         return Err(HttpError::unsupported_operation(
-            "logprobs are unsupported by this greedy serving engine".into(),
+            "logprobs are unsupported by this greedy serving engine",
         )
         .into());
     }
@@ -75,13 +75,13 @@ pub(crate) async fn chat_completions(
     {
         if structured_output_requested {
             return Err(HttpError::invalid_request(
-                "response_format cannot be combined with active tools".into(),
+                "response_format cannot be combined with active tools",
             )
             .into());
         }
         if wire.echo.unwrap_or(false) {
             return Err(HttpError::invalid_request(
-                "echo cannot be combined with active tools".into(),
+                "echo cannot be combined with active tools",
             )
             .into());
         }
@@ -117,7 +117,7 @@ pub(crate) async fn chat_completions(
 
     if structured_output_requested {
         return Err(HttpError::unsupported_operation(
-            "structured generation is unsupported by this greedy serving engine".into(),
+            "structured generation is unsupported by this greedy serving engine",
         )
         .into());
     }
@@ -131,7 +131,7 @@ pub(crate) async fn chat_completions(
     let max_output_tokens = match (wire.max_tokens, wire.max_completion_tokens) {
         (Some(old), Some(new)) if old != new => {
             return Err(HttpError::invalid_request(
-                "max_tokens and max_completion_tokens must agree when both are set".into(),
+                "max_tokens and max_completion_tokens must agree when both are set",
             )
             .into());
         }
@@ -154,7 +154,7 @@ pub(crate) async fn chat_completions(
         .await?;
     let processor = prepared.processor.ok_or_else(|| {
         HttpError::unsupported_operation(
-            "chat completions require a configured text processor".into(),
+            "chat completions require a configured text processor",
         )
     })?;
     let skip_special_tokens = prepared.skip_special_tokens;
@@ -214,7 +214,7 @@ pub(crate) async fn completions(
     let wire = crate::http::parse_json(request)?;
     if wire.logprobs.is_some() || wire.prompt_logprobs.is_some() {
         return Err(HttpError::unsupported_operation(
-            "logprobs are unsupported by this greedy serving engine".into(),
+            "logprobs are unsupported by this greedy serving engine",
         )
         .into());
     }

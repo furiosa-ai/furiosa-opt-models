@@ -86,3 +86,31 @@ impl fmt::Display for TopologyError {
 }
 
 impl StdError for TopologyError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_construction_validates_degrees_and_wire_shape() {
+        let topology = ModelTopology::new(2, 3).unwrap();
+        assert_eq!(topology.tensor_parallel(), 2);
+        assert_eq!(topology.pipeline_parallel(), 3);
+        assert_eq!(
+            serde_json::to_value(topology).unwrap(),
+            serde_json::json!({"tensor_parallel":2,"pipeline_parallel":3})
+        );
+        assert!(serde_json::from_value::<ModelTopology>(
+            serde_json::json!({"tensor_parallel":0,"pipeline_parallel":3})
+        )
+        .is_err());
+        assert!(matches!(
+            ModelTopology::new(0, 3),
+            Err(TopologyError::ZeroTensorParallel)
+        ));
+        assert!(matches!(
+            ModelTopology::new(2, 0),
+            Err(TopologyError::ZeroPipelineParallel)
+        ));
+    }
+}

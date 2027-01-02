@@ -1,8 +1,8 @@
 //! Gemma4 Unified input processing: model-specific resizing, resampling, and patch layout.
 
-use crate::{MediaInput, ProcessingInputLimits};
+use crate::{MediaInput, ProcessingInputLimits, codec::EncodeItem};
 use furiosa_opt_engine::{
-    CheckpointSnapshot, EncodeItem, EngineError, ProcessedMedia,
+    CheckpointSnapshot, EngineError, ProcessedMedia,
     lifecycle::{check_lifecycle, spawn_blocking},
 };
 use serde_json::Value;
@@ -34,6 +34,20 @@ pub(super) struct Gemma4MediaProfile {
 }
 
 impl Gemma4Processor {
+    #[cfg(test)]
+    pub(super) fn test_default() -> Self {
+        Self {
+            profile: Gemma4MediaProfile {
+                patch_size: 16,
+                pooling_kernel: 3,
+                image_tokens: 70,
+                video_tokens: 70,
+                audio_samples_per_token: 640,
+                audio_sampling_rate: 16_000,
+            },
+        }
+    }
+
     /// Load the supported media processor selected by this checkpoint's metadata.
     pub(super) fn load(snapshot: &CheckpointSnapshot) -> Result<Self, EngineError> {
         Self::load_optional(snapshot)?.ok_or_else(|| {
@@ -76,6 +90,7 @@ impl Gemma4Processor {
     {
         crate::codec::validate_batch(&items, limits)?;
         check()?;
+        validate_feature_pixel_budget(self.profile, &items, limits, &mut check)?;
         process_encode_items(self.profile, items, limits, &mut check)
     }
 
@@ -196,4 +211,46 @@ fn process_encode_items(
         }
     }
     Ok(output)
+}
+
+fn validate_feature_pixel_budget(
+    profile: Gemma4MediaProfile,
+    items: &[EncodeItem],
+    limits: &ProcessingInputLimits,
+    check: &mut impl FnMut() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let patch_edge = profile
+        .patch_size
+        .checked_mul(profile.pooling_kernel)
+        .ok_or_else(|| EngineError::Config("media patch geometry overflows".into()))?;
+    let pixels_per_row = patch_edge
+        .checked_mul(patch_edge)
+        .ok_or_else(|| EngineError::Config("media patch area overflows".into()))?;
+    let mut rows = 0usize;
+    for item in items {
+        check()?;
+        let item_rows = match item {
+            EncodeItem::Image { .. } => profile.image_tokens,
+            EncodeItem::Audio { .. } => 0,
+            EncodeItem::Video { frames } => profile
+                .video_tokens
+                .checked_mul(frames.len())
+                .ok_or_else(|| {
+                    EngineError::RequestTooLarge("video feature row count overflows".into())
+                })?,
+        };
+        rows = rows.checked_add(item_rows).ok_or_else(|| {
+            EngineError::RequestTooLarge("processed media feature row count overflows".into())
+        })?;
+    }
+    let pixels = rows.checked_mul(pixels_per_row).ok_or_else(|| {
+        EngineError::RequestTooLarge("processed media feature pixel count overflows".into())
+    })?;
+    if pixels > limits.max_media_pixels {
+        return Err(EngineError::RequestTooLarge(format!(
+            "processed media may contain {pixels} patch pixels; configured media pixel limit is {}",
+            limits.max_media_pixels
+        )));
+    }
+    Ok(())
 }

@@ -309,3 +309,21 @@ async fn qwen3_rerank_pair_matches_transformers() {
         .unwrap();
     assert_eq!(actual, fixture.expected_token_ids);
 }
+
+#[test]
+fn direct_chat_prompt_rejects_a_whitespace_only_role() {
+    let processor = TextProcessor::test();
+    let prompt = Prompt::Chat(vec![ChatMessage {
+        role: " \t".into(),
+        content: Vec::new(),
+    }]);
+    let error = processor
+        .prepare_prompt(
+            &prompt,
+            &Default::default(),
+            &ProcessingInputLimits::default(),
+            furiosa_opt_engine::InputLimits::default().max_prompt_tokens,
+        )
+        .unwrap_err();
+    assert!(matches!(error, furiosa_opt_engine::EngineError::InvalidRequest(_)));
+}

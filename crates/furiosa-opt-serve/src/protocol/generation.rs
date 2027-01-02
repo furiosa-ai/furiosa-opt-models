@@ -92,7 +92,7 @@ impl OpenAiSamplingOptions {
             .seed
             .map(u64::try_from)
             .transpose()
-            .map_err(|_| HttpError::invalid_request("seed must be non-negative".into()))?;
+            .map_err(|_| HttpError::invalid_request("seed must be non-negative"))?;
         let mut settings = GenerationSettings::default();
         settings.sampler.seed = seed;
         if let Some(value) = self.min_tokens {

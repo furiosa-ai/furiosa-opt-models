@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 use crate::codec::{MediaInput, VideoFrame};
 use furiosa_opt_engine::EngineError;
@@ -100,23 +101,43 @@ pub(crate) fn validate_chat_conversation(
     messages: &[ChatConversationMessage],
     tools: &[ChatToolDefinition],
 ) -> Result<(), EngineError> {
+    validate_chat_conversation_with(
+        messages,
+        tools,
+        EngineError::InvalidRequest,
+        EngineError::Unsupported,
+    )
+}
+
+pub(crate) fn validate_chat_conversation_with<E>(
+    messages: &[ChatConversationMessage],
+    tools: &[ChatToolDefinition],
+    mut invalid_request: impl FnMut(String) -> E,
+    mut unsupported: impl FnMut(String) -> E,
+) -> Result<(), E> {
     if messages.is_empty() {
-        return Err(EngineError::InvalidRequest(
+        return Err(invalid_request(
             "messages must contain at least one item".into(),
         ));
     }
+    validate_chat_tool_definitions_with(tools, &mut invalid_request, &mut unsupported)?;
     for message in messages {
+        if message.role.trim().is_empty() {
+            return Err(invalid_request(
+                "chat message role must not be empty".into(),
+            ));
+        }
         if !matches!(
             message.role.as_str(),
             "system" | "developer" | "user" | "assistant" | "tool"
         ) {
-            return Err(EngineError::InvalidRequest(format!(
+            return Err(invalid_request(format!(
                 "unsupported chat role {:?}",
                 message.role
             )));
         }
         if !message.tool_calls.is_empty() && message.role != "assistant" {
-            return Err(EngineError::InvalidRequest(
+            return Err(invalid_request(
                 "tool_calls are valid only on assistant messages".into(),
             ));
         }
@@ -128,39 +149,80 @@ pub(crate) fn validate_chat_conversation(
                 .trim()
                 .is_empty()
         {
-            return Err(EngineError::InvalidRequest(
+            return Err(invalid_request(
                 "tool messages require tool_call_id and content".into(),
             ));
         }
         if message.role != "tool" && message.tool_call_id.is_some() {
-            return Err(EngineError::InvalidRequest(
+            return Err(invalid_request(
                 "tool_call_id is valid only on tool messages".into(),
             ));
         }
         for call in &message.tool_calls {
             if call.id.trim().is_empty()
-                || call.function.name.trim().is_empty()
+                || !valid_chat_tool_name(&call.function.name)
                 || !call.function.arguments.is_object()
             {
-                return Err(EngineError::InvalidRequest("assistant tool calls require a nonempty ID, function name and JSON object arguments".into()));
+                return Err(invalid_request("assistant tool calls require a nonempty ID, valid function name and JSON object arguments".into()));
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn validate_chat_tool_definitions_with<E>(
+    tools: &[ChatToolDefinition],
+    mut invalid_request: impl FnMut(String) -> E,
+    mut unsupported: impl FnMut(String) -> E,
+) -> Result<(), E> {
+    if tools
+        .iter()
+        .any(|tool| tool.function.strict == Some(true))
+    {
+        return Err(unsupported(
+            "strict constrained tool generation is not supported".into(),
+        ));
+    }
+    let mut names = HashSet::with_capacity(tools.len());
     for tool in tools {
-        if tool.function.name.trim().is_empty()
-            || (!tool.function.parameters.is_object() && !tool.function.parameters.is_boolean())
-        {
-            return Err(EngineError::InvalidRequest(
-                "chat function tools require a name and object or boolean parameters schema".into(),
+        let name = &tool.function.name;
+        if !valid_chat_tool_name(name) {
+            return Err(invalid_request(
+                "function names must contain 1 to 64 ASCII letters, digits, underscores, or hyphens"
+                    .into(),
             ));
         }
-        if tool.function.strict == Some(true) {
-            return Err(EngineError::Unsupported(
-                "strict constrained tool generation is not supported".into(),
-            ));
+        if !names.insert(name.as_str()) {
+            return Err(invalid_request(format!("duplicate function name {name:?}")));
+        }
+        let schema = &tool.function.parameters;
+        if !schema.is_object() && !schema.is_boolean() {
+            return Err(invalid_request(format!(
+                "function {name:?} parameters must be an object or boolean JSON Schema"
+            )));
+        }
+        if schema == false
+            || schema
+                .get("type")
+                .is_some_and(|kind| match kind {
+                    Value::String(kind) => kind != "object",
+                    Value::Array(kinds) => !kinds.iter().any(|kind| kind == "object"),
+                    _ => true,
+                })
+        {
+            return Err(invalid_request(format!(
+                "function {name:?} parameters schema must admit object arguments"
+            )));
         }
     }
     Ok(())
+}
+
+fn valid_chat_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -197,4 +259,75 @@ pub enum AudioInputTask {
     Perception,
     Transcription,
     Translation,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(role: &str) -> ChatConversationMessage {
+        ChatConversationMessage {
+            role: role.into(),
+            content: Vec::new(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn tool(name: &str, parameters: Value, strict: Option<bool>) -> ChatToolDefinition {
+        ChatToolDefinition {
+            function: ChatFunctionDefinition {
+                name: name.into(),
+                description: None,
+                parameters,
+                strict,
+            },
+        }
+    }
+
+    #[test]
+    fn chat_with_tools_validates_names_schemas_and_strict_mode() {
+        let messages = [message("user")];
+        let object_schema = serde_json::json!({"type":"object"});
+        assert!(validate_chat_conversation(
+            &messages,
+            &[tool("lookup", object_schema.clone(), None)]
+        )
+        .is_ok());
+        assert!(validate_chat_conversation(
+            &messages,
+            &[tool("has space", object_schema.clone(), None)]
+        )
+        .is_err());
+        assert!(validate_chat_conversation(
+            &messages,
+            &[
+                tool("lookup", object_schema.clone(), None),
+                tool("lookup", object_schema.clone(), None)
+            ]
+        )
+        .is_err());
+        assert!(validate_chat_conversation(&messages, &[tool("lookup", serde_json::json!(false), None)]).is_err());
+        assert!(validate_chat_conversation(
+            &messages,
+            &[tool("lookup", serde_json::json!({"type":"string"}), None)]
+        )
+        .is_err());
+        assert!(matches!(
+            validate_chat_conversation(
+                &messages,
+                &[tool("lookup", serde_json::json!({"type":"object"}), Some(true))]
+            ),
+            Err(EngineError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn direct_chat_with_tools_rejects_whitespace_only_roles() {
+        assert!(matches!(
+            validate_chat_conversation(&[message(" \t")], &[]),
+            Err(EngineError::InvalidRequest(_))
+        ));
+    }
 }

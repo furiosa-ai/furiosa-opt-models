@@ -51,11 +51,11 @@ pub(super) fn function_tools(values: &[Value]) -> Result<Vec<ChatToolDefinition>
         .iter()
         .map(|value| {
             let kind = value.get("type").and_then(Value::as_str).ok_or_else(|| {
-                HttpError::invalid_request("Responses tools require a string type".into())
+                HttpError::invalid_request("Responses tools require a string type")
             })?;
             if kind != "function" {
                 return Err(HttpError::unsupported_operation(
-                    "Responses supports only function tools".into(),
+                    "Responses supports only function tools",
                 ));
             }
             let tool: FunctionTool = serde_json::from_value(value.clone()).map_err(|error| {
@@ -98,12 +98,12 @@ struct FunctionOutput {
 fn item_metadata(id: Option<&str>, status: Option<&str>) -> Result<(), HttpError> {
     if id.is_some_and(|id| id.trim().is_empty()) {
         return Err(HttpError::invalid_request(
-            "Responses item id must be nonempty".into(),
+            "Responses item id must be nonempty",
         ));
     }
     if status.is_some_and(|status| !matches!(status, "completed" | "incomplete")) {
         return Err(HttpError::unsupported_operation(
-            "Responses input items must be completed or incomplete text history".into(),
+            "Responses input items must be completed or incomplete text history",
         ));
     }
     Ok(())
@@ -133,13 +133,13 @@ pub(super) fn messages(
                         item_metadata(call.id.as_deref(), call.status.as_deref())?;
                         if call.call_id.trim().is_empty() {
                             return Err(HttpError::invalid_request(
-                                "Responses function_call requires call_id".into(),
+                                "Responses function_call requires call_id",
                             ));
                         }
                         if !calls.insert(call.call_id.clone()) {
                             return Err(HttpError::invalid_request(
                                 "Responses function call IDs must be unique within input history"
-                                    .into(),
+                                    ,
                             ));
                         }
                         let call = ChatToolCall {
@@ -181,13 +181,13 @@ pub(super) fn messages(
                         item_metadata(output.id.as_deref(), None)?;
                         if output.call_id.trim().is_empty() {
                             return Err(HttpError::invalid_request(
-                                "Responses function_call_output requires call_id".into(),
+                                "Responses function_call_output requires call_id",
                             ));
                         }
                         if !calls.contains(&output.call_id)
                             || !outputs.insert(output.call_id.clone())
                         {
-                            return Err(HttpError::invalid_request("Responses function outputs require one preceding call with the same call_id in input history".into()));
+                            return Err(HttpError::invalid_request("Responses function outputs require one preceding call with the same call_id in input history"));
                         }
                         let content = text_content(output.output)?;
                         messages.push(ChatConversationMessage {
@@ -207,7 +207,7 @@ pub(super) fn messages(
                     .is_some_and(|kind| kind != "message")
                 {
                     return Err(HttpError::unsupported_operation(
-                        "Responses input supports only text message items".into(),
+                        "Responses input supports only text message items",
                     ));
                 }
                 let item: InputMessage = serde_json::from_value(item).map_err(|error| {
@@ -218,7 +218,7 @@ pub(super) fn messages(
                     || item.kind.as_deref().is_some_and(|kind| kind != "message")
                     || item.role == "tool"
                 {
-                    return Err(HttpError::unsupported_operation("Responses input message fields, tool messages, and item references are unsupported".into()));
+                    return Err(HttpError::unsupported_operation("Responses input message fields, tool messages, and item references are unsupported"));
                 }
                 let content = text_content(item.content)?;
                 messages.push(ChatConversationMessage {
@@ -232,7 +232,7 @@ pub(super) fn messages(
         }
         _ => {
             return Err(HttpError::invalid_request(
-                "Responses input must be a string or nonempty message array".into(),
+                "Responses input must be a string or nonempty message array",
             ));
         }
     }
@@ -257,12 +257,12 @@ fn text_content(content: Value) -> Result<Vec<ContentPart>, HttpError> {
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).ok_or_else(|| {
                     HttpError::invalid_request(
-                        "Responses content parts require a string type".into(),
+                        "Responses content parts require a string type",
                     )
                 })?;
                 if !matches!(kind, "input_text" | "output_text") {
                     return Err(HttpError::unsupported_operation(
-                        "Responses input supports only input_text or output_text content".into(),
+                        "Responses input supports only input_text or output_text content",
                     ));
                 }
                 let part: TextPart = serde_json::from_value(part).map_err(|error| {
@@ -280,7 +280,7 @@ fn text_content(content: Value) -> Result<Vec<ContentPart>, HttpError> {
                         .is_some_and(|values| !values.is_empty())
                 {
                     return Err(HttpError::unsupported_operation(
-                        "Responses text-part extensions are unsupported".into(),
+                        "Responses text-part extensions are unsupported",
                     ));
                 }
                 text_parts.push(ContentPart::Text(part.text));
@@ -289,7 +289,7 @@ fn text_content(content: Value) -> Result<Vec<ContentPart>, HttpError> {
         }
         _ => {
             return Err(HttpError::invalid_request(
-                "Responses message content must be text or nonempty text parts".into(),
+                "Responses message content must be text or nonempty text parts",
             ));
         }
     })

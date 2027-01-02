@@ -113,12 +113,12 @@ impl ResponsesRequest {
         // Both pinned vLLM and SGLang schemas default store to true. Require explicit opt-out.
         if self.store != Some(false) {
             return Err(HttpError::unsupported_operation(
-                "Responses storage is unavailable; set store to false".into(),
+                "Responses storage is unavailable; set store to false",
             ));
         }
         if self.background.unwrap_or(false) {
             return Err(HttpError::unsupported_operation(
-                "Responses background generation is unsupported".into(),
+                "Responses background generation is unsupported",
             ));
         }
         let tool_values = self.tools.unwrap_or_default();
@@ -128,7 +128,7 @@ impl ResponsesRequest {
             Some(Value::String(choice)) if matches!(choice.as_str(), "none" | "auto") => choice,
             _ => {
                 return Err(HttpError::unsupported_operation(
-                    "Responses tool_choice supports none or auto; forced calls require constrained generation".into(),
+                    "Responses tool_choice supports none or auto; forced calls require constrained generation",
                 ));
             }
         }
@@ -143,7 +143,7 @@ impl ResponsesRequest {
             Some(ToolResponseContext {
                 parser: parser.ok_or_else(|| {
                     HttpError::unsupported_operation(
-                        "Responses function tools require a configured model tool parser".into(),
+                        "Responses function tools require a configured model tool parser",
                     )
                 })?,
                 tools: tools.clone(),
@@ -160,7 +160,7 @@ impl ResponsesRequest {
             .is_some_and(|text| text != &json!({"format": {"type": "text"}}))
         {
             return Err(HttpError::unsupported_operation(
-                "Responses supports only text.format.type=text".into(),
+                "Responses supports only text.format.type=text",
             ));
         }
         if self
@@ -169,7 +169,7 @@ impl ResponsesRequest {
             .is_some_and(|value| value != "disabled")
         {
             return Err(HttpError::unsupported_operation(
-                "Responses automatic truncation is unsupported".into(),
+                "Responses automatic truncation is unsupported",
             ));
         }
         if self
@@ -178,7 +178,7 @@ impl ResponsesRequest {
             .is_some_and(|include| !include.is_empty())
         {
             return Err(HttpError::unsupported_operation(
-                "Responses include expansions are unsupported".into(),
+                "Responses include expansions are unsupported",
             ));
         }
         let (temperature, top_p) = (self.temperature.unwrap_or(0.0), self.top_p.unwrap_or(1.0));
@@ -188,12 +188,12 @@ impl ResponsesRequest {
             || !(0.0..=1.0).contains(&top_p)
         {
             return Err(HttpError::invalid_request(
-                "invalid Responses sampling controls".into(),
+                "invalid Responses sampling controls",
             ));
         }
         if temperature != 0.0 && self.top_k != Some(1) {
             return Err(HttpError::unsupported_operation(
-                "Responses uses greedy output; nonzero temperature requires top_k=1".into(),
+                "Responses uses greedy output; nonzero temperature requires top_k=1",
             ));
         }
         let mut sampling = OpenAiSamplingOptions {
@@ -229,7 +229,7 @@ impl ResponsesRequest {
             .await?;
         let processor = prepared.processor.ok_or_else(|| {
             HttpError::unsupported_operation(
-                "Responses requires a configured text processor".into(),
+                "Responses requires a configured text processor",
             )
         })?;
         let skip_special_tokens = prepared.skip_special_tokens;
@@ -391,12 +391,12 @@ impl ResponseSettings {
     ) -> Result<TextResponse, HttpError> {
         if generated.id != self.id {
             return Err(HttpError::server_error(
-                "Responses generation returned a different request ID".into(),
+                "Responses generation returned a different request ID",
             ));
         }
         let mut choices = generated.choices.into_iter();
         let choice = choices.next().ok_or_else(|| {
-            HttpError::server_error("Responses generation returned no choice".into())
+            HttpError::server_error("Responses generation returned no choice")
         })?;
         let status = match choice.finish_reason {
             "stop" => "completed",
@@ -404,7 +404,7 @@ impl ResponseSettings {
             "tool_calls" if self.tool_context.is_some() => "completed",
             _ => {
                 return Err(HttpError::server_error(
-                    "Responses requires text output without tool calls".into(),
+                    "Responses requires text output without tool calls",
                 ));
             }
         };

@@ -93,18 +93,23 @@ pub(crate) fn decode_audio(
                 "audio track changes sample rate or channel count during decode".into(),
             ));
         }
-        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-        samples.copy_interleaved_ref(decoded);
-        let samples = samples.samples();
-        let next_len = interleaved_samples
-            .len()
-            .checked_add(samples.len())
+        let frames = decoded.frames();
+        let next_frames = (interleaved_samples.len() / channels)
+            .checked_add(frames)
             .ok_or_else(|| EngineError::RequestTooLarge("decoded audio size overflows".into()))?;
-        if next_len / channels > max_frames {
+        if next_frames > max_frames {
             return Err(EngineError::InvalidRequest(format!(
                 "audio duration exceeds configured limit {max_seconds} seconds"
             )));
         }
+        let frame_capacity = u64::try_from(frames)
+            .map_err(|_| EngineError::RequestTooLarge("decoded audio size overflows".into()))?;
+        let mut samples = SampleBuffer::<f32>::new(frame_capacity, *decoded.spec());
+        samples.copy_interleaved_ref(decoded);
+        let samples = samples.samples();
+        interleaved_samples
+            .try_reserve(samples.len())
+            .map_err(|error| EngineError::Capacity(format!("audio sample allocation failed: {error}")))?;
         interleaved_samples.extend_from_slice(samples);
     }
     if interleaved_samples.is_empty() {
