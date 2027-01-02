@@ -147,6 +147,46 @@ def test_nixl_worker_config_uses_bounded_staging_page_count(
     assert worker_config.num_blocks == 36
 
 
+def test_nixl_receive_failure_keeps_pages_until_vllm_reports_terminal_receive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_vllm.disaggregation.nixl as nixl
+    from furiosa_opt_models.serving.staging import PageLeasePool
+
+    monkeypatch.setattr(
+        nixl.NixlPullConnectorScheduler,
+        "update_connector_output",
+        lambda *_args: None,
+    )
+    leases = PageLeasePool(1)
+    reservation = leases.try_acquire(1)
+    assert reservation is not None
+    scheduler = object.__new__(nixl.BoundedNixlPullScheduler)
+    scheduler._staging_pages = leases
+    scheduler._staged_requests = {
+        "request": nixl._StagedRequest.create(reservation, groups=1, source=False)
+    }
+    scheduler._pending_receive_reservations = {}
+
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            finished_sending=set(),
+            finished_recving=set(),
+            failed_recving={"request"},
+        )
+    )
+    assert not leases.idle()
+
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            finished_sending=set(),
+            finished_recving={"request"},
+            failed_recving={"request"},
+        )
+    )
+    assert leases.idle()
+
+
 def test_vllm_nixl_worker_uses_transfer_layout_and_cpu_staging() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
         NixlPullConnectorWorker,

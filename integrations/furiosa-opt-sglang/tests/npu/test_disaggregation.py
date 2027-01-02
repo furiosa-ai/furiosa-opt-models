@@ -103,7 +103,13 @@ def test_remote_prefill_matches_local_decode(
         _, actual = transfer(prefill, decode, bodies[0])
         assert actual["output_ids"] == expected[0]
         sent, continued = transfer(prefill, decode, bodies[1])
-        assert sent["meta_info"]["cached_tokens"] > 0, sent["meta_info"]
+        remote_cached_tokens = sent["meta_info"]["cached_tokens"]
+        assert remote_cached_tokens > 0, sent["meta_info"]
+        # The decode scheduler commits prefill cache metadata only after its receiver reports
+        # KVPoll.Success, so this also proves the remote cache handoff completed on decode.
+        assert continued["meta_info"]["cached_tokens"] >= remote_cached_tokens, continued[
+            "meta_info"
+        ]
         assert continued["output_ids"] == expected[1]
 
         # SGLang frees and reallocates engine cache pages while remote staging regions stay

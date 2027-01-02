@@ -325,7 +325,10 @@ class _BoundedScheduler:
         for request_id in connector_output.finished_sending or ():
             self._release(request_id)
         finished_receives = connector_output.finished_recving or set()
-        for request_id in finished_receives | connector_output.failed_recving:
+        # vLLM 0.31 reports failed receives in finished_recving only after all
+        # receive handles are terminal. Keep that terminal set as the lease
+        # release signal; failed_recving alone is diagnostic state.
+        for request_id in finished_receives:
             self._release(request_id)
 
     def _request_pages(self, tokens: int) -> int:

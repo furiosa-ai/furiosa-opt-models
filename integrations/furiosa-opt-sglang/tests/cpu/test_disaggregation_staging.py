@@ -987,7 +987,7 @@ def test_nixl_pages_remain_leased_until_remote_transfer_settles(
     assert leases.idle()
 
 
-def test_mooncake_releases_pages_after_native_transfer_completion() -> None:
+def _mooncake_staging_fixture(source_size: int = 32):
     import furiosa_opt_sglang.disaggregation.mooncake as mooncake
     from furiosa_opt_models.serving.staging import PageLeasePool
 
@@ -1002,21 +1002,115 @@ def test_mooncake_releases_pages_after_native_transfer_completion() -> None:
     staging = SimpleNamespace(page_bytes=16, copy_pages=Mock(return_value=copy))
     buffer = SimpleNamespace(
         attach_cache=Mock(return_value=staging),
-        get_size=Mock(return_value=32),
+        get_size=Mock(return_value=source_size),
         get_ptr=Mock(return_value=0x1000),
         lease_pool=leases,
     )
     manager = object.__new__(mooncake.FuriosaMooncakeKVManager)
     manager.engine_cache = cache
+    manager.attn_tp_size = 1
+    manager.kv_args = SimpleNamespace(
+        kv_item_lens=[4, 4, 4, 4],
+        kv_layer_ids=[],
+    )
     manager._staging_group = object()
     manager.decode_kv_args_table = {"session": object()}
     manager._transfer_data = Mock(return_value=0)
+    return manager, leases, buffer, staging
+
+
+def test_mooncake_releases_pages_after_native_transfer_completion() -> None:
+    manager, leases, buffer, staging = _mooncake_staging_fixture()
 
     assert (
-        manager.send_kvcache_staged("session", np.asarray([4]), 0x3000, 16, 0, 1, 8, [0, 1], buffer)
+        manager.send_kvcache_staged(
+            "session",
+            np.asarray([4]),
+            0x3000,
+            16,
+            0,
+            1,
+            4,
+            [],
+            buffer,
+        )
         == 0
     )
 
     manager._transfer_data.assert_called_once_with("session", [(0x1000, 0x3000, 16)])
     assert set(staging.copy_pages.call_args.args[0]) == {0, 1}
+    assert leases.idle()
+
+
+@pytest.mark.parametrize(
+    ("peer_geometry", "error"),
+    [
+        ({"dst_attn_tp_size": 2}, NotImplementedError),
+        ({"dst_kv_item_len": 8}, ValueError),
+        ({"dst_layer_ids": [0, 1]}, NotImplementedError),
+        ({"dst_slot_layer_ids": [0]}, NotImplementedError),
+    ],
+)
+def test_mooncake_rejects_nonidentity_peer_geometry_before_leasing(
+    peer_geometry: dict[str, object], error: type[Exception]
+) -> None:
+    manager, leases, buffer, staging = _mooncake_staging_fixture()
+    geometry: dict[str, object] = {
+        "dst_tp_rank": 0,
+        "dst_attn_tp_size": 1,
+        "dst_kv_item_len": 4,
+        "dst_layer_ids": [],
+        "staging_buffer": buffer,
+    }
+    geometry.update(peer_geometry)
+
+    with pytest.raises(error):
+        manager.send_kvcache_staged("session", np.asarray([4]), 0x3000, 16, **geometry)
+
+    assert leases.idle()
+    staging.copy_pages.assert_not_called()
+    manager._transfer_data.assert_not_called()
+
+
+@pytest.mark.parametrize(("source_size", "destination_size"), [(16, 32), (32, 16)])
+def test_mooncake_oversized_chunk_does_not_acquire_a_lease(
+    source_size: int, destination_size: int
+) -> None:
+    manager, leases, buffer, staging = _mooncake_staging_fixture(source_size)
+
+    with pytest.raises(ValueError, match="staging bytes"):
+        manager.send_kvcache_staged(
+            "session",
+            np.asarray([4, 5]),
+            0x3000,
+            destination_size,
+            0,
+            1,
+            4,
+            [],
+            buffer,
+        )
+
+    assert leases.idle()
+    staging.copy_pages.assert_not_called()
+    manager._transfer_data.assert_not_called()
+
+
+def test_mooncake_temporary_lease_exhaustion_does_not_leak_admission() -> None:
+    manager, leases, buffer, staging = _mooncake_staging_fixture()
+    occupied = leases.try_acquire(2)
+    assert occupied is not None
+
+    with pytest.raises(RuntimeError, match="already in use"):
+        manager.send_kvcache_staged("session", np.asarray([4]), 0x3000, 16, 0, 1, 4, [], buffer)
+
+    assert not leases.idle()
+    staging.copy_pages.assert_not_called()
+    manager._transfer_data.assert_not_called()
+    leases.release(occupied)
+
+    assert (
+        manager.send_kvcache_staged("session", np.asarray([4]), 0x3000, 16, 0, 1, 4, [], buffer)
+        == 0
+    )
     assert leases.idle()

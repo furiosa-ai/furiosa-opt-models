@@ -222,13 +222,28 @@ class FuriosaMooncakeKVManager(MooncakeKVManager):
         staging_buffer: StagingBuffer | None = None,
         dst_slot_layer_ids: list[int] | None = None,
     ) -> int:
-        _ = (dst_tp_rank, dst_attn_tp_size, dst_kv_item_len, dst_layer_ids, dst_slot_layer_ids)
         cache = self.engine_cache
         if cache is None or not cache.storages or staging_buffer is None:
             raise RuntimeError("SGLang Mooncake engine staging is not initialized")
         page_ids = [int(page) for page in prefill_kv_indices]
         if not page_ids:
             return 0
+        if self.attn_tp_size != 1 or dst_attn_tp_size != 1 or dst_tp_rank < 0:
+            raise NotImplementedError(
+                "SGLang Mooncake engine staging requires single-TP cache layouts"
+            )
+        item_lens = tuple(self.kv_args.kv_item_lens)
+        if not item_lens or any(item_len != item_lens[0] for item_len in item_lens):
+            raise NotImplementedError(
+                "SGLang Mooncake engine staging requires uniform KV item geometry"
+            )
+        if dst_kv_item_len != item_lens[0]:
+            raise ValueError("SGLang Mooncake peer item geometry differs from engine KV storage")
+        layer_ids = list(self.kv_args.kv_layer_ids)
+        if dst_layer_ids != layer_ids or (dst_slot_layer_ids and dst_slot_layer_ids != layer_ids):
+            raise NotImplementedError(
+                "SGLang Mooncake engine staging requires identity KV layer mapping"
+            )
         group = manager_staging_group(self)
         if group is None:
             raise RuntimeError("SGLang Mooncake has no attached engine staging group")
