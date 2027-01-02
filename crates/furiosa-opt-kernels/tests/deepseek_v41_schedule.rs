@@ -10,12 +10,13 @@ use furiosa_opt_kernels::functional::elementwise::mul;
 use furiosa_opt_kernels::functional::linear::linear;
 use furiosa_opt_kernels::functional::normalization::rms_norm;
 use furiosa_opt_kernels::models::decoder::deepseek_v41::{
-    Csa2Attention, EPSILON, Expert, GroupInput, Head, Heads, Hidden, Intermediate, LayerAttn,
-    Mxfp4Weight, Mxfp8Weight, OutputRank, OutputWidth, PackedMxfp4, PackedMxfp8, PackedOutput,
-    PackedQkv, PackedRoutedExpert, PackedSharedExpert, QueryRank, QueryWidth, RoutedExpert,
-    SWIGLU_LOWER, SWIGLU_UPPER, ScaleRows, SharedExpert, forward_packed_shared, prefill_routed_64,
-    project_output_fused, project_output_fused_packed, project_output_group, project_output_merge,
-    project_qkv, project_qkv_packed, sweep_packed_routed, sweep_routed_experts,
+    Codes46080, Csa2Attention, EPSILON, Expert, GateUp, GroupInput, Groups8, Head, Heads, Hidden,
+    Intermediate, LayerAttn, Mxfp4Weight, Mxfp8Weight, OutputRank, OutputWidth, PackedE2RoutedPair,
+    PackedMxfp4, PackedMxfp8, PackedOutput, PackedQkv, PackedRoutedExpert, PackedSharedExpert,
+    Pair2, QueryRank, QueryWidth, RoutedExpert, SWIGLU_LOWER, SWIGLU_UPPER, ScaleRows, Scales1440,
+    SharedExpert, Slices256, Three, forward_packed_shared, prefill_routed_64, project_output_fused,
+    project_output_fused_packed, project_output_group, project_output_merge, project_qkv,
+    project_qkv_packed, sweep_e2_routed, sweep_packed_routed, sweep_routed_experts,
 };
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::linear::Linear;
@@ -27,6 +28,7 @@ use furiosa_opt_kernels::tensor::quantization::{Quantization, Scaled};
 use furiosa_opt_kernels::tensor::{Parameter, scalar::F32, view};
 use furiosa_opt_kernels::tests::open;
 use furiosa_opt_kernels::{Module, Scheduled};
+use furiosa_opt_std::prelude::f8e5m2;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{Device, launch};
 
@@ -179,6 +181,163 @@ async fn upload_packed_mxfp4<Cl: M, S: Cells, Out: Cells, In: Cells>(
         .await
         .unwrap(),
     }
+}
+
+fn pack_e2_pair_vecs(seed0: u64, seed1: u64) -> (Vec<f4e2m1>, Vec<f4e2m1>, Vec<f8e5m2>) {
+    let mut w13_codes = Vec::with_capacity(2 * 256 * 2 * 46_080);
+    let mut w2_codes = Vec::with_capacity(2 * 256 * 46_080);
+    let mut scales = Vec::with_capacity(2 * 256 * 3 * 1440);
+    let to_f8 =
+        |v: &[bf16]| -> Vec<f8e5m2> { v.iter().map(|&x| f8e5m2::from_f32(x.to_f32())).collect() };
+    for base in [seed0, seed1] {
+        let w1_c = make_mxfp4_codes(Intermediate::SIZE * Hidden::SIZE, base);
+        let w1_s = to_f8(&make_ue8m0_bf16_scales(
+            Intermediate::SIZE * (Hidden::SIZE / 32),
+            base ^ 0x55AA,
+        ));
+        let w3_c = make_mxfp4_codes(Intermediate::SIZE * Hidden::SIZE, base + 2);
+        let w3_s = to_f8(&make_ue8m0_bf16_scales(
+            Intermediate::SIZE * (Hidden::SIZE / 32),
+            (base + 2) ^ 0x55AA,
+        ));
+        let w2_c = make_mxfp4_codes(Hidden::SIZE * Intermediate::SIZE, base + 1);
+        let w2_s = to_f8(&make_ue8m0_bf16_scales(
+            Hidden::SIZE * (Intermediate::SIZE / 32),
+            (base + 1) ^ 0x55AA,
+        ));
+        let p_w1_c = pack_tile_2d(
+            &w1_c,
+            Intermediate::SIZE,
+            Hidden::SIZE,
+            1,
+            8,
+            32,
+            288,
+            160,
+            288,
+            f4e2m1::from_f32(0.0),
+        );
+        let p_w1_s = pack_tile_2d(
+            &w1_s,
+            Intermediate::SIZE,
+            Hidden::SIZE / 32,
+            1,
+            8,
+            32,
+            288,
+            5,
+            288,
+            f8e5m2::from_f32(0.0),
+        );
+        let p_w3_c = pack_tile_2d(
+            &w3_c,
+            Intermediate::SIZE,
+            Hidden::SIZE,
+            1,
+            8,
+            32,
+            288,
+            160,
+            288,
+            f4e2m1::from_f32(0.0),
+        );
+        let p_w3_s = pack_tile_2d(
+            &w3_s,
+            Intermediate::SIZE,
+            Hidden::SIZE / 32,
+            1,
+            8,
+            32,
+            288,
+            5,
+            288,
+            f8e5m2::from_f32(0.0),
+        );
+        let p_w2_c = pack_tile_2d(
+            &w2_c,
+            Hidden::SIZE,
+            Intermediate::SIZE,
+            1,
+            32,
+            8,
+            160,
+            288,
+            160,
+            f4e2m1::from_f32(0.0),
+        );
+        let p_w2_s = pack_tile_2d(
+            &w2_s,
+            Hidden::SIZE,
+            Intermediate::SIZE / 32,
+            1,
+            32,
+            8,
+            160,
+            9,
+            160,
+            f8e5m2::from_f32(0.0),
+        );
+        for s in 0..256usize {
+            let cs = s * 46_080;
+            let ss = s * 1440;
+            w13_codes.extend_from_slice(&p_w1_c[cs..cs + 46_080]);
+            w13_codes.extend_from_slice(&p_w3_c[cs..cs + 46_080]);
+            w2_codes.extend_from_slice(&p_w2_c[cs..cs + 46_080]);
+            scales.extend_from_slice(&p_w1_s[ss..ss + 1440]);
+            scales.extend_from_slice(&p_w3_s[ss..ss + 1440]);
+            scales.extend_from_slice(&p_w2_s[ss..ss + 1440]);
+        }
+    }
+    (w13_codes, w2_codes, scales)
+}
+
+async fn upload_e2_pair_from_vecs(
+    device: &mut Device,
+    w13_one: &[f4e2m1],
+    w2_one: &[f4e2m1],
+    scales_one: &[f8e5m2],
+) -> PackedE2RoutedPair<Chips> {
+    let mut rep_13 = Vec::with_capacity(8 * w13_one.len());
+    let mut rep_2 = Vec::with_capacity(8 * w2_one.len());
+    let mut rep_s = Vec::with_capacity(8 * scales_one.len());
+    for _ in 0..8 {
+        rep_13.extend_from_slice(w13_one);
+        rep_2.extend_from_slice(w2_one);
+        rep_s.extend_from_slice(scales_one);
+    }
+    PackedE2RoutedPair {
+        w13_codes:
+            HostTensor::<f4e2m1, m![{ Chips }, Pair2, Slices256, GateUp, Codes46080]>::from_vec(
+                rep_13,
+            )
+            .to_hbm::<Chips, m![Pair2, Slices256, GateUp, Codes46080]>(&mut device.pdma)
+            .await
+            .unwrap(),
+        w2_codes: HostTensor::<f4e2m1, m![{ Chips }, Pair2, Slices256, Codes46080]>::from_vec(
+            rep_2,
+        )
+        .to_hbm::<Chips, m![Pair2, Slices256, Codes46080]>(&mut device.pdma)
+        .await
+        .unwrap(),
+        scales: HostTensor::<f8e5m2, m![{ Chips }, Pair2, Slices256, Three, Scales1440]>::from_vec(
+            rep_s,
+        )
+        .to_hbm::<Chips, m![Pair2, Slices256, Three, Scales1440]>(&mut device.pdma)
+        .await
+        .unwrap(),
+    }
+}
+
+fn pack_k_contig_bf16(src: &[bf16], rows: usize, cols: usize, chunk: usize) -> Vec<bf16> {
+    let k_sl = cols / chunk;
+    let mut dst = Vec::with_capacity(rows * cols);
+    for ks in 0..k_sl {
+        for r in 0..rows {
+            let base = r * cols + ks * chunk;
+            dst.extend_from_slice(&src[base..base + chunk]);
+        }
+    }
+    dst
 }
 
 async fn upload_packed_mxfp8<Cl: M, S: Cells, Out: Cells + 'static, In: Cells + 'static>(
@@ -386,13 +545,59 @@ fn k_sched_packed_qkv(
 #[device(chip = 8)]
 fn k_sched_packed_wo_fused(
     device: &mut Device,
-    inputs: &[HbmTensor<bf16, Chips, m![Eight, GroupInput]>; 8],
+    inputs: &HbmTensor<bf16, Chips, m![Groups8, GroupInput / 256, Eight, GroupInput % 256]>,
     out_w: &PackedOutput<Chips>,
 ) -> HbmTensor<bf16, Chips, m![Eight, Hidden]> {
     project_output_fused_packed(device, inputs, out_w)
 }
 
-axes![Groups8 = 8];
+#[device(chip = 8)]
+fn k_sched_e2_sweep4(
+    device: &mut Device,
+    pairs: &[PackedE2RoutedPair<Chips>; 2],
+    xs: &[HbmTensor<bf16, Chips, m![Pair2, Hidden / 160, Eight, Hidden % 160]>; 2],
+    ws: &[HbmTensor<bf16, Chips, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>; 2],
+) -> HbmTensor<bf16, Chips, m![Pair2, Eight, Hidden]> {
+    sweep_e2_routed(device, pairs, xs, ws)
+}
+
+#[device(chip = 8)]
+fn k_sched_e2_sweep48(
+    device: &mut Device,
+    pairs: &[PackedE2RoutedPair<Chips>; 24],
+    xs: &[HbmTensor<bf16, Chips, m![Pair2, Hidden / 160, Eight, Hidden % 160]>; 24],
+    ws: &[HbmTensor<bf16, Chips, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>; 24],
+) -> HbmTensor<bf16, Chips, m![Pair2, Eight, Hidden]> {
+    sweep_e2_routed(device, pairs, xs, ws)
+}
+
+#[device(chip = 8)]
+fn k_v41_layer_b512(
+    device: &mut Device,
+    qkv: &PackedQkv<Chips>,
+    q_norm: &HbmTensor<bf16, Chips, m![QueryRank]>,
+    kv_norm: &HbmTensor<bf16, Chips, m![Head]>,
+    x: &HbmTensor<bf16, Chips, m![Eight, Hidden]>,
+    wo_in: &HbmTensor<bf16, Chips, m![Groups8, GroupInput / 256, Eight, GroupInput % 256]>,
+    out_w: &PackedOutput<Chips>,
+    shared: &PackedSharedExpert<Chips>,
+    pairs: &[PackedE2RoutedPair<Chips>; 24],
+    r_xs: &[HbmTensor<bf16, Chips, m![Pair2, Hidden / 160, Eight, Hidden % 160]>; 24],
+    r_ws: &[HbmTensor<bf16, Chips, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>; 24],
+) -> (
+    HbmTensor<bf16, Chips, m![Eight, QueryWidth]>,
+    HbmTensor<bf16, Chips, m![Eight, Hidden]>,
+    HbmTensor<bf16, Chips, m![Eight, Hidden]>,
+    HbmTensor<bf16, Chips, m![Pair2, Eight, Hidden]>,
+) {
+    let (_, q, _) = project_qkv_packed(device, qkv, q_norm, kv_norm, x);
+    let wo = project_output_fused_packed(device, wo_in, out_w);
+    let sh = forward_packed_shared(device, shared, x);
+    let moe = sweep_e2_routed(device, pairs, r_xs, r_ws);
+    (q, wo, sh, moe)
+}
+
+// Groups8 imported from deepseek_v41 above
 
 #[device(chip = 8)]
 fn k_sched_prefill_routed_64(
@@ -1382,44 +1587,207 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
     }
     let sch_wo_fused_us = median_us(t_wo_fused);
 
-    // Packed 256/256-slice Shared + QKV + wo_fused bit-exact parity & SOL benchmark
-    type PShUpCl = m![Intermediate / 288 / 4];
-    type PShUpSl = m![Intermediate / 288 % 4, Hidden / 160];
-    type PShDnCl = m![Hidden / 160 / 16];
-    type PShDnSl = m![Hidden / 160 % 16, Intermediate / 288];
+    // Solver-optimized Cluster-local E2 Routed (4E parity + 48E 24-pair sweep) + Dense MXFP8 + 1-launch layer
+    let mut e2_pairs4 = Vec::with_capacity(2);
+    let mut e2_xs4 = Vec::with_capacity(2);
+    let mut e2_ws4 = Vec::with_capacity(2);
+    for pair in 0..2usize {
+        let e0 = pair * 2;
+        let e1 = e0 + 1;
+        let (c13_one, c2_one, s_one) = pack_e2_pair_vecs(100 + e0 as u64 * 3, 100 + e1 as u64 * 3);
+        e2_pairs4.push(upload_e2_pair_from_vecs(&mut device, &c13_one, &c2_one, &s_one).await);
+        let mut x_pair = pack_k_contig_bf16(
+            &make_bf16(8 * Hidden::SIZE, 200 + e0 as u64),
+            8,
+            Hidden::SIZE,
+            160,
+        );
+        x_pair.extend(pack_k_contig_bf16(
+            &make_bf16(8 * Hidden::SIZE, 200 + e1 as u64),
+            8,
+            Hidden::SIZE,
+            160,
+        ));
+        e2_xs4.push(
+            upload_repl_bf16::<m![Pair2, Hidden / 160, Eight, Hidden % 160]>(&mut device, &x_pair)
+                .await,
+        );
+        let mut w_pair = pack_k_contig_bf16(
+            &make_bf16(8 * Intermediate::SIZE, 300 + e0 as u64),
+            8,
+            Intermediate::SIZE,
+            288,
+        );
+        w_pair.extend(pack_k_contig_bf16(
+            &make_bf16(8 * Intermediate::SIZE, 300 + e1 as u64),
+            8,
+            Intermediate::SIZE,
+            288,
+        ));
+        e2_ws4.push(
+            upload_repl_bf16::<m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>(
+                &mut device,
+                &w_pair,
+            )
+            .await,
+        );
+    }
+    let e2_pairs4: [PackedE2RoutedPair<Chips>; 2] = e2_pairs4.try_into().ok().unwrap();
+    let e2_xs4: [HbmTensor<bf16, Chips, m![Pair2, Hidden / 160, Eight, Hidden % 160]>; 2] =
+        e2_xs4.try_into().ok().unwrap();
+    let e2_ws4: [HbmTensor<bf16, Chips, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>;
+        2] = e2_ws4.try_into().ok().unwrap();
+    let got_e2_raw = launch(
+        k_sched_e2_sweep4,
+        (&mut device, &e2_pairs4, &e2_xs4, &e2_ws4),
+    )
+    .await
+    .unwrap()
+    .to_host::<m![{ Chips }, Pair2, Eight, Hidden]>(&mut device.pdma)
+    .await
+    .unwrap()
+    .into_vec();
+    let got_e2_sum: Vec<bf16> = (0..8 * Hidden::SIZE)
+        .map(|i| bf16::from_f32(got_e2_raw[i].to_f32() + got_e2_raw[8 * Hidden::SIZE + i].to_f32()))
+        .collect();
+    check_parity(
+        "routed_e2_sweep4_vs_strided",
+        &got_e2_sum,
+        &got_sw4[..8 * Hidden::SIZE],
+        0.01,
+    );
+
+    let (e2_c13_proto, e2_c2_proto, e2_s_proto) = pack_e2_pair_vecs(701, 704);
+    let mut e2_pairs24 = Vec::with_capacity(24);
+    let mut e2_xs24 = Vec::with_capacity(24);
+    let mut e2_ws24 = Vec::with_capacity(24);
+    let mut x_pair_proto = pack_k_contig_bf16(&x_vec, 8, Hidden::SIZE, 160);
+    x_pair_proto.extend(pack_k_contig_bf16(&x_vec, 8, Hidden::SIZE, 160));
+    let mut w_pair_proto = pack_k_contig_bf16(&w_vec, 8, Intermediate::SIZE, 288);
+    w_pair_proto.extend(pack_k_contig_bf16(&w_vec, 8, Intermediate::SIZE, 288));
+    for _ in 0..24usize {
+        e2_pairs24.push(
+            upload_e2_pair_from_vecs(&mut device, &e2_c13_proto, &e2_c2_proto, &e2_s_proto).await,
+        );
+        e2_xs24.push(
+            upload_repl_bf16::<m![Pair2, Hidden / 160, Eight, Hidden % 160]>(
+                &mut device,
+                &x_pair_proto,
+            )
+            .await,
+        );
+        e2_ws24.push(
+            upload_repl_bf16::<m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>(
+                &mut device,
+                &w_pair_proto,
+            )
+            .await,
+        );
+    }
+    let e2_pairs24: [PackedE2RoutedPair<Chips>; 24] = e2_pairs24.try_into().ok().unwrap();
+    let e2_xs24: [HbmTensor<bf16, Chips, m![Pair2, Hidden / 160, Eight, Hidden % 160]>; 24] =
+        e2_xs24.try_into().ok().unwrap();
+    let e2_ws24: [HbmTensor<bf16, Chips, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>;
+        24] = e2_ws24.try_into().ok().unwrap();
+    for _ in 0..3 {
+        let _ = launch(
+            k_sched_e2_sweep48,
+            (&mut device, &e2_pairs24, &e2_xs24, &e2_ws24),
+        )
+        .await
+        .unwrap();
+    }
+    let mut t_e2_48 = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let _ = launch(
+            k_sched_e2_sweep48,
+            (&mut device, &e2_pairs24, &e2_xs24, &e2_ws24),
+        )
+        .await
+        .unwrap();
+        t_e2_48.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    let e2_48_us = median_us(t_e2_48);
+    let e2_48_40l_ms = e2_48_us * 40.0 / 1000.0;
+    // True 1.265 TB/s RNGD HBM3 ceiling (5.2 GHz * 256 B * 0.95 refresh) with 1B f8e5m2 UE8M0 scales:
+    // 48E MXFP4 = 902.43 MB/L -> 713.4 us/L (28.54 ms / 40L); Dense MXFP8 = 166.1 MB/L -> 5.25 ms / 40L.
+    let floor_48_hbm_peak_ms = 28.54;
+    eprintln!(
+        "BENCH [48x Routed MXFP4 E2-F8-SPLIT 24 pairs, 1 launch/L]: {e2_48_us:.1} us ({:.2} us/exp) -> 40L={e2_48_40l_ms:.2} ms | 1.265TB/s Floor={floor_48_hbm_peak_ms:.2} ms ({:.1}% SOL)",
+        e2_48_us / 48.0,
+        100.0 * floor_48_hbm_peak_ms / e2_48_40l_ms
+    );
+
+    // Solver-optimized 512/512 Shared (`Cluster 0 = w1`, `Cluster 1 = w3`), QKV, and 1-burst 8x wo_a + wo_b
+    type OShUpCl = m![Pair2];
+    type OShUpSl = m![Intermediate / 288, Hidden / 160];
+    type OShDnCl = m![Hidden / 160 / 16];
+    type OShDnSl = m![Hidden / 160 % 16, Intermediate / 288];
     type PQaCl = m![QueryRank / 160 / 4];
     type PQaSl = m![QueryRank / 160 % 4, Hidden / 160];
-    type PQbCl = m![QueryWidth / 256 / 64];
-    type PQbSl = m![QueryWidth / 256 % 64, QueryRank / 320];
+    type PQbCl = m![QueryWidth / 512 / 32];
+    type PQbSl = m![QueryWidth / 512 % 32, QueryRank / 160];
     type PKvCl = m![Head / 64 / 4];
     type PKvSl = m![Head / 64 % 4, Hidden / 160];
-    type PWoACl = m![OutputRank / 32 / 16];
-    type PWoASl = m![OutputRank / 32 % 16, GroupInput / 256];
-    type PWoBCl = m![Hidden / 160 / 16];
-    type PWoBSl = m![Hidden / 160 % 16, OutputWidth / 512];
+    type OWoACl = m![Groups8 / 4];
+    type OWoASl = m![Groups8 % 4, OutputRank / 256, GroupInput / 256];
+    type OWoBCl = m![OutputWidth / 4096];
+    type OWoBSl = m![Hidden / 1280, OutputWidth % 4096 / 64];
 
+    // Pack Shared GateUp (`Cluster 0 = w1 [seed 21]`, `Cluster 1 = w3 [seed 23]`)
+    let gu_sr = ScaleRows::<m![Intermediate % 288], m![Hidden % 160]>::SIZE;
+    let mut gu_c = Vec::new();
+    let mut gu_s = Vec::new();
+    for seed in [21u64, 23u64] {
+        let rc = make_mxfp8_codes(Intermediate::SIZE * Hidden::SIZE, seed);
+        let rs = make_ue8m0_bf16_scales(
+            (Intermediate::SIZE / 32) * (Hidden::SIZE / 32),
+            seed ^ 0xAA55,
+        );
+        gu_c.extend(pack_tile_2d(
+            &rc,
+            Intermediate::SIZE,
+            Hidden::SIZE,
+            1,
+            8,
+            32,
+            288,
+            160,
+            288,
+            f8e4m3::from_f32(0.0),
+        ));
+        gu_s.extend(pack_tile_2d(
+            &rs,
+            Intermediate::SIZE / 32,
+            Hidden::SIZE / 32,
+            1,
+            8,
+            32,
+            9,
+            5,
+            gu_sr,
+            bf16::from_f32(0.0),
+        ));
+    }
+    let mut gu_c_rep = Vec::with_capacity(8 * gu_c.len());
+    let mut gu_s_rep = Vec::with_capacity(8 * gu_s.len());
+    for _ in 0..8 {
+        gu_c_rep.extend_from_slice(&gu_c);
+        gu_s_rep.extend_from_slice(&gu_s);
+    }
     let p_shared = PackedSharedExpert {
-        w1: upload_packed_mxfp8::<PShUpCl, PShUpSl, m![Intermediate % 288], m![Hidden % 160]>(
-            &mut device,
-            Intermediate::SIZE,
-            Hidden::SIZE,
-            2,
-            4,
-            32,
-            21,
-        )
-        .await,
-        w3: upload_packed_mxfp8::<PShUpCl, PShUpSl, m![Intermediate % 288], m![Hidden % 160]>(
-            &mut device,
-            Intermediate::SIZE,
-            Hidden::SIZE,
-            2,
-            4,
-            32,
-            23,
-        )
-        .await,
-        w2: upload_packed_mxfp8::<PShDnCl, PShDnSl, m![Hidden % 160], m![Intermediate % 288]>(
+        gate_up: PackedMxfp8 {
+            codes: HostTensor::<f8e4m3, m![{ Chips }, { OShUpCl }, { OShUpSl }, Intermediate % 288, Hidden % 160]>::from_vec(gu_c_rep)
+                .to_hbm::<Chips, m![{ OShUpCl }, { OShUpSl }, Intermediate % 288, Hidden % 160]>(&mut device.pdma)
+                .await
+                .unwrap(),
+            scales: HostTensor::<bf16, m![{ Chips }, { OShUpCl }, { OShUpSl }, { Symbol<ScaleRows<m![Intermediate % 288], m![Hidden % 160]>> }, (Hidden % 160) / 32]>::from_vec(gu_s_rep)
+                .to_hbm::<Chips, m![{ OShUpCl }, { OShUpSl }, { Symbol<ScaleRows<m![Intermediate % 288], m![Hidden % 160]>> }, (Hidden % 160) / 32]>(&mut device.pdma)
+                .await
+                .unwrap(),
+        },
+        w2: upload_packed_mxfp8::<OShDnCl, OShDnSl, m![Hidden % 160], m![Intermediate % 288]>(
             &mut device,
             Hidden::SIZE,
             Intermediate::SIZE,
@@ -1469,13 +1837,13 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
             31,
         )
         .await,
-        wq_b: upload_packed_mxfp8::<PQbCl, PQbSl, m![QueryWidth % 256], m![QueryRank % 320]>(
+        wq_b: upload_packed_mxfp8::<PQbCl, PQbSl, m![QueryWidth % 512], m![QueryRank % 160]>(
             &mut device,
             QueryWidth::SIZE,
             QueryRank::SIZE,
             2,
-            64,
-            4,
+            32,
+            8,
             33,
         )
         .await,
@@ -1568,35 +1936,112 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
     }
     let packed_qkv_us = median_us(t_pqkv);
 
-    let mut p_wo_a = Vec::with_capacity(8);
+    // Pack all 8 wo_a groups into ONE 33.55 MB burst + wo_b into cl=OW/4096, sl=[4, 64]
+    let woa_sr = ScaleRows::<m![OutputRank % 256], m![GroupInput % 256]>::SIZE;
+    let mut woa_c = Vec::new();
+    let mut woa_s = Vec::new();
+    let mut wo_in_k = Vec::new();
     for g in 0..8usize {
-        p_wo_a.push(
-            upload_packed_mxfp8::<PWoACl, PWoASl, m![OutputRank % 32], m![GroupInput % 256]>(
-                &mut device,
-                OutputRank::SIZE,
-                GroupInput::SIZE,
-                2,
-                16,
-                16,
-                600 + g as u64,
-            )
-            .await,
+        let gx = make_bf16(8 * GroupInput::SIZE, 500 + g as u64);
+        wo_in_k.extend(pack_k_contig_bf16(&gx, 8, GroupInput::SIZE, 256));
+        let rc = make_mxfp8_codes(OutputRank::SIZE * GroupInput::SIZE, 600 + g as u64);
+        let rs = make_ue8m0_bf16_scales(
+            (OutputRank::SIZE / 32) * (GroupInput::SIZE / 32),
+            (600 + g as u64) ^ 0xAA55,
         );
+        woa_c.extend(pack_tile_2d(
+            &rc,
+            OutputRank::SIZE,
+            GroupInput::SIZE,
+            1,
+            4,
+            16,
+            256,
+            256,
+            256,
+            f8e4m3::from_f32(0.0),
+        ));
+        woa_s.extend(pack_tile_2d(
+            &rs,
+            OutputRank::SIZE / 32,
+            GroupInput::SIZE / 32,
+            1,
+            4,
+            16,
+            8,
+            8,
+            woa_sr,
+            bf16::from_f32(0.0),
+        ));
     }
+    let mut woa_c_rep = Vec::with_capacity(8 * woa_c.len());
+    let mut woa_s_rep = Vec::with_capacity(8 * woa_s.len());
+    for _ in 0..8 {
+        woa_c_rep.extend_from_slice(&woa_c);
+        woa_s_rep.extend_from_slice(&woa_s);
+    }
+    // Pack wo_b: cl = OW/4096 (2), sl = [H/1280 (4), OW%4096/64 (64)], el = [H%1280 (1280), OW%64 (64)]
+    let wob_sr = ScaleRows::<m![Hidden % 1280], m![OutputWidth % 64]>::SIZE;
+    let wob_rc = make_mxfp8_codes(Hidden::SIZE * OutputWidth::SIZE, 37);
+    let wob_rs =
+        make_ue8m0_bf16_scales((Hidden::SIZE / 32) * (OutputWidth::SIZE / 32), 37 ^ 0xAA55);
+    let mut wob_c = Vec::with_capacity(Hidden::SIZE * OutputWidth::SIZE);
+    let mut wob_s = Vec::with_capacity(2 * 4 * 64 * wob_sr * 2);
+    for c in 0..2usize {
+        for os in 0..4usize {
+            for ks in 0..64usize {
+                let r0 = os * 1280;
+                let k0 = c * 4096 + ks * 64;
+                for r in 0..1280usize {
+                    let base = (r0 + r) * OutputWidth::SIZE + k0;
+                    wob_c.extend_from_slice(&wob_rc[base..base + 64]);
+                }
+                for rb in 0..wob_sr {
+                    if rb < 40 {
+                        let base = (os * 40 + rb) * (OutputWidth::SIZE / 32) + (c * 128 + ks * 2);
+                        wob_s.extend_from_slice(&wob_rs[base..base + 2]);
+                    } else {
+                        wob_s.push(bf16::from_f32(0.0));
+                        wob_s.push(bf16::from_f32(0.0));
+                    }
+                }
+            }
+        }
+    }
+    let mut wob_c_rep = Vec::with_capacity(8 * wob_c.len());
+    let mut wob_s_rep = Vec::with_capacity(8 * wob_s.len());
+    for _ in 0..8 {
+        wob_c_rep.extend_from_slice(&wob_c);
+        wob_s_rep.extend_from_slice(&wob_s);
+    }
+    let wo_in_h = upload_repl_bf16::<m![Groups8, GroupInput / 256, Eight, GroupInput % 256]>(
+        &mut device,
+        &wo_in_k,
+    )
+    .await;
     let p_out = PackedOutput {
-        wo_a: p_wo_a.try_into().ok().unwrap(),
-        wo_b: upload_packed_mxfp8::<PWoBCl, PWoBSl, m![Hidden % 160], m![OutputWidth % 512]>(
-            &mut device,
-            Hidden::SIZE,
-            OutputWidth::SIZE,
-            2,
-            16,
-            16,
-            37,
-        )
-        .await,
+        wo_a: PackedMxfp8 {
+            codes: HostTensor::<f8e4m3, m![{ Chips }, { OWoACl }, { OWoASl }, OutputRank % 256, GroupInput % 256]>::from_vec(woa_c_rep)
+                .to_hbm::<Chips, m![{ OWoACl }, { OWoASl }, OutputRank % 256, GroupInput % 256]>(&mut device.pdma)
+                .await
+                .unwrap(),
+            scales: HostTensor::<bf16, m![{ Chips }, { OWoACl }, { OWoASl }, { Symbol<ScaleRows<m![OutputRank % 256], m![GroupInput % 256]>> }, (GroupInput % 256) / 32]>::from_vec(woa_s_rep)
+                .to_hbm::<Chips, m![{ OWoACl }, { OWoASl }, { Symbol<ScaleRows<m![OutputRank % 256], m![GroupInput % 256]>> }, (GroupInput % 256) / 32]>(&mut device.pdma)
+                .await
+                .unwrap(),
+        },
+        wo_b: PackedMxfp8 {
+            codes: HostTensor::<f8e4m3, m![{ Chips }, { OWoBCl }, { OWoBSl }, Hidden % 1280, OutputWidth % 64]>::from_vec(wob_c_rep)
+                .to_hbm::<Chips, m![{ OWoBCl }, { OWoBSl }, Hidden % 1280, OutputWidth % 64]>(&mut device.pdma)
+                .await
+                .unwrap(),
+            scales: HostTensor::<bf16, m![{ Chips }, { OWoBCl }, { OWoBSl }, { Symbol<ScaleRows<m![Hidden % 1280], m![OutputWidth % 64]>> }, (OutputWidth % 64) / 32]>::from_vec(wob_s_rep)
+                .to_hbm::<Chips, m![{ OWoBCl }, { OWoBSl }, { Symbol<ScaleRows<m![Hidden % 1280], m![OutputWidth % 64]>> }, (OutputWidth % 64) / 32]>(&mut device.pdma)
+                .await
+                .unwrap(),
+        },
     };
-    let got_pwo = launch(k_sched_packed_wo_fused, (&mut device, &grp_xs, &p_out))
+    let got_pwo = launch(k_sched_packed_wo_fused, (&mut device, &wo_in_h, &p_out))
         .await
         .unwrap()
         .to_host::<m![{ Chips }, Eight, Hidden]>(&mut device.pdma)
@@ -1611,40 +2056,84 @@ async fn deepseek_v41_schedule_parity_and_sol_benchmark() {
     );
     let mut t_pwo = Vec::new();
     for _ in 0..5 {
-        let _ = launch(k_sched_packed_wo_fused, (&mut device, &grp_xs, &p_out))
+        let _ = launch(k_sched_packed_wo_fused, (&mut device, &wo_in_h, &p_out))
             .await
             .unwrap();
     }
     for _ in 0..30 {
         let t0 = Instant::now();
-        let _ = launch(k_sched_packed_wo_fused, (&mut device, &grp_xs, &p_out))
+        let _ = launch(k_sched_packed_wo_fused, (&mut device, &wo_in_h, &p_out))
             .await
             .unwrap();
         t_pwo.push(t0.elapsed().as_secs_f64() * 1e6);
     }
     let packed_wo_us = median_us(t_pwo);
 
-    let dense_layer_us = sch_qkv_us + sch_wo_fused_us + sch_s_us;
-    let dense_40l_ms = dense_layer_us * 40.0 / 1000.0;
-    let packed_dense_layer_us = packed_qkv_us + packed_wo_us + packed_s_us;
-    let packed_dense_40l_ms = packed_dense_layer_us * 40.0 / 1000.0;
-    let dense_floor_40l_ms = 4.22;
+    // 1-launch full layer (QKV + wo_fused + Shared + 48E E2 Routed) -> eliminates per-op host launch tax!
+    for _ in 0..3 {
+        let _ = launch(
+            k_v41_layer_b512,
+            (
+                &mut device,
+                &p_qkv,
+                &attn.q_norm.weight.tensor,
+                &attn.kv_norm.weight.tensor,
+                &x_h,
+                &wo_in_h,
+                &p_out,
+                &p_shared,
+                &e2_pairs24,
+                &e2_xs24,
+                &e2_ws24,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let mut t_layer = Vec::new();
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let _ = launch(
+            k_v41_layer_b512,
+            (
+                &mut device,
+                &p_qkv,
+                &attn.q_norm.weight.tensor,
+                &attn.kv_norm.weight.tensor,
+                &x_h,
+                &wo_in_h,
+                &p_out,
+                &p_shared,
+                &e2_pairs24,
+                &e2_xs24,
+                &e2_ws24,
+            ),
+        )
+        .await
+        .unwrap();
+        t_layer.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    let layer_us = median_us(t_layer);
+    let layer_40l_ms = layer_us * 40.0 / 1000.0;
+    let floor_total_hbm_peak_ms = 33.79;
+
+    let dense_40l_ms = (sch_qkv_us + sch_wo_fused_us + sch_s_us) * 40.0 / 1000.0;
+    let packed_dense_40l_ms = (packed_qkv_us + packed_wo_us + packed_s_us) * 40.0 / 1000.0;
+    let dense_floor_hbm_peak_ms = 5.25;
     eprintln!(
-        "BENCH [QKV]: seq={seq_qkv_us:.1} us vs strided={sch_qkv_us:.1} us vs PACKED(256sl)={packed_qkv_us:.1} us ({:.2}x)",
+        "BENCH [QKV]: seq={seq_qkv_us:.1} us vs strided={sch_qkv_us:.1} us vs SOLVER={packed_qkv_us:.1} us ({:.2}x)",
         seq_qkv_us / packed_qkv_us
     );
     eprintln!(
-        "BENCH [wo_fused(8x+b)]: unfused={:.1} us vs strided={sch_wo_fused_us:.1} us vs PACKED={packed_wo_us:.1} us | Shared: strided={sch_s_us:.1} us vs PACKED(256sl)={packed_s_us:.1} us",
+        "BENCH [wo_fused(8x+b)]: unfused={:.1} us vs strided={sch_wo_fused_us:.1} us vs SOLVER(1-burst)={packed_wo_us:.1} us | Shared: strided={sch_s_us:.1} us vs SOLVER(GateUp 512sl)={packed_s_us:.1} us",
         8.0 * sch_wa_us + sch_wb_us
     );
     eprintln!(
-        "BENCH [40L Dense MXFP8 (QKV+wo+Shared)]: strided={dense_40l_ms:.2} ms ({:.1}% SOL) -> PACKED={packed_dense_40l_ms:.2} ms | HW Floor={dense_floor_40l_ms:.2} ms ({:.1}% SOL)",
-        100.0 * dense_floor_40l_ms / dense_40l_ms,
-        100.0 * dense_floor_40l_ms / packed_dense_40l_ms
+        "BENCH [40L Dense MXFP8 (QKV+wo+Shared, 3 launches)]: strided={dense_40l_ms:.2} ms -> SOLVER={packed_dense_40l_ms:.2} ms | 1.265TB/s Floor={dense_floor_hbm_peak_ms:.2} ms ({:.1}% SOL)",
+        100.0 * dense_floor_hbm_peak_ms / packed_dense_40l_ms
     );
-    let total_40l_b512_ms = psw48_40l_ms + packed_dense_40l_ms;
     eprintln!(
-        "SUMMARY [40L B=512 Compute+Weights (ALL-PACKED Routed 48E + Dense MXFP8)]: {total_40l_b512_ms:.2} ms vs 28.73 ms HW Floor ({:.1}% SOL)",
-        100.0 * 28.73 / total_40l_b512_ms
+        "SUMMARY [40L B=512 1-LAUNCH FULL LAYER (QKV+wo+Shared+48E E2)]: {layer_us:.1} us/L -> {layer_40l_ms:.2} ms vs {floor_total_hbm_peak_ms:.2} ms 1.265TB/s Floor ({:.1}% SOL)",
+        100.0 * floor_total_hbm_peak_ms / layer_40l_ms
     );
 }

@@ -16,10 +16,11 @@ use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::quantization::{Quantization, Scaled};
 use crate::tensor::{Chip, Parameter, prelude::*, scalar::F32};
 pub use schedule::{
-    PackedMxfp4, PackedMxfp8, PackedOutput, PackedQkv, PackedRoutedExpert, PackedSharedExpert,
-    ScaleRows, forward_packed_shared, prefill_routed_64, project_output_fused,
+    Codes46080, GateUp, Groups8, PackedE2RoutedPair, PackedMxfp4, PackedMxfp8, PackedOutput,
+    PackedQkv, PackedRoutedExpert, PackedSharedExpert, Pair2, ScaleRows, Scales1440, Slices256,
+    Three, forward_packed_shared, prefill_routed_64, project_output_fused,
     project_output_fused_packed, project_output_group, project_output_merge, project_qkv,
-    project_qkv_packed, sweep_packed_routed, sweep_routed_experts,
+    project_qkv_packed, sweep_e2_routed, sweep_packed_routed, sweep_routed_experts,
 };
 
 mod schedule;

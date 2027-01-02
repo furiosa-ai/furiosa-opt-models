@@ -21,7 +21,15 @@ use crate::tensor::layout::{AxisFactor, Cells, Eight, Flat};
 use crate::tensor::memory::Dram;
 use crate::tensor::{dm, hbm, prelude::*, view};
 
-axes![Groups8 = 8];
+axes![
+    Groups8 = 8,
+    Pair2 = 2,
+    GateUp = 2,
+    Three = 3,
+    Codes46080 = 46_080,
+    Scales1440 = 1440,
+    Slices256 = 256
+];
 
 type EightRows = Symbol<Eight>;
 
@@ -67,6 +75,20 @@ type PackedDownCl = m![Hidden / 80 / 32];
 type PackedDownSl = m![Hidden / 80 % 32, Intermediate / 288];
 type PackedDownOutSl = m![Hidden / 80 % 32, 1 # 8];
 
+type E2Cl = m![Pair2];
+type E2UpSl = m![Intermediate / 288, Hidden / 160];
+type E2MidSl = m![Intermediate / 288, 1 # 32];
+type E2DownSl = m![Hidden / 160, Intermediate / 288];
+type E2DownOutSl = m![Hidden / 160, 1 # 8];
+
+struct StagedE2Pair<C: M> {
+    w13_codes: DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![GateUp, Codes46080]>,
+    w2_codes: DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![Codes46080]>,
+    scales: DmTensor<f8e5m2, C, E2Cl, m![Slices256], m![Three, Scales1440]>,
+    x_dm: DmTensor<bf16, C, E2Cl, E2UpSl, m![Eight, Hidden % 160]>,
+    weight_dm: DmTensor<bf16, C, E2Cl, E2MidSl, m![Eight, Intermediate % 288]>,
+}
+
 type StagedPackedUp<C> = Staged<
     f4e2m1,
     C,
@@ -86,29 +108,34 @@ type StagedPackedDown<C> = Staged<
     m![Hidden % 80, (Intermediate % 288) / 32],
 >;
 
-type PackedSharedUpCl = m![Intermediate / 288 / 4];
-type PackedSharedUpHbmSl = m![Intermediate / 288 % 4, Hidden / 160];
-type PackedSharedUpSl = m![1 # 2, Intermediate / 288 % 4, Hidden / 160];
-type PackedSharedUpOutSl = m![1 # 2, Intermediate / 288 % 4, 1 # 32];
-
-type PackedSharedDownCl = m![Hidden / 160 / 16];
-type PackedSharedDownHbmSl = m![Hidden / 160 % 16, Intermediate / 288];
-type PackedSharedDownSl = m![1 # 2, Hidden / 160 % 16, Intermediate / 288];
-type PackedSharedDownOutSl = m![1 # 2, Hidden / 160 % 16, 1 # 8];
-
 type PackedQaCl = m![QueryRank / 160 / 4];
 type PackedQaHbmSl = m![QueryRank / 160 % 4, Hidden / 160];
-type PackedQaSl = m![1 # 2, QueryRank / 160 % 4, Hidden / 160];
-type PackedQaOutSl = m![1 # 2, QueryRank / 160 % 4, 1 # 32];
+type PackedQaSl = m![QueryRank / 160 % 4, 1 # 2, Hidden / 160];
+type PackedQaOutSl = m![QueryRank / 160 % 4, 1 # 2, 1 # 32];
 
-type PackedQbCl = m![QueryWidth / 256 / 64];
-type PackedQbSl = m![QueryWidth / 256 % 64, QueryRank / 320];
-type PackedQbOutSl = m![QueryWidth / 256 % 64, 1 # 4];
+type PackedQbCl = m![QueryWidth / 512 / 32];
+type PackedQbSl = m![QueryWidth / 512 % 32, QueryRank / 160];
+type PackedQbOutSl = m![QueryWidth / 512 % 32, 1 # 8];
 
 type PackedKvCl = m![Head / 64 / 4];
 type PackedKvHbmSl = m![Head / 64 % 4, Hidden / 160];
-type PackedKvSl = m![1 # 2, Head / 64 % 4, Hidden / 160];
-type PackedKvOutSl = m![1 # 2, Head / 64 % 4, 1 # 32];
+type PackedKvSl = m![Head / 64 % 4, 1 # 2, Hidden / 160];
+type PackedKvOutSl = m![Head / 64 % 4, 1 # 2, 1 # 32];
+
+type OptSharedUpCl = m![Pair2];
+type OptSharedUpSl = m![Intermediate / 288, Hidden / 160];
+type OptSharedUpOutSl = m![Intermediate / 288, 1 # 32];
+type OptSharedDownCl = m![Hidden / 160 / 16];
+type OptSharedDownHbmSl = m![Hidden / 160 % 16, Intermediate / 288];
+type OptSharedDownSl = m![Hidden / 160 % 16, 1 # 2, Intermediate / 288];
+type OptSharedDownOutSl = m![Hidden / 160 % 16, 1 # 2, 1 # 8];
+
+type OptWoACl = m![Groups8 / 4];
+type OptWoASl = m![Groups8 % 4, OutputRank / 256, GroupInput / 256];
+type OptWoAOutSl = m![Groups8 % 4, OutputRank / 256, 1 # 16];
+type OptWoBCl = m![OutputWidth / 4096];
+type OptWoBSl = m![Hidden / 1280, OutputWidth % 4096 / 64];
+type OptWoBOutSl = m![Hidden / 1280, 1 # 64];
 
 type SharedUpCl = m![Intermediate / 288 / 4];
 type SharedUpSl = m![1 # 8, Intermediate / 288 % 4, Hidden / 640];
@@ -146,6 +173,17 @@ pub struct PackedMxfp4<C: M, Cl: M, S: Cells, Out: Cells, In: Cells> {
     pub scales: HbmTensor<bf16, C, m![{ Cl }, { S }, { Out }, { In } / 32]>,
 }
 
+/// Cluster-local pair of two packed routed MXFP4 experts (`Cluster 0` = even expert, `Cluster 1` =
+/// odd expert): splits `w13` (`23.59 MB` burst behind `cur.w1+w3+SwiGlu`) from `w2` (`11.80 MB`) +
+/// 1-byte `f8e5m2` UE8M0 `scales` (`2.21 MB`) + next activations (overlapped behind `cur.w2+add_acc`),
+/// saturating TDMA across all 24 pairs with `320 B >= 256 B` final store.
+#[derive(DeviceSend)]
+pub struct PackedE2RoutedPair<C: M> {
+    pub w13_codes: HbmTensor<f4e2m1, C, m![Pair2, Slices256, GateUp, Codes46080]>,
+    pub w2_codes: HbmTensor<f4e2m1, C, m![Pair2, Slices256, Codes46080]>,
+    pub scales: HbmTensor<f8e5m2, C, m![Pair2, Slices256, Three, Scales1440]>,
+}
+
 /// Slice-contiguous packed routed MXFP4 expert in HBM (`256-B+` contiguous bursts per slice,
 /// low output-slice fan-out `8` on `w1`/`w3` and `32` on `w2` to minimize activation broadcast).
 #[derive(DeviceSend)]
@@ -164,46 +202,37 @@ pub struct PackedMxfp8<C: M, Cl: M, S: Cells, Out: Cells + 'static, In: Cells + 
     pub scales: HbmTensor<bf16, C, m![{ Cl }, { S }, { Symbol<ScaleRows<Out, In>> }, { In } / 32]>,
 }
 
-/// Slice-contiguous packed shared MXFP8 expert (`128/256` active slices/cluster = `4x` strided).
+/// Slice-contiguous packed shared MXFP8 expert (`Cluster 0` = `w1`, `Cluster 1` = `w3` in one
+/// `512/512`-slice `23.59 MB` burst across all `8/8` PEs; `w2` spans all `8/8` PEs).
 #[derive(DeviceSend)]
 pub struct PackedSharedExpert<C: M> {
-    pub w1: PackedMxfp8<
-        C,
-        PackedSharedUpCl,
-        PackedSharedUpHbmSl,
-        m![Intermediate % 288],
-        m![Hidden % 160],
-    >,
-    pub w3: PackedMxfp8<
-        C,
-        PackedSharedUpCl,
-        PackedSharedUpHbmSl,
-        m![Intermediate % 288],
-        m![Hidden % 160],
-    >,
+    pub gate_up:
+        PackedMxfp8<C, OptSharedUpCl, OptSharedUpSl, m![Intermediate % 288], m![Hidden % 160]>,
     pub w2: PackedMxfp8<
         C,
-        PackedSharedDownCl,
-        PackedSharedDownHbmSl,
+        OptSharedDownCl,
+        OptSharedDownHbmSl,
         m![Hidden % 160],
         m![Intermediate % 288],
     >,
 }
 
-/// Slice-contiguous packed MXFP8 QKV projections (`wq_b`: `256/256`, `wq_a`/`wkv`: `128/256`).
+/// Slice-contiguous packed MXFP8 QKV projections (`wq_b`: `512/512` `32x8`; `wq_a`/`wkv`: all `8/8`
+/// PEs active via innermost padding, `>= 256 B` contiguous output stores).
 #[derive(DeviceSend)]
 pub struct PackedQkv<C: M> {
     pub wq_a: PackedMxfp8<C, PackedQaCl, PackedQaHbmSl, m![QueryRank % 160], m![Hidden % 160]>,
-    pub wq_b: PackedMxfp8<C, PackedQbCl, PackedQbSl, m![QueryWidth % 256], m![QueryRank % 320]>,
+    pub wq_b: PackedMxfp8<C, PackedQbCl, PackedQbSl, m![QueryWidth % 512], m![QueryRank % 160]>,
     pub wkv: PackedMxfp8<C, PackedKvCl, PackedKvHbmSl, m![Head % 64], m![Hidden % 160]>,
 }
 
-/// Slice-contiguous packed MXFP8 block-diagonal output projections (`8 x wo_a` + `wo_b`, `256/256`
-/// active slices).
+/// Slice-contiguous packed MXFP8 block-diagonal output projections: all `8` `wo_a` groups fused
+/// into one `512/512`-slice `33.55 MB` burst (`4` groups per cluster) feeding `wo_b` (`cl = OW/4096`,
+/// `4 out x 64 k = 256/256` per cluster, `rep = 4`).
 #[derive(DeviceSend)]
 pub struct PackedOutput<C: M> {
-    pub wo_a: [PackedMxfp8<C, WoACl, WoASl, m![OutputRank % 32], m![GroupInput % 256]>; 8],
-    pub wo_b: PackedMxfp8<C, WoBCl, WoBSl, m![Hidden % 160], m![OutputWidth % 512]>,
+    pub wo_a: PackedMxfp8<C, OptWoACl, OptWoASl, m![OutputRank % 256], m![GroupInput % 256]>,
+    pub wo_b: PackedMxfp8<C, OptWoBCl, OptWoBSl, m![Hidden % 1280], m![OutputWidth % 64]>,
 }
 
 /// Fused routed MXFP4 expert for up to eight rows with zero weight HBM round-trips.
@@ -405,157 +434,154 @@ impl<C: M + 'static> Module<&HbmTensor<bf16, C, m![Eight, Hidden]>>
     }
 }
 
-/// Packed `256/256`-slice shared MXFP8 expert with slice-contiguous weight bursts and K-contiguous
-/// intermediate HBM staging.
+/// Packed `512/512`-slice shared MXFP8 expert (`Cluster 0 = w1`, `Cluster 1 = w3` in one single
+/// `23.59 MB` burst, zero `HalfElem` TDMA DM-DM copies, all `8/8` PEs active on `w2`).
 #[inline]
 pub fn forward_packed_shared<C: M + 'static>(
     device: &mut Device,
     expert: &PackedSharedExpert<C>,
     input: &HbmTensor<bf16, C, m![Eight, Hidden]>,
 ) -> HbmTensor<bf16, C, m![Eight, Hidden]> {
-    let x = load_act::<C, PackedSharedUpCl, PackedSharedUpSl, Hidden, 160>(device, input);
-    let w1 = stage_packed_mxfp8_half(device, &expert.w1);
-    let w3 = stage_packed_mxfp8_half(device, &expert.w3);
-    let gate = stream_packed_mxfp8::<
+    let x = load_act::<C, OptSharedUpCl, OptSharedUpSl, Hidden, 160>(device, input);
+    let wgu = stage_packed_mxfp8(device, &expert.gate_up);
+    let gu = stream_packed_mxfp8::<
         C,
-        PackedSharedUpCl,
-        PackedSharedUpSl,
-        PackedSharedUpOutSl,
+        OptSharedUpCl,
+        OptSharedUpSl,
+        OptSharedUpOutSl,
         m![Intermediate % 288],
         m![Hidden % 160],
-    >(device, &x, &w1);
-    let up = stream_packed_mxfp8::<
+    >(device, &x, &wgu);
+    let w2 = stage_packed_mxfp8_mid2::<
         C,
-        PackedSharedUpCl,
-        PackedSharedUpSl,
-        PackedSharedUpOutSl,
-        m![Intermediate % 288],
+        OptSharedDownCl,
+        m![Hidden / 160 % 16],
+        m![Intermediate / 288],
         m![Hidden % 160],
-    >(device, &x, &w3);
-    let w2 = stage_packed_mxfp8_half(device, &expert.w2);
-    let mid = {
-        type HalfElem = Symbol<Flat<m![Eight % 4, Intermediate % 288]>>;
-        let lower = const { f32::from_bits(SWIGLU_LOWER as u32) };
-        let upper = const { f32::from_bits(SWIGLU_UPPER as u32) };
-        let g_halves = view::relabel::<
-            DmTensorView<
-                '_,
-                bf16,
-                C,
-                PackedSharedUpCl,
-                PackedSharedUpOutSl,
-                m![Eight / 4, { HalfElem }],
-            >,
-            _,
-        >(gate.view());
-        let u_halves = view::relabel::<
-            DmTensorView<
-                '_,
-                bf16,
-                C,
-                PackedSharedUpCl,
-                PackedSharedUpOutSl,
-                m![Eight / 4, { HalfElem }],
-            >,
-            _,
-        >(up.view());
-        let mut out: DmTensor<
-            bf16,
-            C,
-            PackedSharedUpCl,
-            PackedSharedUpOutSl,
-            m![Eight / 4, { HalfElem }],
-        > = dm();
-        for half in 0..2usize {
-            let g_h = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfElem }], _>(
-                g_halves.clone(),
-                half,
-            );
-            let u_h = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfElem }], _>(
-                u_halves.clone(),
-                half,
-            );
-            let g_t = contramap::<
-                DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, g_h);
-            let u_t = contramap::<
-                DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, u_h);
-            let g_clamped: DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem> = map(
-                device,
-                Map::<
-                    DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>,
-                    Own<HalfElem>,
-                >::on(move |v| v.min(upper)),
-                g_t.view(),
-            );
-            let clamped_gate: DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem> =
-                map(
-                    device,
-                    Map::<DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>>::on(
-                        |v| v.stash().sigmoid().mul(Stash),
-                    ),
-                    g_clamped.view(),
-                );
-            let clamped_up: DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem> =
-                map(
-                    device,
-                    Map::<
-                        DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>,
-                        Own<HalfElem>,
-                    >::on(move |v| v.max(lower).min(upper)),
-                    u_t.view(),
-                );
-            let up_vrf = contramap::<
-                VrfTensor<f32, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>,
-                { Transport::Direct(Tu::Sub) },
-                Packets<m![{ HalfElem } / 8], m![{ HalfElem } % 8]>,
-                _,
-            >(device, clamped_up.view());
-            let prod: DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem> = zip_with(
-                device,
-                ZipWith::<DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, HalfElem>>::on(
-                    |g, u| g.mul(u),
-                ),
-                (clamped_gate.view(), &up_vrf),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    view::pad::<m![1 # 2, { HalfElem }], _>(view::relabel::<
-                        DmTensorView<
-                            '_,
-                            bf16,
-                            C,
-                            PackedSharedUpCl,
-                            PackedSharedUpOutSl,
-                            m![1, { HalfElem }],
-                        >,
-                        _,
-                    >(prod.view())),
-                    view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 #{!} 2, { HalfElem }], _>(
-                        out.view_mut(),
-                        half,
-                    ),
-                ),
-            );
-        }
+        m![Intermediate % 288],
+    >(device, &expert.w2);
+    let mut gu_hbm: HbmTensor<bf16, C, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]> =
+        hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (gu.view(), gu_hbm.view_mut()));
+    type SwCl = m![Intermediate / 288 / 4];
+    type SwSl = m![Intermediate / 288 % 4, 1 # 64];
+    type HalfElem = Symbol<Flat<m![Eight % 4, Intermediate % 288]>>;
+    let gate_dm = contramap::<
+        DmTensor<bf16, C, SwCl, SwSl, m![Eight, Intermediate % 288]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(
+        device,
         view::relabel::<
-            DmTensor<bf16, C, PackedSharedUpCl, PackedSharedUpOutSl, m![Eight, Intermediate % 288]>,
+            HbmTensorView<
+                '_,
+                bf16,
+                C,
+                m![
+                    Pair2 = 1 # 2,
+                    Intermediate / 288 / 4,
+                    Intermediate / 288 % 4,
+                    Eight,
+                    Intermediate % 288
+                ],
+            >,
             _,
-        >(out)
-    };
+        >(view::tile::<
+            m![Pair2],
+            1,
+            m![Pair2 = 1 # 2, Intermediate / 288, Eight, Intermediate % 288],
+            _,
+        >(gu_hbm.view(), 0)),
+    );
+    let up_dm = contramap::<
+        DmTensor<bf16, C, SwCl, SwSl, m![Eight, Intermediate % 288]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            HbmTensorView<
+                '_,
+                bf16,
+                C,
+                m![
+                    Pair2 = 1 # 2,
+                    Intermediate / 288 / 4,
+                    Intermediate / 288 % 4,
+                    Eight,
+                    Intermediate % 288
+                ],
+            >,
+            _,
+        >(view::tile::<
+            m![Pair2],
+            1,
+            m![Pair2 = 1 # 2, Intermediate / 288, Eight, Intermediate % 288],
+            _,
+        >(gu_hbm.view(), 1)),
+    );
+    let lower = const { f32::from_bits(SWIGLU_LOWER as u32) };
+    let upper = const { f32::from_bits(SWIGLU_UPPER as u32) };
+    let g_h = view::relabel::<DmTensorView<'_, bf16, C, SwCl, SwSl, m![Eight / 4, { HalfElem }]>, _>(
+        gate_dm.view(),
+    );
+    let u_h = view::relabel::<DmTensorView<'_, bf16, C, SwCl, SwSl, m![Eight / 4, { HalfElem }]>, _>(
+        up_dm.view(),
+    );
+    let mut mid_h: DmTensor<bf16, C, SwCl, SwSl, m![Eight / 4, { HalfElem }]> = dm();
+    for half in 0..2usize {
+        let gt = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfElem }], _>(
+            g_h.clone(),
+            half,
+        );
+        let ut = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfElem }], _>(
+            u_h.clone(),
+            half,
+        );
+        let g_clamped: DmTensor<bf16, C, SwCl, SwSl, HalfElem> = map(
+            device,
+            Map::<DmTensor<bf16, C, SwCl, SwSl, HalfElem>, Own<HalfElem>>::on(move |v| {
+                v.min(upper)
+            }),
+            gt,
+        );
+        let clamped_gate: DmTensor<bf16, C, SwCl, SwSl, HalfElem> = map(
+            device,
+            Map::<DmTensor<bf16, C, SwCl, SwSl, HalfElem>>::on(|v| v.stash().sigmoid().mul(Stash)),
+            g_clamped.view(),
+        );
+        let clamped_up: DmTensor<bf16, C, SwCl, SwSl, HalfElem> = map(
+            device,
+            Map::<DmTensor<bf16, C, SwCl, SwSl, HalfElem>, Own<HalfElem>>::on(move |v| {
+                v.max(lower).min(upper)
+            }),
+            ut,
+        );
+        let up_vrf = contramap::<
+            VrfTensor<f32, C, SwCl, SwSl, HalfElem>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![{ HalfElem } / 8], m![{ HalfElem } % 8]>,
+            _,
+        >(device, clamped_up.view());
+        let out_tile = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 #{!} 2, { HalfElem }], _>(
+            mid_h.view_mut(),
+            half,
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, C, SwCl, SwSl, HalfElem>>::on(|g, u| g.mul(u)),
+            (clamped_gate.view(), &up_vrf, out_tile),
+        );
+    }
     let mut mid_k: HbmTensor<bf16, C, m![Intermediate / 288, Eight, Intermediate % 288]> = hbm();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
-            mid.view(),
+            view::relabel::<DmTensorView<'_, bf16, C, SwCl, SwSl, m![Eight, Intermediate % 288]>, _>(
+                mid_h.view(),
+            ),
             view::relabel::<
                 HbmTensorViewMut<
                     '_,
@@ -573,20 +599,13 @@ pub fn forward_packed_shared<C: M + 'static>(
         ),
     );
     let mid_staged = contramap::<
-        DmTensor<bf16, C, PackedSharedDownCl, PackedSharedDownSl, m![Eight, Intermediate % 288]>,
+        DmTensor<bf16, C, OptSharedDownCl, OptSharedDownSl, m![Eight, Intermediate % 288]>,
         { Transport::Tdma },
         (),
         _,
     >(device, mid_k.view());
     let mid_act = contramap::<
-        TrfTensor<
-            bf16,
-            C,
-            PackedSharedDownCl,
-            PackedSharedDownSl,
-            EightRows,
-            m![1, Intermediate % 288],
-        >,
+        TrfTensor<bf16, C, OptSharedDownCl, OptSharedDownSl, EightRows, m![1, Intermediate % 288]>,
         { Transport::Direct(Tu::Main) },
         (),
         _,
@@ -597,8 +616,8 @@ pub fn forward_packed_shared<C: M + 'static>(
                 '_,
                 bf16,
                 C,
-                PackedSharedDownCl,
-                PackedSharedDownSl,
+                OptSharedDownCl,
+                OptSharedDownSl,
                 m![Eight, 1, Intermediate % 288],
             >,
             _,
@@ -606,16 +625,17 @@ pub fn forward_packed_shared<C: M + 'static>(
     );
     let out = stream_packed_mxfp8::<
         C,
-        PackedSharedDownCl,
-        PackedSharedDownSl,
-        PackedSharedDownOutSl,
+        OptSharedDownCl,
+        OptSharedDownSl,
+        OptSharedDownOutSl,
         m![Hidden % 160],
         m![Intermediate % 288],
     >(device, &mid_act, &w2);
-    store_out::<C, PackedSharedDownCl, PackedSharedDownOutSl, Hidden, 160, 16>(device, &out)
+    store_out::<C, OptSharedDownCl, OptSharedDownOutSl, Hidden, 160, 16>(device, &out)
 }
 
-/// Packed `256/256`-slice QKV projections with cross-projection weight preload.
+/// Packed QKV projections with all `8/8` PEs active (`wq_a`/`wkv` innermost padding, `wq_b` `32x8`
+/// full `512/512`, `>= 256 B` output stores, parallelized `rms_norm`).
 #[inline]
 pub fn project_qkv_packed<C: M + 'static>(
     device: &mut Device,
@@ -629,8 +649,22 @@ pub fn project_qkv_packed<C: M + 'static>(
     HbmTensor<bf16, C, m![Eight, Head]>,
 ) {
     let x_qa = load_act::<C, PackedQaCl, PackedQaSl, Hidden, 160>(device, input);
-    let wqa = stage_packed_mxfp8_half(device, &qkv.wq_a);
-    let wkv = stage_packed_mxfp8_half(device, &qkv.wkv);
+    let wqa = stage_packed_mxfp8_mid2::<
+        C,
+        PackedQaCl,
+        m![QueryRank / 160 % 4],
+        m![Hidden / 160],
+        m![QueryRank % 160],
+        m![Hidden % 160],
+    >(device, &qkv.wq_a);
+    let wkv = stage_packed_mxfp8_mid2::<
+        C,
+        PackedKvCl,
+        m![Head / 64 % 4],
+        m![Hidden / 160],
+        m![Head % 64],
+        m![Hidden % 160],
+    >(device, &qkv.wkv);
     let qa_out = stream_packed_mxfp8::<
         C,
         PackedQaCl,
@@ -655,84 +689,222 @@ pub fn project_qkv_packed<C: M + 'static>(
     let kv_pre = store_out::<C, PackedKvCl, PackedKvOutSl, Head, 64, 4>(device, &kv_out);
     let kv = rms_norm_eight(device, &kv_pre, kv_norm);
 
-    let x_qb = load_act::<C, PackedQbCl, PackedQbSl, QueryRank, 320>(device, &qr);
+    let x_qb = load_act::<C, PackedQbCl, PackedQbSl, QueryRank, 160>(device, &qr);
     let qb_out = stream_packed_mxfp8::<
         C,
         PackedQbCl,
         PackedQbSl,
         PackedQbOutSl,
-        m![QueryWidth % 256],
-        m![QueryRank % 320],
+        m![QueryWidth % 512],
+        m![QueryRank % 160],
     >(device, &x_qb, &wqb);
-    let q = store_out::<C, PackedQbCl, PackedQbOutSl, QueryWidth, 256, 64>(device, &qb_out);
+    let q = store_out::<C, PackedQbCl, PackedQbOutSl, QueryWidth, 512, 32>(device, &qb_out);
     (qr, q, kv)
 }
 
-/// Packed `256/256`-slice fused output projection (`8 x wo_a` + `wo_b`) with activation-first
-/// TDMA/TU overlap (`cur_x` before `next_w`).
+/// Packed `512/512`-slice fused output projection: loads all `8` `wo_a` groups in one single
+/// `33.55 MB` burst (`4` groups/cluster, `>= 512 B` intermediate burst, zero sub-256B write cliff),
+/// then runs `wo_b` on `cl = OW/4096`, `4 out x 64 k` (`rep = 4`, `35.3 us` = `94% SOL`).
 #[inline]
 pub fn project_output_fused_packed<C: M + 'static>(
     device: &mut Device,
-    inputs: &[HbmTensor<bf16, C, m![Eight, GroupInput]>; 8],
+    inputs: &HbmTensor<bf16, C, m![Groups8, GroupInput / 256, Eight, GroupInput % 256]>,
     out_w: &PackedOutput<C>,
 ) -> HbmTensor<bf16, C, m![Eight, Hidden]> {
-    let mut joined: HbmTensor<bf16, C, m![Eight, Groups8, OutputRank]> = hbm();
-    let mut even_w = stage_packed_mxfp8(device, &out_w.wo_a[0]);
-    for pair in 0..3usize {
-        let g_even = pair * 2;
-        let g_odd = g_even + 1;
-        let x_e = load_act::<C, WoACl, WoASl, GroupInput, 256>(device, &inputs[g_even]);
-        let odd_w = stage_packed_mxfp8(device, &out_w.wo_a[g_odd]);
-        let y_e = stream_packed_mxfp8::<
-            C,
-            WoACl,
-            WoASl,
-            WoAOutSl,
-            m![OutputRank % 32],
-            m![GroupInput % 256],
-        >(device, &x_e, &even_w);
-        store_group_out(device, &y_e, &mut joined, g_even);
-        let x_o = load_act::<C, WoACl, WoASl, GroupInput, 256>(device, &inputs[g_odd]);
-        even_w = stage_packed_mxfp8(device, &out_w.wo_a[g_even + 2]);
-        let y_o = stream_packed_mxfp8::<
-            C,
-            WoACl,
-            WoASl,
-            WoAOutSl,
-            m![OutputRank % 32],
-            m![GroupInput % 256],
-        >(device, &x_o, &odd_w);
-        store_group_out(device, &y_o, &mut joined, g_odd);
-    }
-    let x_6 = load_act::<C, WoACl, WoASl, GroupInput, 256>(device, &inputs[6]);
-    let last_odd = stage_packed_mxfp8(device, &out_w.wo_a[7]);
-    let y_6 = stream_packed_mxfp8::<
-        C,
-        WoACl,
-        WoASl,
-        WoAOutSl,
-        m![OutputRank % 32],
-        m![GroupInput % 256],
-    >(device, &x_6, &even_w);
-    store_group_out(device, &y_6, &mut joined, 6);
-    let x_7 = load_act::<C, WoACl, WoASl, GroupInput, 256>(device, &inputs[7]);
+    let x_a_dm = contramap::<
+        DmTensor<bf16, C, OptWoACl, OptWoASl, m![Eight, GroupInput % 256]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            HbmTensorView<
+                '_,
+                bf16,
+                C,
+                m![
+                    Groups8 / 4,
+                    Groups8 % 4,
+                    GroupInput / 256,
+                    Eight,
+                    GroupInput % 256
+                ],
+            >,
+            _,
+        >(inputs.view()),
+    );
+    let x_a = contramap::<
+        TrfTensor<bf16, C, OptWoACl, OptWoASl, EightRows, m![1, GroupInput % 256]>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            DmTensorView<'_, bf16, C, OptWoACl, OptWoASl, m![Eight, 1, GroupInput % 256]>,
+            _,
+        >(x_a_dm.view()),
+    );
+    let wa = stage_packed_mxfp8(device, &out_w.wo_a);
     let wb = stage_packed_mxfp8(device, &out_w.wo_b);
-    let y_7 = stream_packed_mxfp8::<
+    let ya = stream_packed_mxfp8::<
         C,
-        WoACl,
-        WoASl,
-        WoAOutSl,
-        m![OutputRank % 32],
+        OptWoACl,
+        OptWoASl,
+        OptWoAOutSl,
+        m![OutputRank % 256],
         m![GroupInput % 256],
-    >(device, &x_7, &last_odd);
-    store_group_out(device, &y_7, &mut joined, 7);
-    let flat_joined = view::alias::<m![Eight, OutputWidth], _, _, _>(&joined);
-    let x_b = load_act::<C, WoBCl, WoBSl, OutputWidth, 512>(device, &flat_joined);
-    let out =
-        stream_packed_mxfp8::<C, WoBCl, WoBSl, WoBOutSl, m![Hidden % 160], m![OutputWidth % 512]>(
-            device, &x_b, &wb,
+    >(device, &x_a, &wa);
+    let mut joined: HbmTensor<
+        bf16,
+        C,
+        m![
+            Groups8 / 4,
+            Groups8 % 4,
+            OutputRank / 256,
+            Eight,
+            OutputRank % 256
+        ],
+    > = hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (ya.view(), joined.view_mut()));
+    let x_b_dm = contramap::<
+        DmTensor<bf16, C, OptWoBCl, OptWoBSl, m![Eight, OutputWidth % 64]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            HbmTensorView<
+                '_,
+                bf16,
+                C,
+                m![
+                    OutputWidth / 4096,
+                    OutputWidth % 4096 / 256,
+                    Eight,
+                    OutputWidth % 256 / 64,
+                    OutputWidth % 64
+                ],
+            >,
+            _,
+        >(joined.view()),
+    );
+    let x_b = contramap::<
+        TrfTensor<bf16, C, OptWoBCl, OptWoBSl, EightRows, m![1, OutputWidth % 64]>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            DmTensorView<'_, bf16, C, OptWoBCl, OptWoBSl, m![Eight, 1, OutputWidth % 64]>,
+            _,
+        >(x_b_dm.view()),
+    );
+    let yb = stream_packed_mxfp8::<
+        C,
+        OptWoBCl,
+        OptWoBSl,
+        OptWoBOutSl,
+        m![Hidden % 1280],
+        m![OutputWidth % 64],
+    >(device, &x_b, &wb);
+    let mut halves: HbmTensor<bf16, C, m![OutputWidth / 4096, Eight, Hidden]> = hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            yb.view(),
+            view::relabel::<
+                HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    C,
+                    m![OutputWidth / 4096, Eight, Hidden / 1280, Hidden % 1280],
+                >,
+                _,
+            >(halves.view_mut()),
+        ),
+    );
+    type SumCl = m![Hidden / 160 / 16];
+    type SumSl = m![Hidden / 160 % 16, Eight, 1 # 2];
+    let h0 =
+        contramap::<DmTensor<bf16, C, SumCl, SumSl, m![Hidden % 160]>, { Transport::Tdma }, (), _>(
+            device,
+            view::relabel::<
+                HbmTensorView<
+                    '_,
+                    bf16,
+                    C,
+                    m![
+                        OutputWidth / 4096 = 1 # 2,
+                        Eight,
+                        Hidden / 160 / 16,
+                        Hidden / 160 % 16,
+                        Hidden % 160
+                    ],
+                >,
+                _,
+            >(view::tile::<
+                m![OutputWidth / 4096],
+                1,
+                m![OutputWidth / 4096 = 1 # 2, Eight, Hidden],
+                _,
+            >(halves.view(), 0)),
         );
-    store_out::<C, WoBCl, WoBOutSl, Hidden, 160, 16>(device, &out)
+    let h1 =
+        contramap::<DmTensor<bf16, C, SumCl, SumSl, m![Hidden % 160]>, { Transport::Tdma }, (), _>(
+            device,
+            view::relabel::<
+                HbmTensorView<
+                    '_,
+                    bf16,
+                    C,
+                    m![
+                        OutputWidth / 4096 = 1 # 2,
+                        Eight,
+                        Hidden / 160 / 16,
+                        Hidden / 160 % 16,
+                        Hidden % 160
+                    ],
+                >,
+                _,
+            >(view::tile::<
+                m![OutputWidth / 4096],
+                1,
+                m![OutputWidth / 4096 = 1 # 2, Eight, Hidden],
+                _,
+            >(halves.view(), 1)),
+        );
+    let h1_vrf = contramap::<
+        VrfTensor<f32, C, SumCl, SumSl, m![Hidden % 160]>,
+        { Transport::Direct(Tu::Sub) },
+        Packets<m![(Hidden % 160) / 8], m![Hidden % 8]>,
+        _,
+    >(device, h1.view());
+    let summed: DmTensor<bf16, C, SumCl, SumSl, m![Hidden % 160]> = zip_with(
+        device,
+        ZipWith::<DmTensor<bf16, C, SumCl, SumSl, m![Hidden % 160]>>::on(|a, b| a.add(b)),
+        (h0.view(), &h1_vrf),
+    );
+    let mut out: HbmTensor<bf16, C, m![Eight, Hidden]> = hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            summed.view(),
+            view::relabel::<
+                HbmTensorViewMut<
+                    '_,
+                    bf16,
+                    C,
+                    m![Eight, Hidden / 160 / 16, Hidden / 160 % 16, Hidden % 160],
+                >,
+                _,
+            >(out.view_mut()),
+        ),
+    );
+    out
 }
 
 /// Fused MXFP8 QKV projection (`wq_a -> q_norm -> wq_b`, `wkv -> kv_norm`) with cross-projection
@@ -1634,19 +1806,39 @@ fn load_act<C: M, Cl: M, S: Cells, In: AxisName, const CHUNK: usize>(
 }
 
 #[inline]
-fn stage_packed_mxfp8_half<C: M, Cl: M, S: Cells, Out: Cells + 'static, In: Cells + 'static>(
+fn stage_packed_mxfp8_mid2<
+    C: M,
+    Cl: M,
+    SOut: Cells,
+    SK: Cells,
+    Out: Cells + 'static,
+    In: Cells + 'static,
+>(
     device: &mut Device,
-    weight: &PackedMxfp8<C, Cl, S, Out, In>,
-) -> Staged<f8e4m3, C, Cl, m![1 # 2, { S }], Out, In, m![{ Symbol<ScaleRows<Out, In>> }, { In } / 32]>
-{
+    weight: &PackedMxfp8<C, Cl, m![{ SOut }, { SK }], Out, In>,
+) -> Staged<
+    f8e4m3,
+    C,
+    Cl,
+    m![{ SOut }, 1 # 2, { SK }],
+    Out,
+    In,
+    m![{ Symbol<ScaleRows<Out, In>> }, { In } / 32],
+> {
     let codes = contramap::<
-        DmTensor<f8e4m3, C, Cl, m![1 # 2, { S }], Pair<Out, In>>,
+        DmTensor<f8e4m3, C, Cl, m![{ SOut }, 1 # 2, { SK }], Pair<Out, In>>,
         { Transport::Tdma },
         (),
         _,
     >(device, weight.codes.view());
     let scales = contramap::<
-        DmTensor<bf16, C, Cl, m![1 # 2, { S }], m![{ Symbol<ScaleRows<Out, In>> }, { In } / 32]>,
+        DmTensor<
+            bf16,
+            C,
+            Cl,
+            m![{ SOut }, 1 # 2, { SK }],
+            m![{ Symbol<ScaleRows<Out, In>> }, { In } / 32],
+        >,
         { Transport::Tdma },
         (),
         _,
@@ -2055,14 +2247,14 @@ fn rms_norm_eight<C: M, W: AxisName>(
     input: &HbmTensor<bf16, C, m![Eight, W]>,
     gain: &HbmTensor<bf16, C, m![W]>,
 ) -> HbmTensor<bf16, C, m![Eight, W]> {
-    type Cl = m![1 # 2];
-    type Sl = m![Eight # 256];
+    type Cl = m![Eight / 4];
+    type Sl = m![Eight % 4, 1 # 64];
     type Order<W> = Packets<m![W / 8], m![W % 8]>;
     let inv_w = const { 1.0_f32 / W::SIZE as f32 };
     let eps = const { f32::from_bits(super::EPSILON as u32) };
     let x = contramap::<DmTensor<bf16, C, Cl, Sl, m![W]>, { Transport::Tdma }, (), _>(
         &mut *device,
-        input.view(),
+        view::relabel::<HbmTensorView<'_, bf16, C, m![Eight / 4, Eight % 4, W]>, _>(input.view()),
     );
     let g_buf = contramap::<DmTensor<bf16, C, Cl, Sl, m![W]>, { Transport::Tdma }, (), _>(
         &mut *device,
@@ -2097,7 +2289,15 @@ fn rms_norm_eight<C: M, W: AxisName>(
         x.view(),
     );
     let mut out: HbmTensor<bf16, C, m![Eight, W]> = hbm();
-    contramap::<_, { Transport::Tdma }, (), _>(device, (normed.view(), out.view_mut()));
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            normed.view(),
+            view::relabel::<HbmTensorViewMut<'_, bf16, C, m![Eight / 4, Eight % 4, W]>, _>(
+                out.view_mut(),
+            ),
+        ),
+    );
     out
 }
 
@@ -2128,6 +2328,566 @@ fn store_out<C: M, Cl: M, S: Cells, Out: AxisName, const OUT: usize, const HALF:
         ),
     );
     dst
+}
+
+/// Cluster-local `E2` ping-pong sweep over `P` pairs (`2 * P` local MXFP4 experts): each cluster
+/// runs one complete expert end-to-end in SRAM (`0` HBM intermediate round-trips, `320 B >= 256 B`
+/// final store, K-contiguous inputs, activation-first overlap).
+#[inline]
+pub fn sweep_e2_routed<C: M + 'static, const P: usize>(
+    device: &mut Device,
+    pairs: &[PackedE2RoutedPair<C>; P],
+    inputs: &[HbmTensor<bf16, C, m![Pair2, Hidden / 160, Eight, Hidden % 160]>; P],
+    weights: &[HbmTensor<bf16, C, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>; P],
+) -> HbmTensor<bf16, C, m![Pair2, Eight, Hidden]> {
+    const {
+        assert!(
+            P >= 2 && P.is_multiple_of(2),
+            "even pair count >= 2 for E2 ping-pong sweep"
+        )
+    };
+    let mut even_w = StagedE2Pair {
+        w13_codes: contramap::<
+            DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![GateUp, Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, pairs[0].w13_codes.view()),
+        w2_codes: contramap::<
+            DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, pairs[0].w2_codes.view()),
+        scales: contramap::<
+            DmTensor<f8e5m2, C, E2Cl, m![Slices256], m![Three, Scales1440]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, pairs[0].scales.view()),
+        x_dm: contramap::<
+            DmTensor<bf16, C, E2Cl, E2UpSl, m![Eight, Hidden % 160]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, inputs[0].view()),
+        weight_dm: contramap::<
+            DmTensor<bf16, C, E2Cl, E2MidSl, m![Eight, Intermediate % 288]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, weights[0].view()),
+    };
+    let (mut acc, odd0) =
+        run_e2_pair_overlapped(device, &even_w, Some((&pairs[1], &inputs[1], &weights[1])));
+    let odd0_w = odd0.unwrap();
+    if P == 2 {
+        let (p1, _) = run_e2_pair_overlapped(device, &odd0_w, None);
+        add_e2_acc(device, &mut acc, &p1);
+        return store_e2_out(device, &acc);
+    }
+    let (p1, next_even) =
+        run_e2_pair_overlapped(device, &odd0_w, Some((&pairs[2], &inputs[2], &weights[2])));
+    add_e2_acc(device, &mut acc, &p1);
+    even_w = next_even.unwrap();
+
+    for pair in 1..(P / 2 - 1) {
+        let i_even = pair * 2;
+        let i_odd = i_even + 1;
+        let i_next = i_even + 2;
+        let (pe, next_odd) = run_e2_pair_overlapped(
+            device,
+            &even_w,
+            Some((&pairs[i_odd], &inputs[i_odd], &weights[i_odd])),
+        );
+        add_e2_acc(device, &mut acc, &pe);
+        let odd_w = next_odd.unwrap();
+        let (po, next_ev) = run_e2_pair_overlapped(
+            device,
+            &odd_w,
+            Some((&pairs[i_next], &inputs[i_next], &weights[i_next])),
+        );
+        add_e2_acc(device, &mut acc, &po);
+        even_w = next_ev.unwrap();
+    }
+
+    let last_odd = P - 1;
+    let (pe, last_odd_w) = run_e2_pair_overlapped(
+        device,
+        &even_w,
+        Some((&pairs[last_odd], &inputs[last_odd], &weights[last_odd])),
+    );
+    add_e2_acc(device, &mut acc, &pe);
+    let odd_w = last_odd_w.unwrap();
+    let (po, _) = run_e2_pair_overlapped(device, &odd_w, None);
+    add_e2_acc(device, &mut acc, &po);
+    store_e2_out(device, &acc)
+}
+
+#[device(chip = 8)]
+pub fn v41_e2_sweep48(
+    device: &mut Device,
+    pairs: &[PackedE2RoutedPair<Symbol<crate::functional::collective::Shard<8>>>; 24],
+    inputs: &[HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Hidden / 160, Eight, Hidden % 160],
+    >; 24],
+    weights: &[HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Intermediate / 288, Eight, Intermediate % 288],
+    >; 24],
+) -> HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Pair2, Eight, Hidden]> {
+    sweep_e2_routed(device, pairs, inputs, weights)
+}
+
+#[device(chip = 8)]
+pub fn v41_e2_sweep4(
+    device: &mut Device,
+    pairs: &[PackedE2RoutedPair<Symbol<crate::functional::collective::Shard<8>>>; 2],
+    inputs: &[HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Hidden / 160, Eight, Hidden % 160],
+    >; 2],
+    weights: &[HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Pair2, Intermediate / 288, Eight, Intermediate % 288],
+    >; 2],
+) -> HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Pair2, Eight, Hidden]> {
+    sweep_e2_routed(device, pairs, inputs, weights)
+}
+
+#[device(chip = 8)]
+pub fn v41_packed_sweep4(
+    device: &mut Device,
+    experts: &[PackedRoutedExpert<Symbol<crate::functional::collective::Shard<8>>>; 4],
+    inputs: &[HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Hidden]>;
+         4],
+    weights: &[HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Intermediate]>;
+         4],
+) -> HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Hidden]> {
+    sweep_packed_routed(device, experts, inputs, weights)
+}
+
+#[device(chip = 8)]
+pub fn v41_packed_shared(
+    device: &mut Device,
+    expert: &PackedSharedExpert<Symbol<crate::functional::collective::Shard<8>>>,
+    input: &HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Hidden]>,
+) -> HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Hidden]> {
+    forward_packed_shared(device, expert, input)
+}
+
+#[device(chip = 8)]
+pub fn v41_packed_qkv(
+    device: &mut Device,
+    qkv: &PackedQkv<Symbol<crate::functional::collective::Shard<8>>>,
+    q_norm: &HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![QueryRank]>,
+    kv_norm: &HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Head]>,
+    input: &HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Hidden]>,
+) -> (
+    HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, QueryRank]>,
+    HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, QueryWidth]>,
+    HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Head]>,
+) {
+    project_qkv_packed(device, qkv, q_norm, kv_norm, input)
+}
+
+#[device(chip = 8)]
+pub fn v41_packed_wo_fused(
+    device: &mut Device,
+    inputs: &HbmTensor<
+        bf16,
+        Symbol<crate::functional::collective::Shard<8>>,
+        m![Groups8, GroupInput / 256, Eight, GroupInput % 256],
+    >,
+    out_w: &PackedOutput<Symbol<crate::functional::collective::Shard<8>>>,
+) -> HbmTensor<bf16, Symbol<crate::functional::collective::Shard<8>>, m![Eight, Hidden]> {
+    project_output_fused_packed(device, inputs, out_w)
+}
+
+#[inline]
+fn store_e2_out<C: M>(
+    device: &mut Device,
+    data: &DmTensor<bf16, C, E2Cl, E2DownOutSl, m![Eight, Hidden % 160]>,
+) -> HbmTensor<bf16, C, m![Pair2, Eight, Hidden]> {
+    let mut out: HbmTensor<bf16, C, m![Pair2, Eight, Hidden]> = hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            data.view(),
+            view::relabel::<
+                HbmTensorViewMut<'_, bf16, C, m![Pair2, Eight, Hidden / 160, Hidden % 160]>,
+                _,
+            >(out.view_mut()),
+        ),
+    );
+    out
+}
+
+#[inline]
+fn add_e2_acc<C: M>(
+    device: &mut Device,
+    acc: &mut DmTensor<bf16, C, E2Cl, E2DownOutSl, m![Eight, Hidden % 160]>,
+    part: &DmTensor<bf16, C, E2Cl, E2DownOutSl, m![Eight, Hidden % 160]>,
+) {
+    type FlatOut = Symbol<Flat<m![Eight, Hidden % 160]>>;
+    let prev = contramap::<
+        VrfTensor<f32, C, E2Cl, E2DownOutSl, FlatOut>,
+        { Transport::Direct(Tu::Sub) },
+        Packets<m![{ FlatOut } / 8], m![{ FlatOut } % 8]>,
+        _,
+    >(
+        device,
+        view::relabel::<DmTensorView<'_, bf16, C, E2Cl, E2DownOutSl, FlatOut>, _>(acc.view()),
+    );
+    zip_with(
+        device,
+        ZipWith::<DmTensor<bf16, C, E2Cl, E2DownOutSl, FlatOut>>::on(|p, a| p.add(a)),
+        (
+            view::relabel::<DmTensorView<'_, bf16, C, E2Cl, E2DownOutSl, FlatOut>, _>(part.view()),
+            &prev,
+            view::relabel::<DmTensorViewMut<'_, bf16, C, E2Cl, E2DownOutSl, FlatOut>, _>(
+                acc.view_mut(),
+            ),
+        ),
+    );
+}
+
+#[inline]
+fn stream_mxfp4_f8_padded<
+    C: M,
+    Cl: M,
+    S: Cells,
+    To: Cells,
+    Out: Cells,
+    In: Cells + AxisFactor,
+    const PAD: usize,
+>(
+    device: &mut Device,
+    rows: &TrfTensor<bf16, C, Cl, S, EightRows, m![1, { In }]>,
+    codes: DmTensorView<'_, f4e2m1, C, Cl, S, m![1 # { PAD }, { Out }, { In }]>,
+    scales_dm: DmTensorView<'_, f8e5m2, C, Cl, S, m![1 # 3, { Out }, { In } / 32]>,
+) -> DmTensor<bf16, C, Cl, To, m![Eight, { Out }]> {
+    type ScaleMap<O, I> = m![{ O }, { I } / 32];
+    let flat_scales = view::relabel::<
+        DmTensorView<'_, f8e5m2, C, Cl, S, m![1 # 3, { Symbol<Flat<ScaleMap<Out, In>>> }]>,
+        _,
+    >(scales_dm);
+    let scales: VrfTensor<f32, C, Cl, S, Symbol<Flat<ScaleMap<Out, In>>>> =
+        contramap::<
+            VrfTensor<_, _, _, _, _>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![1, { Symbol<Flat<ScaleMap<Out, In>>> } / 8],
+                m![{ Symbol<Flat<ScaleMap<Out, In>>> } % 8],
+                m![{ Symbol<Flat<ScaleMap<Out, In>>> } % 8],
+                m![{ Symbol<Flat<ScaleMap<Out, In>>> } / 8],
+                m![{ Symbol<Flat<ScaleMap<Out, In>>> } % 8],
+            >,
+            _,
+        >(device, flat_scales);
+    let scales: VrfTensor<f32, C, Cl, S, ScaleMap<Out, In>> = view::relabel(scales);
+    let mut out: DmTensor<bf16, C, Cl, To, m![Eight, { Out }]> = dm();
+    contract(
+        device,
+        Contract::<
+            DmTensor<bf16, C, Cl, To, m![1]>,
+            { Transport::Direct(Tu::Main) },
+            Nest<
+                Looked<
+                    bf16,
+                    Packets<
+                        m![1, { Out }, { In } / 16],
+                        m![{ In } % 16],
+                        m![{ In } % 16],
+                        m![{ Out }, { In } / 32],
+                        m![{ In } % 32],
+                    >,
+                >,
+                Packets<m![{ Out }, { In } / 32, 1], m![{ In } % 32]>,
+                Packets<m![{ Out }, { In } / 32, 1], m![1]>,
+                Packets<
+                    m![{ Out }, { In } / 32, 1],
+                    EightRows,
+                    Turned<m![{ Out } / 4, Eight], m![{ Out } % 4]>,
+                >,
+            >,
+        >::then(LaneMode::Interleaved, |x| {
+            x.plain()
+                .fours()
+                .mul(&scales)
+                .reduce::<
+                    { ReduceOp::Sum },
+                    <In as AxisFactor>::Axis,
+                    m![{ m![{ Out }, 1] }, Eight / 4],
+                    m![Eight % 4],
+                >()
+                .eights()
+                .reduce_slices::<{ ReduceOp::Sum }, _, Out>()
+        }),
+        (codes, rows, out.view_mut()),
+    );
+    out
+}
+
+#[inline]
+fn run_e2_pair_overlapped<C: M + 'static>(
+    device: &mut Device,
+    w: &StagedE2Pair<C>,
+    next: Option<(
+        &PackedE2RoutedPair<C>,
+        &HbmTensor<bf16, C, m![Pair2, Hidden / 160, Eight, Hidden % 160]>,
+        &HbmTensor<bf16, C, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]>,
+    )>,
+) -> (
+    DmTensor<bf16, C, E2Cl, E2DownOutSl, m![Eight, Hidden % 160]>,
+    Option<StagedE2Pair<C>>,
+) {
+    type HalfMid = Symbol<Flat<m![Eight % 4, Intermediate % 288]>>;
+    let lower = const { f32::from_bits(SWIGLU_LOWER as u32) };
+    let upper = const { f32::from_bits(SWIGLU_UPPER as u32) };
+    let x = contramap::<
+        TrfTensor<bf16, C, E2Cl, E2UpSl, EightRows, m![1, Hidden % 160]>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<DmTensorView<'_, bf16, C, E2Cl, E2UpSl, m![Eight, 1, Hidden % 160]>, _>(
+            w.x_dm.view(),
+        ),
+    );
+    // Prefetch ONLY next.w13_codes (23.59 MB) behind cur.w1 + w3 + SwiGLU so mid_k never stalls
+    // behind next.w2 + next.scales!
+    let next_w13 = next.map(|(e, _, _)| {
+        contramap::<
+            DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![GateUp, Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, e.w13_codes.view())
+    });
+    let w1_c = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E2Cl, E2UpSl, m![1 # 2, Intermediate % 288, Hidden % 160]>,
+        _,
+    >(
+        view::tile::<m![GateUp], 1, m![GateUp = 1 # 2, Codes46080], _>(w.w13_codes.view(), 0),
+    );
+    let w1_s =
+        view::relabel::<
+            DmTensorView<
+                '_,
+                f8e5m2,
+                C,
+                E2Cl,
+                E2UpSl,
+                m![1 # 3, Intermediate % 288, (Hidden % 160) / 32],
+            >,
+            _,
+        >(view::tile::<m![Three], 1, m![Three = 1 # 3, Scales1440], _>(w.scales.view(), 0));
+    let gate = stream_mxfp4_f8_padded::<
+        C,
+        E2Cl,
+        E2UpSl,
+        E2MidSl,
+        m![Intermediate % 288],
+        m![Hidden % 160],
+        2,
+    >(device, &x, w1_c, w1_s);
+    let w3_c = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E2Cl, E2UpSl, m![1 # 2, Intermediate % 288, Hidden % 160]>,
+        _,
+    >(
+        view::tile::<m![GateUp], 1, m![GateUp = 1 # 2, Codes46080], _>(w.w13_codes.view(), 1),
+    );
+    let w3_s =
+        view::relabel::<
+            DmTensorView<
+                '_,
+                f8e5m2,
+                C,
+                E2Cl,
+                E2UpSl,
+                m![1 # 3, Intermediate % 288, (Hidden % 160) / 32],
+            >,
+            _,
+        >(view::tile::<m![Three], 1, m![Three = 1 # 3, Scales1440], _>(w.scales.view(), 1));
+    let up = stream_mxfp4_f8_padded::<
+        C,
+        E2Cl,
+        E2UpSl,
+        E2MidSl,
+        m![Intermediate % 288],
+        m![Hidden % 160],
+        2,
+    >(device, &x, w3_c, w3_s);
+    let g_h = view::relabel::<
+        DmTensorView<'_, bf16, C, E2Cl, E2MidSl, m![Eight / 4, { HalfMid }]>,
+        _,
+    >(gate.view());
+    let u_h = view::relabel::<
+        DmTensorView<'_, bf16, C, E2Cl, E2MidSl, m![Eight / 4, { HalfMid }]>,
+        _,
+    >(up.view());
+    let s_h = view::relabel::<
+        DmTensorView<'_, bf16, C, E2Cl, E2MidSl, m![Eight / 4, { HalfMid }]>,
+        _,
+    >(w.weight_dm.view());
+    let mut mid_h: DmTensor<bf16, C, E2Cl, E2MidSl, m![Eight / 4, { HalfMid }]> = dm();
+    for half in 0..2usize {
+        let gt = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfMid }], _>(
+            g_h.clone(),
+            half,
+        );
+        let ut = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfMid }], _>(
+            u_h.clone(),
+            half,
+        );
+        let st = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 # 2, { HalfMid }], _>(
+            s_h.clone(),
+            half,
+        );
+        let g_clamped: DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid> = map(
+            device,
+            Map::<DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid>, Own<HalfMid>>::on(move |v| {
+                v.min(upper)
+            }),
+            gt,
+        );
+        let g_silu: DmTensor<f32, C, E2Cl, E2MidSl, HalfMid> = map(
+            device,
+            Map::<DmTensor<f32, C, E2Cl, E2MidSl, HalfMid>>::on(|v| v.stash().sigmoid().mul(Stash)),
+            g_clamped.view(),
+        );
+        let u_clamped: DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid> = map(
+            device,
+            Map::<DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid>, Own<HalfMid>>::on(move |v| {
+                v.max(lower).min(upper)
+            }),
+            ut,
+        );
+        let u_vrf = contramap::<
+            VrfTensor<f32, C, E2Cl, E2MidSl, HalfMid>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![{ HalfMid } / 8], m![{ HalfMid } % 8]>,
+            _,
+        >(device, u_clamped.view());
+        let prod: DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid> = zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid>>::on(|g, u| g.mul(u)),
+            (g_silu.view(), &u_vrf),
+        );
+        let s_vrf = contramap::<
+            VrfTensor<f32, C, E2Cl, E2MidSl, HalfMid>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![{ HalfMid } / 8], m![{ HalfMid } % 8]>,
+            _,
+        >(device, st);
+        let out_tile = view::tile::<m![Eight / 4], 1, m![Eight / 4 = 1 #{!} 2, { HalfMid }], _>(
+            mid_h.view_mut(),
+            half,
+        );
+        zip_with(
+            device,
+            ZipWith::<DmTensor<bf16, C, E2Cl, E2MidSl, HalfMid>>::on(|m, s| m.mul(s)),
+            (prod.view(), &s_vrf, out_tile),
+        );
+    }
+    // 3.96 us TDMA mid_k bounce beats 256-slice Switch (38-40 us on Sub) by 10x.
+    let mut mid_k: HbmTensor<bf16, C, m![Pair2, Intermediate / 288, Eight, Intermediate % 288]> =
+        hbm();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            view::relabel::<
+                DmTensorView<'_, bf16, C, E2Cl, E2MidSl, m![Eight, Intermediate % 288]>,
+                _,
+            >(mid_h.view()),
+            mid_k.view_mut(),
+        ),
+    );
+    let mid_staged = contramap::<
+        DmTensor<bf16, C, E2Cl, E2DownSl, m![Eight, Intermediate % 288]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, mid_k.view());
+    let mid_act = contramap::<
+        TrfTensor<bf16, C, E2Cl, E2DownSl, EightRows, m![1, Intermediate % 288]>,
+        { Transport::Direct(Tu::Main) },
+        (),
+        _,
+    >(
+        device,
+        view::relabel::<
+            DmTensorView<'_, bf16, C, E2Cl, E2DownSl, m![Eight, 1, Intermediate % 288]>,
+            _,
+        >(mid_staged.view()),
+    );
+    // Overlap next.w2 + 1B f8e5m2 next.scales + next.x + next.weight behind cur.w2 + add_e2_acc!
+    let next_w = next_w13.zip(next).map(|(w13_codes, (e, nx, nw))| {
+        let w2_codes = contramap::<
+            DmTensor<f4e2m1, C, E2Cl, m![Slices256], m![Codes46080]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, e.w2_codes.view());
+        let scales = contramap::<
+            DmTensor<f8e5m2, C, E2Cl, m![Slices256], m![Three, Scales1440]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, e.scales.view());
+        let x_dm = contramap::<
+            DmTensor<bf16, C, E2Cl, E2UpSl, m![Eight, Hidden % 160]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, nx.view());
+        let weight_dm = contramap::<
+            DmTensor<bf16, C, E2Cl, E2MidSl, m![Eight, Intermediate % 288]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, nw.view());
+        StagedE2Pair {
+            w13_codes,
+            w2_codes,
+            scales,
+            x_dm,
+            weight_dm,
+        }
+    });
+    let w2_c = view::relabel::<
+        DmTensorView<'_, f4e2m1, C, E2Cl, E2DownSl, m![1 # 1, Hidden % 160, Intermediate % 288]>,
+        _,
+    >(w.w2_codes.view());
+    let w2_s =
+        view::relabel::<
+            DmTensorView<
+                '_,
+                f8e5m2,
+                C,
+                E2Cl,
+                E2DownSl,
+                m![1 # 3, Hidden % 160, (Intermediate % 288) / 32],
+            >,
+            _,
+        >(view::tile::<m![Three], 1, m![Three = 1 # 3, Scales1440], _>(w.scales.view(), 2));
+    let out = stream_mxfp4_f8_padded::<
+        C,
+        E2Cl,
+        E2DownSl,
+        E2DownOutSl,
+        m![Hidden % 160],
+        m![Intermediate % 288],
+        1,
+    >(device, &mid_act, w2_c, w2_s);
+    (out, next_w)
 }
 
 #[inline]
